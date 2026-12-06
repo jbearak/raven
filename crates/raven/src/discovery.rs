@@ -94,8 +94,8 @@ fn load_ignore_matcher(directory: &Path) -> Option<Arc<Gitignore>> {
     // Read through the bounded reader (a repository's `.gitignore` could be
     // swapped for a FIFO, or be enormous), then add line by line exactly as
     // `GitignoreBuilder::add` would: `BufRead::lines` splitting, a UTF-8 BOM
-    // trimmed from the first line, reading stopping at the first undecodable
-    // line, and earlier lines kept on a partial error. Report read/parse and
+    // trimmed from the first line, an undecodable line skipped, and the
+    // other lines kept on a partial error. Report read/parse and
     // compilation failures together so one file warns only once.
     let parse_error = add_ignore_file_lines(&mut builder, &path);
     match builder.build() {
@@ -175,10 +175,16 @@ fn add_ignore_file_lines_with_limits(
         let line = match line {
             Ok(line) => line,
             Err(error) => {
+                // Like `GitignoreBuilder::add` (ignore 0.4.35+): skip an
+                // undecodable line and keep reading the rest.
+                let kind = error.kind();
                 first_error.get_or_insert(ignore::Error::WithLineNumber {
                     line: lineno,
                     err: Box::new(ignore::Error::Io(error)),
                 });
+                if kind == std::io::ErrorKind::InvalidData {
+                    continue;
+                }
                 break;
             }
         };
@@ -535,8 +541,8 @@ mod tests {
     }
 
     /// Reading `.gitignore` through the bounded reader keeps the ignore
-    /// crate's own parsing: BOM trimmed on line 1, CRLF handled, and lines
-    /// before an undecodable one still applied.
+    /// crate's own parsing: BOM trimmed on line 1, CRLF handled, and an
+    /// undecodable line skipped with the lines around it still applied.
     #[test]
     fn ignore_file_lines_match_the_ignore_crate_reader() {
         let temp = tempfile::tempdir().unwrap();
@@ -557,7 +563,7 @@ mod tests {
             );
         }
         assert!(ours.matched("a.tmp", false).is_ignore());
-        assert!(!ours.matched("later.R", false).is_ignore());
+        assert!(ours.matched("later.R", false).is_ignore());
     }
 
     /// An oversized or pattern-flooded `.gitignore` is bounded: over the byte
