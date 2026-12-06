@@ -12,6 +12,7 @@ import {
 } from '../send-to-r/console-ipc';
 import { socket_endpoint } from '../send-to-r/console-endpoint';
 import { get_or_create_raven_console } from '../send-to-r/r-terminal-manager';
+import { refuse_in_restricted_mode } from '../workspace-trust';
 import { clear_error, clear_error_for, register_error_marker, show_error, type ErrorEvent } from './error-marker';
 
 /**
@@ -744,12 +745,17 @@ function console_request(ipc: string, op: string): Promise<string> {
     });
 }
 
+/** The feature name Restricted Mode messages use for the debugger. */
+const DEBUGGER_FEATURE = 'The R debugger';
+
 /**
  * Inspect Last Error: the console opens a browser in the saved frames of the
  * last error that printed a traceback, and the debugger attaches to it as to
  * any stop (with `attach: never`, this starts the session itself).
  */
 async function inspect_last_error(): Promise<void> {
+    // Before "no R console is open", which is always so in Restricted Mode.
+    if (refuse_in_restricted_mode(DEBUGGER_FEATURE)) return;
     const active = vscode.window.activeTerminal;
     const ipc = (active && console_socket_of(active)) ?? live_console_sockets().pop()?.[1];
     if (!ipc) {
@@ -759,8 +765,12 @@ async function inspect_last_error(): Promise<void> {
     await inspect_console(ipc);
 }
 
-/** Inspect Last Error in console `ipc` (the error marker and terminal link name theirs). */
+/**
+ * Inspect Last Error in console `ipc` (the error marker and terminal link
+ * name theirs). Asks nothing of a console in Restricted Mode.
+ */
 async function inspect_console(ipc: string): Promise<void> {
+    if (refuse_in_restricted_mode(DEBUGGER_FEATURE)) return;
     const status = await console_request(ipc, 'inspect');
     const why: Record<string, string> = {
         none: 'Raven: there is no error to inspect. Inspect Last Error opens an error that printed a traceback.',
@@ -784,6 +794,9 @@ async function inspect_console(ipc: string): Promise<void> {
 
 const configuration_provider: vscode.DebugConfigurationProvider = {
     async resolveDebugConfiguration(_folder, config) {
+        // VS Code itself refuses to debug in Restricted Mode; this also
+        // keeps a launch from saving the file or opening a console.
+        if (refuse_in_restricted_mode(DEBUGGER_FEATURE)) return undefined;
         // `""` means no console given, as in `resolve_configuration`.
         const given: unknown = config.consoleSocket || undefined;
         if (typeof given === 'string' && attaching.has(given)) return resolve_configuration(config);
@@ -1045,6 +1058,7 @@ export function register_debugger(context: vscode.ExtensionContext): void {
             mirror_all();
         }),
         vscode.commands.registerCommand('raven.debugger.start', async () => {
+            if (refuse_in_restricted_mode(DEBUGGER_FEATURE)) return;
             await vscode.debug.startDebugging(vscode.workspace.workspaceFolders?.[0], {
                 type: DEBUG_TYPE,
                 request: 'launch',

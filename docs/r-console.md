@@ -35,6 +35,9 @@ You can also open a console yourself by choosing **R** from the terminal panel's
 > [!NOTE]
 > In Positron, Raven leaves R sessions to Positron and turns off its R console, its send-code commands, and its plot and data viewers. To use them anyway, set `raven.rConsole.activation` to `"enabled"`. See [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
 
+> [!NOTE]
+> In an untrusted workspace (VS Code's Restricted Mode), Raven starts no R console and sends no code to one. R started in a workspace reads that workspace's `.Rprofile` and `.Renviron`, which can activate the project's renv library or run any other code. Instead of running, the send-code and chunk commands, the quick inspection commands, Choose R Console, and the **R** terminal profile show a message with a Manage Workspace Trust button. The Send to R menu in the editor title bar is hidden. Once you trust the workspace, they work without a reload.
+
 <a id="choosing-the-r-program"></a>
 
 ### Choose a console
@@ -77,6 +80,7 @@ Raven's console runs the same R you get by typing `R` in a terminal: the one on 
 - History is kept across sessions in one file that every project shares (`~/Library/Application Support/raven/console_history` on macOS, `~/.local/share/raven/console_history` on Linux, `%APPDATA%\raven\console_history` on Windows). Up and Down step through earlier entries from every folder, and a multi-line entry comes back whole. `Ctrl+R` searches all of history for text you type.
 - As you type, a suggestion from history appears dimmed and underlined; press → to accept it. It comes only from entries typed while R's working directory was the one it is now, so it changes when you call `setwd()`, and a folder does not share its parent's entries. When nothing typed in this folder matches, nothing is suggested. A suggestion stops at the end of the line. For a multi-line entry, each later line is suggested when you reach it, as long as what you have typed, indentation included, still matches the entry.
 - The folder of each entry is kept in a second file beside the history file, `console_history.folders`, which holds the entries' text too. Entries saved before Raven kept folders have none: they are not suggested in any folder until you type them again, though Up, Down and `Ctrl+R` still find them. To delete your saved history, close every console and delete both files.
+- On macOS and Linux only you can read the two history files: Raven creates them with mode `0600` and removes read access for other users from existing ones. If a history file is owned by another user, or is not a regular file (such as `/dev/null`), the console keeps history in memory for that session.
 - Emacs-style key bindings by default; set `raven.console.editMode` to `vi` for vi-style bindings. [Console key bindings](console-key-bindings.md) explains the two styles and lists their keys.
 - `Ctrl+C` clears the line you're editing, or interrupts R while it runs. At a `+` continuation line it abandons the unfinished expression, and at a `readline()` or `menu()` prompt it interrupts the code that asked, as in plain R. `Ctrl+D` on an empty line quits.
 - `options(width)` follows the terminal width as you resize it, unless you set `width` yourself.

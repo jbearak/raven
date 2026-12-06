@@ -15,6 +15,7 @@ import {
 } from './chunk-detector';
 import { send_to_r_console } from '../send-to-r/console-send';
 import { send_code, get_send_options } from '../send-to-r/send-code';
+import { R_CONSOLE_FEATURE, refuse_in_restricted_mode } from '../workspace-trust';
 
 export type RunMode =
     | 'current'
@@ -114,8 +115,7 @@ async function send_to_r(code: string, target: TerminalTarget, location?: SendLo
             return false;
         }
         active.show(true);
-        send_code(active, code, get_send_options(), location);
-        return true;
+        return send_code(active, code, get_send_options(), location);
     } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         vscode.window.showErrorMessage(`Raven: failed to send chunk to R — ${message}`);
@@ -174,6 +174,9 @@ async function run_chunk_at(
     // Commands are registered globally, so enforce the same boundary for
     // Command Palette and keybinding invocations as the CodeLens provider.
     if (kind === 'markdown' && mode !== 'current') return;
+
+    // Before anything moves the cursor (an empty chunk's `…AndMove`).
+    if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return;
 
     // Active-terminal path: bail upfront if there is no terminal to send
     // into. Otherwise the `…AndMove` variants would still advance the

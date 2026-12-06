@@ -165,6 +165,7 @@ mock.module('vscode', () => ({
         showWarningMessage: async (m: string) => { warning_messages.push(m); return undefined; },
     },
     workspace: {
+        isTrusted: true,
         workspaceFolders: undefined,
         get textDocuments() { return text_documents; },
         getConfiguration: () => ({ get: (_k: string, fallback?: unknown) => fallback }),

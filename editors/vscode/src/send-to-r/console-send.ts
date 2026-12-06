@@ -4,6 +4,7 @@ import { vscode_r_terminal_pick } from './console-choice';
 import { REDITORSUPPORT_EXTENSION_ID } from './console-picker';
 import { resolve_send_target, SendTarget, terminal_program_of } from './r-terminal-manager';
 import { get_send_options, send_code, type SendOptions } from './send-code';
+import { R_CONSOLE_FEATURE, refuse_in_restricted_mode } from '../workspace-trust';
 
 /**
  * Sending editor code to the chosen R console.
@@ -165,8 +166,11 @@ async function run_in_vscode_r(extension: vscode.Extension<unknown>, code: strin
  * Also returns false, silently, when vscode-R reports that it sent nothing
  * (the user cancelled its own prompt), so callers don't move the cursor.
  * vscode-R before 3.2 has no such prompt and gives no report.
+ *
+ * Sends nothing in Restricted Mode (see `workspace-trust.ts`).
  */
 export async function send_to_vscode_r(code: string): Promise<boolean> {
+    if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return false;
     const extension = vscode.extensions.getExtension(REDITORSUPPORT_EXTENSION_ID);
     try {
         if (!extension) throw new Error("vscode-R isn't installed or is disabled");
@@ -217,8 +221,7 @@ export async function deliver_to_target(
 ): Promise<boolean> {
     if (target.kind === 'vscode-r') return send_to_vscode_r(code);
     target.terminal.show(true);
-    send_code(target.terminal, code, send_options_for(options.how), options.location);
-    return true;
+    return send_code(target.terminal, code, send_options_for(options.how), options.location);
 }
 
 /**
