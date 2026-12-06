@@ -953,7 +953,9 @@ fn send_stopped(out: &server::Outbox, stop: &Stop) {
 /// Lines in `[from, to]` of `path` where a breakpoint can bind (a
 /// statement starts there).
 fn statement_lines(path: &str, from: u32, to: u32) -> Vec<u32> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    // The path comes from the client and may name a file nobody has open, so
+    // read it like any repository file: regular files only, capped.
+    let Ok(text) = crate::bounded_read::read_regular_to_string(std::path::Path::new(path)) else {
         return Vec::new();
     };
     let text = annotate::r_code_of(path, &text);
@@ -997,6 +999,27 @@ pub fn breakpoint_ticket() -> u64 {
 /// while a newer one (say, the editor deleting the breakpoints after a
 /// reattach) was applied, and applying it now would undo that. Deleting
 /// doesn't read the file's text, which it has no use for.
+/// Test hook: when `RAVEN_TEST_BREAKPOINT_READ_STALL` equals the file name of
+/// `key`, announce the read by creating `<key>.reading` and wait (up to a
+/// minute) for `<key>.go`, standing in for a read stalled on a slow
+/// filesystem. Lets the ordering tests hold an older breakpoint request
+/// between taking its ticket and applying its result.
+#[cfg(feature = "test-support")]
+fn stall_before_breakpoint_read(key: &str) {
+    let Some(stall) = std::env::var_os("RAVEN_TEST_BREAKPOINT_READ_STALL") else {
+        return;
+    };
+    if std::path::Path::new(key).file_name() != Some(stall.as_os_str()) {
+        return;
+    }
+    let _ = std::fs::write(format!("{key}.reading"), "");
+    let go = std::path::PathBuf::from(format!("{key}.go"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !go.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 pub fn set_file_breakpoints(
     path: &str,
     wanted: Vec<(u32, String, String, String)>,
@@ -1007,7 +1030,11 @@ pub fn set_file_breakpoints(
     let text = if wanted.is_empty() {
         None
     } else {
-        std::fs::read_to_string(&key)
+        #[cfg(feature = "test-support")]
+        stall_before_breakpoint_read(&key);
+        // The editor mirrors breakpoints of closed files too, so this path is
+        // read without the user reopening it: regular files only, capped.
+        crate::bounded_read::read_regular_to_string(std::path::Path::new(&key))
             .ok()
             .map(|t| annotate::r_code_of(&key, &t).into_owned())
     };

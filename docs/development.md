@@ -1340,6 +1340,41 @@ sends code to one, must be added there. Menus that lead only to gated
 features carry `isWorkspaceTrusted`; key bindings don't, so a key press
 explains why nothing ran.
 
+## Reading files a repository ships
+
+Everything in an opened folder can come from someone else's commit, and Raven
+reads much of it without being asked: R sources during the workspace scan,
+`DESCRIPTION`, `NAMESPACE`, `raven.toml`, `.lintr`, `.gitignore`, `renv.lock`,
+`.raven/packages.json`, `R/sysdata.rda`, package libraries kept inside the
+project. A committed symlink to `/dev/zero` makes a plain `fs::read` run until
+memory is gone, and a FIFO named `evil.R` makes the `open` block forever (both
+reproduced against `raven check` before the fix). Two rules cover this:
+
+- **Reads go through `crate::bounded_read`.** `read_regular_file` /
+  `read_regular_to_string` (and `open_regular_file` + `read_capped` where the
+  caller needs the handle) refuse anything that isn't a regular file after
+  following symlinks, open with `O_NONBLOCK | O_NOCTTY` on Unix and re-check
+  the opened handle (`GetFileType == FILE_TYPE_DISK` on Windows), and read at
+  most `MAX_UNTRUSTED_FILE_BYTES` (64 MiB). `state::read_source`, the source
+  reader most callers use, is built on it, and the workspace walk queues only
+  regular files. A new reader of a project file should use these helpers, not
+  `fs::read` / `read_to_string`. Known limits: a source file over 64 MiB is
+  not indexed (and `raven check` reports it as unreadable); an `R/sysdata.rda`
+  over 64 MiB contributes no symbol names.
+- **Writes into the workspace publish by rename and stay inside it.**
+  `raven packages fetch` / `freeze` resolve `--workspace` canonically, then
+  `resolve_packages_output` (in `cli/packages.rs`) checks, before creating any
+  directory, that an output meant to be in the workspace doesn't resolve
+  outside it through a committed symlink such as `.raven -> /elsewhere`; an
+  output spelled outside the workspace is the user's choice. The file is then
+  written to a temporary file and renamed over the destination, which replaces
+  a symlink at the destination instead of writing through it.
+
+The debugger reads breakpoint files with the same helpers, because the editor
+mirrors breakpoints of files that aren't open. The ordering tests that once
+used a FIFO to stall that read now use the `test-support`-only
+`RAVEN_TEST_BREAKPOINT_READ_STALL` hook in `console/dap/mod.rs`.
+
 ## Package library internals
 
 Raven prefers static parsing for package exports and uses R subprocesses selectively.
@@ -1478,13 +1513,18 @@ the seam.
     committed as `.raven/packages.json`. Carries minimal provenance (Raven
     version, R version, generation epoch) and a `schema_version`
     (`REPO_DB_SCHEMA_VERSION`).
-  - **Tier 3 — `binary_db.rs`** (`ShippedDb`): a compact, memory-mapped,
-    lazily-decoded container. Layout: `MAGIC(8) | version(u32) | header_len(u32)
+  - **Tier 3 — `binary_db.rs`** (`ShippedDb`): a compact, lazily-decoded
+    container, read whole into owned memory at open (at most
+    `MAX_NAMES_DB_BYTES`, 256 MiB). Layout: `MAGIC(8) | version(u32) | header_len(u32)
     | header(postcard) | payload`. The header (provenance + a `blake3` hex of the
     payload region + an index of `{name, offset, len}`) is decoded **once at
-    open**; per-package `PackageRecord`s in the mmap'd payload are postcard-decoded
-    **lazily** on lookup. Versioned by `FORMAT_VERSION`. Dependencies: `memmap2`,
-    `postcard` (added in Milestone 1); `blake3` was already a dep.
+    open**; per-package `PackageRecord`s in the payload are postcard-decoded
+    **lazily** on lookup. Versioned by `FORMAT_VERSION`. Dependencies: `postcard`
+    (added in Milestone 1); `blake3` was already a dep. It used to be
+    memory-mapped; that was dropped because a `names.db` Raven didn't write
+    (`RAVEN_NAMES_DB`, a project's own tooling) can be truncated in place, and a
+    truncated mapping crashes the process on the next page read. `open` hashes
+    every payload byte anyway, so the mapping saved little.
 - **Typed reader errors, explained not dropped (decision #9):** each reader
   returns `Absent` (normal, silent) vs `UnsupportedSchema { found, supported }` /
   `UnsupportedFormat` vs `Corrupt`. A present-but-unusable file (e.g. a
@@ -1559,21 +1599,21 @@ captures that handle's stable identity (platform file ID plus size/timestamps),
 then compares both the handle and the path after parsing. An atomic replacement
 or in-place mutation retries once under the original load deadline; a second
 identity mismatch returns typed `ConcurrentModification` instead of publishing
-stale or mixed metadata. Tier 3 maps the same verified handle—it never stats one
-path and mmaps a separately reopened file.
+stale or mixed metadata. Tier 3 reads the same verified handle—it never stats one
+path and reads a separately reopened file. Both opens go through
+`bounded_read::open_regular_file` (see [Reading files a repository
+ships](#reading-files-a-repository-ships)), so a `.raven/packages.json` that is a
+FIFO or a device symlink is an error, not a hang; Tier 2 reads at most
+`MAX_UNTRUSTED_FILE_BYTES` (64 MiB), and `fetch` / `freeze` refuse to write a
+document larger than that.
 
 ### Performance discipline (§12)
 
 The LSP hot path (diagnostic collection) reads the in-memory package caches from
 already-published snapshots and must not take a disk/page-fault stall. So:
 
-- the Tier 3 index is **preloaded at open**; per-package payloads decode lazily
-  from the mmap on first lookup;
-- optionally, a one-shot `madvise(MADV_WILLNEED)` over the header/index region
-  (~500 KB) right after `mmap` faults the offset table in before the first
-  lookup — one syscall, eliminating even the first index page fault. A cheap
-  nicety, not required for correctness, and a no-op on platforms without
-  `madvise`;
+- the Tier 3 file is **read whole at open** and its index preloaded;
+  per-package payloads decode lazily from those bytes on first lookup;
 - the `blake3` payload checksum is verified **at open on the dedicated provider
   thread** (decision #13) — ~10–20 ms once during library init, off the async
   runtime — catching truncation/corruption/tampering;
@@ -1650,15 +1690,11 @@ coverage.
   binary bloat), **not** committed to git (except tiny back-compat fixtures).
 - The scheduled `build-names-db.yml` workflow stays on the default branch so GitHub Actions can run its cron, but its `actions/checkout` step is pinned to the protected `names-db-builder` branch. That branch is the production source line for the DB builder; merge only reviewed, release-compatible DB-builder changes into it.
 - `release-build.yml` does **not** bundle `names.db`; release archives contain only the `raven` binary (plus `LICENSE`), and users obtain the sidecar with `raven packages update`. Before fanning out the platform builds, a `names-db-compat` job runs `raven packages validate-shipped-db` against the current `names-db` Release asset — a compatibility gate confirming the Raven being released can open and validate the database users will download — without bundling it.
-- **Replacing the file (Windows mmap lock):** while `names.db` is mapped, Windows
-  holds the file open (`CreateFileMapping` keeps a handle), so it cannot be
-  overwritten in place. Writers (the bundle step, and any future in-process
-  refresh) must use **atomic rename** — write `names.db.tmp`, then rename over the
-  old file. On POSIX the rename succeeds even with the old inode still mapped
-  (readers keep the old mapping until they re-open); on Windows an in-process
-  refresh must **unmap → replace → remap**, tolerating a brief window with no
-  mapping. This is a solved pattern (SQLite, clangd) but is called out so the
-  implementation doesn't assume in-place overwrite works everywhere.
+- **Replacing the file:** writers (`raven packages install`, `build-shipped-db`
+  via `write_shipped_db`) publish by **atomic rename** — write a temporary file
+  in the destination directory, then rename it over the old one — and never
+  truncate or rewrite `names.db` in place. Readers hold their own copy of the
+  bytes, so a running server keeps its database until it reopens.
 - **Growth bound:** append-only means the file grows monotonically, but slowly —
   at CRAN's ~2k-packages/year rate, ~1.7 MB/year, so a ~20–25 MB database stays
   under ~40 MB a decade out. Names-only storage keeps the bound comfortable; no

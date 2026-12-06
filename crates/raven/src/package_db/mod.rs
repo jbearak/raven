@@ -64,7 +64,7 @@ pub(crate) enum ThinFileLoadError<E> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ThinFileIdentity {
+pub(crate) struct ThinFileIdentity {
     len: u64,
     modified: Option<std::time::SystemTime>,
     created: Option<std::time::SystemTime>,
@@ -91,9 +91,21 @@ struct ThinFileIdentity {
     last_write_time: Option<u64>,
 }
 
+impl ThinFileIdentity {
+    /// The part of the identity that names the file itself (device + inode, or
+    /// volume + file index), independent of its contents and timestamps.
+    #[cfg(test)]
+    pub(crate) fn file_key(&self) -> (u64, u64) {
+        #[cfg(unix)]
+        return (self.device, self.inode);
+        #[cfg(windows)]
+        return (self.volume_serial_number, self.file_index);
+    }
+}
+
 /// Capture identity from an open file so Windows can use stable by-handle APIs
 /// for the volume serial number and file index.
-fn thin_file_identity(file: &File) -> io::Result<ThinFileIdentity> {
+pub(crate) fn thin_file_identity(file: &File) -> io::Result<ThinFileIdentity> {
     let metadata = file.metadata()?;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -145,8 +157,11 @@ pub(crate) fn load_thin_file_with_retry<T, E>(
         if deadline.is_some_and(|deadline| deadline <= std::time::Instant::now()) {
             return Err(ThinFileLoadError::DeadlineExpired);
         }
-        let file = match File::open(path) {
-            Ok(file) => file,
+        // Both opens refuse anything but a regular file without blocking: a
+        // `.raven/packages.json` comes from the repository and may be a FIFO
+        // or a symlink to a device (see `crate::bounded_read`).
+        let file = match crate::bounded_read::open_regular_file(path) {
+            Ok((file, _)) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(ThinFileLoadError::Absent);
             }
@@ -155,7 +170,8 @@ pub(crate) fn load_thin_file_with_retry<T, E>(
         let before = thin_file_identity(&file).map_err(ThinFileLoadError::Io)?;
         let loaded = load(&file);
         let handle_after = thin_file_identity(&file);
-        let path_after = File::open(path).and_then(|file| thin_file_identity(&file));
+        let path_after = crate::bounded_read::open_regular_file(path)
+            .and_then(|(file, _)| thin_file_identity(&file));
         let unchanged = matches!(
             (&handle_after, &path_after),
             (Ok(handle), Ok(current)) if handle == &before && current == &before
@@ -429,6 +445,27 @@ mod tests {
 
         assert_eq!(attempts, 2);
         assert_eq!(loaded, "new-longer");
+    }
+
+    /// The loader re-opens the path after parsing to compare identities. If the
+    /// path became a FIFO meanwhile, that second open must not block.
+    #[cfg(unix)]
+    #[test]
+    fn thin_file_loader_second_open_does_not_block_on_a_fifo() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("thin.db");
+        std::fs::write(&path, "initial").unwrap();
+        let result = crate::bounded_read::tests::within_seconds(move || {
+            load_thin_file_with_retry(&path, None, |_file| {
+                if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                    std::fs::remove_file(&path).unwrap();
+                    crate::bounded_read::tests::make_fifo(&path);
+                }
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .map_err(|error| format!("{error:?}"))
+        });
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[test]

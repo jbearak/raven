@@ -3112,10 +3112,8 @@ fn observe_system_file_external_path(path: &Path) -> SystemFileExternalObservati
 /// the path; otherwise a write between identity capture and parsing could let
 /// stale artifacts pass the pre-commit identity check.
 fn observe_system_file_external(path: &Path) -> (SystemFileExternalObservation, Option<String>) {
-    use std::io::Read;
-
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
+    let (file, metadata) = match crate::bounded_read::open_regular_file(path) {
+        Ok(opened) => opened,
         Err(error) => {
             let identity = if error.kind() == std::io::ErrorKind::NotFound {
                 SystemFileExternalIdentity::Missing
@@ -3131,20 +3129,11 @@ fn observe_system_file_external(path: &Path) -> (SystemFileExternalObservation, 
             );
         }
     };
-    let metadata = match file.metadata() {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            return (
-                SystemFileExternalObservation {
-                    path: path.to_path_buf(),
-                    identity: SystemFileExternalIdentity::InvalidBytes,
-                },
-                None,
-            );
-        }
-    };
-    let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    let Ok(bytes) = crate::bounded_read::read_capped(
+        &file,
+        metadata.len(),
+        crate::bounded_read::MAX_UNTRUSTED_FILE_BYTES,
+    ) else {
         return (
             SystemFileExternalObservation {
                 path: path.to_path_buf(),
@@ -3152,7 +3141,7 @@ fn observe_system_file_external(path: &Path) -> (SystemFileExternalObservation, 
             },
             None,
         );
-    }
+    };
     let Ok(content) = decode_source(bytes) else {
         return (
             SystemFileExternalObservation {
@@ -13949,8 +13938,18 @@ fn collect_files_matching_inner(
         // target can't be reached is named itself; a directory that lists its
         // names but denies access to them (mode 0400 or 0444) is named once. A
         // dangling symlink (not found) is just no directory.
+        // A FIFO, socket, or device (directly or through a symlink) is never
+        // queued: reading a FIFO blocks forever and a device like `/dev/zero`
+        // never ends, and a repository can ship either under an `.R` name. An
+        // entry whose type can't be read stays a candidate, as before: its
+        // read then fails and is reported (`read_source` refuses special
+        // files on its own).
+        let mut not_special = true;
         let is_dir = match fs::metadata(&path) {
-            Ok(metadata) => metadata.is_dir(),
+            Ok(metadata) => {
+                not_special = metadata.is_file() || metadata.is_dir();
+                metadata.is_dir()
+            }
             Err(error) => {
                 if errors.entry_types
                     && error.kind() == std::io::ErrorKind::PermissionDenied
@@ -14009,7 +14008,8 @@ fn collect_files_matching_inner(
             collect_files_matching_inner(
                 &path, out, visited, accept, exclusions, discovery, errors,
             );
-        } else if accept(&path)
+        } else if not_special
+            && accept(&path)
             && !exclusions.is_some_and(|exclusions| exclusions.is_excluded_path(&path))
             && !(discovery
                 && exclusions.is_some_and(|exclusions| exclusions.is_gitignored(&path, false)))
@@ -14072,8 +14072,13 @@ impl std::error::Error for SourceReadError {
 /// undecodable file is simply left unindexed); `raven check` turns it into a
 /// reported finding. This governs only files raven reads from disk — open
 /// documents arrive already-decoded from the editor over LSP.
+///
+/// The bytes come through [`crate::bounded_read::read_regular_file`]: a FIFO,
+/// device, or other special file (directly or through a symlink) is an
+/// `InvalidInput` I/O error without blocking, and a file over
+/// [`crate::bounded_read::MAX_UNTRUSTED_FILE_BYTES`] is a `FileTooLarge` error.
 pub(crate) fn read_source(path: &Path) -> Result<String, SourceReadError> {
-    decode_source(fs::read(path).map_err(SourceReadError::Io)?)
+    decode_source(crate::bounded_read::read_regular_file(path).map_err(SourceReadError::Io)?)
 }
 
 /// Async counterpart to [`read_source`]: read the file's bytes off the Tokio
@@ -14083,14 +14088,17 @@ pub(crate) fn read_source(path: &Path) -> Result<String, SourceReadError> {
 /// Like `read_source`, error *policy* is the caller's: those index paths discard
 /// the error and skip the file — they never publish encoding diagnostics.
 pub(crate) async fn read_source_async(path: &Path) -> Result<String, SourceReadError> {
-    decode_source(tokio::fs::read(path).await.map_err(SourceReadError::Io)?)
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_source(&path))
+        .await
+        .unwrap_or_else(|error| Err(SourceReadError::Io(std::io::Error::other(error))))
 }
 
 /// Decode raw file bytes per the [`read_source`] rules. Split out so the
 /// BOM/UTF-8 logic is unit-testable without touching the filesystem, and so
-/// both [`read_source`] (sync, via `fs::read`) and [`read_source_async`]
-/// (async, via `tokio::fs::read`) share the exact same decode regardless of how
-/// they read the bytes. Takes an owned `Vec` so the common no-BOM UTF-8 path
+/// every reader of on-disk source (`read_source`, its async wrapper, the
+/// external-file observer) shares the exact same decode regardless of how it
+/// read the bytes. Takes an owned `Vec` so the common no-BOM UTF-8 path
 /// moves the buffer straight into the `String` without copying.
 pub(crate) fn decode_source(bytes: Vec<u8>) -> Result<String, SourceReadError> {
     match detect_source_encoding(&bytes) {
@@ -16580,6 +16588,95 @@ tarchetypes::tar_render(nested, "nested.Rmd")
             Err(SourceReadError::Io(_)) => {}
             other => panic!("expected Io error for a missing file, got {other:?}"),
         }
+    }
+
+    /// A repository can ship a FIFO or a symlink to a device under an R-like
+    /// name. The walk must not queue either: reading a FIFO blocks forever and
+    /// `/dev/zero` never ends. A symlink to a regular file is still indexed.
+    #[cfg(unix)]
+    #[test]
+    fn workspace_walk_skips_fifos_and_device_symlinks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("ok.R"), "x <- 1\n").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("ok.R"), tmp.path().join("alias.R")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", tmp.path().join("lib.R")).unwrap();
+        crate::bounded_read::tests::make_fifo(&tmp.path().join("evil.R"));
+
+        let mut out = Vec::new();
+        collect_files_matching(tmp.path(), &mut out, is_stat_model_extension);
+        let mut names: Vec<_> = out
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["alias.R", "ok.R"]);
+    }
+
+    /// `read_source` is also reached with explicit paths (`raven check evil.R`,
+    /// a watched-file event), so it must refuse a FIFO itself rather than block.
+    #[cfg(unix)]
+    #[test]
+    fn read_source_refuses_a_fifo_without_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fifo = tmp.path().join("evil.R");
+        crate::bounded_read::tests::make_fifo(&fifo);
+        let result = crate::bounded_read::tests::within_seconds(move || read_source(&fifo));
+        assert!(
+            matches!(&result, Err(SourceReadError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "expected a not-a-regular-file error, got {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_source_async_refuses_a_fifo_without_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fifo = tmp.path().join("evil.R");
+        crate::bounded_read::tests::make_fifo(&fifo);
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_source_async(&fifo))
+                .await
+                .expect("read_source_async blocked on a FIFO");
+        assert!(
+            matches!(&result, Err(SourceReadError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "expected a not-a-regular-file error, got {result:?}"
+        );
+    }
+
+    /// The whole scan, end to end, finishes on a folder holding a FIFO and a
+    /// `/dev/zero` symlink and indexes only the real file.
+    #[cfg(unix)]
+    #[test]
+    fn workspace_scan_finishes_with_special_files_present() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("ok.R"), "x <- 1\n").unwrap();
+        std::os::unix::fs::symlink("/dev/zero", tmp.path().join("lib.R")).unwrap();
+        crate::bounded_read::tests::make_fifo(&tmp.path().join("evil.R"));
+        let root = Url::from_file_path(tmp.path()).unwrap();
+        let result =
+            crate::bounded_read::tests::within_seconds(move || scan_workspace(&[root], 20));
+        let names: Vec<_> = result
+            .keys()
+            .map(|uri| uri.path().rsplit('/').next().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["ok.R"]);
+    }
+
+    /// The external-file observer (system file events) reads through the same
+    /// rules: a FIFO is classified as unusable, promptly.
+    #[cfg(unix)]
+    #[test]
+    fn system_file_observer_refuses_a_fifo_without_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fifo = tmp.path().join("evil.R");
+        crate::bounded_read::tests::make_fifo(&fifo);
+        let (observation, text) =
+            crate::bounded_read::tests::within_seconds(move || observe_system_file_external(&fifo));
+        assert_eq!(
+            observation.identity,
+            SystemFileExternalIdentity::InvalidBytes
+        );
+        assert!(text.is_none());
     }
 
     #[test]

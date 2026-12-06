@@ -32,7 +32,7 @@ pub fn read_renv_lock_package_names(path: &Path) -> anyhow::Result<Vec<String>> 
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let text = std::fs::read_to_string(path)?;
+    let text = crate::bounded_read::read_regular_to_string(path)?;
     let lock: RenvLock = serde_json::from_str(&text)?;
     let mut names: Vec<String> = lock.packages.into_keys().collect();
     names.sort_unstable();
@@ -47,7 +47,7 @@ pub fn read_renv_lock_package_versions(path: &Path) -> anyhow::Result<HashMap<St
     if !path.is_file() {
         return Ok(HashMap::new());
     }
-    let text = std::fs::read_to_string(path)?;
+    let text = crate::bounded_read::read_regular_to_string(path)?;
     let lock: RenvLockVersioned = serde_json::from_str(&text)?;
     Ok(lock
         .packages

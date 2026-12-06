@@ -929,7 +929,7 @@ fn expand_list_files_request(
     workspace_root: Option<&Url>,
 ) -> RequestExpansion {
     expand_list_files_request_with_probe(request, context, workspace_root, |path| {
-        std::fs::File::open(path).map(drop)
+        crate::bounded_read::open_regular_file(path).map(drop)
     })
 }
 

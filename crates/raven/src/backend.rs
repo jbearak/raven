@@ -7688,10 +7688,10 @@ impl PrecomputedPackageSeed {
         package_mode: crate::cross_file::config::PackageMode,
         model_rprofile: bool,
     ) -> PackageSeedInstall {
-        let description = std::fs::read_to_string(root.join("DESCRIPTION"))
+        let description = crate::bounded_read::read_regular_to_string(&root.join("DESCRIPTION"))
             .ok()
             .map(|text| Arc::from(text.as_str()));
-        let namespace = std::fs::read_to_string(root.join("NAMESPACE"))
+        let namespace = crate::bounded_read::read_regular_to_string(&root.join("NAMESPACE"))
             .ok()
             .map(|text| Arc::from(text.as_str()));
         let disk_r_files = if scan_r_files {
@@ -8852,25 +8852,29 @@ fn snapshot_open_package_input_events(
 }
 
 fn observe_package_seed_disk_path(path: &std::path::Path) -> PackageSeedDiskIdentity {
-    use std::io::Read;
-
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => return PackageSeedDiskIdentity::Directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return PackageSeedDiskIdentity::Missing;
+        }
+        _ => {}
+    }
+    // A package seed input (DESCRIPTION, an R/ script, …) is repository
+    // content: refuse special files and cap the read.
+    let (file, metadata) = match crate::bounded_read::open_regular_file(path) {
+        Ok(opened) => opened,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return PackageSeedDiskIdentity::Missing;
         }
         Err(_) => return PackageSeedDiskIdentity::Invalid(None),
     };
-    let Ok(metadata) = file.metadata() else {
+    let Ok(bytes) = crate::bounded_read::read_capped(
+        &file,
+        metadata.len(),
+        crate::bounded_read::MAX_UNTRUSTED_FILE_BYTES,
+    ) else {
         return PackageSeedDiskIdentity::Invalid(None);
     };
-    if metadata.is_dir() {
-        return PackageSeedDiskIdentity::Directory;
-    }
-    let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
-        return PackageSeedDiskIdentity::Invalid(None);
-    }
     let snapshot = file_snapshot_with_bytes_hash(&metadata, &bytes);
     match crate::state::decode_source(bytes) {
         Ok(text) => PackageSeedDiskIdentity::Valid {
@@ -12085,11 +12089,14 @@ fn derive_open_close_analysis(mut captured: CapturedOpenCloseAnalysis) -> Derive
                 continue;
             }
             Err(crate::state::SourceReadError::InvalidEncoding { .. }) => {
-                let snapshot = std::fs::read(&path).ok().and_then(|bytes| {
-                    std::fs::metadata(&path)
+                let snapshot =
+                    crate::bounded_read::read_regular_file(&path)
                         .ok()
-                        .map(|metadata| file_snapshot_with_bytes_hash(&metadata, &bytes))
-                });
+                        .and_then(|bytes| {
+                            std::fs::metadata(&path)
+                                .ok()
+                                .map(|metadata| file_snapshot_with_bytes_hash(&metadata, &bytes))
+                        });
                 disk_observations.push(OpenCloseDiskObservation {
                     uri: root.uri.clone(),
                     snapshot,
@@ -13430,7 +13437,7 @@ impl WatchedClosedDiskObservation {
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             WatchedClosedDiskIdentity::Invalid(expected) => {
                 match (
-                    tokio::fs::read(&path).await,
+                    crate::bounded_read::read_regular_file_async(&path).await,
                     tokio::fs::metadata(&path).await,
                 ) {
                     (Ok(bytes), Ok(metadata))
@@ -14052,7 +14059,7 @@ async fn resync_missing_file(
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
         RemovalDiskObservation::Undecodable(ref expected) => {
             match (
-                tokio::fs::read(&path).await,
+                crate::bounded_read::read_regular_file_async(&path).await,
                 tokio::fs::metadata(&path).await,
             ) {
                 (Ok(bytes), Ok(metadata)) => {
@@ -14254,7 +14261,7 @@ async fn resync_file_from_disk(
             if undecodable_as_missing {
                 log::trace!("Disk resync removing undecodable file state {}: {}", uri, e);
                 let observation = match (
-                    tokio::fs::read(&path).await,
+                    crate::bounded_read::read_regular_file_async(&path).await,
                     tokio::fs::metadata(&path).await,
                 ) {
                     (Ok(bytes), Ok(metadata)) => RemovalDiskObservation::Undecodable(
@@ -18668,7 +18675,8 @@ async fn did_close_transactional(backend: &Backend, uri: &Url) {
                                 return false;
                             };
                             if expected.content_hash.is_some() {
-                                let Ok(bytes) = std::fs::read(&path) else {
+                                let Ok(bytes) = crate::bounded_read::read_regular_file(&path)
+                                else {
                                     return false;
                                 };
                                 file_snapshot_with_bytes_hash(&metadata, &bytes) == *expected

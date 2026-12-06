@@ -21,6 +21,7 @@ pub mod test_utils;
 
 // Transitive dependencies of the above modules:
 pub mod backend;
+pub(crate) mod bounded_read;
 pub mod box_use;
 pub mod builtins;
 pub mod chunks;

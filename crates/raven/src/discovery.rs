@@ -91,9 +91,13 @@ fn load_ignore_matcher(directory: &Path) -> Option<Arc<Gitignore>> {
         }
     }
     let mut builder = GitignoreBuilder::new("");
-    // `add` preserves successfully parsed lines on a partial error. Report any
-    // read/parse and compilation failures together so one file warns only once.
-    let parse_error = builder.add(&path);
+    // Read through the bounded reader (a repository's `.gitignore` could be
+    // swapped for a FIFO, or be enormous), then add line by line exactly as
+    // `GitignoreBuilder::add` would: `BufRead::lines` splitting, a UTF-8 BOM
+    // trimmed from the first line, reading stopping at the first undecodable
+    // line, and earlier lines kept on a partial error. Report read/parse and
+    // compilation failures together so one file warns only once.
+    let parse_error = add_ignore_file_lines(&mut builder, &path);
     match builder.build() {
         Ok(matcher) => {
             if let Some(err) = parse_error {
@@ -109,6 +113,48 @@ fn load_ignore_matcher(directory: &Path) -> Option<Arc<Gitignore>> {
             }
             None
         }
+    }
+}
+
+/// Add the lines of the ignore file at `path` to `builder`, the way
+/// `GitignoreBuilder::add` does, but reading through
+/// [`crate::bounded_read::read_regular_file`].
+fn add_ignore_file_lines(builder: &mut GitignoreBuilder, path: &Path) -> Option<ignore::Error> {
+    use std::io::BufRead;
+
+    let bytes = match crate::bounded_read::read_regular_file(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return Some(ignore::Error::Io(error)),
+    };
+    let mut errors = Vec::new();
+    for (i, line) in std::io::Cursor::new(bytes).lines().enumerate() {
+        let lineno = (i + 1) as u64;
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                errors.push(ignore::Error::WithLineNumber {
+                    line: lineno,
+                    err: Box::new(ignore::Error::Io(error)),
+                });
+                break;
+            }
+        };
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            &line
+        };
+        if let Err(error) = builder.add_line(Some(path.to_path_buf()), line) {
+            errors.push(ignore::Error::WithLineNumber {
+                line: lineno,
+                err: Box::new(error),
+            });
+        }
+    }
+    match errors.len() {
+        0 => None,
+        1 => errors.pop(),
+        _ => Some(ignore::Error::Partial(errors)),
     }
 }
 
@@ -426,6 +472,46 @@ mod tests {
         write(root, ".gitignore", "");
         assert!(snapshot.is_ignored(&root.join("file.R"), false));
         assert!(!GitignoreSnapshot::build(&[root.into()]).is_ignored(&root.join("file.R"), false));
+    }
+
+    /// Reading `.gitignore` through the bounded reader keeps the ignore
+    /// crate's own parsing: BOM trimmed on line 1, CRLF handled, and lines
+    /// before an undecodable one still applied.
+    #[test]
+    fn ignore_file_lines_match_the_ignore_crate_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".gitignore");
+        fs::write(&path, b"\xef\xbb\xbf*.tmp\r\nbuild/\n\xffbad\nlater.R\n").unwrap();
+
+        let mut ours = GitignoreBuilder::new("");
+        let our_error = add_ignore_file_lines(&mut ours, &path);
+        let mut theirs = GitignoreBuilder::new("");
+        let their_error = theirs.add(&path);
+        assert_eq!(our_error.is_some(), their_error.is_some());
+        let (ours, theirs) = (ours.build().unwrap(), theirs.build().unwrap());
+        for (name, dir) in [("a.tmp", false), ("build", true), ("later.R", false)] {
+            assert_eq!(
+                ours.matched(name, dir).is_ignore(),
+                theirs.matched(name, dir).is_ignore(),
+                "{name}"
+            );
+        }
+        assert!(ours.matched("a.tmp", false).is_ignore());
+        assert!(!ours.matched("later.R", false).is_ignore());
+    }
+
+    /// A `.gitignore` swapped for a FIFO is skipped without blocking the walk.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_gitignore_does_not_block() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".gitignore");
+        crate::bounded_read::tests::make_fifo(&path);
+        let error = crate::bounded_read::tests::within_seconds(move || {
+            let mut builder = GitignoreBuilder::new("");
+            add_ignore_file_lines(&mut builder, &path).map(|e| e.to_string())
+        });
+        assert!(error.is_some());
     }
 
     #[test]

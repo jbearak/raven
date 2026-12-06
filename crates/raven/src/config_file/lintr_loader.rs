@@ -20,7 +20,7 @@ pub struct LoadedLintr {
 }
 
 pub fn load(path: &Path) -> Option<LoadedLintr> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match crate::bounded_read::read_regular_to_string(path) {
         Ok(t) => t,
         Err(e) => {
             log::warn!(".lintr: cannot read {}: {}", path.display(), e);

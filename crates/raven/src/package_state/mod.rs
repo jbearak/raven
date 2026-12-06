@@ -1167,7 +1167,7 @@ fn scan_own_package_data_dir_impl<const USE_EXCLUSIONS: bool>(
         || !exclusions.is_some_and(|e| {
             e.is_excluded_path(&datalist_path) || e.is_gitignored(&datalist_path, false)
         }))
-        && let Ok(content) = fs::read_to_string(&datalist_path)
+        && let Ok(content) = crate::bounded_read::read_regular_to_string(&datalist_path)
     {
         for line in content.lines() {
             let line = line.trim();
@@ -1226,7 +1226,7 @@ fn scan_own_package_data_dir_impl<const USE_EXCLUSIONS: bool>(
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext_lc == "r" {
-            if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(content) = crate::bounded_read::read_regular_to_string(&path) {
                 let defs = crate::roxygen::extract_top_level_defs(&content);
                 symbols.extend(defs);
             }

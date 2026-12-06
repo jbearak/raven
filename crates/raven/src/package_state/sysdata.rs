@@ -59,7 +59,7 @@ fn scan_dir_recursive(dir: &Path, symbols: &mut BTreeSet<String>) {
             scan_dir_recursive(&path, symbols);
         } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
             && matches!(path.extension().and_then(|e| e.to_str()), Some("R" | "r"))
-            && let Ok(content) = fs::read_to_string(&path)
+            && let Ok(content) = crate::bounded_read::read_regular_to_string(&path)
         {
             extract_sysdata_names_from_source(&content, symbols);
         }
@@ -89,7 +89,7 @@ fn scan_dir_recursive_with_exclusions(
             && !exclusions.is_excluded_path(&path)
             && !exclusions.is_gitignored(&path, false)
             && matches!(path.extension().and_then(|e| e.to_str()), Some("R" | "r"))
-            && let Ok(content) = fs::read_to_string(&path)
+            && let Ok(content) = crate::bounded_read::read_regular_to_string(&path)
         {
             extract_sysdata_names_from_source(&content, symbols);
         }
@@ -1058,7 +1058,7 @@ pub(crate) enum SysdataFileObservation {
 impl SysdataFileObservation {
     pub(crate) fn capture(workspace_root: &Path) -> Self {
         let path = workspace_root.join("R").join("sysdata.rda");
-        match fs::read(&path) {
+        match crate::bounded_read::read_regular_file(&path) {
             Ok(bytes) if path.is_file() => Self::Valid {
                 digest: super::ContentDigest::of_bytes(&bytes),
                 bytes: bytes.into(),

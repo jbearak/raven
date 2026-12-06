@@ -1,4 +1,4 @@
-//! Tier 3 encoding: a compact, memory-mapped, lazily-decoded `names.db`.
+//! Tier 3 encoding: a compact, lazily-decoded `names.db`.
 //!
 //! Layout (all multibyte integers little-endian):
 //!
@@ -10,18 +10,29 @@
 //! payload      rest of file (postcard PackageRecord per package, concatenated)
 //! ```
 //!
-//! The header is decoded **once at open**; per-package payloads stay in the mmap
-//! and are postcard-decoded **lazily** on lookup, off the LSP hot path. Integrity:
+//! The header is decoded **once at open**; per-package payloads stay in the
+//! loaded bytes and are postcard-decoded **lazily** on lookup, off the LSP hot
+//! path. Integrity:
 //! a `blake3` hash of the payload region is stored in the header and verified at
 //! open; the index→record mapping is additionally bound by checking that each
 //! decoded record's own `name` matches the index key it was reached through (see
 //! `decode_at`), so a tampered/corrupt index can't silently remap a name onto a
 //! different payload.
+//!
+//! **Storage.** `open` reads the whole file (at most [`MAX_NAMES_DB_BYTES`])
+//! into memory it owns instead of memory-mapping it. A mapping is only safe
+//! while nobody truncates or rewrites the file in place, and a `names.db` can
+//! come from places Raven doesn't control (`RAVEN_NAMES_DB`, a database a
+//! project's tooling keeps next to its sources); truncating a mapped file makes
+//! a later page read crash the process (`SIGBUS`). Since `open` already hashes
+//! every payload byte, the mapping saved little. **Writers publish by rename**:
+//! [`write_shipped_db`] and `raven packages install` write a temporary file in
+//! the destination directory and rename it over the old one, never truncating
+//! the file another process has open.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
 use crate::package_db::PackageMetadataProvider;
@@ -30,6 +41,11 @@ use crate::package_library::PackageInfo;
 
 const MAGIC: &[u8; 8] = b"RAVNDB\0\0";
 const FORMAT_VERSION: u32 = 1;
+
+/// Largest `names.db` Raven reads or writes. The full CRAN + Bioconductor
+/// database is about 11 MB; the cap only stops a wrong file from exhausting
+/// memory.
+pub const MAX_NAMES_DB_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Typed error so a present-but-unusable `names.db` (stale `RAVEN_NAMES_DB`, a
 /// newer-format seed file, a truncated download) is explained, not silently
@@ -133,16 +149,28 @@ pub fn write_shipped_db(
     out.extend_from_slice(&header_bytes);
     out.extend_from_slice(&payload);
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if out.len() as u64 > MAX_NAMES_DB_BYTES {
+        anyhow::bail!(
+            "names.db would be {} bytes, over Raven's {MAX_NAMES_DB_BYTES}-byte limit",
+            out.len()
+        );
     }
-    std::fs::write(path, &out)?;
+    // Publish by rename (see the module doc): a running server may have the
+    // old file open.
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut tmp, &out)?;
+    tmp.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 
-/// An opened, memory-mapped Tier 3 database.
+/// An opened Tier 3 database, held in memory it owns (see the module doc).
 pub struct ShippedDb {
-    mmap: Mmap,
+    bytes: Vec<u8>,
     /// payload region start, as an absolute file offset.
     payload_start: usize,
     provenance: ShippedDbProvenance,
@@ -189,37 +217,35 @@ impl ShippedDb {
     }
 
     fn open_file(file: &std::fs::File) -> Result<Self, ShippedDbError> {
-        // SAFETY: the mapping is read-only. The shared thin-file loader retains
-        // this opened handle and compares its identity with the addressed path
-        // after parsing before accepting the database. That detects replacement
-        // and metadata-visible mutation races and retries from a new handle.
-        let mmap = match unsafe { Mmap::map(file) } {
-            Ok(m) => m,
-            Err(e) => return Err(ShippedDbError::Corrupt(e.to_string())),
-        };
+        // The shared thin-file loader compares this handle's identity with the
+        // addressed path after parsing, so a file replaced or modified during
+        // the read is retried rather than accepted.
+        let size_hint = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let bytes = crate::bounded_read::read_capped(file, size_hint, MAX_NAMES_DB_BYTES)
+            .map_err(|e| ShippedDbError::Corrupt(e.to_string()))?;
 
-        if mmap.len() < 16 || &mmap[0..8] != MAGIC {
+        if bytes.len() < 16 || &bytes[0..8] != MAGIC {
             return Err(ShippedDbError::Corrupt("bad magic".into()));
         }
-        let version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if version != FORMAT_VERSION {
             return Err(ShippedDbError::UnsupportedFormat {
                 found: version,
                 supported: FORMAT_VERSION,
             });
         }
-        let header_len = u32::from_le_bytes(mmap[12..16].try_into().unwrap()) as usize;
+        let header_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         let header_start = 16;
         let payload_start = header_start + header_len;
-        if payload_start > mmap.len() {
+        if payload_start > bytes.len() {
             return Err(ShippedDbError::Corrupt(
                 "header length exceeds file size".into(),
             ));
         }
-        let header: ShippedDbHeader = postcard::from_bytes(&mmap[header_start..payload_start])
+        let header: ShippedDbHeader = postcard::from_bytes(&bytes[header_start..payload_start])
             .map_err(|e| ShippedDbError::Corrupt(format!("header decode: {e}")))?;
 
-        let payload = &mmap[payload_start..];
+        let payload = &bytes[payload_start..];
         let actual = blake3::hash(payload).to_hex().to_string();
         if actual != header.payload_checksum {
             return Err(ShippedDbError::Corrupt(
@@ -253,14 +279,14 @@ impl ShippedDb {
             .collect();
 
         Ok(Self {
-            mmap,
+            bytes,
             payload_start,
             provenance: header.provenance,
             index,
         })
     }
 
-    /// Decode one package's record, lazily, from the mmap, and verify the
+    /// Decode one package's record, lazily, from the loaded bytes, and verify the
     /// decoded record's own `name` matches the index key it was reached through.
     ///
     /// The payload checksum authenticates the record BYTES; this binding
@@ -277,7 +303,7 @@ impl ShippedDb {
             .payload_start
             .checked_add(usize::try_from(offset).ok()?)?;
         let end = start.checked_add(len as usize)?;
-        let slice = self.mmap.get(start..end)?;
+        let slice = self.bytes.get(start..end)?;
         match postcard::from_bytes::<PackageRecord>(slice) {
             Ok(rec) if rec.name == name => Some(rec),
             Ok(rec) => {
@@ -296,7 +322,7 @@ impl ShippedDb {
         }
     }
 
-    /// Look up and decode one package's `PackageInfo`, lazily, from the mmap.
+    /// Look up and decode one package's `PackageInfo`, lazily, from the loaded bytes.
     pub fn lookup(&self, name: &str) -> Option<PackageInfo> {
         let (offset, len) = *self.index.get(name)?;
         self.decode_at(name, offset, len).map(|rec| rec.into_info())
@@ -395,6 +421,63 @@ mod tests {
             package_count: 2,
             raven_version: "9.9.9".into(),
         }
+    }
+
+    /// A `names.db` Raven didn't write may be rewritten or truncated in place
+    /// by whoever manages it. An open database must keep answering from what
+    /// it read (a memory map would fault on the truncated pages).
+    #[test]
+    fn an_open_db_survives_the_file_being_truncated_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.db");
+        write_shipped_db(&path, &records(), provenance()).unwrap();
+        let old = ShippedDb::open(&path).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut &file, &vec![0u8; len as usize]).unwrap();
+        file.set_len(16).unwrap();
+        drop(file);
+        assert_eq!(old.lookup("dplyr").unwrap().exports.len(), 2);
+        assert!(old.lookup("ggplot2").is_some());
+    }
+
+    /// A running server holds an opened `names.db`. Rebuilding the database at
+    /// the same path must publish a new file (new identity), never rewrite the
+    /// bytes the open database is using; the old handle keeps answering with
+    /// the old records and a fresh open sees the new ones.
+    #[test]
+    fn rebuilding_publishes_a_new_file_and_leaves_an_open_db_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.db");
+        write_shipped_db(&path, &records(), provenance()).unwrap();
+        let old = ShippedDb::open(&path).unwrap();
+        let identity_before = {
+            let file = std::fs::File::open(&path).unwrap();
+            crate::package_db::thin_file_identity(&file).unwrap()
+        };
+
+        let replacement = vec![PackageRecord {
+            name: "cli".into(),
+            version: "3.6.2".into(),
+            exports: vec!["cli_alert".into()],
+            depends: vec![],
+            lazy_data: vec![],
+        }];
+        write_shipped_db(&path, &replacement, provenance()).unwrap();
+        let identity_after = {
+            let file = std::fs::File::open(&path).unwrap();
+            crate::package_db::thin_file_identity(&file).unwrap()
+        };
+        assert_ne!(
+            identity_before.file_key(),
+            identity_after.file_key(),
+            "write_shipped_db must replace the file, not rewrite it in place"
+        );
+
+        assert_eq!(old.lookup("dplyr").unwrap().exports.len(), 2);
+        let new = ShippedDb::open(&path).unwrap();
+        assert!(new.lookup("dplyr").is_none());
+        assert!(new.lookup("cli").is_some());
     }
 
     #[test]
