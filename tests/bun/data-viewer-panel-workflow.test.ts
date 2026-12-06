@@ -95,7 +95,7 @@ async function setup(opts: { savedSort?: any; savedFilter?: any; source?: any; p
             },
             showInformationMessage: (msg: string) => { infos.push(msg); return Promise.resolve(undefined); },
         },
-        workspace: { getConfiguration: () => ({ get: (_k: string, d?: unknown) => d }) },
+        workspace: { isTrusted: true, getConfiguration: () => ({ get: (_k: string, d?: unknown) => d }) },
         env: {
             clipboard: { writeText: async (t: string) => { clipboard.push(t); } },
             openExternal: async (u: { toString(): string }) => { opened.push(u.toString()); return true; },

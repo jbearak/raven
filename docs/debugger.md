@@ -184,6 +184,7 @@ See the [settings reference](settings-reference.md) for all settings.
 - Instrumented functions run slower. A function that holds a breakpoint isn't byte-compiled, so loops in it run several times slower until you remove the breakpoint and run it again. `print(f)` shows the probe lines.
 - Rebinding base functions. If code redefines `local`, `if`, `with` or a similar function after it was instrumented, the probe can show up in data that code captures. Raven prints a notice when it sees such a rebinding in the global environment.
 - Compiled code. A pause or error stop inside a function R has already byte-compiled steps like Continue on the first Step Over, as in plain R.
+- Untrusted workspaces. VS Code doesn't debug in Restricted Mode. Raven's console doesn't start there either, and Inspect Last Error shows a message instead of opening an error. See [R console](r-console.md#open-the-console).
 - Not supported: data breakpoints, Restart Frame, step back, editing a running function in place (live patching), and debugging Knit/Quarto renders (they run in separate R processes).
 
 ## Details

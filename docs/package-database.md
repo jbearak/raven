@@ -52,7 +52,7 @@ If neither applies, the downloaded database is present, and you don't need proje
 raven packages freeze
 ```
 
-In VS Code, **Raven: Generate Package Database for CI** in the Command Palette runs the same generation. See [`raven packages freeze`](cli.md#raven-packages-freeze) for every option.
+In VS Code, **Raven: Generate Package Database for CI** in the Command Palette runs the same generation. It starts R in the workspace, which activates the project's renv, so VS Code offers it only in a trusted workspace. The `raven packages freeze` command line always runs. See [`raven packages freeze`](cli.md#raven-packages-freeze) for every option.
 
 - **Opt-in.** The file exists only if you run the command; Raven never creates it on its own.
 - **Location.** `.raven/packages.json` at the repository root, found automatically like `raven.toml` and `.lintr`.
@@ -120,7 +120,7 @@ In CI, `raven check` **suppresses missing-package warnings by default**, because
 - **Append-only merge.** Each rebuild starts from the previous database, merges in the library capture and r-universe, and **never drops** a package. When more than one source has a package, the merge keeps the record with the **highest version** among the previous database, the build machine's install, and the latest CRAN/Bioconductor release. A newer CRAN release overrides an older installed copy, a newer local build overrides an older CRAN release, and a still-newer version already in the database is kept.
 - **Why the full installed library.** Hard-to-install, GitHub-only, internal, or fallback-built packages are absent from CRAN and Bioconductor and enter the database only through the library capture; append-only merging keeps them on later rebuilds. The maintainer seeded the database once from a well-provisioned machine, and automated runs add to it. Teams can build a private `names.db` from their own library for richer in-house coverage and point Raven at it with `RAVEN_NAMES_DB`.
 - **Contents.** Export names, `Depends`, and dataset names. No internal (`:::`) objects and no signatures. The 14 base-priority packages are left out, because they are built into the binary.
-- **Delivery.** A file downloaded by `raven packages update` into Raven's user data directory (override the location with `RAVEN_NAMES_DB`). It is not bundled with the binary, not compiled into it, and not committed to git. It lives on a GitHub Release (the moving `names-db` tag), alongside its checksums.
+- **Delivery.** A file downloaded by `raven packages update` into Raven's user data directory (override the location with `RAVEN_NAMES_DB`). It is not bundled with the binary, not compiled into it, and not committed to git. It lives on a GitHub Release (the moving `names-db` tag), alongside a `checksums.sha256` that `raven packages update` checks the download against before installing it.
 - **Integrity and provenance.** The build records its source, snapshot date, package count, and Raven version in the database header, plus a [`blake3`](https://github.com/BLAKE3-team/BLAKE3) checksum of the contents that is verified when the file is opened.
 - **Freshness.** The database is rebuilt on each Raven release and on demand; the exact refresh interval is not fixed. Export names are stable, and append-only merging means coverage only grows.
 - **Size.** Because nothing is removed, `names.db` grows, but slowly: at CRAN's rate of about 2,000 new packages a year it gains about 1.7 MB a year, so a 20 to 25 MB database stays well under 40 MB a decade out.

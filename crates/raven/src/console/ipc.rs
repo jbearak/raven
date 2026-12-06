@@ -68,7 +68,7 @@
 //! pipes).
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use super::local_socket::{Listener, Stream};
@@ -159,6 +159,45 @@ impl Server {
     }
 }
 
+/// The longest request line accepted, in bytes before its newline: far
+/// beyond any code an editor sends, and a bound on what a misbehaving client
+/// can make the console buffer.
+const MAX_LINE: usize = 64 * 1024 * 1024;
+
+/// One line read by [`read_line_bounded`].
+#[derive(Debug, PartialEq)]
+enum Line {
+    /// A line without its `\n` or `\r\n` (the last one may lack either).
+    Text(String),
+    /// More than the cap before a newline; the reader is left mid-line.
+    TooLong,
+    Eof,
+}
+
+/// `BufRead::lines` with a cap: reads at most `max + 1` bytes of a line
+/// before giving up on it. Invalid UTF-8 is an `InvalidData` error, as there.
+fn read_line_bounded(r: &mut impl BufRead, max: usize) -> std::io::Result<Line> {
+    let mut raw = Vec::new();
+    let n = r
+        .by_ref()
+        .take(max as u64 + 1)
+        .read_until(b'\n', &mut raw)?;
+    if n == 0 {
+        return Ok(Line::Eof);
+    }
+    if raw.last() == Some(&b'\n') {
+        raw.pop();
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+    } else if n > max {
+        return Ok(Line::TooLong);
+    }
+    String::from_utf8(raw)
+        .map(Line::Text)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 fn serve(
     stream: Stream,
     queue: &Mutex<VecDeque<Request>>,
@@ -168,9 +207,28 @@ fn serve(
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
-    let reader = BufReader::new(stream);
-    for line in reader.lines() {
-        let Ok(line) = line else { return };
+    let mut reader = BufReader::new(stream);
+    loop {
+        let line = match read_line_bounded(&mut reader, MAX_LINE) {
+            Ok(Line::Text(line)) => line,
+            Ok(Line::TooLong) => {
+                // The rest of the line can't be told from the next request,
+                // so the connection ends here: shut down, not just dropped,
+                // since a subscriber list or a queued request may hold a
+                // clone that would keep it open. (Windows' pipe `Stream` has
+                // no shutdown; there such a clone keeps the pipe open until
+                // it is dropped. Nothing is read from it either way.)
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    serde_json::json!({"status": "invalid", "error": "line too long"})
+                );
+                #[cfg(unix)]
+                let _ = writer.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            Ok(Line::Eof) | Err(_) => return,
+        };
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
             let _ = writeln!(writer, "{}", serde_json::json!({"status": "invalid"}));
             continue;
@@ -348,4 +406,145 @@ fn apply_breakpoint_mirror(msg: &serde_json::Value) -> bool {
         ticket,
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(input: &[u8], max: usize) -> Vec<Line> {
+        let mut r = std::io::Cursor::new(input.to_vec());
+        let mut out = Vec::new();
+        loop {
+            match read_line_bounded(&mut r, max).unwrap() {
+                Line::Eof => return out,
+                Line::TooLong => {
+                    out.push(Line::TooLong);
+                    return out;
+                }
+                line => out.push(line),
+            }
+        }
+    }
+
+    fn text(s: &str) -> Line {
+        Line::Text(s.to_string())
+    }
+
+    #[test]
+    fn bounded_lines_match_std_lines() {
+        assert_eq!(
+            lines(b"ab\ncd\r\n\nef", 4),
+            [text("ab"), text("cd"), text(""), text("ef")]
+        );
+        // A bare `\r` at the end of input is kept, as `lines()` keeps it.
+        assert_eq!(lines(b"ab\r", 4), [text("ab\r")]);
+    }
+
+    /// The cap counts the line's bytes, not its newline.
+    #[test]
+    fn a_line_at_the_cap_is_read_and_one_past_it_is_too_long() {
+        assert_eq!(lines(b"abcd\nefgh", 4), [text("abcd"), text("efgh")]);
+        assert_eq!(lines(b"abcd\r\n", 4), [Line::TooLong]);
+        assert_eq!(lines(b"ab\nabcde\n", 4), [text("ab"), Line::TooLong]);
+        assert_eq!(lines(b"abcde", 4), [Line::TooLong]);
+    }
+
+    #[test]
+    fn a_too_long_line_is_read_no_further_than_the_cap() {
+        let mut r = std::io::Cursor::new(vec![b'x'; 1 << 20]);
+        assert_eq!(read_line_bounded(&mut r, 4).unwrap(), Line::TooLong);
+        assert_eq!(r.position(), 5);
+    }
+
+    #[test]
+    fn invalid_utf8_is_an_error_not_too_long() {
+        let mut r = std::io::Cursor::new(b"\xff\n".to_vec());
+        let err = read_line_bounded(&mut r, 4).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod transport_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    /// A client that sends one line longer than the cap gets an `invalid`
+    /// reply and a closed connection, instead of the console buffering
+    /// whatever it sends; the console still serves the next client.
+    #[test]
+    fn an_overlong_line_closes_the_connection() {
+        // Short: macOS caps Unix socket paths at 104 bytes.
+        let dir = std::path::PathBuf::from(format!("/tmp/rvipc-{}-long", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        let _server = Server::start(
+            &path,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .unwrap();
+
+        let mut s = UnixStream::connect(&path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.write_all(&vec![b'x'; 64 * 1024 * 1024 + 1]).unwrap();
+        let mut reply = String::new();
+        s.read_to_string(&mut reply)
+            .expect("the connection stayed open");
+        assert!(reply.contains("line too long"), "got {reply:?}");
+
+        let mut s = UnixStream::connect(&path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(b"{\"v\":1,\"id\":3,\"op\":\"ping\"}\n")
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).unwrap();
+        assert!(line.contains("\"id\":3"), "got {line:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A subscribed connection is held open by its clone in the subscriber
+    /// list, so an overlong line must close it outright, not only stop
+    /// reading it.
+    #[test]
+    fn an_overlong_line_closes_a_subscribed_connection() {
+        let dir = std::path::PathBuf::from(format!("/tmp/rvipc-{}-sub", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        let subscribers = Arc::new(Mutex::new(Vec::new()));
+        let _server =
+            Server::start(&path, Arc::new(AtomicBool::new(false)), subscribers.clone()).unwrap();
+
+        let mut s = UnixStream::connect(&path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.write_all(b"{\"v\":1,\"id\":1,\"op\":\"subscribe\"}\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(line.contains("\"ok\""), "got {line:?}");
+        // The reply can arrive before the subscriber is registered (#914);
+        // wait for the registration so the overlong line hits a subscribed
+        // connection.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while subscribers.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "subscriber never registered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(subscribers.lock().unwrap().len(), 1);
+
+        s.write_all(&vec![b'x'; 64 * 1024 * 1024 + 1]).unwrap();
+        let mut rest = String::new();
+        r.read_to_string(&mut rest)
+            .expect("the subscribed connection stayed open");
+        assert!(rest.contains("line too long"), "got {rest:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -52,6 +52,8 @@ export function make_fake_vscode() {
         /** Whether `terminal.show()` makes the terminal active. */
         show_activates: true,
         extensions: new Map<string, unknown>(),
+        /** The terminal profile providers registered, by profile id. */
+        profile_providers: new Map<string, { provideTerminalProfile(token: unknown): unknown }>(),
     };
 
     const window = {
@@ -87,7 +89,10 @@ export function make_fake_vscode() {
         onDidOpenTerminal: on_open.event,
         onDidCloseTerminal: on_close.event,
         onDidChangeActiveTerminal: on_active.event,
-        registerTerminalProfileProvider: () => ({ dispose() {} }),
+        registerTerminalProfileProvider: (id: string, provider: { provideTerminalProfile(token: unknown): unknown }) => {
+            state.profile_providers.set(id, provider);
+            return { dispose: () => state.profile_providers.delete(id) };
+        },
         showWarningMessage: async (message: string, ...items: string[]) => {
             const w = { message, items };
             warnings.push(w);
@@ -108,7 +113,9 @@ export function make_fake_vscode() {
     }
 
     const workspace = {
-        workspaceFolders: undefined,
+        /** VS Code Workspace Trust; false is Restricted Mode. */
+        isTrusted: true,
+        workspaceFolders: undefined as undefined | { uri: { fsPath: string }; name: string; index: number }[],
         fs: { readFile: async () => new Uint8Array() },
         getWorkspaceFolder: () => undefined,
         onDidChangeConfiguration: on_config.event,
@@ -231,6 +238,9 @@ export function make_fake_vscode() {
             state.answer_warning = () => undefined;
             state.show_activates = true;
             state.extensions.clear();
+            state.profile_providers.clear();
+            workspace.isTrusted = true;
+            workspace.workspaceFolders = undefined;
             on_open.clear();
             on_close.clear();
             on_active.clear();

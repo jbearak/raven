@@ -9,6 +9,7 @@
  */
 
 import * as vscode from 'vscode';
+import { R_CONSOLE_FEATURE, refuse_in_restricted_mode } from '../workspace-trust';
 import * as fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 
@@ -804,6 +805,7 @@ export class DataViewerPanel {
             this.reportOriginEnded();
             return;
         }
+        if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return;
         const choice = await vscode.window.showWarningMessage(
             `Re-run ${call.length > 120 ? `${call.slice(0, 117)}…` : call} in the R console?`,
             {

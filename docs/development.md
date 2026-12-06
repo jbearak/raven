@@ -1328,6 +1328,18 @@ owner-only directory without renv activation, help runs R with `--vanilla` in a
 fresh private directory, and the `R/sysdata.rda` fallback is skipped. The
 `raven check` CLI is always trusted.
 
+The VS Code extension gates its own features separately. Each gated command
+reads `vscode.workspace.isTrusted` when it runs, so granting trust needs no
+reload, and refuses through `refuse_in_restricted_mode`. The module doc of
+`editors/vscode/src/workspace-trust.ts` lists every gated site: Knit Preview
+and export, Quarto, Generate Package Database for CI, the R console
+(`resolve_send_target`, the `get_or_create_*` terminal functions, the R
+terminal profile, `send_code`, `send_to_vscode_r`), the debugger, and the
+package build commands. A new feature that starts R or another program, or
+sends code to one, must be added there. Menus that lead only to gated
+features carry `isWorkspaceTrusted`; key bindings don't, so a key press
+explains why nothing ran.
+
 ## Package library internals
 
 Raven prefers static parsing for package exports and uses R subprocesses selectively.
@@ -1628,7 +1640,12 @@ coverage.
   `workflow_dispatch` + scheduled job
   (`.github/workflows/build-names-db.yml`; weekly schedule `0 6 * * 1`) downloads
   the current asset (the seed), rebuilds via the shared
-  `scripts/build-names-db.sh`, and re-uploads. `release-build.yml` does not
+  `scripts/build-names-db.sh`, and re-uploads. `raven packages update` refuses
+  a `names.db` whose SHA-256 doesn't match the `checksums.sha256` beside it, so
+  the publish steps keep each Release's pair from one build: one run at a time
+  (a `concurrency` group), a re-download check after each upload, and, for a
+  dated snapshot an earlier run left half-published, a checksum derived from
+  the `names.db` already there (assets on a dated Release are never replaced). `release-build.yml` does not
   bundle `names.db`: release archives ship only the `raven` binary, and the VSIX
   omits it too (VS Code users resolve their locally installed packages via Tier 1).
   A Git LFS seed is committed at
