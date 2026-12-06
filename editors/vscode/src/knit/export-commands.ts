@@ -45,6 +45,7 @@ import { PandocResolver, PandocNotFoundError } from './pandoc-detect';
 import { OperationRegistry, type OpKind, type OperationController, type OpPhase } from './operation-controller';
 import { canonicalOpKey, previewArtifactPaths } from './raven-knit-paths';
 import { openExportedFile, type ExportFormat } from './open-exported-file';
+import { refuse_in_restricted_mode } from '../workspace-trust';
 
 export interface ExportDeps {
     resolver: PandocResolver;
@@ -152,6 +153,12 @@ export interface RunExportOpts {
 /**
  * Exported for use by `knit-output-panel.ts` when the user picks an
  * export format from the webview's Export ▾ quickpick.
+ *
+ * Does nothing in Restricted Mode (see `workspace-trust.ts`), checked
+ * before the cached preview, Pandoc, or the document are touched: Pandoc
+ * runs the document's `pandoc_args`, whose `--filter` / `--lua-filter` run
+ * programs, and the `webview` entry (offered by a restored panel) never
+ * reaches the trust-gated knit.
  */
 export async function runExport(
     rmd: vscode.Uri,
@@ -159,6 +166,7 @@ export async function runExport(
     deps: ExportDeps,
     opts: RunExportOpts,
 ): Promise<void> {
+    if (refuse_in_restricted_mode('Knit export')) return;
     const key = canonicalOpKey(rmd);
     const opKind = EXPORT_OP_KIND[format];
     const notifyBusy = deps.notifyExportBusy;

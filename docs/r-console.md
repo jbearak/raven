@@ -35,6 +35,9 @@ You can also open a console yourself by choosing **R** from the terminal panel's
 > [!NOTE]
 > In Positron, Raven leaves R sessions to Positron and turns off its R console, its send-code commands, and its plot and data viewers. To use them anyway, set `raven.rConsole.activation` to `"enabled"`. See [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
 
+> [!NOTE]
+> In an untrusted workspace (VS Code's Restricted Mode), Raven starts no R console and sends no code to one. R started in a workspace reads that workspace's `.Rprofile` and `.Renviron`, which can activate the project's renv library or run any other code. Instead of running, the send-code and chunk commands, the quick inspection commands, Choose R Console, and the **R** terminal profile show a message with a Manage Workspace Trust button. The Send to R menu in the editor title bar is hidden. Once you trust the workspace, they work without a reload.
+
 <a id="choosing-the-r-program"></a>
 
 ### Choose a console

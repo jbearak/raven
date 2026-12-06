@@ -52,7 +52,7 @@ If neither applies, the downloaded database is present, and you don't need proje
 raven packages freeze
 ```
 
-In VS Code, **Raven: Generate Package Database for CI** in the Command Palette runs the same generation. See [`raven packages freeze`](cli.md#raven-packages-freeze) for every option.
+In VS Code, **Raven: Generate Package Database for CI** in the Command Palette runs the same generation. It starts R in the workspace, which activates the project's renv, so VS Code offers it only in a trusted workspace. The `raven packages freeze` command line always runs. See [`raven packages freeze`](cli.md#raven-packages-freeze) for every option.
 
 - **Opt-in.** The file exists only if you run the command; Raven never creates it on its own.
 - **Location.** `.raven/packages.json` at the repository root, found automatically like `raven.toml` and `.lintr`.

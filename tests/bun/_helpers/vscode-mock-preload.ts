@@ -118,6 +118,7 @@ mock.module('vscode', () => ({
         },
     },
     workspace: {
+        isTrusted: true,
         fs: {
             readFile: async () => new Uint8Array(),
         },

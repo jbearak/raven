@@ -8,6 +8,7 @@ import { choose_r_console } from './r-terminal-manager';
 import { send_code, location_in } from './send-code';
 import { send_options_for, send_to_r_console } from './console-send';
 import type { SendLocation } from './console-ipc';
+import { R_CONSOLE_FEATURE, refuse_in_restricted_mode } from '../workspace-trust';
 
 type SendMode = 'statement' | 'upward' | 'downward' | 'file';
 
@@ -83,6 +84,8 @@ async function compute_send_payload(
 async function handle_send(mode: SendMode): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor) return;
+    // Before Source File saves the document.
+    if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return;
 
     const payload = await compute_send_payload(editor, mode);
     if (!payload) return;
@@ -101,6 +104,7 @@ async function handle_send(mode: SendMode): Promise<void> {
 async function handle_terminal_send(mode: SendMode): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor) return;
+    if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return;
 
     const terminal = vscode.window.activeTerminal;
     if (!terminal) {
@@ -113,9 +117,9 @@ async function handle_terminal_send(mode: SendMode): Promise<void> {
     const { code, advance_to_line, location } = payload;
 
     terminal.show(true);
-    send_code(terminal, code, send_options_for(mode === 'file' ? 'text' : 'code'), location);
+    const sent = send_code(terminal, code, send_options_for(mode === 'file' ? 'text' : 'code'), location);
 
-    if (advance_to_line !== null) {
+    if (sent && advance_to_line !== null) {
         advance_cursor(editor, advance_to_line);
     }
 }
@@ -137,7 +141,10 @@ export function register_send_to_r_commands(
     }
 
     context.subscriptions.push(
-        vscode.commands.registerCommand('raven.chooseRConsole', () => choose_r_console()),
+        // Its picker probes the shell for consoles, and the choice is moot
+        // while no console may start.
+        vscode.commands.registerCommand('raven.chooseRConsole', () =>
+            refuse_in_restricted_mode(R_CONSOLE_FEATURE) ? undefined : choose_r_console()),
     );
 
     // Terminal submenu: send to active terminal using the configured send method.

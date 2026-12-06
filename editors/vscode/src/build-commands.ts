@@ -11,6 +11,7 @@ import {
 import type { TerminalProgram } from './send-to-r/console-choice';
 import { deliver_to_target, send_to_r_console, vscode_r_restart_hint, with_send_queue } from './send-to-r/console-send';
 import { resolve_send_target } from './send-to-r/r-terminal-manager';
+import { refuse_in_restricted_mode, RestrictedModeError } from './workspace-trust';
 
 /**
  * "Raven Build:" commands — wrappers around the standard devtools workflows
@@ -124,6 +125,8 @@ function handle_tasks_terminal_closed(terminal: vscode.Terminal): void {
 }
 
 async function create_tasks_terminal(): Promise<vscode.Terminal> {
+    // Backstop for `run_build_command`'s check.
+    if (refuse_in_restricted_mode(BUILD_FEATURE)) throw new RestrictedModeError(BUILD_FEATURE);
     const program = await resolve_program();
     const launch = await build_r_terminal_launch(program);
     const terminal = vscode.window.createTerminal({
@@ -256,10 +259,18 @@ async function install_and_restart_in(
     await deliver_to_target({ kind: 'terminal', terminal }, code);
 }
 
+/** The feature name Restricted Mode messages use for these commands. */
+const BUILD_FEATURE = 'R Package Build';
+
+/**
+ * Runs a build command. In Restricted Mode none run (see
+ * `workspace-trust.ts`): each starts R in the workspace or sends code to it.
+ */
 async function run_build_command(
     cmd: BuildCommand,
     context: vscode.ExtensionContext,
 ): Promise<void> {
+    if (refuse_in_restricted_mode(BUILD_FEATURE)) return;
     if (cmd.id === 'raven.build.installAndRestart') {
         await run_install_and_restart(context);
         return;
