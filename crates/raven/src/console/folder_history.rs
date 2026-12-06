@@ -179,10 +179,15 @@ impl FolderStore {
 /// the file itself at every sync (and once more when dropped), with
 /// `create(true)` and default permissions: a file deleted while the console
 /// runs, or removed by `clear()`, would come back readable by everyone. So
-/// each sync first checks the file ([`ensure_private`]) and then runs
-/// reedline's under a private umask ([`with_private_umask`]), and dropping
-/// does the same. When the file can no longer be made private, the history
-/// stops writing to it and keeps its entries in memory.
+/// each sync first checks the file ([`ensure_private`]), runs reedline's
+/// under a private umask ([`with_private_umask`]), and checks the file
+/// again; dropping does the same. When the file can no longer be made
+/// private, the history stops writing to it and keeps its entries in
+/// memory.
+///
+/// reedline opens the file by path after the check, so a file swapped in
+/// between would be written; only someone who can write the history's
+/// folder can do that, which for the default folder is the user alone.
 struct PrivateHistory {
     rows: FileBackedHistory,
     /// The file, while the history is kept in one.
@@ -223,7 +228,14 @@ impl PrivateHistory {
             self.detach();
             return Err(e);
         }
-        with_private_umask(|| self.rows.sync())
+        with_private_umask(|| self.rows.sync())?;
+        // Checked again: a default ACL on the folder overrides the umask
+        // for a file reedline re-created, and setting the mode also narrows
+        // the ACL.
+        match &self.file {
+            Some(file) => ensure_private(file, self.follow),
+            None => Ok(()),
+        }
     }
 
     /// Keep the entries in memory from now on.
@@ -234,7 +246,8 @@ impl PrivateHistory {
             let _ = copy.save(HistoryItem::from_command_line(entry.command_line));
         }
         // Forgotten, not dropped: reedline writes the file when its history
-        // is dropped, and this file has been refused.
+        // is dropped, and this file has been refused. The leak happens at
+        // most once per file, and only after the file was refused.
         std::mem::forget(std::mem::replace(&mut self.rows, copy));
         self.file = None;
     }
