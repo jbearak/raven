@@ -56,7 +56,7 @@ percent-encoding = "2"
 # `raven packages update` checks names.db against its published SHA-256.
 sha2 = "0.10"
 tempfile = "3"
-toml = "0.8"
+toml = "1.2"
 globset = "0.4"
 ignore = "0.4"
 
