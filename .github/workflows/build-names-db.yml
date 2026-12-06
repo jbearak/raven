@@ -95,8 +95,19 @@ jobs:
           # finishing the upload. Assets already published are never replaced
           # (immutability), and the two files must still match each other, since
           # `raven packages update` checks names.db against checksums.sha256.
+          # A failed upload can leave a placeholder asset (state "starter")
+          # under the name. Nothing was published there, so remove it and
+          # count only uploaded assets.
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | select(.state != "uploaded") | .name' |
+            while read -r name; do
+              case "$name" in
+                names.db|checksums.sha256)
+                  gh release delete-asset "$TAG" "$name" --repo "$GITHUB_REPOSITORY" --yes ;;
+              esac
+            done
           present="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --json assets --jq '.assets[].name')"
+            --json assets --jq '.assets[] | select(.state == "uploaded") | .name')"
           has() { grep -qxF "$1" <<<"$present"; }
           published="$(mktemp -d)"
           if has names.db && has checksums.sha256; then

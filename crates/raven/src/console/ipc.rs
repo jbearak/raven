@@ -213,12 +213,16 @@ fn serve(
             Ok(Line::Text(line)) => line,
             Ok(Line::TooLong) => {
                 // The rest of the line can't be told from the next request,
-                // so the connection ends here.
+                // so the connection ends here: shut down, not just dropped,
+                // since a subscriber list or a queued request may hold a
+                // clone that would keep it open.
                 let _ = writeln!(
                     writer,
                     "{}",
                     serde_json::json!({"status": "invalid", "error": "line too long"})
                 );
+                #[cfg(unix)]
+                let _ = writer.shutdown(std::net::Shutdown::Both);
                 return;
             }
             Ok(Line::Eof) | Err(_) => return,
@@ -497,6 +501,37 @@ mod transport_tests {
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).unwrap();
         assert!(line.contains("\"id\":3"), "got {line:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A subscribed connection is held open by its clone in the subscriber
+    /// list, so an overlong line must close it outright, not only stop
+    /// reading it.
+    #[test]
+    fn an_overlong_line_closes_a_subscribed_connection() {
+        let dir = std::path::PathBuf::from(format!("/tmp/rvipc-{}-sub", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        let subscribers = Arc::new(Mutex::new(Vec::new()));
+        let _server =
+            Server::start(&path, Arc::new(AtomicBool::new(false)), subscribers.clone()).unwrap();
+
+        let mut s = UnixStream::connect(&path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.write_all(b"{\"v\":1,\"id\":1,\"op\":\"subscribe\"}\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(line.contains("\"ok\""), "got {line:?}");
+        assert_eq!(subscribers.lock().unwrap().len(), 1);
+
+        s.write_all(&vec![b'x'; 64 * 1024 * 1024 + 1]).unwrap();
+        let mut rest = String::new();
+        r.read_to_string(&mut rest)
+            .expect("the subscribed connection stayed open");
+        assert!(rest.contains("line too long"), "got {rest:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
