@@ -6,7 +6,10 @@
 //! run on the large stacks set up by `raven::analysis_stack`.
 //!
 //! Everything here runs `raven` as a subprocess: only the binary sets those
-//! stacks up, and a test thread's 2 MiB would overflow on the same input.
+//! stacks up, and a test thread's stack would overflow on the same input. The
+//! subprocess gets no `RUST_MIN_STACK` (`.cargo/config.toml` sets one for
+//! `cargo test`), so a thread the binary forgets to size keeps Rust's 2 MiB
+//! default and these tests still catch it.
 //!
 //! Deep `raven parse` output and deep language-server responses are checked as
 //! text. `serde_json` refuses to decode past 128 levels, and a decoded value
@@ -73,6 +76,7 @@ fn raven(ws: &Path, args: &[&str], code: i32) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_raven"))
         .args(args)
         .current_dir(ws)
+        .env_remove("RUST_MIN_STACK")
         .output()
         .unwrap();
     assert_eq!(
@@ -286,6 +290,7 @@ impl Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_raven"))
             .arg("--stdio")
             .current_dir(ws)
+            .env_remove("RUST_MIN_STACK")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

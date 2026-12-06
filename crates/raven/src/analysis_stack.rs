@@ -20,8 +20,9 @@
 //! - the library-routing derivation thread in `backend.rs`.
 //!
 //! A new thread that analyses R code must be given [`stack_size`] too. Tests
-//! and benches run on default stacks, so a test of deep input has to run the
-//! `raven` binary as a subprocess (see `tests/deep_nesting.rs`).
+//! and benches run on default stacks (8 MiB under `cargo`, which sets
+//! `RUST_MIN_STACK` in `.cargo/config.toml`), so a test of deep input has to
+//! run the `raven` binary as a subprocess (see `tests/deep_nesting.rs`).
 //!
 //! The size is a reservation of address space. The kernel commits a stack page
 //! only when it is first touched, so ordinary files cost no extra memory.
