@@ -1,0 +1,8 @@
+[env]
+# Default stack for threads that do not set their own size: libtest's test
+# threads and the worker threads of `#[tokio::test]` runtimes. Debug builds
+# of the backend tests ran within about 12% of Rust's 2 MiB default, and a
+# dependency bump (#966) pushed one over on Linux. Production threads that
+# walk syntax trees get `analysis_stack::stack_size()` (128 MiB) and do not
+# rely on this. An `RUST_MIN_STACK` already set in the environment wins.
+RUST_MIN_STACK = "8388608"
