@@ -235,7 +235,15 @@ async function runExportInner(
     onPin: (previewKey: string) => void,
 ): Promise<ExportInnerResult> {
     const output = deps.getOutput();
-    const previewPaths = previewArtifactPaths(rmd.fsPath);
+    let previewPaths: ReturnType<typeof previewArtifactPaths>;
+    try {
+        previewPaths = previewArtifactPaths(rmd.fsPath);
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        output.appendLine(`[export] Failed to resolve the preview cache directory: ${message}`);
+        void vscode.window.showErrorMessage('Raven: Export could not create temp directory. See output for details.');
+        return { kind: 'aborted' };
+    }
 
     // [1] Ensure we have a .md to feed Pandoc.
     if (opts.entry === 'webview') {

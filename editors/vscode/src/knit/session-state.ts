@@ -115,9 +115,9 @@ export async function cleanupCurrentSession(persistPreview: boolean): Promise<vo
         }
         return;
     }
-    const root = sessionRoot(state.workspaceHash, state.sessionId);
-    const target = persistPreview ? path.join(root, 'export') : root;
     try {
+        const root = sessionRoot(state.workspaceHash, state.sessionId);
+        const target = persistPreview ? path.join(root, 'export') : root;
         await fs.promises.rm(target, { recursive: true, force: true });
     } catch {
         /* ignore — best effort */

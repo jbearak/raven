@@ -365,7 +365,18 @@ async function runKnitCommand(
     // per-user 0700 root from `ravenKnitRoot`)
     // — never next to the source `.Rmd`. We must ensure the directory
     // exists before R runs, since knitr won't `mkdir -p` for us.
-    const previewPaths = previewArtifactPaths(fsPath);
+    let previewPaths: ReturnType<typeof previewArtifactPaths>;
+    try {
+        previewPaths = previewArtifactPaths(fsPath);
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        output.show(true);
+        output.appendLine(`[knit] Failed to resolve the preview cache directory: ${message}`);
+        await vscode.window.showErrorMessage(
+            `Raven: Knit Preview could not create temp directory. See output for details.`,
+        );
+        return;
+    }
     const mdOutputPath = previewPaths.mdPath;
 
     // Pin the preview dir as soon as it's known and before any await

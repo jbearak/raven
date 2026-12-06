@@ -22,6 +22,7 @@ import * as path from 'path';
 import {
     checkPrivateOwnedDir,
     ravenKnitRoot,
+    ravenKnitRootResolution,
     resolveRavenKnitRoot,
 } from '../../editors/vscode/src/knit/raven-knit-paths';
 import { listSessionDirs } from '../../editors/vscode/src/knit/preview-persistence';
@@ -210,5 +211,44 @@ describe('writePrivateFileAtomic', () => {
         await writePrivateFileAtomic(dest, 'new');
         expect(fs.readFileSync(dest, 'utf-8')).toBe('new');
         if (posix) expect(mode(dest)).toBe(0o600);
+    });
+});
+
+describe('ravenKnitRootResolution (memoized root)', () => {
+    // Runs in a subprocess with TMPDIR pointed at a scratch directory, so
+    // the process-wide memoized root is a throwaway one, never the
+    // developer's real cache.
+    it.skipIf(process.platform === 'win32')('re-verifies the memoized root before each use', () => {
+        const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'raven-knit-memo-'));
+        const modulePath = path.resolve(__dirname, '../../editors/vscode/src/knit/raven-knit-paths.ts');
+        const script = `
+            const fs = require('fs');
+            const { ravenKnitRootResolution, checkPrivateOwnedDir } = require(${JSON.stringify(modulePath)});
+            const path = require('path');
+            const first = ravenKnitRootResolution().root;
+            // Never delete outside the scratch dir, even if TMPDIR is ignored.
+            if (fs.realpathSync(path.dirname(first)) !== fs.realpathSync(${JSON.stringify(scratch)})) {
+                throw new Error('resolved root is outside the scratch dir: ' + first);
+            }
+            // A temp cleaner deletes the root; another account recreates
+            // the same path loosely before the next knit.
+            fs.rmSync(first, { recursive: true, force: true });
+            fs.mkdirSync(first);
+            fs.chmodSync(first, 0o777);
+            const second = ravenKnitRootResolution().root;
+            console.log(JSON.stringify({ first, second, ok: checkPrivateOwnedDir(second).ok }));
+        `;
+        try {
+            const proc = Bun.spawnSync([process.execPath, '-e', script], {
+                env: { ...process.env, TMPDIR: scratch },
+            });
+            expect(proc.exitCode).toBe(0);
+            const out = JSON.parse(proc.stdout.toString().trim());
+            expect(out.first.startsWith(fs.realpathSync(scratch)) || out.first.startsWith(scratch)).toBe(true);
+            expect(out.second).not.toBe(out.first);
+            expect(out.ok).toBe(true);
+        } finally {
+            fs.rmSync(scratch, { recursive: true, force: true });
+        }
     });
 });

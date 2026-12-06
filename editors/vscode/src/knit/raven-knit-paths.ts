@@ -218,10 +218,18 @@ let resolvedRoot: KnitRootResolution | null = null;
  * directory created) on first use, then memoized so every consumer —
  * `sessionRoot`, the activation sweep, the deactivation cleanup, the
  * persistence containment check, and the webview `localResourceRoots`
- * derived from preview paths — sees the same root. A failure is not
- * memoized, so a transiently unwritable temp dir is retried.
+ * derived from preview paths — sees the same root. The memoized root is
+ * re-checked with `checkPrivateOwnedDir` on each call and re-resolved if
+ * it no longer passes. A failure is not memoized, so a transiently
+ * unwritable temp dir is retried.
  */
 export function ravenKnitRootResolution(): KnitRootResolution {
+    // Re-verify the memoized root on every use: a system temp cleaner can
+    // delete it while VS Code idles, and another account could then
+    // recreate the same path before the next knit.
+    if (resolvedRoot !== null && !checkPrivateOwnedDir(resolvedRoot.root).ok) {
+        resolvedRoot = null;
+    }
     resolvedRoot ??= resolveRavenKnitRoot();
     return resolvedRoot;
 }
