@@ -30,6 +30,12 @@
 //    variable argument MUST be wrapped in parens to force evaluation:
 //    `help(topic, package = (pkg))`. Without the parens R reads the symbol
 //    literally and a user-supplied package name silently fails to resolve.
+// 6. **Respect workspace trust.** In a restricted (untrusted) workspace no R
+//    process may run in the workspace directory, source `renv/activate.R`,
+//    load the workspace `.Rprofile`/`.Renviron`, or deserialize workspace
+//    files. Build restricted subprocesses with `with_private_working_dir` and
+//    pass the same directory as `new_for_routing`'s `probe_dir`. The full list
+//    of gated sites is in the `workspace_trust` module doc.
 
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
@@ -122,6 +128,10 @@ pub struct RSubprocess {
     r_path: PathBuf,
     /// Working directory for R subprocess
     working_dir: Option<PathBuf>,
+    /// Owner of the private working directory a restricted workspace's R runs
+    /// in (see [`crate::workspace_trust`]). Held so the directory outlives
+    /// every clone of this subprocess; `Some` also forbids renv activation.
+    private_dir: Option<std::sync::Arc<tempfile::TempDir>>,
 }
 
 /// Library-path discovery from one R invocation.
@@ -194,6 +204,7 @@ impl RSubprocess {
         Self {
             r_path,
             working_dir: None,
+            private_dir: None,
         }
     }
 
@@ -230,6 +241,7 @@ impl RSubprocess {
             Self {
                 r_path,
                 working_dir: None,
+                private_dir: None,
             }
         })
     }
@@ -240,22 +252,43 @@ impl RSubprocess {
     /// kill-on-drop Tokio child and honors the scoped outer routing deadline.
     /// Deadline expiry is returned as [`OuterDeadlineExpired`], never folded
     /// into "R not found".
-    pub(crate) async fn new_for_routing(r_path: Option<PathBuf>) -> Result<Option<Self>> {
+    ///
+    /// `probe_dir`, when set, is the working directory for those probes. A
+    /// restricted workspace passes its private directory so that neither
+    /// Windows `where R` (which searches the current directory first) nor a
+    /// relative `PATH` entry can resolve to an executable in the workspace.
+    pub(crate) async fn new_for_routing(
+        r_path: Option<PathBuf>,
+        probe_dir: Option<&std::path::Path>,
+    ) -> Result<Option<Self>> {
         let path = match r_path {
-            Some(path) => Self::is_valid_r_executable_async(&path)
+            Some(path) => Self::is_valid_r_executable_async(&path, probe_dir)
                 .await?
                 .then_some(path),
-            None => Self::discover_r_path_async().await?,
+            None => Self::discover_r_path_async(probe_dir).await?,
         };
         Ok(path.map(|r_path| Self {
             r_path,
             working_dir: None,
+            private_dir: None,
         }))
     }
 
     /// Set the working directory for the R subprocess
     pub fn with_working_dir(mut self, path: PathBuf) -> Self {
         self.working_dir = Some(path);
+        self
+    }
+
+    /// Run every R process in `dir`, a private directory created for a
+    /// restricted workspace (see [`crate::workspace_trust`]), and never
+    /// activate a project renv library.
+    pub(crate) fn with_private_working_dir(
+        mut self,
+        dir: std::sync::Arc<tempfile::TempDir>,
+    ) -> Self {
+        self.working_dir = Some(dir.path().to_path_buf());
+        self.private_dir = Some(dir);
         self
     }
 
@@ -389,11 +422,14 @@ impl RSubprocess {
         Self::find_r_in_common_locations()
     }
 
-    async fn discover_r_path_async() -> Result<Option<PathBuf>> {
+    async fn discover_r_path_async(probe_dir: Option<&std::path::Path>) -> Result<Option<PathBuf>> {
         #[cfg(unix)]
         let path_output = {
             let mut command = Command::new("which");
             command.arg("R");
+            if let Some(dir) = probe_dir {
+                command.current_dir(dir);
+            }
             match Self::probe_output(command, "R PATH discovery").await {
                 Ok(output) => Some(output),
                 Err(error) if error.downcast_ref::<OuterDeadlineExpired>().is_some() => {
@@ -409,6 +445,9 @@ impl RSubprocess {
         let path_output = {
             let mut command = Command::new("where");
             command.arg("R");
+            if let Some(dir) = probe_dir {
+                command.current_dir(dir);
+            }
             match Self::probe_output(command, "R PATH discovery").await {
                 Ok(output) => Some(output),
                 Err(error) if error.downcast_ref::<OuterDeadlineExpired>().is_some() => {
@@ -429,13 +468,13 @@ impl RSubprocess {
             let path_text = String::from_utf8_lossy(&output.stdout);
             for line in path_text.lines() {
                 let path = PathBuf::from(line.trim());
-                if Self::is_valid_r_executable_async(&path).await? {
+                if Self::is_valid_r_executable_async(&path, probe_dir).await? {
                     return Ok(Some(path));
                 }
             }
         }
         for path in Self::get_common_r_paths() {
-            if Self::is_valid_r_executable_async(&path).await? {
+            if Self::is_valid_r_executable_async(&path, probe_dir).await? {
                 return Ok(Some(path));
             }
         }
@@ -603,9 +642,15 @@ impl RSubprocess {
         }
     }
 
-    async fn is_valid_r_executable_async(path: &PathBuf) -> Result<bool> {
+    async fn is_valid_r_executable_async(
+        path: &PathBuf,
+        probe_dir: Option<&std::path::Path>,
+    ) -> Result<bool> {
         let mut command = Command::new(path);
         command.args(["--version"]);
+        if let Some(dir) = probe_dir {
+            command.current_dir(dir);
+        }
         match Self::probe_output(command, "R --version probe").await {
             Ok(output) => {
                 let version_output = String::from_utf8_lossy(&output.stderr);
@@ -756,11 +801,15 @@ impl RSubprocess {
     /// activation output is ignored; only the last complete valid frame is
     /// accepted. Missing/malformed frames, activation errors, and project-root
     /// mismatches fail closed to no transition.
+    ///
+    /// A subprocess with a private working directory (a restricted workspace,
+    /// see [`crate::workspace_trust`]) never sources `activate.R`.
     pub(crate) async fn discover_lib_paths(&self) -> Result<LibraryPathDiscovery> {
-        let renv_candidate = self
-            .working_dir
-            .as_ref()
-            .is_some_and(|root| root.join("renv").join("activate.R").is_file());
+        let renv_candidate = self.private_dir.is_none()
+            && self
+                .working_dir
+                .as_ref()
+                .is_some_and(|root| root.join("renv").join("activate.R").is_file());
         let r_code = if renv_candidate {
             // Hex encoding makes the line protocol unambiguous for paths that
             // contain tabs, newlines, or marker-looking text.
@@ -1718,7 +1767,7 @@ mod tests {
             return;
         };
         let path = discovered.r_path().clone();
-        let routed = RSubprocess::new_for_routing(Some(path.clone()))
+        let routed = RSubprocess::new_for_routing(Some(path.clone()), None)
             .await
             .unwrap()
             .expect("captured R --version output must still classify the executable");
@@ -2334,6 +2383,7 @@ mod tests {
         let subprocess = RSubprocess {
             r_path: missing,
             working_dir: None,
+            private_dir: None,
         };
 
         assert_eq!(
@@ -2349,6 +2399,7 @@ mod tests {
         let subprocess = RSubprocess {
             r_path: missing,
             working_dir: None,
+            private_dir: None,
         };
         let deadline = tokio::time::Instant::now() - std::time::Duration::from_millis(1);
 

@@ -1313,6 +1313,21 @@ For `.Rmd` / `.Rmarkdown` / `.qmd` documents, everywhere we store or extract cro
 
 The state-aware closed-file chokepoints live in `state.rs`: `WorldState::analysis_text_for_uri(uri, content)` and `WorldState::extract_metadata_for_uri(uri, content)`. They consult `WorldState::editor_chunk_kind_overrides` first, then fall back to path classification, so extension-mismatched Rmd/Quarto files keep masking after close. The pure path-based helpers in `cross_file/mod.rs` — `analysis_text_for_path(path, content)` and `extract_metadata_for_path(path, content)` — remain for call sites that have raw content but no `WorldState`; their classifier masks `.Rmd` / `.Rmarkdown` / `.qmd` documents and borrows raw otherwise. Raw-content fallbacks therefore still contribute outgoing edges from chunks, never spurious prose-derived ones. `.Rmd` / `.Rmarkdown` / `.qmd` are intentionally excluded from the proactive workspace scan (outgoing-only); incoming relationships come from an open Rmd/Quarto document or a `.R` file's `# raven: sourced-by` backward directive.
 
+## Workspace Trust
+
+VS Code's Restricted Mode reaches the server as the client-only
+`workspaceTrusted: false` initialization option. The server reads it once, at
+`initialize`, into `WorldState::workspace_trust`, and never re-reads it from a
+`didChangeConfiguration` payload or `raven.toml`. The extension restarts the
+server when the user grants trust. A restricted server must not execute
+workspace code. The gated sites, and the rule for adding a new R spawn, are
+listed in the `crates/raven/src/workspace_trust.rs` module doc: project-layer
+`packages.rPath`/`additionalLibraryPaths` are stripped before the merge, the
+package-library build runs R discovery, probes, and queries in a private
+owner-only directory without renv activation, help runs R with `--vanilla` in a
+fresh private directory, and the `R/sysdata.rda` fallback is skipped. The
+`raven check` CLI is always trusted.
+
 ## Package library internals
 
 Raven prefers static parsing for package exports and uses R subprocesses selectively.

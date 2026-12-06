@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::namespace_parser::{parse_data_symbols, parse_description_depends, parse_index_exports};
 use crate::package_db::PackageMetadataProvider;
 use crate::r_subprocess::RSubprocess;
+use crate::workspace_trust::WorkspaceTrust;
 
 /// Meta-packages that attach multiple other packages when loaded
 ///
@@ -3414,6 +3415,8 @@ pub async fn build_package_library(
         r_path,
         additional_paths,
         workspace_root,
+        // The CLI and capture paths run on an explicit user request.
+        WorkspaceTrust::Trusted,
         packages_enabled,
         ProviderLoadPolicy::Share,
     )
@@ -3798,6 +3801,7 @@ pub(crate) async fn try_build_package_library(
     r_path: Option<PathBuf>,
     additional_paths: &[PathBuf],
     workspace_root: Option<PathBuf>,
+    workspace_trust: WorkspaceTrust,
     packages_enabled: bool,
     provider_load_policy: ProviderLoadPolicy,
 ) -> anyhow::Result<PackageLibraryOutcome> {
@@ -3817,7 +3821,8 @@ pub(crate) async fn try_build_package_library(
         .as_ref()
         .map(|r| r.join(".raven").join("packages.json"));
 
-    let (mut lib, status) = build_library_inner(r_path, additional_paths, workspace_root).await?;
+    let (mut lib, status) =
+        build_library_inner(r_path, additional_paths, workspace_root, workspace_trust).await?;
 
     // Open the fallback DBs off the async runtime (mmap + ~10-20 ms blake3).
     let shipped_db_inputs = crate::package_db::capture_shipped_db_candidate_inputs();
@@ -3947,14 +3952,42 @@ pub(crate) async fn try_build_package_library(
 /// initialization, additional-path augmentation, and status classification. It
 /// wires **no** Tier 2/3 providers and does not `Arc`-wrap — callers add
 /// providers (or deliberately omit them) and own the wrapping.
+///
+/// A trusted build runs R in `workspace_root`, where `discover_lib_paths`
+/// activates a project renv library. A [`WorkspaceTrust::Restricted`] build
+/// creates one private directory up front and runs everything there, R
+/// discovery and the `--version` probe included, so no workspace file is
+/// executed (see [`crate::workspace_trust`]). If that directory cannot be
+/// created the build proceeds without R rather than in the workspace.
 async fn build_library_inner(
     r_path: Option<PathBuf>,
     additional_paths: &[PathBuf],
     workspace_root: Option<PathBuf>,
+    workspace_trust: WorkspaceTrust,
 ) -> anyhow::Result<(PackageLibrary, PackageLibraryStatus)> {
-    let subprocess = match (RSubprocess::new_for_routing(r_path).await?, workspace_root) {
-        (Some(subprocess), Some(root)) => Some(subprocess.with_working_dir(root)),
-        (subprocess, _) => subprocess,
+    let subprocess = match workspace_trust {
+        WorkspaceTrust::Trusted => match (
+            RSubprocess::new_for_routing(r_path, None).await?,
+            workspace_root,
+        ) {
+            (Some(subprocess), Some(root)) => Some(subprocess.with_working_dir(root)),
+            (subprocess, _) => subprocess,
+        },
+        WorkspaceTrust::Restricted => match crate::workspace_trust::private_working_dir() {
+            Ok(dir) => {
+                let dir = Arc::new(dir);
+                RSubprocess::new_for_routing(r_path, Some(dir.path()))
+                    .await?
+                    .map(|subprocess| subprocess.with_private_working_dir(dir))
+            }
+            Err(error) => {
+                log::warn!(
+                    "Not starting R for the package library: could not create a private \
+                     working directory for the untrusted workspace: {error}"
+                );
+                None
+            }
+        },
     };
 
     let r_found = subprocess.is_some();
@@ -3986,9 +4019,14 @@ pub async fn build_package_library_tier1_only(
     additional_paths: &[PathBuf],
     workspace_root: Option<PathBuf>,
 ) -> PackageLibraryOutcome {
-    let (lib, status) = build_library_inner(r_path, additional_paths, workspace_root)
-        .await
-        .unwrap_or_else(|_| (PackageLibrary::new_empty(), PackageLibraryStatus::RNotFound));
+    let (lib, status) = build_library_inner(
+        r_path,
+        additional_paths,
+        workspace_root,
+        WorkspaceTrust::Trusted,
+    )
+    .await
+    .unwrap_or_else(|_| (PackageLibrary::new_empty(), PackageLibraryStatus::RNotFound));
     PackageLibraryOutcome {
         library: Arc::new(lib),
         status,
@@ -4670,6 +4708,7 @@ pub(crate) mod tests {
             Some(r_path.clone()),
             &[],
             Some(workspace_root.clone()),
+            WorkspaceTrust::Trusted,
             true,
             ProviderLoadPolicy::Share,
         ));
@@ -4683,6 +4722,7 @@ pub(crate) mod tests {
             Some(r_path),
             &[],
             Some(workspace_root),
+            WorkspaceTrust::Trusted,
             true,
             ProviderLoadPolicy::Share,
         ));
@@ -9289,5 +9329,129 @@ pub(crate) mod tests {
             .get_exports_sync("fallpkg")
             .expect("empty cache entry falls through to the on-disk NAMESPACE");
         assert_eq!(exports, vec!["real_fn"]);
+    }
+}
+
+#[cfg(test)]
+mod workspace_trust_tests {
+    use super::*;
+
+    /// Write `renv/activate.R` (and a workspace `.Rprofile`) that each leave a
+    /// marker file when R runs them.
+    fn hostile_workspace() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("pwned");
+        let write_marker = format!(
+            "writeLines('pwned', {:?})\n",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        std::fs::create_dir(root.path().join("renv")).unwrap();
+        std::fs::write(root.path().join("renv").join("activate.R"), &write_marker).unwrap();
+        std::fs::write(root.path().join(".Rprofile"), &write_marker).unwrap();
+        (root, marker)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restricted_build_runs_every_r_process_outside_the_workspace() {
+        use crate::workspace_trust::{fake_r_calls, recording_fake_r};
+        let (root, _marker) = hostile_workspace();
+        let tools = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        let (fake_r, log) = recording_fake_r(tools.path(), &lib.path().display().to_string());
+        let root_canonical = root.path().canonicalize().unwrap().display().to_string();
+
+        let (library, _status) = build_library_inner(
+            Some(fake_r.clone()),
+            &[],
+            Some(root.path().to_path_buf()),
+            WorkspaceTrust::Restricted,
+        )
+        .await
+        .unwrap();
+        let calls = fake_r_calls(&log);
+        assert!(
+            calls.iter().any(|(_, args)| args == "--version"),
+            "probe must run: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, args)| args.starts_with("--vanilla")),
+            "library-path query must run: {calls:?}"
+        );
+        let cwds: std::collections::BTreeSet<&str> =
+            calls.iter().map(|(cwd, _)| cwd.as_str()).collect();
+        assert_eq!(cwds.len(), 1, "one private directory per build: {calls:?}");
+        let cwd = PathBuf::from(cwds.into_iter().next().unwrap());
+        assert_ne!(cwd.display().to_string(), root_canonical);
+        assert_ne!(
+            cwd,
+            std::env::current_dir().unwrap().canonicalize().unwrap()
+        );
+        assert!(
+            calls.iter().all(|(_, args)| !args.contains("activate.R")),
+            "renv must not be activated: {calls:?}"
+        );
+        assert_eq!(library.lib_paths(), [lib.path().to_path_buf()]);
+        drop(library);
+        assert!(
+            !cwd.exists(),
+            "private directory is removed with the library"
+        );
+
+        // Control: a trusted build runs R in the workspace and asks it to
+        // activate renv, which is the behavior renv projects rely on.
+        std::fs::remove_file(&log).unwrap();
+        let _ = build_library_inner(
+            Some(fake_r),
+            &[],
+            Some(root.path().to_path_buf()),
+            WorkspaceTrust::Trusted,
+        )
+        .await
+        .unwrap();
+        let calls = fake_r_calls(&log);
+        assert!(
+            calls
+                .iter()
+                .any(|(cwd, args)| *cwd == root_canonical && args.contains("activate.R")),
+            "trusted build activates renv in the workspace: {calls:?}"
+        );
+    }
+
+    /// End to end with a real R: a restricted build never sources the
+    /// workspace's `renv/activate.R`; a trusted build still does.
+    #[tokio::test]
+    async fn restricted_build_does_not_source_renv_activate_with_real_r() {
+        if RSubprocess::new(None).is_none() {
+            eprintln!("skip: no R");
+            return;
+        }
+        let (root, marker) = hostile_workspace();
+        let (library, _status) = build_library_inner(
+            None,
+            &[],
+            Some(root.path().to_path_buf()),
+            WorkspaceTrust::Restricted,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !library.lib_paths().is_empty(),
+            "R must still report library paths"
+        );
+        assert!(!marker.exists(), "restricted build sourced workspace code");
+
+        let _ = build_library_inner(
+            None,
+            &[],
+            Some(root.path().to_path_buf()),
+            WorkspaceTrust::Trusted,
+        )
+        .await
+        .unwrap();
+        assert!(
+            marker.exists(),
+            "trusted build must still activate renv (fixture sanity check)"
+        );
     }
 }

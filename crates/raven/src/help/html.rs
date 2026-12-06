@@ -4,8 +4,7 @@
 //! See spec "Server-side help renderer" for the full contract.
 
 use std::io::Read;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -44,9 +43,9 @@ fn max_bytes_from_env() -> usize {
 pub fn get_help_html(
     topic: &str,
     package: Option<&str>,
-    r_path: &Path,
+    runtime: &super::HelpRuntime,
 ) -> Result<HelpHtml, HelpHtmlError> {
-    get_help_html_inner(topic, package, r_path, include_str!("rd_to_html.R"), None)
+    get_help_html_inner(topic, package, runtime, include_str!("rd_to_html.R"), None)
 }
 
 /// Inner implementation that accepts the R script as a parameter.
@@ -61,7 +60,7 @@ pub fn get_help_html(
 fn get_help_html_inner(
     topic: &str,
     package: Option<&str>,
-    r_path: &Path,
+    runtime: &super::HelpRuntime,
     r_code: &str,
     pid_capture: Option<&AtomicU32>,
 ) -> Result<HelpHtml, HelpHtmlError> {
@@ -90,7 +89,10 @@ fn get_help_html_inner(
 
     // 3) Spawn R with the fixed three-arg ordering: topic, package-or-empty, meta-path.
     let pkg_arg = package.unwrap_or("");
-    let mut cmd = Command::new(r_path);
+    // `_private_dir` must outlive the child (restricted workspaces only).
+    let (mut cmd, _private_dir) = runtime.command().map_err(|e| HelpHtmlError::RUnavailable {
+        message: format!("cannot isolate R from the untrusted workspace: {e}"),
+    })?;
     cmd.args([
         "--slave",
         "--no-save",
@@ -333,10 +335,10 @@ fn extract_h2_title(html: &str) -> Option<String> {
 pub(crate) fn get_help_html_with_code(
     topic: &str,
     package: Option<&str>,
-    r_path: &Path,
+    runtime: &super::HelpRuntime,
     r_code: &str,
 ) -> Result<HelpHtml, HelpHtmlError> {
-    get_help_html_inner(topic, package, r_path, r_code, None)
+    get_help_html_inner(topic, package, runtime, r_code, None)
 }
 
 /// Test-only entry point that injects custom R code and captures the spawned PID.
@@ -347,11 +349,11 @@ pub(crate) fn get_help_html_with_code(
 pub(crate) fn get_help_html_with_code_capturing_pid(
     topic: &str,
     package: Option<&str>,
-    r_path: &Path,
+    runtime: &super::HelpRuntime,
     r_code: &str,
     pid_capture: &AtomicU32,
 ) -> Result<HelpHtml, HelpHtmlError> {
-    get_help_html_inner(topic, package, r_path, r_code, Some(pid_capture))
+    get_help_html_inner(topic, package, runtime, r_code, Some(pid_capture))
 }
 
 /// RAII guard that sets an environment variable on creation and restores the
@@ -406,8 +408,8 @@ mod tests {
 
     use crate::r_subprocess::RSubprocess;
 
-    fn r_path() -> Option<std::path::PathBuf> {
-        RSubprocess::new(None).map(|s| s.r_path().clone())
+    fn r_path() -> Option<crate::help::HelpRuntime> {
+        RSubprocess::new(None).map(|s| crate::help::HelpRuntime::trusted(s.r_path().clone()))
     }
 
     #[test]
@@ -460,7 +462,7 @@ mod tests {
     #[test]
     fn invalid_topic_short_circuits() {
         // Path doesn't exist; this should still fail BEFORE spawning R.
-        let bogus = std::path::PathBuf::from("/no/such/R");
+        let bogus = crate::help::HelpRuntime::trusted("/no/such/R");
         let res = get_help_html("with\nnewline", None, &bogus);
         assert!(matches!(res, Err(HelpHtmlError::InvalidTopic { .. })));
     }
@@ -734,5 +736,45 @@ mod tests {
             "expected ESRCH; got errno {:?}",
             errno
         );
+    }
+
+    /// See `text::tests::restricted_help_runs_vanilla_r_in_a_private_directory`.
+    #[cfg(unix)]
+    #[test]
+    fn restricted_html_help_runs_vanilla_r_in_a_private_directory() {
+        use crate::workspace_trust::{WorkspaceTrust, fake_r_calls, recording_fake_r};
+        let tools = tempfile::tempdir().unwrap();
+        let (fake_r, log) = recording_fake_r(tools.path(), "<h2>Mean</h2>");
+        let inherited = std::env::current_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
+
+        let restricted = crate::help::HelpRuntime {
+            r_path: fake_r.clone(),
+            workspace_trust: WorkspaceTrust::Restricted,
+        };
+        // The fake R writes no metadata, so the render fails; only the spawn
+        // matters here.
+        let _ = get_help_html("mean", Some("base"), &restricted);
+        let calls = fake_r_calls(&log);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let (cwd, args) = &calls[0];
+        assert!(args.starts_with("--vanilla "), "{args}");
+        assert_ne!(*cwd, inherited, "restricted help must not inherit the cwd");
+        assert!(!std::path::Path::new(cwd).exists());
+
+        std::fs::remove_file(&log).unwrap();
+        let _ = get_help_html(
+            "mean",
+            Some("base"),
+            &crate::help::HelpRuntime::trusted(fake_r),
+        );
+        let calls = fake_r_calls(&log);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, inherited);
+        assert!(!calls[0].1.contains("--vanilla"), "{}", calls[0].1);
     }
 }

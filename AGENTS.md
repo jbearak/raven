@@ -27,6 +27,7 @@ Code (authoritative for behavior):
 - R debugger (`raven console --dap`): `crates/raven/src/console/dap/` — module doc in `mod.rs` (threads, stops, breakpoints), `annotate.rs` (where probes may be injected), `debug.R` (R side), `../debug.c` (natives); VS Code side in `editors/vscode/src/debugger/index.ts`. Design and review history: `docs/superpowers/specs/2026-10-29-r-debugger-design.md`.
 - Linting: `crates/raven/src/linting/` — opt-in lintr-equivalent rules in Rust, gated by `state.lint_config`. Honors `# nolint` / `# nolint start/end` and `# raven: ignore` / `# raven: ignore-next` (and their `@lsp-` aliases).
 - Packages / R subprocess: `crates/raven/src/package_library.rs`, `crates/raven/src/r_subprocess.rs` — the `r_subprocess` module doc spells out the safety invariants every R-subprocess caller must follow.
+- Workspace Trust (Restricted Mode): `crates/raven/src/workspace_trust.rs` — module doc lists every site gated on trust.
 - Diagnostic collectors: `crates/raven/src/handlers.rs` — `is_structural_non_reference` is the single source of truth for "structural identifier; not a reference".
 - Config layering: `crates/raven/src/config_file/mod.rs` — `recompute_parsed_configs` is the only writer of the parsed config fields; callers mutate the raw layers and then call it.
 - Knit pipeline (TS): `editors/vscode/src/knit/` — each file documents its own role and invariants at module level (`yaml-frontmatter.ts`, `r-expression.ts`, `knit-engine.ts`, `post-knit-renderer.ts`, `render-html.ts`, `grammar-registry.ts`, `code-highlighter.ts`, `knit-paths.ts`, `knit-output-panel.ts`, `knit-output.ts`, `operation-controller.ts`, `vscode-theme-palette.ts`).
@@ -66,6 +67,10 @@ Each item below either spans multiple systems or is a discipline that applies in
   - Diagnostics publish monotonically by document version. Dependency-triggered revalidation may republish at the same version via the force-republish mechanism, but never older.
   - Production commit paths MUST use `CrossFileDiagnosticsGate::try_consume_publish` (atomic). The `can_publish` + `record_publish` pair is racy and is for advisory pre-flight checks and tests only — see the gate's own doc comments for the TOCTOU details.
   - Each diagnostic-eligible URI lifecycle carries a globally unique epoch (#603): minted on `did_open`/tab re-addition, retired on `did_close`/tab removal/shutdown, validated by the atomic commit so retired work can never publish into a reused lifecycle (version + revision cannot distinguish one — `Document::revision` restarts at 0 on reopen). Lifecycle transitions go through `WorldState::begin_diagnostic_lifecycle` / `retire_diagnostic_lifecycle`; mechanics live in the gate's doc comments in `cross_file/revalidation.rs`.
+
+- **Workspace Trust**
+  - The server reads the client-only `workspaceTrusted` initialization option once, at `initialize` (absent means trusted), never from `didChangeConfiguration` or `raven.toml`. The VS Code extension restarts the server when trust is granted.
+  - A restricted server must not run workspace code: no R process in the workspace directory, no `renv/activate.R`, no workspace `.Rprofile`/`.Renviron`, no `raven.toml` executable paths, no R deserializing workspace files. Any new R spawn or project-layer executable path must be gated; the module doc of `crates/raven/src/workspace_trust.rs` lists every gated site.
 
 - **LRU caches under locks**
   - Read locks: `peek()` (no promotion). Write locks: `push()` (eviction/promotion).

@@ -3,10 +3,12 @@
 //! - `text` — plain Rd2txt rendering used by hover/completion.
 //! - `html` — HTML rendering via R subprocess (`tools::Rd2HTML`).
 //! - `validate` — input validation for help topic names.
+//! - `runtime` — which R a lookup runs and how workspace trust starts it.
 
 mod cache;
 mod html;
 mod rewrite;
+mod runtime;
 mod sanitize;
 mod text;
 mod types;
@@ -14,6 +16,7 @@ mod validate;
 
 pub use cache::HtmlHelpCache;
 pub use html::get_help_html;
+pub use runtime::HelpRuntime;
 pub use text::*;
 pub use types::{HelpHtml, HelpHtmlError};
 pub use validate::is_valid_help_topic;
