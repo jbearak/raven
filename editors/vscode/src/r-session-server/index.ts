@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
+import { ensurePrivateDataViewerDir } from '../data-viewer/private-dir';
 import {
     DataViewerWarningEvent,
     PlotEvent,
@@ -210,6 +211,13 @@ export class RSessionServer {
         }
         if (canonical !== allowed && !canonical.startsWith(allowed + path.sep)) {
             res.writeHead(400).end();
+            return;
+        }
+        // The folder must be private to this user (made so if it is a loose
+        // folder of theirs); a symlinked or foreign folder is refused, so
+        // the viewer never reads, or deletes on close, a file from it.
+        if (!ensurePrivateDataViewerDir(this.allowed_data_viewer_dir).ok) {
+            res.writeHead(403).end();
             return;
         }
 

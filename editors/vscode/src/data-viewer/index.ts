@@ -2,7 +2,6 @@
  *  RSessionServer event stream and runs the activation-time stale-file sweep. */
 
 import * as vscode from 'vscode';
-import * as fs from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { DataViewerManager } from './manager';
@@ -11,7 +10,7 @@ import { ToolbarStateStore } from './toolbar-state';
 import { SortStateStore } from './sort-state';
 import { FilterStateStore } from './filter-state';
 import type { Settings } from './messages';
-import { sweep_stale } from './sweep';
+import { prepareDataViewerDir } from './private-dir';
 import type { RSessionServer } from '../r-session-server';
 
 const STALE_MAX_AGE_MS = 24 * 3600 * 1000;
@@ -60,13 +59,12 @@ export function registerDataViewer(
         }),
     });
 
-    // Best-effort background setup: ensure the directory exists, then sweep
-    // stale files. Returning the manager synchronously means tests / consumers
-    // never observe a window where the manager is undefined; the directory is
+    // Best-effort background setup: create the directory private to this
+    // user (or make an existing one private), then sweep stale files.
+    // Returning the manager synchronously means tests / consumers never
+    // observe a window where the manager is undefined; the directory is
     // (re)created lazily by callers that actually write into it.
-    void fs.mkdir(dataViewerDir, { recursive: true })
-        .then(() => sweep_stale(dataViewerDir, STALE_MAX_AGE_MS))
-        .catch(() => undefined);
+    void prepareDataViewerDir(dataViewerDir, STALE_MAX_AGE_MS).catch(() => undefined);
 
     return manager;
 }

@@ -111,48 +111,38 @@ pub fn store_path(history: &Path) -> Option<PathBuf> {
 /// the R thread, so the lock is never contended.
 #[derive(Clone)]
 pub struct FolderStore {
-    rows: Arc<Mutex<FileBackedHistory>>,
-    /// The file it is kept in; `None` in memory.
-    file: Option<Arc<PathBuf>>,
+    rows: Arc<Mutex<PrivateHistory>>,
 }
 
 impl FolderStore {
     /// A store that lives only as long as this console.
     pub fn in_memory() -> Self {
+        Self::with_rows_in(PrivateHistory::in_memory(CAPACITY))
+    }
+
+    fn with_rows_in(rows: PrivateHistory) -> Self {
         Self {
-            rows: Arc::new(Mutex::new(
-                FileBackedHistory::new(CAPACITY).expect("in-memory history"),
-            )),
-            file: None,
+            rows: Arc::new(Mutex::new(rows)),
         }
     }
 
     /// The store for the main history kept in `history`: in a file beside
     /// it ([`store_path`]) when `history` is a regular file, and otherwise in
     /// memory. A history redirected to `/dev/null` keeps no commands, and
-    /// neither does this.
+    /// neither does this. The path is derived, so a symlink there is
+    /// refused ([`ensure_private`]) and the store is kept in memory.
     pub fn beside(history: &Path) -> Self {
         if std::fs::metadata(history).is_ok_and(|m| m.is_file()) {
             store_path(history)
-                .and_then(Self::open)
+                .and_then(|file| PrivateHistory::open(file, false, CAPACITY).ok())
+                .map(Self::with_rows_in)
                 .unwrap_or_else(Self::in_memory)
         } else {
             Self::in_memory()
         }
     }
 
-    /// The store kept in `file`, created if missing. `None` when it cannot
-    /// be opened.
-    fn open(file: PathBuf) -> Option<Self> {
-        create_private(&file).ok()?;
-        let rows = FileBackedHistory::with_file(CAPACITY, file.clone()).ok()?;
-        Some(Self {
-            rows: Arc::new(Mutex::new(rows)),
-            file: Some(Arc::new(file)),
-        })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, FileBackedHistory> {
+    fn lock(&self) -> MutexGuard<'_, PrivateHistory> {
         self.rows.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -163,58 +153,247 @@ impl FolderStore {
         {
             let _ = self
                 .lock()
+                .rows
                 .save(HistoryItem::from_command_line(format!("{key}{entry}")));
         }
     }
 
     /// Run `f` on the keyed rows, for reedline's prefix search.
     pub fn with_rows<R>(&self, f: impl FnOnce(&dyn History) -> R) -> R {
-        f(&*self.lock())
+        f(&self.lock().rows)
     }
 
     fn sync(&self) -> std::io::Result<()> {
-        // reedline re-creates a deleted file with default permissions.
-        if let Some(file) = &self.file {
-            create_private(file)?;
-        }
         self.lock().sync()
     }
 
     fn clear(&self) -> reedline::Result<()> {
-        self.lock().clear()
+        self.lock().rows.clear()
     }
 }
 
-/// Create `file` empty if it is missing, readable only by its owner on Unix:
-/// it holds the text of every entry, and must not be more readable than a
-/// private history file.
-fn create_private(file: &Path) -> std::io::Result<()> {
-    if file.exists() {
-        return Ok(());
+/// A reedline [`FileBackedHistory`] whose file only its owner can read.
+///
+/// Both history files hold the text of every entry, and on a shared machine
+/// the folders above them are often readable by everyone. reedline opens
+/// the file itself at every sync (and once more when dropped), with
+/// `create(true)` and default permissions: a file deleted while the console
+/// runs, or removed by `clear()`, would come back readable by everyone. So
+/// each sync first checks the file ([`ensure_private`]) and then runs
+/// reedline's under a private umask ([`with_private_umask`]), and dropping
+/// does the same. When the file can no longer be made private, the history
+/// stops writing to it and keeps its entries in memory.
+struct PrivateHistory {
+    rows: FileBackedHistory,
+    /// The file, while the history is kept in one.
+    file: Option<PathBuf>,
+    /// Whether a symlink at `file` is followed.
+    follow: bool,
+    capacity: usize,
+}
+
+impl PrivateHistory {
+    fn in_memory(capacity: usize) -> Self {
+        Self {
+            rows: FileBackedHistory::new(capacity).expect("in-memory history"),
+            file: None,
+            follow: false,
+            capacity,
+        }
     }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
+
+    /// The history kept in `file`, created if missing. An error when it
+    /// cannot be opened or made private.
+    fn open(file: PathBuf, follow: bool, capacity: usize) -> std::io::Result<Self> {
+        ensure_private(&file, follow)?;
+        let rows = with_private_umask(|| FileBackedHistory::with_file(capacity, file.clone()))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(Self {
+            rows,
+            file: Some(file),
+            follow,
+            capacity,
+        })
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.append(true).create(true);
-    #[cfg(unix)]
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        if let Some(file) = &self.file
+            && let Err(e) = ensure_private(file, self.follow)
+        {
+            self.detach();
+            return Err(e);
+        }
+        with_private_umask(|| self.rows.sync())
+    }
+
+    /// Keep the entries in memory from now on.
+    fn detach(&mut self) {
+        let mut copy = FileBackedHistory::new(self.capacity).expect("in-memory history");
+        let all = SearchQuery::everything(reedline::SearchDirection::Forward, None);
+        for entry in self.rows.search(all).unwrap_or_default() {
+            let _ = copy.save(HistoryItem::from_command_line(entry.command_line));
+        }
+        // Forgotten, not dropped: reedline writes the file when its history
+        // is dropped, and this file has been refused.
+        std::mem::forget(std::mem::replace(&mut self.rows, copy));
+        self.file = None;
+    }
+}
+
+impl Drop for PrivateHistory {
+    fn drop(&mut self) {
+        let _ = self.sync();
+        if self.file.is_some() {
+            // reedline syncs again when its history is dropped; nothing is
+            // left to write, but a file deleted meanwhile is re-created.
+            let rows = std::mem::replace(
+                &mut self.rows,
+                FileBackedHistory::new(self.capacity).expect("in-memory history"),
+            );
+            with_private_umask(|| drop(rows));
+        }
+    }
+}
+
+/// Make `file` a regular file only its owner can read, for a history.
+///
+/// On Unix a missing file is created with mode `0600` (missing folders
+/// above it `0700`). An existing file is checked through the opened file,
+/// so what is checked is what is changed, and loses any group and other
+/// permission bits. It is an error when the path is not a regular file
+/// (`/dev/null`, a FIFO), is owned by another user, is a dangling symlink,
+/// or is a symlink and `follow` is false. Off Unix it creates a missing
+/// file and requires a regular file.
+#[cfg(unix)]
+fn ensure_private(file: &Path, follow: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    // O_CREAT | O_EXCL never follows a symlink, dangling or not.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
-    opts.open(file).map(drop)
+    // O_NONBLOCK: opening a FIFO must not wait for a writer.
+    let mut flags = libc::O_NONBLOCK;
+    if !follow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(file)?;
+    let meta = opened.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "the history path is not a regular file",
+        ));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "the history file belongs to another user",
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        opened.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private(file: &Path, _follow: bool) -> std::io::Result<()> {
+    if !file.exists() {
+        if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(file)?;
+    }
+    if std::fs::metadata(file)?.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the history path is not a regular file",
+        ))
+    }
+}
+
+/// Run `f` with the process umask at `077`, so a file reedline creates in
+/// it is readable only by its owner. reedline offers no way to choose the
+/// mode of the files it creates. The console calls this on the R thread
+/// while R waits at the prompt, for the length of one history write.
+#[cfg(unix)]
+fn with_private_umask<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(libc::mode_t);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: umask has no preconditions and cannot fail.
+            unsafe { libc::umask(self.0) };
+        }
+    }
+    // SAFETY: as above.
+    let _restore = Restore(unsafe { libc::umask(0o077) });
+    f()
+}
+
+#[cfg(not(unix))]
+fn with_private_umask<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 /// The console's history: the main history, plus the folder each entry was
 /// saved in.
 pub struct RecordingHistory {
-    main: FileBackedHistory,
+    main: PrivateHistory,
     folders: FolderStore,
 }
 
 impl RecordingHistory {
-    pub fn new(main: FileBackedHistory, folders: FolderStore) -> Self {
+    fn new(main: PrivateHistory, folders: FolderStore) -> Self {
         Self { main, folders }
+    }
+
+    /// The console's history, kept in `file` and the folder store beside
+    /// it, both private to their owner ([`PrivateHistory`]). In memory when
+    /// `file` is `None`, is not a regular file (`/dev/null`), or cannot be
+    /// opened or made private.
+    pub fn open(file: Option<PathBuf>) -> Self {
+        file.and_then(|p| {
+            // Absolute, so `setwd()` does not move the file reedline reopens
+            // at each sync away from the folder store.
+            let p = std::path::absolute(p).ok()?;
+            let main = PrivateHistory::open(p.clone(), true, MAIN_CAPACITY).ok()?;
+            Some(Self::new(main, FolderStore::beside(&p)))
+        })
+        .unwrap_or_else(|| {
+            Self::new(
+                PrivateHistory::in_memory(MAIN_CAPACITY),
+                FolderStore::in_memory(),
+            )
+        })
+    }
+
+    /// The folder store, for the hinter.
+    pub fn folders(&self) -> &FolderStore {
+        &self.folders
     }
 
     /// [`History::save`], with the entry typed in folder `dir`. It is
@@ -223,7 +402,7 @@ impl RecordingHistory {
     /// have been typed in another folder.
     fn save_in(&mut self, h: HistoryItem, dir: Option<&Path>) -> reedline::Result<HistoryItem> {
         let entry = h.command_line.clone();
-        let saved = self.main.save(h)?;
+        let saved = self.main.rows.save(h)?;
         self.folders.record(dir, &entry);
         Ok(saved)
     }
@@ -235,15 +414,15 @@ impl History for RecordingHistory {
     }
 
     fn load(&self, id: HistoryItemId) -> reedline::Result<HistoryItem> {
-        self.main.load(id)
+        self.main.rows.load(id)
     }
 
     fn count(&self, query: SearchQuery) -> reedline::Result<i64> {
-        self.main.count(query)
+        self.main.rows.count(query)
     }
 
     fn search(&self, query: SearchQuery) -> reedline::Result<Vec<HistoryItem>> {
-        self.main.search(query)
+        self.main.rows.search(query)
     }
 
     fn update(
@@ -251,16 +430,16 @@ impl History for RecordingHistory {
         id: HistoryItemId,
         updater: &dyn Fn(HistoryItem) -> HistoryItem,
     ) -> reedline::Result<()> {
-        self.main.update(id, updater)
+        self.main.rows.update(id, updater)
     }
 
     fn clear(&mut self) -> reedline::Result<()> {
         let folders = self.folders.clear();
-        self.main.clear().and(folders)
+        self.main.rows.clear().and(folders)
     }
 
     fn delete(&mut self, h: HistoryItemId) -> reedline::Result<()> {
-        self.main.delete(h)
+        self.main.rows.delete(h)
     }
 
     fn sync(&mut self) -> std::io::Result<()> {
@@ -269,7 +448,7 @@ impl History for RecordingHistory {
     }
 
     fn session(&self) -> Option<HistorySessionId> {
-        self.main.session()
+        self.main.rows.session()
     }
 }
 
@@ -313,7 +492,7 @@ pub(crate) mod tests {
     }
 
     fn history_with(folders: FolderStore) -> RecordingHistory {
-        RecordingHistory::new(FileBackedHistory::new(100).unwrap(), folders)
+        RecordingHistory::new(PrivateHistory::in_memory(100), folders)
     }
 
     fn save(h: &mut RecordingHistory, entry: &str, d: Option<&Path>) {
@@ -467,9 +646,7 @@ pub(crate) mod tests {
         let d = dirs();
         let tmp = tempfile::tempdir().unwrap();
         let hist = tmp.path().join("console_history");
-        let main = FileBackedHistory::with_file(100, hist.clone()).unwrap();
-        let folders = FolderStore::beside(&hist);
-        let mut h = RecordingHistory::new(main, folders);
+        let mut h = RecordingHistory::open(Some(hist.clone()));
         save(&mut h, "a <- 1\nb <- 2", Some(&d.a));
         h.sync().unwrap();
         drop(h);
@@ -523,7 +700,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         // The main history could not be created (e.g. a read-only folder).
         let missing = tmp.path().join("missing");
-        assert!(FolderStore::beside(&missing).file.is_none());
+        assert!(FolderStore::beside(&missing).lock().file.is_none());
         assert!(!store_path(&missing).unwrap().exists());
     }
 
@@ -535,7 +712,7 @@ pub(crate) mod tests {
         let hist = tmp.path().join("history");
         std::os::unix::fs::symlink("/dev/null", &hist).unwrap();
         let store = FolderStore::beside(&hist);
-        assert!(store.file.is_none());
+        assert!(store.lock().file.is_none());
         store.record(Some(&d.a), "secret <- 1");
         store.sync().unwrap();
         assert!(!store_path(&hist).unwrap().exists());
@@ -563,5 +740,147 @@ pub(crate) mod tests {
         store.record(Some(&d.a), "y <- 1");
         store.sync().unwrap();
         assert_eq!(mode(), 0o600);
+    }
+
+    #[cfg(unix)]
+    fn mode_of(file: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(file).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Both history files hold every entry typed, so only their owner may
+    /// read them, however they come to be written: created, recreated after
+    /// being deleted while the console runs, or after `clear()`.
+    #[cfg(unix)]
+    #[test]
+    fn the_history_files_are_private_however_they_are_written() {
+        let d = dirs();
+        let tmp = tempfile::tempdir().unwrap();
+        // A data folder that does not exist yet, as on a first run.
+        let hist = tmp.path().join("raven").join("console_history");
+        let store = store_path(&hist).unwrap();
+        let mut h = RecordingHistory::open(Some(hist.clone()));
+        save(&mut h, "secret <- 1", Some(&d.a));
+        h.sync().unwrap();
+        assert_eq!((mode_of(&hist), mode_of(&store)), (0o600, 0o600));
+        // The data folder Raven created is private too.
+        assert_eq!(mode_of(hist.parent().unwrap()), 0o700);
+
+        std::fs::remove_file(&hist).unwrap();
+        std::fs::remove_file(&store).unwrap();
+        save(&mut h, "secret <- 2", Some(&d.a));
+        h.sync().unwrap();
+        assert_eq!((mode_of(&hist), mode_of(&store)), (0o600, 0o600));
+
+        h.clear().unwrap();
+        save(&mut h, "secret <- 3", Some(&d.a));
+        h.sync().unwrap();
+        assert_eq!((mode_of(&hist), mode_of(&store)), (0o600, 0o600));
+    }
+
+    /// Files written by an earlier Raven, readable by everyone, are made
+    /// private when a console opens them.
+    #[cfg(unix)]
+    #[test]
+    fn readable_history_files_are_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let hist = tmp.path().join("console_history");
+        let store = store_path(&hist).unwrap();
+        for f in [&hist, &store] {
+            std::fs::write(f, "x <- 1\n").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _h = RecordingHistory::open(Some(hist.clone()));
+        assert_eq!((mode_of(&hist), mode_of(&store)), (0o600, 0o600));
+    }
+
+    /// A history sent to a device is not the console's to change.
+    #[cfg(unix)]
+    #[test]
+    fn a_history_on_dev_null_leaves_it_alone() {
+        let before = mode_of(Path::new("/dev/null"));
+        let mut h = RecordingHistory::open(Some(PathBuf::from("/dev/null")));
+        h.save(HistoryItem::from_command_line("x <- 1")).unwrap();
+        let _ = h.sync();
+        assert_eq!(mode_of(Path::new("/dev/null")), before);
+        assert!(h.main.file.is_none());
+    }
+
+    /// A FIFO is not a history file: reedline would wait at startup for a
+    /// writer to close it.
+    #[cfg(unix)]
+    #[test]
+    fn a_history_on_a_fifo_is_kept_in_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("history");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let h = RecordingHistory::open(Some(fifo.clone()));
+        assert!(h.main.file.is_none());
+        assert!(!store_path(&fifo).unwrap().exists());
+    }
+
+    /// Cleared, then closed with no sync in between: reedline writes the
+    /// file again when its history is dropped.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleared_history_is_private_when_the_console_closes() {
+        let d = dirs();
+        let tmp = tempfile::tempdir().unwrap();
+        let hist = tmp.path().join("console_history");
+        let store = store_path(&hist).unwrap();
+        let mut h = RecordingHistory::open(Some(hist.clone()));
+        save(&mut h, "secret <- 1", Some(&d.a));
+        h.clear().unwrap();
+        save(&mut h, "secret <- 2", Some(&d.a));
+        drop(h);
+        assert_eq!((mode_of(&hist), mode_of(&store)), (0o600, 0o600));
+        assert_eq!(std::fs::read_to_string(&hist).unwrap(), "secret <- 2\n");
+    }
+
+    /// The history file may be a symlink the user made (to their dotfiles);
+    /// the file it points to is made private. The folder store's path is
+    /// derived, so a symlink there is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_history_is_followed_but_not_a_symlinked_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("dotfiles_history");
+        std::fs::write(&real, "").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let hist = tmp.path().join("console_history");
+        std::os::unix::fs::symlink(&real, &hist).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, store_path(&hist).unwrap()).unwrap();
+        let h = RecordingHistory::open(Some(hist.clone()));
+        assert_eq!(h.main.file.as_deref(), Some(hist.as_path()));
+        assert_eq!(mode_of(&real), 0o600);
+        assert!(h.folders.lock().file.is_none());
+    }
+
+    /// When the file can no longer be made private, the history stops
+    /// writing it, also when it is dropped, and keeps its entries.
+    #[cfg(unix)]
+    #[test]
+    fn a_history_that_cannot_be_kept_private_stays_in_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hist = tmp.path().join("console_history");
+        let mut h = RecordingHistory::open(Some(hist.clone()));
+        h.save(HistoryItem::from_command_line("x <- 1")).unwrap();
+        // Replaced by a symlink to a file that does not exist.
+        std::fs::remove_file(&hist).unwrap();
+        let target = tmp.path().join("target");
+        std::os::unix::fs::symlink(&target, &hist).unwrap();
+        assert!(h.sync().is_err());
+        assert!(h.main.file.is_none());
+        h.save(HistoryItem::from_command_line("y <- 2")).unwrap();
+        let entries = main_entries(&h);
+        drop(h);
+        assert_eq!(entries, ["x <- 1", "y <- 2"]);
+        assert!(!target.exists());
     }
 }

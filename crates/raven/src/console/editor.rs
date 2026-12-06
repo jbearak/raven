@@ -13,12 +13,11 @@ use std::sync::{Arc, Mutex};
 use nu_ansi_term::{Color, Style};
 use reedline::{
     ColumnarMenu, Completer, CompletionResult, DefaultHinter, EditCommand, Editor, Emacs,
-    FileBackedHistory, Highlighter, Hinter, History, IdeMenu, KeyCode, KeyModifiers, Keybindings,
-    Menu, MenuBuilder, MenuEvent, MenuSettings, Painter, Prompt, PromptEditMode,
-    PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu,
-    SimpleMatchHighlighter, Span, StyledText, Suggestion, ValidationResult, Validator, Vi,
-    default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
-    default_vi_visual_keybindings,
+    Highlighter, Hinter, History, IdeMenu, KeyCode, KeyModifiers, Keybindings, Menu, MenuBuilder,
+    MenuEvent, MenuSettings, Painter, Prompt, PromptEditMode, PromptHistorySearch,
+    PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, SimpleMatchHighlighter, Span,
+    StyledText, Suggestion, ValidationResult, Validator, Vi, default_emacs_keybindings,
+    default_vi_insert_keybindings, default_vi_normal_keybindings, default_vi_visual_keybindings,
 };
 
 use super::folder_history::{self, FolderStore, KeyCache, RecordingHistory};
@@ -91,18 +90,11 @@ pub fn build(cfg: EditorConfig) -> Reedline {
         }
     };
 
-    let in_memory = || FileBackedHistory::new(folder_history::MAIN_CAPACITY).expect("in-memory");
-    let (main, folders) = match cfg.history_file.and_then(|p| {
-        FileBackedHistory::with_file(folder_history::MAIN_CAPACITY, p.clone())
-            .ok()
-            .map(|h| (h, p))
-    }) {
-        Some((h, p)) => (h, FolderStore::beside(&p)),
-        None => (in_memory(), FolderStore::in_memory()),
-    };
+    let history = RecordingHistory::open(cfg.history_file);
+    let folders = history.folders().clone();
 
     Reedline::create()
-        .with_history(Box::new(RecordingHistory::new(main, folders.clone())))
+        .with_history(Box::new(history))
         .with_hinter(Box::new(LineHinter::new(folders)))
         .with_highlighter(Box::new(RHighlighter::new()))
         .with_validator(Box::new(RValidator {
