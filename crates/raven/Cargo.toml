@@ -24,7 +24,7 @@ path = "src/main.rs"
 arc-swap = "1"
 ammonia = "4"
 blake3 = "1"
-bson = "2"
+bson = "3"
 postcard = { version = "1", features = ["use-std"] }
 anyhow = "1.0.80"
 async-trait = "0.1"
