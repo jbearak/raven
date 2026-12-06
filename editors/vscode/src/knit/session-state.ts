@@ -7,7 +7,8 @@
  * isolated under `raven-knit/<workspaceHash>/<sessionId>/`. The
  * deactivation cleanup path can then safely `rm -rf` the current
  * session's root without touching any sibling session's in-flight
- * artifacts.
+ * artifacts. The root itself is private to this OS user; see
+ * `ravenKnitRoot`.
  *
  * `initSessionState` runs once during `activate()`. Tests that need to
  * exercise the knit pipeline must call it (or fail with an explicit
@@ -101,9 +102,12 @@ export async function cleanupCurrentSession(persistPreview: boolean): Promise<vo
         // We can't enumerate them at cleanup without keeping a registry,
         // so we sweep the whole sessionId by walking every workspaceHash
         // directory that contains our sessionId subdir. Best effort.
-        const knitRoot = ravenKnitRoot();
+        let knitRoot: string;
         let workspaceDirs: string[];
-        try { workspaceDirs = await fs.promises.readdir(knitRoot); } catch { return; }
+        try {
+            knitRoot = ravenKnitRoot();
+            workspaceDirs = await fs.promises.readdir(knitRoot);
+        } catch { return; }
         for (const wd of workspaceDirs) {
             const sessionPath = path.join(knitRoot, wd, state.sessionId);
             const target = persistPreview ? path.join(sessionPath, 'export') : sessionPath;
@@ -131,6 +135,8 @@ export async function cleanupCurrentSession(persistPreview: boolean): Promise<vo
  * few minutes for the manual command) and that the sweep does not exclude
  * a "current" session — at a 7-day threshold the freshly-created current
  * session is never stale, so passing an empty current id is sufficient.
+ * Removes nothing when `knitRoot` is not a private directory owned by
+ * this user (`listSessionDirs` returns `[]` for it).
  */
 export async function sweepStaleSessions(
     knitRoot: string,

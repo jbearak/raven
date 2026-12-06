@@ -265,7 +265,9 @@ jobs:
       - name: Update package.json version
         run: |
           cd editors/vscode
-          npm version ${{ steps.version.outputs.version }} --no-git-tag-version --allow-same-version
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
 
       - name: Install dependencies
         run: |
@@ -652,8 +654,10 @@ jobs:
 
       - name: Bump formula
         run: |
-          tap/bin/update-formula.sh "${{ steps.version.outputs.version }}" \
+          tap/bin/update-formula.sh "$VERSION" \
             lsp/raven-macos-arm64.zip
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
 
       - name: Open bump PR
         working-directory: tap

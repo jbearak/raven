@@ -361,7 +361,8 @@ async function runKnitCommand(
     // [6] Build R expression.
     // Resolve the per-session temp paths now. Knit Preview writes its
     // intermediate `.md`, final `.html`, and `figure/` artifacts into
-    // <tmpdir>/raven-knit/<workspaceHash>/<sessionId>/preview/<sourceHash>/
+    // <knit root>/<workspaceHash>/<sessionId>/preview/<sourceHash>/ (the
+    // per-user 0700 root from `ravenKnitRoot`)
     // — never next to the source `.Rmd`. We must ensure the directory
     // exists before R runs, since knitr won't `mkdir -p` for us.
     const previewPaths = previewArtifactPaths(fsPath);
@@ -391,7 +392,7 @@ async function runKnitCommand(
     let controller: OperationController | null = null;
     try {
         try {
-            await fs.promises.mkdir(previewPaths.previewDir, { recursive: true });
+            await fs.promises.mkdir(previewPaths.previewDir, { recursive: true, mode: 0o700 });
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             output.show(true);

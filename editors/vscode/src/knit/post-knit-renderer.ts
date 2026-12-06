@@ -24,13 +24,13 @@
  *   7. Call `renderKnitHtml` and write the result to `htmlPath`.
  */
 
-import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { LanguageClient } from 'vscode-languageclient/node';
 import { createGrammarRegistry, type GrammarRegistry } from './grammar-registry';
 import { renderKnitHtml, resolveFontFamilies } from './render-html';
+import { writePrivateFileAtomic } from './private-file';
 
 /**
  * Process-wide grammar registry cache.
@@ -250,48 +250,7 @@ export async function runPostKnitRender(args: {
         fonts,
     });
 
-    await writeFileAtomic(htmlPath, finalHtml);
-}
-
-/**
- * Write `content` to `destPath` atomically.
- *
- * Two failure modes the naïve `writeFile` exposes:
- *   1. Partial write — if the process dies (or the disk fills) mid-
- *      write, the destination is truncated and the panel reads a
- *      half-baked file.
- *   2. Concurrent-write race — a second knit of the same source
- *      could overlap the first knit's panel read. The panel uses
- *      `fs.readFileSync`, so a write that happens to clobber the
- *      file at the same moment can yield a partial read.
- *
- * Standard fix: write to a sibling temp file in the destination's
- * directory, then `rename` over the destination. POSIX rename is
- * atomic, and Node's `fs.promises.rename` uses MoveFileExW with
- * `MOVEFILE_REPLACE_EXISTING` on Windows. The destination is either
- * the previous version or the new complete version — never a
- * truncation.
- *
- * Temp file lives next to the destination so the rename is on the
- * same filesystem (cross-device rename would fall back to copy +
- * unlink, losing the atomicity guarantee).
- */
-async function writeFileAtomic(destPath: string, content: string): Promise<void> {
-    const dir = path.dirname(destPath);
-    const tmp = path.join(
-        dir,
-        `.${path.basename(destPath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
-    );
-    try {
-        await fs.promises.writeFile(tmp, content, 'utf-8');
-        await fs.promises.rename(tmp, destPath);
-    } catch (err) {
-        // Best-effort cleanup of the temp file on any failure. The
-        // rename may have succeeded after a partial-write — in which
-        // case unlinking the (now-orphaned) temp is the right move.
-        try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
-        throw err;
-    }
+    await writePrivateFileAtomic(htmlPath, finalHtml);
 }
 
 /**
