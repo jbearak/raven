@@ -125,10 +125,34 @@ const MAX_GITIGNORE_BYTES: u64 = 1024 * 1024;
 /// with a warning.
 const MAX_GITIGNORE_PATTERNS: usize = 20_000;
 
+/// Deepest `{…}` alternate nesting accepted in one pattern. Git itself has no
+/// braces; `globset` compiles nested alternates recursively, and a single line
+/// of ten thousand `{` overflows the stack and aborts the process.
+const MAX_GITIGNORE_BRACE_DEPTH: usize = 32;
+
+/// Deepest unescaped `{` nesting in `line`.
+fn brace_depth(line: &str) -> usize {
+    let (mut depth, mut deepest, mut escaped) = (0usize, 0usize, false);
+    for c in line.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
 /// Add the lines of the ignore file at `path` to `builder`, the way
 /// `GitignoreBuilder::add` does, but reading through
 /// [`crate::bounded_read::read_regular_file_with_cap`] and keeping at most
-/// [`MAX_GITIGNORE_PATTERNS`] patterns. Only the first error is returned, so a
+/// [`MAX_GITIGNORE_PATTERNS`] patterns, skipping any nested deeper than
+/// [`MAX_GITIGNORE_BRACE_DEPTH`]. Only the first error is returned, so a
 /// file of malformed lines can't pile up one retained error per line.
 fn add_ignore_file_lines(builder: &mut GitignoreBuilder, path: &Path) -> Option<ignore::Error> {
     add_ignore_file_lines_with_limits(builder, path, MAX_GITIGNORE_BYTES, MAX_GITIGNORE_PATTERNS)
@@ -176,6 +200,15 @@ fn add_ignore_file_lines_with_limits(
                 break;
             }
             patterns += 1;
+        }
+        if brace_depth(line) > MAX_GITIGNORE_BRACE_DEPTH {
+            first_error.get_or_insert(ignore::Error::WithLineNumber {
+                line: lineno,
+                err: Box::new(ignore::Error::Io(std::io::Error::other(format!(
+                    "pattern nests `{{` more than {MAX_GITIGNORE_BRACE_DEPTH} deep; skipped"
+                )))),
+            });
+            continue;
         }
         if let Err(error) = builder.add_line(Some(path.to_path_buf()), line) {
             first_error.get_or_insert(ignore::Error::WithLineNumber {
@@ -549,6 +582,22 @@ mod tests {
         let error = add_ignore_file_lines_with_limits(&mut builder, &path, 4, 100);
         assert!(error.is_some());
         assert!(builder.build().unwrap().is_empty());
+    }
+
+    /// A deeply nested brace pattern (which would overflow the stack while
+    /// the matcher compiles) is skipped; the other lines still apply.
+    #[test]
+    fn deeply_nested_brace_patterns_are_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".gitignore");
+        let deep = format!("{}a{}", "{".repeat(10_000), "}".repeat(10_000));
+        fs::write(&path, format!("*.tmp\n{deep}\n{{x,y}}.log\n")).unwrap();
+        let mut builder = GitignoreBuilder::new("");
+        assert!(add_ignore_file_lines(&mut builder, &path).is_some());
+        let matcher = builder.build().unwrap();
+        assert!(matcher.matched("a.tmp", false).is_ignore());
+        assert!(matcher.matched("x.log", false).is_ignore());
+        assert_eq!(brace_depth(r"\{\{\{a"), 0);
     }
 
     /// A `.gitignore` swapped for a FIFO is skipped without blocking the walk.
