@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { console_route, send_via_console, send_when_listening, type_in_order, type SendLocation } from './console-ipc';
 import { choose_send_transport, SendMethod } from './send-method';
 import { create_temp_file, schedule_temp_file_cleanup } from './temp-file';
+import { R_CONSOLE_FEATURE, refuse_in_restricted_mode } from '../workspace-trust';
 
 export interface SendOptions {
     sendMethod: SendMethod;
@@ -31,12 +32,19 @@ export function location_in(
     return { path: document.uri.fsPath, line: start.line + 1, col: start.character };
 }
 
+/**
+ * Sends `code` to `terminal`. Every write of code to a terminal ends here, so
+ * this is where Restricted Mode stops sends to a terminal that is already
+ * open, Raven's or the user's own: returns false, after telling the user, and
+ * sends nothing (see `workspace-trust.ts`). Otherwise returns true.
+ */
 export function send_code(
     terminal: vscode.Terminal,
     code: string,
     options: SendOptions,
     location?: SendLocation,
-): void {
+): boolean {
+    if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return false;
     // Raven's console takes code over its socket — any size, no keystroke
     // injection or temp files — and falls back to typing only when no
     // console is listening.
@@ -49,6 +57,7 @@ export function send_code(
     } else {
         type_in_order(terminal, type_it);
     }
+    return true;
 }
 
 function send_by_typing(

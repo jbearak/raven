@@ -39,7 +39,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Raven: Knit Preview and Quarto Preview/Render execute code from the workspace and are disabled in untrusted workspaces. The language server runs no workspace code: it doesn't activate the project's renv library or load the workspace .Rprofile and .Renviron for help, and it ignores R and library paths set in raven.toml. Executable-path settings are read from user/global settings only. Trusting the workspace restarts the server with these restored.",
+      "description": "These Raven features run workspace code and are disabled in untrusted workspaces: Knit Preview and export, Quarto Preview and Render, the R console (sending code, running chunks, quick inspection, Choose R Console, the R terminal profile), the debugger, the R package build commands, and Generate Package Database for CI. R started in the workspace loads its .Rprofile and .Renviron, and through them renv; Pandoc and Quarto run programs a document names. The language server runs no workspace code: it doesn't activate the project's renv library or load the workspace .Rprofile and .Renviron for help, and it ignores R and library paths set in raven.toml. Executable-path settings are read from user/global settings only. Trusting the workspace restarts the server and turns these features on.",
       "restrictedConfigurations": [
         "raven.rTerminal.program",
         "raven.server.path",
@@ -460,6 +460,10 @@
     "menus": {
       "commandPalette": [
         {
+          "command": "raven.packages.freeze",
+          "when": "isWorkspaceTrusted"
+        },
+        {
           "command": "raven.chooseRConsole",
           "when": "raven.rConsoleEnabled"
         },
@@ -489,27 +493,27 @@
         },
         {
           "command": "raven.build.loadAll",
-          "when": "raven.rConsoleEnabled && raven.isRPackage"
+          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.document",
-          "when": "raven.rConsoleEnabled && raven.isRPackage"
+          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.installAndRestart",
-          "when": "raven.rConsoleEnabled && raven.isRPackage"
+          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.testPackage",
-          "when": "raven.rConsoleEnabled && raven.isRPackage"
+          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.checkPackage",
-          "when": "raven.rConsoleEnabled && raven.isRPackage"
+          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.buildSource",
-          "when": "raven.rConsoleEnabled && raven.isRPackage"
+          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.knit",
@@ -568,12 +572,12 @@
       "editor/title": [
         {
           "submenu": "raven.sendToR",
-          "when": "(editorLangId == r || editorLangId == rmd || editorLangId == quarto) && raven.rConsoleEnabled",
+          "when": "(editorLangId == r || editorLangId == rmd || editorLangId == quarto) && raven.rConsoleEnabled && isWorkspaceTrusted",
           "group": "navigation"
         },
         {
           "submenu": "raven.build",
-          "when": "(editorLangId == r || editorLangId == rmd || editorLangId == quarto) && raven.rConsoleEnabled && raven.isRPackage",
+          "when": "(editorLangId == r || editorLangId == rmd || editorLangId == quarto) && raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted",
           "group": "navigation"
         },
         {

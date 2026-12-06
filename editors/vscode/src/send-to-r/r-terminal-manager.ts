@@ -35,6 +35,7 @@ import {
     target_label,
 } from './console-picker';
 import { console_binary, ServerBinaries } from './console-binary';
+import { R_CONSOLE_FEATURE, refuse_in_restricted_mode, RestrictedModeError } from '../workspace-trust';
 
 /**
  * Raven-managed R terminals and which console sends go to.
@@ -44,6 +45,9 @@ import { console_binary, ServerBinaries } from './console-binary';
  * else the setting; see `effective_target`. A choice is authoritative: sends
  * only reuse a managed terminal running the chosen program, never one that
  * merely was active more recently.
+ *
+ * In Restricted Mode no R console starts or is handed out: see
+ * `workspace-trust.ts`. R started in the workspace loads its `.Rprofile`.
  */
 
 const PROFILE_ID = 'raven.rTerminal';
@@ -184,6 +188,7 @@ export type SendTarget =
  * asking: opening it was the choice.
  */
 export async function resolve_send_target(): Promise<SendTarget | null> {
+    if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return null;
     for (;;) {
         if (open_picker) {
             if (!(await open_picker)) return null;
@@ -568,6 +573,9 @@ async function provide_r_terminal_profile(token: vscode.CancellationToken): Prom
     if (token.isCancellationRequested) {
         throw new vscode.CancellationError();
     }
+    if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) {
+        throw new vscode.CancellationError();
+    }
     const program = await resolve_profile_program();
     if (token.isCancellationRequested) {
         throw new vscode.CancellationError();
@@ -621,10 +629,19 @@ export function register_r_terminal(
     );
 }
 
-/** The most recent managed terminal running `program`, else a new one. */
+/** Throws, after telling the user, in Restricted Mode. */
+function assert_console_allowed(): void {
+    if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) throw new RestrictedModeError(R_CONSOLE_FEATURE);
+}
+
+/**
+ * The most recent managed terminal running `program`, else a new one.
+ * Throws `RestrictedModeError` in Restricted Mode.
+ */
 export async function get_or_create_terminal_for(
     program: TerminalProgram,
 ): Promise<vscode.Terminal> {
+    assert_console_allowed();
     const existing = most_recent((_, p) => p === program);
     if (existing) return existing;
     const in_flight = creation_in_flight.get(program);
@@ -640,9 +657,10 @@ export async function get_or_create_terminal_for(
  * A managed terminal for callers that can't ask (test hooks, recreating a
  * terminal after Install and Restart): the effective target's terminal if it's
  * a terminal program, else the most recent managed terminal, else Raven's
- * console.
+ * console. Throws `RestrictedModeError` in Restricted Mode.
  */
 export async function get_or_create_r_terminal(): Promise<vscode.Terminal> {
+    assert_console_allowed();
     const target = current_target();
     if (is_terminal_program(target)) return get_or_create_terminal_for(target);
     return most_recent() ?? get_or_create_terminal_for(RAVEN_CONSOLE_PROGRAM);
@@ -651,9 +669,11 @@ export async function get_or_create_r_terminal(): Promise<vscode.Terminal> {
 /**
  * Raven's console, for the debugger: the most recent managed terminal with a
  * console socket, else a new Raven console. Doesn't change the session
- * choice, so sends still follow the user's pick.
+ * choice, so sends still follow the user's pick. Throws
+ * `RestrictedModeError` in Restricted Mode.
  */
 export async function get_or_create_raven_console(): Promise<vscode.Terminal> {
+    assert_console_allowed();
     const existing = most_recent((terminal) => console_socket_of(terminal) !== undefined);
     if (existing) return existing;
     return get_or_create_terminal_for(RAVEN_CONSOLE_PROGRAM);
