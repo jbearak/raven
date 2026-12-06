@@ -163,6 +163,17 @@ pub fn write_shipped_db(
     };
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    // The temp file starts owner-only; a names.db is public data that other
+    // accounts may share, so keep the old file's mode, or 0644 for a new one.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o644);
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
     std::io::Write::write_all(&mut tmp, &out)?;
     tmp.persist(path).map_err(|error| error.error)?;
     Ok(())
@@ -478,6 +489,22 @@ mod tests {
         let new = ShippedDb::open(&path).unwrap();
         assert!(new.lookup("dplyr").is_none());
         assert!(new.lookup("cli").is_some());
+    }
+
+    /// The rebuilt file keeps the old one's mode, and a new one is 0644, so
+    /// a database other accounts share stays readable to them.
+    #[cfg(unix)]
+    #[test]
+    fn rebuilding_keeps_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.db");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        write_shipped_db(&path, &records(), provenance()).unwrap();
+        assert_eq!(mode(&path), 0o644);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_shipped_db(&path, &records(), provenance()).unwrap();
+        assert_eq!(mode(&path), 0o640);
     }
 
     #[test]

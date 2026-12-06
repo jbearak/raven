@@ -8868,12 +8868,20 @@ fn observe_package_seed_disk_path(path: &std::path::Path) -> PackageSeedDiskIden
         }
         Err(_) => return PackageSeedDiskIdentity::Invalid(None),
     };
-    let Ok(bytes) = crate::bounded_read::read_capped(
+    let bytes = match crate::bounded_read::read_capped(
         &file,
         metadata.len(),
         crate::bounded_read::MAX_UNTRUSTED_FILE_BYTES,
-    ) else {
-        return PackageSeedDiskIdentity::Invalid(None);
+    ) {
+        Ok(bytes) => bytes,
+        // An oversized regular file (say a large `data/*.rda`) still exists:
+        // keep a metadata identity so filename-derived names survive.
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            return PackageSeedDiskIdentity::Invalid(Some(
+                crate::cross_file::file_cache::FileSnapshot::from_metadata(&metadata),
+            ));
+        }
+        Err(_) => return PackageSeedDiskIdentity::Invalid(None),
     };
     let snapshot = file_snapshot_with_bytes_hash(&metadata, &bytes);
     match crate::state::decode_source(bytes) {
@@ -47569,6 +47577,25 @@ mod project_config_initialize_tests {
         ));
         fs::write(&helper, "repaired <- 4\n").unwrap();
         assert!(!invalid.is_current(), "valid replacement must fail Invalid");
+    }
+
+    /// A regular file over the read cap (a large `data/*.rda`) is still
+    /// observed as an existing file, with a stable identity, so names
+    /// derived from its filename survive; it is not treated like a FIFO.
+    #[test]
+    fn an_oversized_seed_file_keeps_an_existing_identity() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("large.rda");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(crate::bounded_read::MAX_UNTRUSTED_FILE_BYTES + 1)
+            .unwrap();
+        drop(file);
+        let first = observe_package_seed_disk_path(&path);
+        assert!(
+            matches!(first, PackageSeedDiskIdentity::Invalid(Some(_))),
+            "got {first:?}"
+        );
+        assert_eq!(observe_package_seed_disk_path(&path), first);
     }
 
     #[test]
