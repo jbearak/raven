@@ -215,7 +215,9 @@ fn serve(
                 // The rest of the line can't be told from the next request,
                 // so the connection ends here: shut down, not just dropped,
                 // since a subscriber list or a queued request may hold a
-                // clone that would keep it open.
+                // clone that would keep it open. (Windows' pipe `Stream` has
+                // no shutdown; there such a clone keeps the pipe open until
+                // it is dropped. Nothing is read from it either way.)
                 let _ = writeln!(
                     writer,
                     "{}",
