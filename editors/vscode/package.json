@@ -2686,7 +2686,7 @@
   "dependencies": {
     "@glideapps/glide-data-grid": "6.0.3",
     "apache-arrow": "^21.1.0",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.0",
     "js-yaml": "^4.3.2",
     "jsonc-parser": "^3.3.1",
     "markdown-it": "^14.3.3",
