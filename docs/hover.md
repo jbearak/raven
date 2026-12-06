@@ -107,6 +107,7 @@ Stan hover covers call sites only. It shows nothing for names in comments or str
 - The first hover on an R help topic starts an R process to render the help, so it can take a moment. Later hovers on the same topic use the cache.
 - In R Markdown and Quarto, hover and its help link work only in R chunks. Prose, YAML front matter, and non-R chunks show nothing.
 - For a Stan function defined in the current file, Raven suppresses the built-in hover but doesn't yet show your function's signature or comments.
+- `@param` documentation shows without Markdown formatting, so roxygen Markdown such as `` `code` `` or `[text](url)` appears as you typed it. Of everything a hover shows, only the bold help link can run a command.
 
 ## Details
 

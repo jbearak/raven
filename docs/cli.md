@@ -817,7 +817,7 @@ raven console --no-save -q     # R's options pass through unchanged
 | `--r-home DIR` | Use the R installation at `DIR` instead of `$R_HOME` or `R RHOME` |
 | `--edit-mode emacs\|vi` | Key bindings (default `emacs`) |
 | `--color-output streams\|values\|off` | Output colors (default `streams`; `NO_COLOR` turns them off) |
-| `--history-file PATH` | Where to keep input history. The folder each entry was typed in, which decides what is suggested as you type, is kept beside it in `PATH.folders` |
+| `--history-file PATH` | Where to keep input history. The folder each entry was typed in, which decides what is suggested as you type, is kept beside it in `PATH.folders`. On macOS and Linux both files are readable only by you |
 | `--no-history` | Keep history in memory only, so suggestions come from this session's entries |
 | `--ipc PATH` | Also accept code from an editor on this local socket |
 | `--dap PATH` | Serve the R [debugger](debugger.md) (Debug Adapter Protocol) on this local socket |
@@ -945,7 +945,7 @@ raven check
 raven packages update 2026-06-02
 ```
 
-Each build also publishes an immutable `names-db-YYYY-MM-DD` Release alongside the rolling `names-db` one, and these dated snapshots are kept indefinitely. With no date argument, `update` pulls the latest (`names-db`).
+Each build also publishes an immutable `names-db-YYYY-MM-DD` Release alongside the rolling `names-db` one, and these dated snapshots are kept indefinitely. With no date argument, `update` pulls the latest (`names-db`). Either way, `update` checks the download against the Release's `checksums.sha256` before installing it.
 
 Source builds with `cargo install --git https://github.com/jbearak/raven raven` are for Raven development or custom images, not hosted CI.
 
@@ -953,15 +953,17 @@ Source builds with `cargo install --git https://github.com/jbearak/raven raven` 
 
 #### Self-hosting `names.db` with `--base-url`
 
-`raven packages update --base-url URL` changes where the database comes from. The command downloads `{URL}/names.db` (a trailing slash on `URL` is trimmed), so an organization can host its own copy on an internal mirror:
+`raven packages update --base-url URL` changes where the database comes from. The command downloads `{URL}/checksums.sha256` and `{URL}/names.db` (a trailing slash on `URL` is trimmed), so an organization can host its own copy on an internal mirror. The mirror must serve both files:
 
 ```sh
 raven packages update --base-url https://mirror.example.internal/raven
-# fetches https://mirror.example.internal/raven/names.db
+# fetches https://mirror.example.internal/raven/checksums.sha256
+#     and https://mirror.example.internal/raven/names.db
 ```
 
-- The URL must be `http://` or `https://`; other schemes are refused. Redirects are followed. The download is capped at 200 MB, far beyond any real `names.db`, to guard against a misconfigured endpoint serving something much larger.
-- Before it replaces the existing database file, `update` opens the download as a Raven database and checks the container header, format version, payload checksum, index bounds, and that every record decodes. This confirms the file is a well-formed `names.db`, **not** who produced it: there is no signature or provenance check, and the published `checksums.sha256` is not fetched. Trust rests on the transport (prefer HTTPS) plus that structural check.
+- `checksums.sha256` is `sha256sum` output with a line for `names.db`, as the `names-db` Release publishes it. Copy both files from the same Release, or create the checksum file next to your own build with `sha256sum names.db > checksums.sha256`.
+- The URL must be `http://` or `https://`; other schemes are refused. Redirects are followed, but a download that starts on `https://` never follows a redirect to plain `http://`. The download is capped at 200 MB, far beyond any real `names.db`, to guard against a misconfigured endpoint serving something much larger.
+- Before it replaces the existing database file, `update` checks the download's SHA-256 against `checksums.sha256`. It then opens the file as a Raven database and checks the container header, format version, payload checksum, index bounds, and that every record decodes. A missing checksum file, or one that doesn't match, stops the update and leaves the existing database in place. The checksum catches a truncated or corrupted download and a mirror whose two files are out of step. It does **not** show who produced the file: both files come from the same server, and there is no signature or provenance check. Trust rests on the transport (prefer HTTPS) plus those checks.
 - `--base-url` applies to one invocation; it isn't a persisted setting. (`RAVEN_NAMES_DB` is unrelated: it overrides where the database is *stored*, not where it is downloaded from.) Wrap it in a script or CI step for repeated use.
 - `--base-url` replaces the whole URL, so it can't be combined with the `YYYY-MM-DD` dated-release argument; a self-hosted mirror defines its own layout.
 

@@ -100,10 +100,33 @@ local({
         # who never opted in don't see the "install arrow" message.
         return(invisible(NULL))
     }
-    if (!dir.exists(.raven_dv_dir)) {
-        tryCatch(dir.create(.raven_dv_dir, recursive = TRUE, showWarnings = FALSE),
-                 error = function(e) {})
+    # The folder holds a full copy of every data frame viewed, so it must be
+    # private to this user, as editors/vscode/src/data-viewer/private-dir.ts
+    # also checks: created 0700, or an existing folder of this user's set to
+    # 0700. A symlink, or a folder of another user's, is refused and left
+    # alone. TRUE when the folder is ready. Windows: any real folder.
+    .raven_dv_private_dir <- function() {
+        d <- .raven_dv_dir
+        if (!dir.exists(d)) {
+            tryCatch(dir.create(d, recursive = TRUE, showWarnings = FALSE, mode = "0700"),
+                     error = function(e) {})
+        }
+        if (nzchar(Sys.readlink(d))) return(FALSE)
+        info <- file.info(d, extra_cols = TRUE)
+        if (!isTRUE(info$isdir)) return(FALSE)
+        if (.Platform$OS.type != "unix") return(TRUE)
+        # This process created its session temp folder, so that folder's
+        # owner is the effective user (base R has no getuid()).
+        me <- file.info(tempdir(check = TRUE), extra_cols = TRUE)$uid
+        if (!isTRUE(info$uid == me)) return(FALSE)
+        private <- function() isTRUE(as.integer(file.info(d)$mode) %% 512L == 448L) # 0700
+        if (!private()) {
+            ok <- tryCatch(Sys.chmod(d, "0700", use_umask = FALSE), error = function(e) FALSE)
+            if (!isTRUE(ok) || !private()) return(FALSE)
+        }
+        TRUE
     }
+    .raven_dv_private_dir()
 
     .raven_session_id <- Sys.getenv("RAVEN_R_SESSION_ID")
 
@@ -535,6 +558,14 @@ local({
             }
         }
         tbl <- tbl$ReplaceSchemaMetadata(meta)
+        # Readable only by this user, whatever the umask: created empty and
+        # set to 0600 first, then written in place.
+        if (.Platform$OS.type == "unix") {
+            if (!file.create(file_path, showWarnings = FALSE) ||
+                !isTRUE(Sys.chmod(file_path, "0600", use_umask = FALSE))) {
+                stop("cannot create ", file_path, call. = FALSE)
+            }
+        }
         # apache-arrow JS does not ship LZ4/Zstd codecs, so write uncompressed.
         # Random access by byte offset needs it uncompressed too.
         arrow::write_feather(tbl, file_path, chunk_size = chunk_rows, compression = "uncompressed")
@@ -718,6 +749,11 @@ local({
             body <- make_body("", .raven_truncate_utf8(panel_name, 256L))
         }
 
+        if (!.raven_dv_private_dir()) {
+            stop("the data viewer folder ", .raven_dv_dir, " is not private to you ",
+                 "(it is a symlink, or another user's), so View() does not write there",
+                 call. = FALSE)
+        }
         tryCatch(
             .raven_write_arrow(df, path, extra_field_md = extra_md),
             error = function(e) {

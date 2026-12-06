@@ -53,6 +53,8 @@ lru = "0.16"
 notify = { version = "6.1", default-features = false, features = ["macos_fsevent"] }
 parking_lot = "0.12"
 percent-encoding = "2"
+# `raven packages update` checks names.db against its published SHA-256.
+sha2 = "0.10"
 tempfile = "3"
 toml = "0.8"
 globset = "0.4"
@@ -94,7 +96,6 @@ test-support = []
 criterion = { version = "0.5", default-features = false }
 futures-util = "0.3"
 proptest = "1.4"
-sha2 = "0.10"
 tokio = { version = "1.26.0", features = ["test-util"] }
 
 [[bench]]

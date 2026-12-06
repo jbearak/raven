@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import {
     encodeNumber, encodeString, encodeDate, encodeTimestampMicros, formatRYear,
-    TRUNC_LIMIT_BYTES,
+    TRUNC_LIMIT_BYTES, decodeNonFinite, encodeNonFinite,
 } from '../../editors/vscode/src/data-viewer/wire-format';
 
 describe('encodeNumber', () => {
@@ -101,5 +101,31 @@ describe('formatRYear', () => {
         expect(encodeDate(-735963)).toEqual({ _: 'date', v: '-045-01-02' });
         expect(encodeDate(-719528)).toEqual({ _: 'date', v: '0000-01-01' });
         expect(encodeDate(2932897)).toEqual({ _: 'date', v: '10000-01-01' });
+    });
+});
+
+describe('decodeNonFinite', () => {
+    test('inverts encodeNonFinite', () => {
+        const v = { a: [1, NaN, Infinity], b: { c: -Infinity } };
+        const back = decodeNonFinite(encodeNonFinite(v));
+        expect(back.a[0]).toBe(1);
+        expect(Number.isNaN(back.a[1])).toBe(true);
+        expect(back.a[2]).toBe(Infinity);
+        expect(back.b.c).toBe(-Infinity);
+    });
+
+    test('leaves an object whose $nf is not a sentinel name alone', () => {
+        expect(decodeNonFinite({ x: { $nf: 'other' } })).toEqual({ x: { $nf: 'other' } });
+        expect(decodeNonFinite({ x: { $nf: 1 } })).toEqual({ x: { $nf: 1 } });
+    });
+
+    test('copies a __proto__ key as an own property, not as the prototype', () => {
+        const parsed = JSON.parse('{"type":"x","__proto__":{"polluted":true},"n":{"__proto__":{"$nf":"Inf"}}}');
+        const out = decodeNonFinite(parsed) as Record<string, any>;
+        expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+        expect(out.polluted).toBeUndefined();
+        expect(Object.prototype.hasOwnProperty.call(out, '__proto__')).toBe(true);
+        expect(Object.getPrototypeOf(out.n)).toBe(Object.prototype);
+        expect(({} as any).polluted).toBeUndefined();
     });
 });

@@ -84,3 +84,24 @@ describe('ToolbarStateStore', () => {
         expect(order.length).toBeLessThanOrEqual(3);
     });
 });
+
+describe('ToolbarStateStore.load rejects malformed saved state', () => {
+    test.each([
+        ['negative digits', { labelsOn: true, formatOn: true, digits: -1 }],
+        ['digits past 15', { labelsOn: true, formatOn: true, digits: 16 }],
+        ['fractional digits', { labelsOn: true, formatOn: true, digits: 2.5 }],
+        ['a missing toggle', { labelsOn: true, digits: 3 }],
+        ['not an object', 'x'],
+    ])('%s', async (_name, saved) => {
+        const kv = new MemKV();
+        kv.update('raven.dataViewer.toolbar::p::h', saved);
+        expect(await new ToolbarStateStore(kv as any, 10).load('p', 'h')).toBeUndefined();
+    });
+
+    test('a well-formed saved state loads', async () => {
+        const kv = new MemKV();
+        const store = new ToolbarStateStore(kv as any, 10);
+        await store.save('p', 'h', tb({ digits: 15 }));
+        expect(await store.load('p', 'h')).toEqual(tb({ digits: 15 }));
+    });
+});
