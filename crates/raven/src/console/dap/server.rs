@@ -9,7 +9,7 @@
 //! writer thread owns the socket, so the R thread never blocks on I/O. None
 //! of these threads ever touches R.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -72,14 +72,56 @@ pub fn write_frame(w: &mut impl Write, msg: &Value) -> std::io::Result<()> {
     w.flush()
 }
 
+/// How much of a frame [`read_frame_limited`] accepts. Far beyond any real
+/// DAP message; they bound what a misbehaving client can make the console
+/// buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameLimits {
+    /// Bytes in one header line, its line ending included.
+    pub header_line: usize,
+    /// Bytes in the whole header section, the blank line included.
+    pub header_total: usize,
+    /// The largest `Content-Length` accepted.
+    pub body: usize,
+}
+
+impl FrameLimits {
+    pub const DEFAULT: FrameLimits = FrameLimits {
+        header_line: 8 * 1024,
+        header_total: 64 * 1024,
+        body: 64 * 1024 * 1024,
+    };
+}
+
 /// Read one framed message; `None` at EOF or on a malformed frame.
 pub fn read_frame(r: &mut impl BufRead) -> Option<Value> {
+    read_frame_limited(r, FrameLimits::DEFAULT)
+}
+
+/// [`read_frame`] with explicit limits. A frame past any of them is
+/// malformed (`None`, which ends the client's connection): a header line is
+/// read no further than its cap, and a `Content-Length` over the body cap is
+/// refused before anything is allocated for it.
+pub fn read_frame_limited(r: &mut impl BufRead, limits: FrameLimits) -> Option<Value> {
     let mut len: Option<usize> = None;
+    let mut header_bytes = 0usize;
+    let mut raw = Vec::new();
     loop {
-        let mut line = String::new();
-        if r.read_line(&mut line).ok()? == 0 {
+        let cap = limits
+            .header_line
+            .min(limits.header_total.saturating_sub(header_bytes));
+        raw.clear();
+        // One byte past the cap tells a line that fits from one that doesn't.
+        let n = r
+            .by_ref()
+            .take(cap as u64 + 1)
+            .read_until(b'\n', &mut raw)
+            .ok()?;
+        if n == 0 || n > cap || raw.last() != Some(&b'\n') {
             return None;
         }
+        header_bytes += n;
+        let line = std::str::from_utf8(&raw).ok()?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
@@ -88,7 +130,11 @@ pub fn read_frame(r: &mut impl BufRead) -> Option<Value> {
             len = v.trim().parse().ok();
         }
     }
-    let mut buf = vec![0u8; len?];
+    let len = len?;
+    if len > limits.body {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).ok()?;
     serde_json::from_slice(&buf).ok()
 }
@@ -217,6 +263,67 @@ mod tests {
         assert!(read_frame(&mut r).is_none());
     }
 
+    const SMALL: FrameLimits = FrameLimits {
+        header_line: 32,
+        header_total: 64,
+        body: 16,
+    };
+
+    /// A declared length past the body cap is refused before the body is
+    /// read (or anything allocated for it), even when the body is there.
+    #[test]
+    fn a_body_over_the_cap_is_refused_before_reading_it() {
+        let body = br#"{"a":"123456789"}"#; // 17 bytes
+        let head = format!("Content-Length: {}\r\n\r\n", body.len());
+        let mut r = std::io::Cursor::new([head.as_bytes(), body].concat());
+        assert!(read_frame_limited(&mut r, SMALL).is_none());
+        assert_eq!(r.position(), head.len() as u64, "the body was read");
+    }
+
+    #[test]
+    fn frames_at_every_cap_still_parse() {
+        let body = br#"{"a":"12345678"}"#; // 16 bytes: the body cap
+        // 32 bytes with its CRLF: the header-line cap.
+        let line = format!("Content-Length: {:0>14}\r\n", body.len());
+        assert_eq!(line.len(), SMALL.header_line);
+        // Header section: 32 + 30 + 2 = 64 bytes, the total cap.
+        let filler = format!("X-Filler: {}\r\n", "y".repeat(18));
+        let frame = [line.as_bytes(), filler.as_bytes(), b"\r\n", body].concat();
+        let mut r = std::io::Cursor::new(frame);
+        assert_eq!(read_frame_limited(&mut r, SMALL).unwrap()["a"], "12345678");
+    }
+
+    #[test]
+    fn a_header_section_over_the_cap_is_refused() {
+        // Every line fits the line cap; together they pass the total cap.
+        let line = format!("X-Filler: {}\r\n", "y".repeat(18)); // 30 bytes
+        let frame = format!("Content-Length: 2\r\n{line}{line}\r\n{{}}");
+        let mut r = std::io::Cursor::new(frame.into_bytes());
+        assert!(read_frame_limited(&mut r, SMALL).is_none());
+    }
+
+    #[test]
+    fn a_header_line_over_the_cap_is_refused() {
+        let line = format!("Content-Length: {:0>15}\r\n", 2); // 33 bytes
+        let frame = format!("{line}\r\n{{}}");
+        let mut r = std::io::Cursor::new(frame.into_bytes());
+        assert!(read_frame_limited(&mut r, SMALL).is_none());
+        assert!(r.position() <= SMALL.header_line as u64 + 1);
+    }
+
+    /// A header line that never ends is read only up to the line cap: the
+    /// reader gives up instead of buffering whatever the client sends.
+    #[test]
+    fn an_endless_header_line_is_read_only_up_to_the_cap() {
+        let mut r = std::io::Cursor::new(vec![b'A'; 1 << 20]);
+        assert!(read_frame(&mut r).is_none());
+        assert!(
+            r.position() <= 8 * 1024 + 1,
+            "read {} bytes of one header line",
+            r.position()
+        );
+    }
+
     #[cfg(unix)]
     mod transport {
         use super::super::*;
@@ -336,6 +443,25 @@ mod tests {
                 .expect("the dropped client's connection stayed open");
             settle();
             assert_eq!(server.closes(), 1);
+        }
+
+        /// A frame past the limits ends that client's connection (reported
+        /// like any close); the server goes on accepting clients.
+        #[test]
+        fn an_oversized_frame_drops_only_that_client() {
+            let server = Server::start("big");
+            let mut client = server.client();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(client, "Content-Length: {}\r\n\r\n", 1u64 << 40).unwrap();
+            wait(|| server.closes() == 1);
+            use std::io::Read;
+            let mut rest = Vec::new();
+            (&client)
+                .read_to_end(&mut rest)
+                .expect("the dropped client's connection stayed open");
+            let _next = server.client();
         }
 
         #[test]

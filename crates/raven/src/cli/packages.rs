@@ -1040,7 +1040,19 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
             })?,
     };
 
-    let names_bytes = download_asset(&args.base_url, "names.db").await?;
+    // The small checksum file first: a mirror that serves only names.db
+    // fails before the large download.
+    let checksums = download_asset(&args.base_url, CHECKSUMS_ASSET, MAX_CHECKSUMS_BYTES)
+        .await
+        .map_err(|e| {
+            format!(
+                "could not download {CHECKSUMS_ASSET}, which `raven packages update` checks \
+                 names.db against (a mirror must serve both files): {e}"
+            )
+        })?;
+    let expected = expected_sha256(&checksums, "names.db")?;
+    let names_bytes = download_asset(&args.base_url, "names.db", MAX_ASSET_BYTES).await?;
+    verify_sha256(&names_bytes, &expected)?;
     let installed = install_downloaded_sidecars(&dest_dir, names_bytes)?;
     eprintln!(
         "Installed names.db to {}",
@@ -1055,16 +1067,104 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
     Ok(())
 }
 
-async fn download_asset(base_url: &str, name: &str) -> Result<Vec<u8>, String> {
+/// The file `build-names-db.yml` publishes next to `names.db`: `sha256sum`
+/// output, one `<hex>  <name>` line per file.
+const CHECKSUMS_ASSET: &str = "checksums.sha256";
+/// A few lines of `sha256sum` output; anything larger isn't a checksum file.
+const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
+/// Far beyond any real `names.db` or package record, against a misconfigured
+/// endpoint serving something much larger.
+const MAX_ASSET_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Why `update` needs the checksum file; ends every error about it.
+fn checksum_guidance() -> String {
+    format!(
+        "`raven packages update` checks names.db against the {CHECKSUMS_ASSET} published next \
+         to it, so a mirror must serve both files. {}",
+        manual_sidecar_guidance()
+    )
+}
+
+/// The lowercase hex SHA-256 that `sha256sum`-format `checksums` gives for
+/// `name` (text-mode `<hex>  <name>` or binary-mode `<hex> *<name>` lines;
+/// lines about other files are ignored). An error when no line names it, or
+/// two give different digests.
+fn expected_sha256(checksums: &[u8], name: &str) -> Result<String, String> {
+    let malformed = |why: &str| {
+        format!(
+            "the published {CHECKSUMS_ASSET} {why}. {}",
+            checksum_guidance()
+        )
+    };
+    let text = std::str::from_utf8(checksums).map_err(|_| malformed("is not text"))?;
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        let Some((hex, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let file = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('*'));
+        if file != Some(name) {
+            continue;
+        }
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(malformed(&format!("has a malformed digest for {name}")));
+        }
+        let hex = hex.to_ascii_lowercase();
+        match &found {
+            Some(prior) if *prior != hex => {
+                return Err(malformed(&format!("gives two digests for {name}")));
+            }
+            _ => found = Some(hex),
+        }
+    }
+    found.ok_or_else(|| malformed(&format!("has no entry for {name}")))
+}
+
+/// Refuse `bytes` unless their SHA-256 is `expected` (lowercase hex).
+fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
+    use sha2::Digest;
+    let actual = format!("{:x}", sha2::Sha256::digest(bytes));
+    if actual == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "downloaded names.db does not match its published checksum (expected SHA-256 \
+         {expected}, got {actual}); the download may be truncated or corrupted, or the mirror's \
+         files may be out of step. Nothing was installed. {}",
+        manual_sidecar_guidance()
+    ))
+}
+
+async fn download_asset(base_url: &str, name: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     let url = format!("{}/{}", base_url.trim_end_matches('/'), name);
-    tokio::task::spawn_blocking(move || download_asset_blocking(&url))
+    tokio::task::spawn_blocking(move || download_asset_blocking(&url, max_bytes))
         .await
         .map_err(|e| format!("download task failed for {name}: {e}"))?
 }
 
+/// curl's `--proto` / `--proto-redir` values for `url`: an https URL stays on
+/// https through every redirect; plain http is allowed only when the URL
+/// itself is http (a mirror or test server the user named), and may still
+/// redirect to https. `None` for any other scheme.
+fn curl_protocols(url: &str) -> Option<&'static str> {
+    if url.starts_with("https://") {
+        Some("=https")
+    } else if url.starts_with("http://") {
+        Some("=http,https")
+    } else {
+        None
+    }
+}
+
 /// Run curl with the shared arg list. Both `download_asset_blocking` and
 /// `fetch_one_package_blocking` use this to avoid arg-list drift.
-fn run_curl(url: &str) -> std::io::Result<std::process::Output> {
+fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> {
+    let protocols = curl_protocols(url).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "only http:// and https:// URLs are supported",
+        )
+    })?;
     Command::new("curl")
         .args([
             "--fail",
@@ -1072,21 +1172,21 @@ fn run_curl(url: &str) -> std::io::Result<std::process::Output> {
             "--silent",
             "--show-error",
             "--proto",
-            "=http,https",
+            protocols,
             "--proto-redir",
-            "=http,https",
+            protocols,
             "--connect-timeout",
             "20",
             "--max-time",
             "300",
             "--max-filesize",
-            "209715200",
+            &max_bytes.to_string(),
             url,
         ])
         .output()
 }
 
-fn download_asset_blocking(url: &str) -> Result<Vec<u8>, String> {
+fn download_asset_blocking(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!(
             "refusing to download {url}: only http:// and https:// URLs are supported. {}",
@@ -1094,7 +1194,7 @@ fn download_asset_blocking(url: &str) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let output = run_curl(url).map_err(|e| {
+    let output = run_curl(url, max_bytes).map_err(|e| {
         format!(
             "failed to run curl for {url}: {e}. `raven packages update` requires curl; \
              {}",
@@ -1164,7 +1264,7 @@ fn fetch_one_package_blocking(pkg: &str, base_urls: &[String]) -> PackageFetchOu
 
     for base in base_urls {
         let url = format!("{}/api/packages/{}", base.trim_end_matches('/'), pkg);
-        match run_curl(&url) {
+        match run_curl(&url, MAX_ASSET_BYTES) {
             Err(e) => {
                 last_error = Some(format!("failed to run curl for {url}: {e}"));
             }
@@ -1704,11 +1804,12 @@ pub fn print_update_help() {
     println!(
         "raven packages update — download Raven's package symbol database\n\n\
          Usage: raven packages update [YYYY-MM-DD | --base-url URL] [OPTIONS]\n\n\
-         Downloads names.db, Raven's broad CRAN/Bioconductor package symbol database.\n\
+         Downloads names.db, Raven's broad CRAN/Bioconductor package symbol database,\n\
+         and checks it against the checksums.sha256 published next to it.\n\
          Use this in CI or local installs when R packages are not installed but Raven\n\
          should still recognize exported package symbols.\n\n\
          Options:\n  \
-         --base-url URL              Release asset base URL to download from\n  \
+         --base-url URL              Base URL serving names.db and checksums.sha256\n  \
          --dest-dir DIR              Destination directory for names.db\n  \
          --help                      Print this help message\n\n\
          Docs: {}\n",
@@ -2312,7 +2413,7 @@ mod tests {
 
     #[test]
     fn download_asset_blocking_rejects_non_http_urls() {
-        let err = super::download_asset_blocking("file:///tmp/names.db").unwrap_err();
+        let err = super::download_asset_blocking("file:///tmp/names.db", 1).unwrap_err();
         assert!(err.contains("http://"), "got {err}");
         assert!(err.contains("https://"), "got {err}");
         assert!(err.contains("RAVEN_NAMES_DB"), "got {err}");
@@ -2330,7 +2431,7 @@ mod tests {
 
     #[test]
     fn download_asset_blocking_rejects_ftp_without_network() {
-        let err = super::download_asset_blocking("ftp://example.invalid/file").unwrap_err();
+        let err = super::download_asset_blocking("ftp://example.invalid/file", 1).unwrap_err();
         assert!(err.contains("http://"), "got {err}");
         assert!(err.contains("https://"), "got {err}");
         assert!(err.contains("RAVEN_NAMES_DB"), "got {err}");
@@ -3130,5 +3231,207 @@ mod tests {
         );
         assert!(src.contains(r#"name: "datasets""#));
         assert!(src.contains(r#"datasets: &["mtcars"]"#));
+    }
+
+    // --- `raven packages update` against a local mirror ---
+
+    /// Serves fixed files over HTTP; anything else is a 404.
+    fn serve_assets(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let files = std::sync::Arc::new(files);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let files = files.clone();
+                std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader, Write};
+                    let mut request = String::new();
+                    if BufReader::new(&stream).read_line(&mut request).is_err() {
+                        return;
+                    }
+                    let path = request.split_whitespace().nth(1).unwrap_or("");
+                    match files.iter().find(|(p, _)| *p == path) {
+                        Some((_, body)) => {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(body);
+                        }
+                        None => {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    fn names_db_bytes(version: &str) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.db");
+        let recs = vec![PackageRecord {
+            name: "dplyr".into(),
+            version: version.into(),
+            exports: vec!["mutate".into()],
+            depends: vec![],
+            lazy_data: vec![],
+        }];
+        let prov = ShippedDbProvenance {
+            source: "t".into(),
+            snapshot_date: "2026-06-01".into(),
+            package_count: 1,
+            raven_version: "9.9.9".into(),
+        };
+        write_shipped_db(&path, &recs, prov).unwrap();
+        std::fs::read(&path).unwrap()
+    }
+
+    fn sha256_line(bytes: &[u8]) -> Vec<u8> {
+        use sha2::Digest;
+        format!("{:x}  names.db\n", sha2::Sha256::digest(bytes)).into_bytes()
+    }
+
+    /// Runs `update` from `base_url` into a directory holding an older
+    /// `names.db`; returns the result and that file's contents afterwards.
+    fn update_from(base_url: String) -> (Result<(), String>, Vec<u8>) {
+        let dest = tempfile::tempdir().unwrap();
+        let existing = dest.path().join("names.db");
+        std::fs::write(&existing, b"existing").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(super::run_update(super::UpdateArgs {
+            base_url,
+            dest_dir: Some(dest.path().to_path_buf()),
+        }));
+        (result, std::fs::read(&existing).unwrap())
+    }
+
+    #[test]
+    fn update_installs_a_names_db_matching_its_checksum() {
+        let db = names_db_bytes("1.1.4");
+        let base = serve_assets(vec![
+            ("/names.db", db.clone()),
+            ("/checksums.sha256", sha256_line(&db)),
+        ]);
+        let (result, installed) = update_from(base);
+        result.unwrap();
+        assert_eq!(installed, db);
+    }
+
+    /// A well-formed database that isn't the one the checksum names (a
+    /// mirror that updated one file but not the other, say) is refused.
+    #[test]
+    fn update_refuses_a_names_db_not_matching_its_checksum() {
+        let db = names_db_bytes("1.1.4");
+        let other = names_db_bytes("1.1.5");
+        let base = serve_assets(vec![
+            ("/names.db", other),
+            ("/checksums.sha256", sha256_line(&db)),
+        ]);
+        let (result, existing) = update_from(base);
+        let err = result.unwrap_err();
+        assert!(err.contains("checksum"), "got {err}");
+        assert_eq!(existing, b"existing");
+    }
+
+    #[test]
+    fn update_refuses_a_mirror_without_checksums() {
+        let base = serve_assets(vec![("/names.db", names_db_bytes("1.1.4"))]);
+        let (result, existing) = update_from(base);
+        let err = result.unwrap_err();
+        assert!(err.contains("checksums.sha256"), "got {err}");
+        assert_eq!(existing, b"existing");
+    }
+
+    /// A matching digest proves the bytes are the published ones, not that
+    /// they are a database: the structural check still runs.
+    #[test]
+    fn update_still_validates_a_names_db_matching_its_checksum() {
+        let junk = b"not a raven db".to_vec();
+        let base = serve_assets(vec![
+            ("/names.db", junk.clone()),
+            ("/checksums.sha256", sha256_line(&junk)),
+        ]);
+        let (result, existing) = update_from(base);
+        let err = result.unwrap_err();
+        assert!(err.contains("failed validation"), "got {err}");
+        assert_eq!(existing, b"existing");
+    }
+
+    const DIGEST: &str = "ebebcd15f54a397a26806a50ad6411dc55de787363659a7a9a51e75103a40833";
+
+    #[test]
+    fn expected_sha256_reads_sha256sum_output() {
+        let text = format!("{DIGEST}  names.db\n");
+        assert_eq!(
+            super::expected_sha256(text.as_bytes(), "names.db").unwrap(),
+            DIGEST
+        );
+        // Binary mode, uppercase hex, CRLF, and lines about other files.
+        let text = format!(
+            "{}  other.db\r\n\r\n{} *names.db\r\n",
+            "0".repeat(64),
+            DIGEST.to_ascii_uppercase()
+        );
+        assert_eq!(
+            super::expected_sha256(text.as_bytes(), "names.db").unwrap(),
+            DIGEST
+        );
+    }
+
+    #[test]
+    fn expected_sha256_refuses_a_missing_malformed_or_conflicting_entry() {
+        let cases = [
+            format!("{DIGEST}  other.db\n"),
+            format!("{DIGEST}  names.db.old\n"),
+            format!("{}  names.db\n", &DIGEST[1..]),
+            format!("{}g  names.db\n", &DIGEST[1..]),
+            format!("{DIGEST}  names.db\n{}  names.db\n", "0".repeat(64)),
+            String::new(),
+        ];
+        for text in cases {
+            let err = super::expected_sha256(text.as_bytes(), "names.db").unwrap_err();
+            assert!(err.contains("checksums.sha256"), "{text:?}: {err}");
+            assert!(err.contains("RAVEN_NAMES_DB"), "{text:?}: {err}");
+        }
+        assert!(super::expected_sha256(b"\xff", "names.db").is_err());
+    }
+
+    #[test]
+    fn verify_sha256_compares_the_digest() {
+        assert!(
+            super::verify_sha256(
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            )
+            .is_ok()
+        );
+        let err = super::verify_sha256(b"x", DIGEST).unwrap_err();
+        assert!(err.contains(DIGEST), "got {err}");
+    }
+
+    /// An https download can't be redirected to plain http; http is allowed
+    /// only for a URL that is itself http.
+    #[test]
+    fn curl_keeps_https_downloads_on_https() {
+        assert_eq!(
+            super::curl_protocols("https://github.com/x"),
+            Some("=https")
+        );
+        assert_eq!(
+            super::curl_protocols("http://127.0.0.1:9/x"),
+            Some("=http,https")
+        );
+        assert_eq!(super::curl_protocols("file:///etc/passwd"), None);
+        assert_eq!(super::curl_protocols("ftp://example.invalid/x"), None);
     }
 }
