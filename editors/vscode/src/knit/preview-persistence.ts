@@ -21,7 +21,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { isUnderContainmentRoot, ravenKnitRoot } from './raven-knit-paths';
+import { checkPrivateOwnedDir, isUnderContainmentRoot, ravenKnitRoot } from './raven-knit-paths';
 
 // Re-exported so persistence callers can reach the knit-temp root without
 // also importing the path module. `raven-knit-paths` is the single owner.
@@ -76,7 +76,7 @@ const realIo: AdoptIo = {
     renameSync: (src, dst) => fs.renameSync(src, dst),
     cpSync: (src, dst) => fs.cpSync(src, dst, { recursive: true }),
     rmSync: (p) => fs.rmSync(p, { recursive: true, force: true }),
-    mkdirSync: (p) => { fs.mkdirSync(p, { recursive: true }); },
+    mkdirSync: (p) => { fs.mkdirSync(p, { recursive: true, mode: 0o700 }); },
     touch: (p) => {
         try {
             const now = new Date();
@@ -92,8 +92,8 @@ const realIo: AdoptIo = {
  * old-session preview dir into the current session when appropriate.
  *
  * Order of checks (each falls through to "render placeholder"):
- *  1. **Containment.** `persistedOutputPath` must resolve inside
- *     `<tmp>/raven-knit/`. Persisted webview state crosses a trust
+ *  1. **Containment.** `persistedOutputPath` must resolve inside this
+ *     user's knit root (`ravenKnitRoot`). Persisted webview state crosses a trust
  *     boundary; never drive a `rename`/`rm` from a path outside the tree.
  *  2. **Already present.** If the current-session HTML already exists, use
  *     it — a knit ran this session; nothing to adopt.
@@ -114,10 +114,16 @@ export function adoptPreviewArtifacts(
     const htmlPath = current.htmlPath;
 
     // (1) Containment — reject anything outside the knit temp tree.
+    let knitRoot: string;
+    try {
+        knitRoot = ravenKnitRoot();
+    } catch {
+        return { htmlPath, available: false, reason: 'rejected-path' };
+    }
     if (
         typeof persistedOutputPath !== 'string'
         || persistedOutputPath.length === 0
-        || !isUnderContainmentRoot(persistedOutputPath, ravenKnitRoot())
+        || !isUnderContainmentRoot(persistedOutputPath, knitRoot)
     ) {
         return { htmlPath, available: false, reason: 'rejected-path' };
     }
@@ -265,8 +271,15 @@ export async function sessionRecencyMs(sessionPath: string): Promise<number> {
  * and the manual `Raven: Clean Up Knit Preview Cache` — so they observe
  * the same tree shape and recency definition and cannot drift. Returns
  * `[]` when the root does not exist.
+ *
+ * Also returns `[]` when `root` fails `checkPrivateOwnedDir` (a symlink,
+ * another account's directory, or one with group/other permission bits).
+ * Both reclaimers `rm -rf` what this returns, so an unverified root must
+ * yield nothing: otherwise another local user who controls the root could
+ * point the recursive delete at this user's files.
  */
 export async function listSessionDirs(root: string): Promise<SessionDirInfo[]> {
+    if (!checkPrivateOwnedDir(root).ok) return [];
     let workspaceDirs: fs.Dirent[];
     try {
         workspaceDirs = await fs.promises.readdir(root, { withFileTypes: true });

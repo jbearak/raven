@@ -33,12 +33,20 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Inputs and job outputs reach shell bodies only through `env:` and are
+      # always quoted ("$TAG"), never as `${{ }}` spliced into `run:`: the
+      # expression is substituted into the script text before bash parses it,
+      # so a crafted tag would run as code. This check rejects anything but
+      # vX.Y.Z (the formats scripts/release-channel.sh accepts) before any
+      # other step uses the tag.
       - name: Validate tag format
         run: |
-          if [[ ! "${{ inputs.tag }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            echo "ERROR: Tag must match format v*.*.* (e.g., v0.1.0)"
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "ERROR: Tag must match format vX.Y.Z (e.g., v0.1.0)"
             exit 1
           fi
+        env:
+          TAG: ${{ inputs.tag }}
 
       # Same check and classification release-build.yml ran before it built
       # anything. The checkout is the dispatch branch, whose Cargo.toml can be
@@ -59,7 +67,9 @@ jobs:
 
       - name: Get tag commit SHA
         id: tag_sha
-        run: echo "sha=$(git rev-parse refs/tags/${{ inputs.tag }})" >> "$GITHUB_OUTPUT"
+        run: echo "sha=$(git rev-parse "refs/tags/${TAG}^{commit}")" >> "$GITHUB_OUTPUT"
+        env:
+          TAG: ${{ inputs.tag }}
 
       - name: Extract version
         id: version
@@ -81,7 +91,6 @@ jobs:
       - name: Check build workflow status
         id: build_run
         run: |
-          COMMIT_SHA="${{ needs.validate.outputs.tag_sha }}"
           echo "Checking workflow status for commit: $COMMIT_SHA"
 
           RUN_INFO=$(gh run list --workflow=release-build.yml --commit="$COMMIT_SHA" --limit=1 --json databaseId,status,conclusion --jq '.[0]')
@@ -95,7 +104,7 @@ jobs:
           RUN_ID=$(echo "$RUN_INFO" | jq -r '.databaseId')
 
           if [ "$STATUS" != "completed" ]; then
-            echo "ERROR: release-build.yml has not completed for tag ${{ inputs.tag }}"
+            echo "ERROR: release-build.yml has not completed for tag $TAG"
             echo "Status: $STATUS"
             exit 1
           fi
@@ -109,7 +118,7 @@ jobs:
             FAILED_JOBS=$(gh run view "$RUN_ID" --json jobs --jq \
               '[.jobs[] | select(.conclusion == "failure") | .name]')
             if [ "$FAILED_JOBS" != '["publish-marketplace"]' ]; then
-              echo "ERROR: release-build.yml has non-publishing failures for tag ${{ inputs.tag }}"
+              echo "ERROR: release-build.yml has non-publishing failures for tag $TAG"
               echo "Failed jobs: $FAILED_JOBS"
               exit 1
             fi
@@ -120,6 +129,8 @@ jobs:
           echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          COMMIT_SHA: ${{ needs.validate.outputs.tag_sha }}
 
       - name: Download artifacts from build workflow
         uses: dawidd6/action-download-artifact@b6e2e70617bc3265edd6dab6c906732b2f1ae151 # v21

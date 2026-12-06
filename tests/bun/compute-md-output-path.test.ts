@@ -1,9 +1,8 @@
 import { describe, test, expect, beforeAll } from 'bun:test';
 import * as path from 'path';
-import * as os from 'os';
 import { computeMdOutputPath, computeHtmlOutputPath } from '../../editors/vscode/src/knit/knit-paths';
 import { initSessionState, __resetSessionStateForTests } from '../../editors/vscode/src/knit/session-state';
-import { computeWorkspaceHash, computeSourceHash } from '../../editors/vscode/src/knit/raven-knit-paths';
+import { computeWorkspaceHash, computeSourceHash, ravenKnitRoot } from '../../editors/vscode/src/knit/raven-knit-paths';
 
 /**
  * After the temp-dir migration in 2026-05-23-knit-preview-export-design,
@@ -22,7 +21,7 @@ const SESSION_WORKSPACE_HASH = computeWorkspaceHash('file:///tmp/test-workspace'
 
 function expectedPreviewDir(rmdAbsPath: string): string {
     const sourceHash = computeSourceHash(rmdAbsPath);
-    return path.join(os.tmpdir(), 'raven-knit', SESSION_WORKSPACE_HASH, 'test-session', 'preview', sourceHash);
+    return path.join(ravenKnitRoot(), SESSION_WORKSPACE_HASH, 'test-session', 'preview', sourceHash);
 }
 
 describe('computeMdOutputPath', () => {

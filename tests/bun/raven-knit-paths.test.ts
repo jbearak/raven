@@ -7,6 +7,7 @@ import {
     computeWorkspaceHash,
     computeSourceHash,
     isUnderContainmentRoot,
+    ravenKnitRoot,
     sessionRoot,
     previewDirFor,
     exportDirFor,
@@ -122,12 +123,10 @@ describe('isUnderContainmentRoot — symlink resolution', () => {
 });
 
 describe('sessionRoot / previewDirFor / exportDirFor', () => {
-    it('composes the expected paths', () => {
-        const root = sessionRoot('abc', 'sess1');
-        expect(root.endsWith('raven-knit/abc/sess1') || root.endsWith('raven-knit\\abc\\sess1')).toBe(true);
-        const preview = previewDirFor('abc', 'sess1', 'srchash');
-        expect(preview.endsWith('raven-knit/abc/sess1/preview/srchash') || preview.endsWith('raven-knit\\abc\\sess1\\preview\\srchash')).toBe(true);
-        const exp = exportDirFor('abc', 'sess1', 'uuid');
-        expect(exp.endsWith('raven-knit/abc/sess1/export/uuid') || exp.endsWith('raven-knit\\abc\\sess1\\export\\uuid')).toBe(true);
+    it('composes the expected paths under the per-user knit root', () => {
+        const knitRoot = ravenKnitRoot();
+        expect(sessionRoot('abc', 'sess1')).toBe(path.join(knitRoot, 'abc', 'sess1'));
+        expect(previewDirFor('abc', 'sess1', 'srchash')).toBe(path.join(knitRoot, 'abc', 'sess1', 'preview', 'srchash'));
+        expect(exportDirFor('abc', 'sess1', 'uuid')).toBe(path.join(knitRoot, 'abc', 'sess1', 'export', 'uuid'));
     });
 });

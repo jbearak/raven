@@ -361,10 +361,22 @@ async function runKnitCommand(
     // [6] Build R expression.
     // Resolve the per-session temp paths now. Knit Preview writes its
     // intermediate `.md`, final `.html`, and `figure/` artifacts into
-    // <tmpdir>/raven-knit/<workspaceHash>/<sessionId>/preview/<sourceHash>/
+    // <knit root>/<workspaceHash>/<sessionId>/preview/<sourceHash>/ (the
+    // per-user 0700 root from `ravenKnitRoot`)
     // — never next to the source `.Rmd`. We must ensure the directory
     // exists before R runs, since knitr won't `mkdir -p` for us.
-    const previewPaths = previewArtifactPaths(fsPath);
+    let previewPaths: ReturnType<typeof previewArtifactPaths>;
+    try {
+        previewPaths = previewArtifactPaths(fsPath);
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        output.show(true);
+        output.appendLine(`[knit] Failed to resolve the preview cache directory: ${message}`);
+        await vscode.window.showErrorMessage(
+            `Raven: Knit Preview could not create temp directory. See output for details.`,
+        );
+        return;
+    }
     const mdOutputPath = previewPaths.mdPath;
 
     // Pin the preview dir as soon as it's known and before any await
@@ -391,7 +403,7 @@ async function runKnitCommand(
     let controller: OperationController | null = null;
     try {
         try {
-            await fs.promises.mkdir(previewPaths.previewDir, { recursive: true });
+            await fs.promises.mkdir(previewPaths.previewDir, { recursive: true, mode: 0o700 });
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             output.show(true);

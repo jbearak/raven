@@ -16,7 +16,7 @@ import { PandocResolver } from './pandoc-detect';
 import { OperationRegistry } from './operation-controller';
 import { registerExportCommands } from './export-commands';
 import { KnitOutputPanel } from './knit-output-panel';
-import { previewArtifactPaths } from './raven-knit-paths';
+import { previewArtifactPaths, ravenKnitRootResolution } from './raven-knit-paths';
 import {
     listSessionDirs,
     ravenKnitRoot,
@@ -49,9 +49,10 @@ export type { ExportDeps } from './export-commands';
  * falling back to grammar-only highlighting.
  *
  * Also initializes the per-session knit state (workspaceHash +
- * sessionId) so the temp-dir layout under `<tmpdir>/raven-knit/...`
- * isolates this VS Code window from concurrent ones, and kicks off a
- * background sweep of stale (>7 day) sibling sessions.
+ * sessionId) so the temp-dir layout under the per-user knit root
+ * (`ravenKnitRoot`) isolates this VS Code window from concurrent ones,
+ * and kicks off a background sweep of stale (>7 day) sibling sessions.
+ * The sweep runs only on a root that passed the ownership check.
  */
 export function registerKnit(
     context: vscode.ExtensionContext,
@@ -81,8 +82,13 @@ export function registerKnit(
             dispose: () => { void cleanupCurrentSession(readPersistPreview()); },
         });
         // Non-blocking sweep of orphaned sibling sessions. Best effort —
-        // errors are swallowed inside `sweepStaleSessions`.
-        void sweepStaleSessions(ravenKnitRoot());
+        // errors are swallowed inside `sweepStaleSessions`, which also
+        // refuses a root it cannot verify as this user's. Resolving the
+        // root here can throw only when the temp dir is unwritable; the
+        // knit command reports that when it runs.
+        try {
+            void sweepStaleSessions(ravenKnitRoot());
+        } catch { /* no private knit root available */ }
     }
 
     // One shared output channel for both knit and export. Two
@@ -91,6 +97,16 @@ export function registerKnit(
     // into both registration paths.
     const knitOutput = vscode.window.createOutputChannel('Raven: Knit');
     context.subscriptions.push(knitOutput);
+    try {
+        const knitRoot = ravenKnitRootResolution();
+        if (knitRoot.status === 'fallback') {
+            knitOutput.appendLine(
+                `[knit] Refused the preview cache directory (${knitRoot.reason}); ` +
+                `using ${knitRoot.root} for this window. Previews from earlier ` +
+                'sessions will not be restored.',
+            );
+        }
+    } catch { /* no private knit root available */ }
     // Shared OperationRegistry across knit + export so an in-flight
     // knit blocks a same-source export (and vice versa). Webview cancel
     // commands look up controllers via canonicalOpKey.
@@ -251,14 +267,21 @@ function readPersistPreview(): boolean {
 
 /**
  * `Raven: Clean Up Knit Preview Cache` handler. Walks
- * `<tmp>/raven-knit/<workspaceHash>/<sessionId>/`, computes each
+ * `<knit root>/<workspaceHash>/<sessionId>/`, computes each
  * session's recency, and removes the stale orphans
  * (`selectStaleSessionDirs`). The selection predicate is pure and
  * unit-tested; this function owns only the impure walk + removal.
  */
 async function cleanupPreviewCache(output: vscode.OutputChannel): Promise<void> {
     const currentSessionId = maybeCurrentSession()?.sessionId ?? '';
-    const sessions = await listSessionDirs(ravenKnitRoot());
+    let sessions: Awaited<ReturnType<typeof listSessionDirs>>;
+    try {
+        sessions = await listSessionDirs(ravenKnitRoot());
+    } catch (err) {
+        output.appendLine(`[cleanup] no private preview cache directory: ${(err as Error).message}`);
+        void vscode.window.showErrorMessage('Raven: Knit — could not clean up the preview cache. See output for details.');
+        return;
+    }
     const toRemove = selectStaleSessionDirs({
         sessions,
         currentSessionId,
