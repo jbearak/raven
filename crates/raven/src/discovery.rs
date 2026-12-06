@@ -91,9 +91,13 @@ fn load_ignore_matcher(directory: &Path) -> Option<Arc<Gitignore>> {
         }
     }
     let mut builder = GitignoreBuilder::new("");
-    // `add` preserves successfully parsed lines on a partial error. Report any
-    // read/parse and compilation failures together so one file warns only once.
-    let parse_error = builder.add(&path);
+    // Read through the bounded reader (a repository's `.gitignore` could be
+    // swapped for a FIFO, or be enormous), then add line by line exactly as
+    // `GitignoreBuilder::add` would: `BufRead::lines` splitting, a UTF-8 BOM
+    // trimmed from the first line, reading stopping at the first undecodable
+    // line, and earlier lines kept on a partial error. Report read/parse and
+    // compilation failures together so one file warns only once.
+    let parse_error = add_ignore_file_lines(&mut builder, &path);
     match builder.build() {
         Ok(matcher) => {
             if let Some(err) = parse_error {
@@ -110,6 +114,108 @@ fn load_ignore_matcher(directory: &Path) -> Option<Arc<Gitignore>> {
             None
         }
     }
+}
+
+/// Largest `.gitignore` Raven reads. Real ones are a few kilobytes; the
+/// matcher keeps several allocations per pattern, so the general 64 MiB read
+/// cap would still let millions of one-character lines exhaust memory.
+const MAX_GITIGNORE_BYTES: u64 = 1024 * 1024;
+
+/// Most patterns Raven takes from one `.gitignore`; later lines are dropped
+/// with a warning.
+const MAX_GITIGNORE_PATTERNS: usize = 20_000;
+
+/// Most unescaped `{` accepted in one pattern. Git itself has no braces;
+/// `globset` compiles nested alternates recursively, and a single line of ten
+/// thousand nested `{` overflows the stack and aborts the process. Counting
+/// every `{` (not the nesting depth) needs no knowledge of globset's syntax,
+/// such as a literal `}` inside `[…]`, to bound the depth.
+const MAX_GITIGNORE_BRACES: usize = 32;
+
+/// Number of unescaped `{` in `line`.
+fn brace_count(line: &str) -> usize {
+    let (mut count, mut escaped) = (0usize, false);
+    for c in line.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '{' => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Add the lines of the ignore file at `path` to `builder`, the way
+/// `GitignoreBuilder::add` does, but reading through
+/// [`crate::bounded_read::read_regular_file_with_cap`] and keeping at most
+/// [`MAX_GITIGNORE_PATTERNS`] patterns, skipping any with more than
+/// [`MAX_GITIGNORE_BRACES`] braces. Only the first error is returned, so a
+/// file of malformed lines can't pile up one retained error per line.
+fn add_ignore_file_lines(builder: &mut GitignoreBuilder, path: &Path) -> Option<ignore::Error> {
+    add_ignore_file_lines_with_limits(builder, path, MAX_GITIGNORE_BYTES, MAX_GITIGNORE_PATTERNS)
+}
+
+fn add_ignore_file_lines_with_limits(
+    builder: &mut GitignoreBuilder,
+    path: &Path,
+    max_bytes: u64,
+    max_patterns: usize,
+) -> Option<ignore::Error> {
+    use std::io::BufRead;
+
+    let bytes = match crate::bounded_read::read_regular_file_with_cap(path, max_bytes) {
+        Ok(bytes) => bytes,
+        Err(error) => return Some(ignore::Error::Io(error)),
+    };
+    let mut first_error = None;
+    let mut patterns = 0;
+    for (i, line) in std::io::Cursor::new(bytes).lines().enumerate() {
+        let lineno = (i + 1) as u64;
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                first_error.get_or_insert(ignore::Error::WithLineNumber {
+                    line: lineno,
+                    err: Box::new(ignore::Error::Io(error)),
+                });
+                break;
+            }
+        };
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            &line
+        };
+        if !line.trim().is_empty() && !line.starts_with('#') {
+            if patterns == max_patterns {
+                first_error.get_or_insert(ignore::Error::WithLineNumber {
+                    line: lineno,
+                    err: Box::new(ignore::Error::Io(std::io::Error::other(format!(
+                        "more than {max_patterns} patterns; the rest are ignored"
+                    )))),
+                });
+                break;
+            }
+            patterns += 1;
+        }
+        if brace_count(line) > MAX_GITIGNORE_BRACES {
+            first_error.get_or_insert(ignore::Error::WithLineNumber {
+                line: lineno,
+                err: Box::new(ignore::Error::Io(std::io::Error::other(format!(
+                    "pattern has more than {MAX_GITIGNORE_BRACES} `{{`; skipped"
+                )))),
+            });
+            continue;
+        }
+        if let Err(error) = builder.add_line(Some(path.to_path_buf()), line) {
+            first_error.get_or_insert(ignore::Error::WithLineNumber {
+                line: lineno,
+                err: Box::new(error),
+            });
+        }
+    }
+    first_error
 }
 
 impl Context {
@@ -426,6 +532,87 @@ mod tests {
         write(root, ".gitignore", "");
         assert!(snapshot.is_ignored(&root.join("file.R"), false));
         assert!(!GitignoreSnapshot::build(&[root.into()]).is_ignored(&root.join("file.R"), false));
+    }
+
+    /// Reading `.gitignore` through the bounded reader keeps the ignore
+    /// crate's own parsing: BOM trimmed on line 1, CRLF handled, and lines
+    /// before an undecodable one still applied.
+    #[test]
+    fn ignore_file_lines_match_the_ignore_crate_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".gitignore");
+        fs::write(&path, b"\xef\xbb\xbf*.tmp\r\nbuild/\n\xffbad\nlater.R\n").unwrap();
+
+        let mut ours = GitignoreBuilder::new("");
+        let our_error = add_ignore_file_lines(&mut ours, &path);
+        let mut theirs = GitignoreBuilder::new("");
+        let their_error = theirs.add(&path);
+        assert_eq!(our_error.is_some(), their_error.is_some());
+        let (ours, theirs) = (ours.build().unwrap(), theirs.build().unwrap());
+        for (name, dir) in [("a.tmp", false), ("build", true), ("later.R", false)] {
+            assert_eq!(
+                ours.matched(name, dir).is_ignore(),
+                theirs.matched(name, dir).is_ignore(),
+                "{name}"
+            );
+        }
+        assert!(ours.matched("a.tmp", false).is_ignore());
+        assert!(!ours.matched("later.R", false).is_ignore());
+    }
+
+    /// An oversized or pattern-flooded `.gitignore` is bounded: over the byte
+    /// cap it is refused; over the pattern limit the first patterns apply.
+    #[test]
+    fn ignore_file_reading_is_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".gitignore");
+        fs::write(&path, "a\nb\n# comment\n\nc\nd\n").unwrap();
+
+        let mut builder = GitignoreBuilder::new("");
+        let error = add_ignore_file_lines_with_limits(&mut builder, &path, 1024, 3);
+        assert!(error.is_some());
+        let matcher = builder.build().unwrap();
+        for (name, ignored) in [("a", true), ("b", true), ("c", true), ("d", false)] {
+            assert_eq!(matcher.matched(name, false).is_ignore(), ignored, "{name}");
+        }
+
+        let mut builder = GitignoreBuilder::new("");
+        let error = add_ignore_file_lines_with_limits(&mut builder, &path, 4, 100);
+        assert!(error.is_some());
+        assert!(builder.build().unwrap().is_empty());
+    }
+
+    /// A deeply nested brace pattern (which would overflow the stack while
+    /// the matcher compiles) is skipped; the other lines still apply.
+    #[test]
+    fn deeply_nested_brace_patterns_are_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".gitignore");
+        let deep = format!("{}a{}", "{".repeat(10_000), "}".repeat(10_000));
+        // A literal `}` in a class closes nothing for globset; it must not
+        // hide the nesting from the guard.
+        let classes = format!("{}a{}", "{[}]".repeat(10_000), "}".repeat(10_000));
+        fs::write(&path, format!("*.tmp\n{deep}\n{classes}\n{{x,y}}.log\n")).unwrap();
+        let mut builder = GitignoreBuilder::new("");
+        assert!(add_ignore_file_lines(&mut builder, &path).is_some());
+        let matcher = builder.build().unwrap();
+        assert!(matcher.matched("a.tmp", false).is_ignore());
+        assert!(matcher.matched("x.log", false).is_ignore());
+        assert_eq!(brace_count(r"\{\{\{a"), 0);
+    }
+
+    /// A `.gitignore` swapped for a FIFO is skipped without blocking the walk.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_gitignore_does_not_block() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".gitignore");
+        crate::bounded_read::tests::make_fifo(&path);
+        let error = crate::bounded_read::tests::within_seconds(move || {
+            let mut builder = GitignoreBuilder::new("");
+            add_ignore_file_lines(&mut builder, &path).map(|e| e.to_string())
+        });
+        assert!(error.is_some());
     }
 
     #[test]

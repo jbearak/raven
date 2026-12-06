@@ -124,6 +124,7 @@ In CI, `raven check` **suppresses missing-package warnings by default**, because
 - **Integrity and provenance.** The build records its source, snapshot date, package count, and Raven version in the database header, plus a [`blake3`](https://github.com/BLAKE3-team/BLAKE3) checksum of the contents that is verified when the file is opened.
 - **Freshness.** The database is rebuilt on each Raven release and on demand; the exact refresh interval is not fixed. Export names are stable, and append-only merging means coverage only grows.
 - **Size.** Because nothing is removed, `names.db` grows, but slowly: at CRAN's rate of about 2,000 new packages a year it gains about 1.7 MB a year, so a 20 to 25 MB database stays well under 40 MB a decade out.
+- **Size limit.** Raven reads a `names.db` of up to 256 MiB and treats a larger file as unreadable.
 
 A stale or corrupt `names.db`, for example a custom `RAVEN_NAMES_DB` from an incompatible Raven, is explained and skipped, like an unreadable snapshot. Raven never stops over it.
 

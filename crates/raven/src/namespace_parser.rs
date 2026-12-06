@@ -45,7 +45,7 @@ fn index_exports_cache() -> &'static DashMap<PathBuf, Vec<String>> {
 /// // `exports` may contain entries like "foo", "__PATTERN__:^bar.*$", or "print.myclass"
 /// ```
 pub fn parse_namespace_exports(namespace_path: &Path) -> Result<Vec<String>> {
-    let content = fs::read_to_string(namespace_path)
+    let content = crate::bounded_read::read_regular_to_string(namespace_path)
         .map_err(|e| anyhow!("Failed to read NAMESPACE file {:?}: {}", namespace_path, e))?;
 
     Ok(parse_namespace_content(&content))
@@ -89,7 +89,7 @@ pub fn parse_namespace_explicit_exports(namespace_path: &Path) -> (Vec<String>, 
 pub(crate) fn parse_namespace_attachment_visible_explicit_exports(
     namespace_path: &Path,
 ) -> Vec<String> {
-    let Ok(content) = fs::read_to_string(namespace_path) else {
+    let Ok(content) = crate::bounded_read::read_regular_to_string(namespace_path) else {
         return Vec::new();
     };
     let normalized = normalize_multiline_directives(&content);
@@ -137,7 +137,7 @@ pub(crate) fn parse_namespace_authoritative_exports(namespace_path: &Path) -> Op
         "useDynLib",
         "exportClasses",
     ];
-    let content = fs::read_to_string(namespace_path).ok()?;
+    let content = crate::bounded_read::read_regular_to_string(namespace_path).ok()?;
     let normalized = normalize_multiline_directives(&content);
     let mut exports = Vec::new();
     for line in normalized.lines().map(str::trim) {
@@ -569,7 +569,7 @@ pub fn parse_description_metadata(description_path: &Path) -> Result<PackageDesc
 /// consistent message. Shared by [`parse_description_depends`] and
 /// [`parse_description_metadata`].
 fn read_description(description_path: &Path) -> Result<String> {
-    fs::read_to_string(description_path).map_err(|e| {
+    crate::bounded_read::read_regular_to_string(description_path).map_err(|e| {
         anyhow!(
             "Failed to read DESCRIPTION file {:?}: {}",
             description_path,
@@ -670,7 +670,7 @@ pub async fn parse_index_exports(package_dir: &Path) -> Result<Vec<String>> {
                     format!("package_dir is not a directory: {:?}", package_dir),
                 ));
             }
-            fs::read_to_string(&index_path)
+            crate::bounded_read::read_regular_to_string(&index_path)
         }
     })
     .await
@@ -783,7 +783,9 @@ pub async fn parse_data_symbols(pkg_dir: &Path) -> Vec<String> {
             let datalist_ok = fs::symlink_metadata(&datalist_path)
                 .map(|m| m.is_file())
                 .unwrap_or(false);
-            if datalist_ok && let Ok(content) = fs::read_to_string(&datalist_path) {
+            if datalist_ok
+                && let Ok(content) = crate::bounded_read::read_regular_to_string(&datalist_path)
+            {
                 for line in content.lines() {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with('#') {

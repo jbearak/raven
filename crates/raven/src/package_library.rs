@@ -140,7 +140,7 @@ pub struct LocalDevPackage {
 /// cost is one `open`/`close` per *resolved* package, paid once and then cached,
 /// so it is negligible on the init / package-resolution path.
 fn is_readable_file(path: &Path) -> bool {
-    path.is_file() && std::fs::File::open(path).is_ok()
+    crate::bounded_read::open_regular_file(path).is_ok()
 }
 
 /// Enumerate conservative, diagnostic-only installed-package evidence.
@@ -177,7 +177,7 @@ fn validated_package_directories(lib_paths: &[PathBuf]) -> HashMap<String, PathB
             if !metadata.file_type().is_file() {
                 continue;
             }
-            let Ok(content) = std::fs::read_to_string(description) else {
+            let Ok(content) = crate::bounded_read::read_regular_to_string(&description) else {
                 continue;
             };
             let Some(declared) = crate::package_namespace::parse_dcf_field_pub(&content, "Package")
@@ -2973,7 +2973,7 @@ impl PackageLibrary {
     /// capture and `raven packages freeze` to stamp each record's version.
     pub fn package_version(&self, name: &str) -> Option<String> {
         let dir = self.find_package_directory(name)?;
-        let content = std::fs::read_to_string(dir.join("DESCRIPTION")).ok()?;
+        let content = crate::bounded_read::read_regular_to_string(&dir.join("DESCRIPTION")).ok()?;
         crate::namespace_parser::parse_description_field_pub(&content, "Version")
             .into_iter()
             .next()

@@ -19,7 +19,7 @@ use std::{fs::OpenOptions, io::Write};
 use crate::cli::shared::absolute_path;
 use crate::package_db::binary_db::{ShippedDb, ShippedDbProvenance, write_shipped_db};
 use crate::package_db::json_db::{
-    REPO_DB_SCHEMA_VERSION, RepoDb, RepoDbProvenance, read_repo_db_file, write_repo_db_file,
+    REPO_DB_SCHEMA_VERSION, RepoDb, RepoDbProvenance, read_repo_db_file,
 };
 use crate::package_db::merge::merge_append_only;
 use crate::package_db::model::PackageRecord;
@@ -341,8 +341,183 @@ fn renv_skew_warnings(
     out
 }
 
+/// Resolve the workspace `fetch` / `freeze` work in: the canonical form of
+/// `--workspace` (or the current directory). Canonicalizing while the spelled
+/// components are intact makes `link/..` mean what the OS means by it.
+fn resolve_packages_workspace(workspace: Option<&Path>) -> Result<PathBuf, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let given = match workspace {
+        Some(p) => absolute_path(&cwd, p),
+        None => cwd,
+    };
+    std::fs::canonicalize(&given)
+        .map_err(|e| format!("cannot use workspace {}: {e}", given.display()))
+}
+
+/// Resolve where a `.raven/packages.json` write lands, refusing a destination
+/// that a symlink inside the workspace would carry outside it.
+///
+/// `root` is the canonical workspace. The output's directory is walked one
+/// spelled component at a time, each prefix resolved by the filesystem (so
+/// `link/..` means what the OS means). Once a step lands in the workspace, the
+/// walk may leave it only by `..` taken from the workspace root itself, an
+/// explicit ascent such as `../elsewhere/packages.json`; any other step out
+/// (through a committed symlink like `.raven -> /elsewhere`) is refused. An
+/// output that never enters the workspace is the user's explicit choice. This
+/// holds whatever the spelling: relative, absolute, `../<workspace>/…`, the
+/// `--workspace` spelling repeated, or an alias of the workspace or one of its
+/// subdirectories (`/tmp` for `/private/tmp`).
+///
+/// Directories that don't exist yet must be plain names; they are created as
+/// real directories and don't change where the walk is. Everything is checked
+/// before any directory is created. The returned path (resolved directory plus
+/// file name) is what callers read, create directories for, and publish to.
+/// Its last component may itself be a symlink; publishing by rename replaces
+/// the link, not its target.
+///
+/// A concurrent process swapping directories inside the workspace during the
+/// command is out of scope: it already has write access there.
+fn resolve_packages_output(root: &Path, output: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let requested = absolute_path(root, output);
+    let refuse = |why: &str| Err(format!("refusing to write {}: {why}", requested.display()));
+    let spelled = output.as_os_str().to_string_lossy();
+    let directory_only = spelled.ends_with(std::path::is_separator)
+        || spelled
+            .strip_suffix('.')
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with(std::path::is_separator));
+    if directory_only {
+        return refuse("the output path names a directory, not a file");
+    }
+    // Refuse Windows spellings whose meaning depends on per-drive state or
+    // that switch off normalization, before walking: `D:x` (drive D's current
+    // directory), `\\x` (the current drive's root), and `.`/`..` inside a
+    // verbatim `\\?\` path. And check every name parses back as exactly one
+    // normal component: on Windows a name taken out of a longer path (`C:x`)
+    // can carry a drive prefix and replace the whole path when pushed alone.
+    let mut verbatim = false;
+    let mut dots = false;
+    for component in output.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                if !output.is_absolute() {
+                    return refuse("a drive-relative path; give the full path");
+                }
+                verbatim = prefix.kind().is_verbatim();
+            }
+            Component::RootDir if !output.is_absolute() => {
+                return refuse("a path relative to the current drive; give the full path");
+            }
+            Component::Normal(name) => {
+                let mut parts = Path::new(name).components();
+                let plain = matches!(
+                    (parts.next(), parts.next()),
+                    (Some(Component::Normal(reparsed)), None) if reparsed == name
+                );
+                if !plain {
+                    return refuse(&format!("{} is not a plain name", name.to_string_lossy()));
+                }
+            }
+            Component::CurDir | Component::ParentDir => dots = true,
+            Component::RootDir => {}
+        }
+    }
+    if verbatim && dots {
+        return refuse("`.` or `..` inside a `\\\\?\\` path");
+    }
+    let Some(file_name) = output.file_name() else {
+        return refuse("the output path names no file");
+    };
+    // Walk the output as spelled. A relative output starts at the canonical
+    // root and walks its own components; joining it to the root first would
+    // let Windows fold `..` against a verbatim root before the walk sees it.
+    let (mut spelled_prefix, mut resolved, spelled_dir) = if output.is_absolute() {
+        (PathBuf::new(), None, output.parent().unwrap_or(output))
+    } else {
+        (
+            root.to_path_buf(),
+            Some(root.to_path_buf()),
+            output.parent().unwrap_or(Path::new("")),
+        )
+    };
+    let mut missing = false;
+    for component in spelled_dir.components() {
+        if missing {
+            // Below a directory that doesn't exist: only plain names, created
+            // as real directories.
+            match (component, resolved.as_mut()) {
+                (Component::Normal(name), Some(dir)) => {
+                    dir.push(name);
+                    continue;
+                }
+                _ => return refuse("`..` or `.` follows a directory that does not exist"),
+            }
+        }
+        // `..` follows the platform: POSIX resolves it against the directory
+        // reached so far (after symlinks), Win32 removes the previous spelled
+        // component before the filesystem sees the path (and a verbatim
+        // `\\?\` root would otherwise take `..` as a literal name).
+        if cfg!(windows) && matches!(component, Component::ParentDir) {
+            spelled_prefix.pop();
+        } else {
+            spelled_prefix.push(component);
+        }
+        if matches!(component, Component::Prefix(_)) {
+            // A bare Windows drive prefix (`C:`) means that drive's current
+            // directory; resolve only once the root separator follows.
+            continue;
+        }
+        let next = match std::fs::canonicalize(&spelled_prefix) {
+            Ok(next) => next,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(&spelled_prefix).is_ok() {
+                    return refuse(&format!(
+                        "{} is a symlink to nothing",
+                        spelled_prefix.display()
+                    ));
+                }
+                let (Component::Normal(name), Some(dir)) = (component, resolved.as_mut()) else {
+                    return refuse("`..` or `.` follows a directory that does not exist");
+                };
+                dir.push(name);
+                missing = true;
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot resolve {}: {error}",
+                    spelled_prefix.display()
+                ));
+            }
+        };
+        if let Some(previous) = &resolved
+            && previous.starts_with(root)
+            && !next.starts_with(root)
+        {
+            let explicit_ascent = matches!(component, Component::ParentDir) && previous == root;
+            if !explicit_ascent {
+                return refuse(&format!(
+                    "{} resolves to {}, outside the workspace {} (a symlink in the workspace?)",
+                    spelled_prefix.display(),
+                    next.display(),
+                    root.display()
+                ));
+            }
+        }
+        resolved = Some(next);
+    }
+    let Some(mut destination) = resolved else {
+        return refuse("the output path names no directory");
+    };
+    destination.push(file_name);
+    Ok(destination)
+}
+
+/// Publish `db` at `path` (already resolved by [`resolve_packages_output`])
+/// through a temporary file and a rename.
 fn write_repo_db_file_atomic(path: &std::path::Path, db: &RepoDb) -> Result<(), String> {
-    use crate::package_db::json_db::write_repo_db_string;
+    let text = crate::package_db::json_db::repo_db_file_text(db).map_err(|e| e.to_string())?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -351,8 +526,6 @@ fn write_repo_db_file_atomic(path: &std::path::Path, db: &RepoDb) -> Result<(), 
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("packages.json");
-    let mut text = write_repo_db_string(db);
-    text.push('\n');
     let tmp = write_unique_temp(dir, file_name, text.into_bytes())?;
     if let Err(e) = replace_with_tmp(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -367,12 +540,8 @@ pub async fn run_fetch(args: FetchArgs) -> Result<(), String> {
     use std::collections::HashSet;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let root = match &args.workspace {
-        Some(p) => absolute_path(&cwd, p),
-        None => cwd,
-    };
-    let out = absolute_path(&root, &args.output);
+    let root = resolve_packages_workspace(args.workspace.as_deref())?;
+    let out = resolve_packages_output(&root, &args.output)?;
 
     // Step 2: read existing
     let existing_records = match read_repo_db_file(&out) {
@@ -555,11 +724,9 @@ pub async fn run_fetch(args: FetchArgs) -> Result<(), String> {
 /// DESCRIPTION Depends+Imports ∪ renv.lock ∪ transitive Depends. No-op when the
 /// resulting records are unchanged (decision #11).
 pub async fn run_freeze(args: FreezeArgs) -> Result<(), String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let root = match &args.workspace {
-        Some(p) => absolute_path(&cwd, p),
-        None => cwd.clone(),
-    };
+    let root = resolve_packages_workspace(args.workspace.as_deref())?;
+    // Resolve (and check) the destination before the slow library build.
+    let out = resolve_packages_output(&root, &args.output)?;
     let outcome =
         crate::package_library::build_package_library_tier1_only(None, &[], Some(root.clone()))
             .await;
@@ -630,7 +797,6 @@ pub async fn run_freeze(args: FreezeArgs) -> Result<(), String> {
     }
     records.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let out = absolute_path(&root, &args.output);
     // `read_repo_db_file` maps a missing file to `Err(Absent)`, so no `exists()`
     // pre-check is needed — an absent/unreadable file simply isn't a no-op match.
     if let Ok(existing) = read_repo_db_file(&out)
@@ -657,7 +823,7 @@ pub async fn run_freeze(args: FreezeArgs) -> Result<(), String> {
         },
         packages: records,
     };
-    write_repo_db_file(&out, &db).map_err(|e| e.to_string())?;
+    write_repo_db_file_atomic(&out, &db)?;
     eprintln!("Wrote {} packages to {}", db.packages.len(), out.display());
     Ok(())
 }
@@ -855,7 +1021,7 @@ fn static_require_namespace_package(arguments: tree_sitter::Node, text: &str) ->
 }
 
 fn read_description_depends_imports(path: &std::path::Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = crate::bounded_read::read_regular_to_string(path) else {
         return Vec::new();
     };
     let mut out = std::collections::BTreeSet::new();
@@ -2949,6 +3115,186 @@ mod tests {
         assert_eq!(dplyr.exports, vec!["OLD_SENTINEL".to_string()]);
         let ggplot2 = db.packages.iter().find(|r| r.name == "ggplot2").unwrap();
         assert_eq!(ggplot2.version, "3.5.0");
+    }
+
+    /// A committed `.raven -> /somewhere/outside` symlink must not let `fetch`
+    /// (or `freeze`, which shares the writer) create or replace files outside
+    /// the workspace, including missing subdirectories below the link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_fetch_refuses_output_through_a_symlink_leaving_the_workspace() {
+        let server = TestServer::start(false);
+        let outside = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("script.R"), "library(dplyr)\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join(".raven")).unwrap();
+
+        // The same destination in every spelling: relative, absolute,
+        // `../<workspace>/…`, and through an alias of the workspace directory.
+        let alias_dir = tempfile::tempdir().unwrap();
+        let alias = alias_dir.path().join("alias");
+        std::os::unix::fs::symlink(root, &alias).unwrap();
+        let root_name = root.file_name().unwrap().to_str().unwrap();
+        let outputs = [
+            ".raven/packages.json".to_string(),
+            ".raven/sub/packages.json".to_string(),
+            root.join(".raven/packages.json").display().to_string(),
+            format!("../{root_name}/.raven/packages.json"),
+            alias.join(".raven/sub/packages.json").display().to_string(),
+        ];
+        for output in &outputs {
+            let args = super::FetchArgs {
+                missing_only: false,
+                fail_on_missing: false,
+                output: std::path::PathBuf::from(output),
+                workspace: Some(root.to_path_buf()),
+                base_urls: vec![server.base_url()],
+            };
+            let result = super::run_fetch(args).await;
+            assert!(
+                result.is_err(),
+                "{output}: expected a refusal, got {result:?}"
+            );
+        }
+        assert!(!outside.path().join("packages.json").exists());
+        assert!(!outside.path().join("sub").exists());
+    }
+
+    /// `--workspace link/..` means the parent of the link's target, as it does
+    /// to the OS, and the default output lands there.
+    #[cfg(unix)]
+    #[test]
+    fn packages_workspace_resolves_a_symlink_before_dot_dot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("inner")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(elsewhere.join("inner"), &link).unwrap();
+        let root = super::resolve_packages_workspace(Some(&link.join(".."))).unwrap();
+        assert_eq!(root, std::fs::canonicalize(&elsewhere).unwrap());
+        let out =
+            super::resolve_packages_output(&root, std::path::Path::new(".raven/packages.json"))
+                .unwrap();
+        assert_eq!(out, root.join(".raven/packages.json"));
+    }
+
+    /// Spellings whose intent is the workspace even though the lexical path
+    /// doesn't start with it: the `--workspace link/..` spelling repeated in an
+    /// absolute output, and an alias pointing at a workspace subdirectory.
+    #[cfg(unix)]
+    #[test]
+    fn packages_output_meant_for_the_workspace_is_checked_in_any_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("inner")).unwrap();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join(".raven")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("sub/evil")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(ws.join("inner"), &link).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(ws.join("sub"), &alias).unwrap();
+
+        let given = link.join("..");
+        let root = super::resolve_packages_workspace(Some(&given)).unwrap();
+        assert_eq!(root, std::fs::canonicalize(&ws).unwrap());
+        for output in [
+            given.join(".raven/packages.json"),
+            alias.join("evil/packages.json"),
+            alias.join("evil/new/packages.json"),
+        ] {
+            let result = super::resolve_packages_output(&root, &output);
+            assert!(result.is_err(), "{}: {result:?}", output.display());
+        }
+        assert!(!outside.join("new").exists());
+
+        // A later `..` doesn't hide the step that left through `.raven`.
+        std::fs::create_dir(outside.join("sub")).unwrap();
+        let result = super::resolve_packages_output(
+            &root,
+            std::path::Path::new(".raven/sub/../packages.json"),
+        );
+        assert!(result.is_err(), "{result:?}");
+        // A directory-only spelling is not a file to write.
+        for spelling in ["packages.json/", "packages.json/."] {
+            let result = super::resolve_packages_output(&root, std::path::Path::new(spelling));
+            assert!(result.is_err(), "{spelling}: {result:?}");
+        }
+        // A dangling directory symlink is refused up front, before `freeze`
+        // spends time building the library.
+        std::os::unix::fs::symlink(tmp.path().join("gone"), ws.join("dangling")).unwrap();
+        let result =
+            super::resolve_packages_output(&root, std::path::Path::new("dangling/packages.json"));
+        assert!(result.is_err(), "{result:?}");
+        // An ordinary nested output still resolves inside the workspace.
+        let out = super::resolve_packages_output(
+            &root,
+            std::path::Path::new("sub/../new/dir/packages.json"),
+        )
+        .unwrap();
+        assert_eq!(out, root.join("new/dir/packages.json"));
+    }
+
+    /// Windows path forms: ordinary relative and `..` spellings resolve from
+    /// the canonical (verbatim) root; spellings that depend on per-drive state
+    /// are refused.
+    #[cfg(windows)]
+    #[test]
+    fn windows_output_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let root = std::fs::canonicalize(&ws).unwrap();
+        let resolve = |s: &str| super::resolve_packages_output(&root, std::path::Path::new(s));
+        assert_eq!(
+            resolve(r".raven\packages.json").unwrap(),
+            root.join(".raven").join("packages.json")
+        );
+        assert_eq!(
+            resolve(r"..\elsewhere\packages.json").unwrap(),
+            root.parent()
+                .unwrap()
+                .join("elsewhere")
+                .join("packages.json")
+        );
+        assert_eq!(
+            resolve(r"sub\..\packages.json").unwrap(),
+            root.join("packages.json")
+        );
+        for refused in [
+            r"D:packages.json",
+            r"sub\D:packages.json",
+            r"\packages.json",
+            r"packages.json\.",
+            r"packages.json\",
+        ] {
+            assert!(resolve(refused).is_err(), "{refused}");
+        }
+        let verbatim = format!(r"{}\sub\..\packages.json", root.display());
+        assert!(resolve(&verbatim).is_err(), "{verbatim}");
+    }
+
+    /// An explicit output outside the workspace is the user's own choice.
+    #[tokio::test]
+    async fn run_fetch_allows_an_explicit_output_outside_the_workspace() {
+        let server = TestServer::start(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("script.R"), "library(dplyr)\n").unwrap();
+        let args = super::FetchArgs {
+            missing_only: false,
+            fail_on_missing: false,
+            output: std::path::PathBuf::from("../elsewhere/packages.json"),
+            workspace: Some(root.clone()),
+            base_urls: vec![server.base_url()],
+        };
+        let result = super::run_fetch(args).await;
+        assert!(result.is_ok(), "run_fetch failed: {result:?}");
+        assert!(tmp.path().join("elsewhere/packages.json").is_file());
     }
 
     #[tokio::test]

@@ -220,7 +220,7 @@ pub(crate) fn load_declared_policies(pkg_dir: &Path, exports: &HashSet<String>) 
         Ok(meta) if meta.is_file() && meta.len() <= MAX_FILE_BYTES => {}
         _ => return Declarations::default(),
     }
-    let Ok(contents) = std::fs::read_to_string(&path) else {
+    let Ok(contents) = crate::bounded_read::read_regular_to_string(&path) else {
         return Declarations::default();
     };
     parse_declarations(&contents, exports)

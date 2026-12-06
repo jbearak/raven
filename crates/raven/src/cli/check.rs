@@ -921,12 +921,14 @@ fn build_indexed_state_reporting(
     // independent of the R subprocess — it's derived from the workspace files,
     // DESCRIPTION, and NAMESPACE. Combine the preserved evicted inputs with
     // hydration from the resident index so cache capacity cannot lose names.
-    let desc_text: Option<std::sync::Arc<str>> = std::fs::read_to_string(root.join("DESCRIPTION"))
-        .ok()
-        .map(|t| t.into());
-    let ns_text: Option<std::sync::Arc<str>> = std::fs::read_to_string(root.join("NAMESPACE"))
-        .ok()
-        .map(|t| t.into());
+    let desc_text: Option<std::sync::Arc<str>> =
+        crate::bounded_read::read_regular_to_string(&root.join("DESCRIPTION"))
+            .ok()
+            .map(|t| t.into());
+    let ns_text: Option<std::sync::Arc<str>> =
+        crate::bounded_read::read_regular_to_string(&root.join("NAMESPACE"))
+            .ok()
+            .map(|t| t.into());
     let workspace_exclusions = state.workspace_exclusions.clone();
     crate::backend::initialize_package_inputs_from_state_with_exclusions(
         &mut state,

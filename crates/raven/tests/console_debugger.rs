@@ -1091,6 +1091,7 @@ fn ipc_request(c: &Console, msg: &Value) -> String {
 
 /// The files the console has line breakpoints in, from the summary it
 /// pushes to a subscriber after a mirror that names only a probe path.
+#[cfg(feature = "test-support")]
 fn armed_files(c: &Console) -> Vec<String> {
     let s = UnixStream::connect(c.dir.join("i")).expect("ipc connect");
     s.set_read_timeout(Some(Duration::from_millis(700)))
@@ -1129,24 +1130,31 @@ fn armed_files(c: &Console) -> Vec<String> {
     files
 }
 
+/// Wait for the console to announce its stalled read of `stall` (a file named
+/// in `RAVEN_TEST_BREAKPOINT_READ_STALL`), and return the path whose creation
+/// lets that read continue.
+#[cfg(feature = "test-support")]
+fn await_stalled_read(stall: &str) -> std::path::PathBuf {
+    let reading = std::path::PathBuf::from(format!("{stall}.reading"));
+    let deadline = Instant::now() + TIMEOUT;
+    while !reading.exists() {
+        assert!(Instant::now() < deadline, "the request never read");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::path::PathBuf::from(format!("{stall}.go"))
+}
+
+#[cfg(feature = "test-support")]
 #[test]
 fn a_stalled_breakpoint_request_cannot_undo_a_later_one() {
     if !r_available() {
         return;
     }
-    let c = Console::spawn();
+    // Reading `a_stall.R` waits until the test lets it go, standing in for
+    // a stalled network filesystem.
+    let c = Console::spawn_with_env(&[("RAVEN_TEST_BREAKPOINT_READ_STALL", "a_stall.R")]);
     let target = c.write_file("b.R", "x <- 1\ny <- 2\n");
-    // A file whose read blocks until the test writes to it, standing in
-    // for a stalled network filesystem.
-    let fifo = c.dir.join("a_stall.R");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let fifo = fifo.to_string_lossy().into_owned();
+    let stall = c.write_file("a_stall.R", "z <- 1\n");
     let deadline = Instant::now() + TIMEOUT;
     while c.ipc_status("breakpoints") != "ok" {
         assert!(Instant::now() < deadline, "debugger never became ready");
@@ -1159,55 +1167,35 @@ fn a_stalled_breakpoint_request_cannot_undo_a_later_one() {
     // the target...
     let stalled = {
         let msg = json!({"v": 1, "id": 2, "op": "breakpoints",
-            "files": {&fifo: [{"line": 1}], &target: [{"line": 2}]}});
+            "files": {&stall: [{"line": 1}], &target: [{"line": 2}]}});
         let s = UnixStream::connect(c.dir.join("i")).expect("ipc connect");
         s.set_read_timeout(Some(TIMEOUT)).unwrap();
         let mut w = s.try_clone().unwrap();
         writeln!(w, "{msg}").unwrap();
         s
     };
-    // The FIFO opens for writing only once the console is blocked reading
-    // it, which is after the request took its place in line.
-    let mut writer = {
-        use std::os::unix::fs::OpenOptionsExt;
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&fifo)
-            {
-                Ok(f) => break f,
-                Err(e) => {
-                    assert!(Instant::now() < deadline, "the request never read: {e}");
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
-    };
+    // The console announces the read only once the request took its place
+    // in line.
+    let go = await_stalled_read(&stall);
     // ... a newer one deletes the target's breakpoints ...
     let clear = json!({"v": 1, "id": 3, "op": "breakpoints", "files": {&target: []}});
     assert_eq!(ipc_request(&c, &clear), "ok");
     assert!(armed_files(&c).is_empty());
     // ... and then the stall ends, and the older request finishes.
-    writer.write_all(b"z <- 1\n").unwrap();
-    drop(writer);
+    std::fs::write(&go, "").unwrap();
     let mut line = String::new();
     BufReader::new(stalled).read_line(&mut line).unwrap();
     assert!(line.contains("\"ok\""), "{line}");
-    let fifo = std::fs::canonicalize(&fifo)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
     // It still arms the file no later request named.
     assert_eq!(
         armed_files(&c),
-        vec![fifo.clone()],
+        vec![stall.clone()],
         "the older request re-armed deleted breakpoints"
     );
-    // Deleting a file's breakpoints doesn't read its text: nothing
-    // writes to the FIFO here.
-    let clear = json!({"v": 1, "id": 4, "op": "breakpoints", "files": {&fifo: []}});
+    // Deleting a file's breakpoints doesn't read its text: with the release
+    // withdrawn, a read here would stall again and time the request out.
+    std::fs::remove_file(&go).unwrap();
+    let clear = json!({"v": 1, "id": 4, "op": "breakpoints", "files": {&stall: []}});
     assert_eq!(ipc_request(&c, &clear), "ok");
     assert!(armed_files(&c).is_empty());
 }
@@ -2916,12 +2904,13 @@ fn a_subscriber_hears_when_the_debugger_starts_after_slow_profiles() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "test-support")]
 #[test]
 fn a_stalled_mirror_cannot_restore_function_breakpoints_removed_since() {
     if !r_available() {
         return;
     }
-    let c = Console::spawn();
+    let c = Console::spawn_with_env(&[("RAVEN_TEST_BREAKPOINT_READ_STALL", "stall.R")]);
     let deadline = Instant::now() + TIMEOUT;
     while c.ipc_status("breakpoints") != "ok" {
         assert!(Instant::now() < deadline, "debugger never became ready");
@@ -2934,20 +2923,12 @@ fn a_stalled_mirror_cannot_restore_function_breakpoints_removed_since() {
         "err_target <- function() stop(toupper('filter stayed off'))\nwarn_target <- function() {\n  warning(toupper('warnings stayed off'))\n  1\n}\n",
     );
     c.send(&std::fs::read_to_string(&e).unwrap(), Some(&e));
-    let fifo = c.dir.join("stall.R");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let fifo = fifo.to_string_lossy().into_owned();
+    let stall = c.write_file("stall.R", "z <- 1\n");
     // An older mirror, carrying a function breakpoint, stalls reading a
     // file...
     let stalled = {
         let msg = json!({"v": 1, "id": 2, "op": "breakpoints",
-            "files": {&fifo: [{"line": 1}]},
+            "files": {&stall: [{"line": 1}]},
             "functions": ["fb_target"], "exceptionFilters": ["error", "warning"],
             "stopOnError": "always"});
         let s = UnixStream::connect(c.dir.join("i")).expect("ipc connect");
@@ -2956,30 +2937,13 @@ fn a_stalled_mirror_cannot_restore_function_breakpoints_removed_since() {
         writeln!(w, "{msg}").unwrap();
         s
     };
-    let mut writer = {
-        use std::os::unix::fs::OpenOptionsExt;
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&fifo)
-            {
-                Ok(f) => break f,
-                Err(e) => {
-                    assert!(Instant::now() < deadline, "the request never read: {e}");
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
-    };
+    let go = await_stalled_read(&stall);
     // ... a newer one (the user removed the breakpoint) is applied ...
     let newer = json!({"v": 1, "id": 3, "op": "breakpoints", "files": {},
         "functions": [], "exceptionFilters": ["error"], "stopOnError": "inSession"});
     assert_eq!(ipc_request(&c, &newer), "ok");
     // ... and then the older one finishes.
-    writer.write_all(b"z <- 1\n").unwrap();
-    drop(writer);
+    std::fs::write(&go, "").unwrap();
     let mut line = String::new();
     BufReader::new(stalled).read_line(&mut line).unwrap();
     assert!(line.contains("\"ok\""), "{line}");

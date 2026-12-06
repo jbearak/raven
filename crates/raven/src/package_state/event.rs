@@ -6,7 +6,6 @@
 
 use super::*;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
 #[derive(Debug)]
@@ -350,7 +349,11 @@ fn translate_watched(
         // the existing input untouched and emit no delta. Otherwise a
         // transient I/O error would wipe DESCRIPTION state and force
         // downstream re-derives as if the file were gone.
-        let text = on_disk_text.or_else(|| fs::read_to_string(&path).ok().map(Arc::from))?;
+        let text = on_disk_text.or_else(|| {
+            crate::bounded_read::read_regular_to_string(&path)
+                .ok()
+                .map(Arc::from)
+        })?;
         inputs.description = Some(DescriptionInput { text });
         return Some(PackageInputDelta::DescriptionChanged);
     }
@@ -360,7 +363,11 @@ fn translate_watched(
             inputs.namespace = None;
             return Some(PackageInputDelta::NamespaceChanged);
         }
-        let text = on_disk_text.or_else(|| fs::read_to_string(&path).ok().map(Arc::from))?;
+        let text = on_disk_text.or_else(|| {
+            crate::bounded_read::read_regular_to_string(&path)
+                .ok()
+                .map(Arc::from)
+        })?;
         inputs.namespace = Some(NamespaceInput { text });
         return Some(PackageInputDelta::NamespaceChanged);
     }

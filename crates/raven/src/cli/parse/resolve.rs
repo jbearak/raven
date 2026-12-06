@@ -949,7 +949,8 @@ impl<'w> FileResolver<'w> {
             .borrow_mut()
             .entry(uri.clone())
             .or_insert_with(|| {
-                let bytes = std::fs::read(uri.to_file_path().ok()?).ok()?;
+                let bytes =
+                    crate::bounded_read::read_regular_file(&uri.to_file_path().ok()?).ok()?;
                 let text = crate::state::decode_source(bytes).ok()?;
                 Some(Rc::new(ScopePoints::new(text)))
             })

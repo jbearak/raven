@@ -107,7 +107,7 @@ pub(crate) fn document_for_file(
     package_data: PackageData,
     names_for: &mut dyn FnMut(&str) -> Box<dyn NameResolver>,
 ) -> Document {
-    let bytes = match std::fs::read(fs_path) {
+    let bytes = match crate::bounded_read::read_regular_file(fs_path) {
         Ok(bytes) => bytes,
         Err(e) => return error_document(path, e.to_string()),
     };

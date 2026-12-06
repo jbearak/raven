@@ -1,7 +1,6 @@
 //! Tier 2 encoding: a committed, deterministic, diff-friendly `.raven/packages.json`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -78,13 +77,42 @@ pub fn write_repo_db_string(db: &RepoDb) -> String {
 }
 
 /// Write the canonical JSON to `path`, creating the parent directory.
+///
+/// The file is published by writing a temporary file in the same directory and
+/// renaming it over `path`, so a symlink at `path` (a repository can commit
+/// one) is replaced rather than written through, and readers never see a
+/// half-written file. A document larger than
+/// `MAX_UNTRUSTED_FILE_BYTES` (64 MiB, see `bounded_read`) is refused before anything
+/// is written, since Raven would refuse to read it back.
 pub fn write_repo_db_file(path: &Path, db: &RepoDb) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let text = repo_db_file_text(db)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// The exact bytes [`write_repo_db_file`] writes: canonical JSON plus a
+/// trailing newline, refused when over the read cap.
+pub(crate) fn repo_db_file_text(db: &RepoDb) -> std::io::Result<String> {
     let mut text = write_repo_db_string(db);
     text.push('\n'); // trailing newline for clean diffs
-    std::fs::write(path, text)
+    let cap = crate::bounded_read::MAX_UNTRUSTED_FILE_BYTES;
+    if text.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!(
+                "package database is {} bytes, over Raven's {cap}-byte read limit",
+                text.len()
+            ),
+        ));
+    }
+    Ok(text)
 }
 
 /// Parse a Tier 2 document from a string. Maps a schema mismatch to
@@ -121,11 +149,26 @@ pub(crate) fn read_repo_db_file_with_deadline(
     path: &Path,
     deadline: Option<std::time::Instant>,
 ) -> Result<RepoDb, RepoDbError> {
+    read_repo_db_file_capped(
+        path,
+        deadline,
+        crate::bounded_read::MAX_UNTRUSTED_FILE_BYTES,
+    )
+}
+
+/// [`read_repo_db_file_with_deadline`] with an explicit byte cap, so tests can
+/// exercise the limit with a small file.
+fn read_repo_db_file_capped(
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+    cap: u64,
+) -> Result<RepoDb, RepoDbError> {
     match crate::package_db::load_thin_file_with_retry(path, deadline, |file| {
-        let mut text = String::new();
-        let mut file = file;
-        file.read_to_string(&mut text)
+        let size_hint = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let bytes = crate::bounded_read::read_capped(file, size_hint, cap)
             .map_err(|error| RepoDbError::Corrupt(error.to_string()))?;
+        let text =
+            String::from_utf8(bytes).map_err(|error| RepoDbError::Corrupt(error.to_string()))?;
         read_repo_db_str(&text)
     }) {
         Ok(db) => Ok(db),
@@ -224,6 +267,65 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// `freeze` writes into the workspace, where `.raven/packages.json` may be
+    /// a committed symlink. The write must replace the link, not truncate and
+    /// overwrite whatever it points at.
+    #[cfg(unix)]
+    #[test]
+    fn write_replaces_a_symlink_instead_of_writing_through_it() {
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("sentinel.txt");
+        std::fs::write(&sentinel, "keep me").unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let out = workspace.path().join(".raven").join("packages.json");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&sentinel, &out).unwrap();
+
+        write_repo_db_file(&out, &sample()).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep me");
+        assert!(
+            std::fs::symlink_metadata(&out)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(read_repo_db_file(&out).unwrap().packages.len(), 2);
+    }
+
+    /// `.raven/packages.json` is read even in Restricted Mode, so a FIFO there
+    /// must fail promptly instead of blocking the open.
+    #[cfg(unix)]
+    #[test]
+    fn read_refuses_a_fifo_without_blocking() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("packages.json");
+        crate::bounded_read::tests::make_fifo(&path);
+        let result = crate::bounded_read::tests::within_seconds(move || read_repo_db_file(&path));
+        assert!(matches!(result, Err(RepoDbError::Corrupt(_))), "{result:?}");
+    }
+
+    #[test]
+    fn read_refuses_a_file_over_the_cap() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("packages.json");
+        write_repo_db_file(&path, &sample()).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(read_repo_db_file_capped(&path, None, len).is_ok());
+        let result = read_repo_db_file_capped(&path, None, len - 1);
+        assert!(matches!(result, Err(RepoDbError::Corrupt(_))), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_refuses_a_symlink_to_dev_zero() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("packages.json");
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        let result = crate::bounded_read::tests::within_seconds(move || read_repo_db_file(&path));
+        assert!(matches!(result, Err(RepoDbError::Corrupt(_))), "{result:?}");
     }
 
     #[test]
