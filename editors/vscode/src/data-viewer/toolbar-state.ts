@@ -13,6 +13,7 @@
 
 import type { Memento } from './layout-state';
 import type { StringOrder } from './messages';
+import { isToolbarState } from './webview-message-guard';
 
 const PREFIX = 'raven.dataViewer.toolbar::';
 const ORDER_KEY = 'raven.dataViewer.toolbarOrder';
@@ -39,8 +40,11 @@ export class ToolbarStateStore {
         return `${PREFIX}${panelName}::${hash}`;
     }
 
+    /** The saved state, or `undefined` when there is none or it is
+     *  malformed (the panel then uses its defaults). */
     async load(panelName: string, hash: string): Promise<ToolbarState | undefined> {
-        return this.kv.get<ToolbarState>(this.compositeKey(panelName, hash));
+        const state = this.kv.get<unknown>(this.compositeKey(panelName, hash));
+        return isToolbarState(state) ? state : undefined;
     }
 
     async save(panelName: string, hash: string, state: ToolbarState): Promise<void> {

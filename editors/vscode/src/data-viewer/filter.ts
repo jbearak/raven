@@ -417,10 +417,12 @@ export function isInt64Type(arrowType: string): boolean {
 }
 
 /** A numeric bound as a double: the number itself, or numeric text read
- *  as one. `undefined` when it is no number (a `null` from a lossy
- *  transport, other text). */
+ *  as one. `undefined` when it is no number: a `null` from a lossy
+ *  transport (which the host turns into NaN, `nullBoundsToNaN`), NaN,
+ *  other text. Infinite bounds stay `±Infinity`. Every caller treats
+ *  `undefined` as "matches nothing", as the Int64 path does for NaN. */
 export function numBoundValue(b: unknown): number | undefined {
-    if (typeof b === 'number') return b;
+    if (typeof b === 'number') return Number.isNaN(b) ? undefined : b;
     if (typeof b !== 'string' || b.trim() === '') return undefined;
     const n = Number(b);
     return Number.isNaN(n) ? undefined : n;

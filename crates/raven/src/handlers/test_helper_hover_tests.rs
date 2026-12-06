@@ -93,7 +93,7 @@ async fn later_helper_hover_has_definition_and_location_open_or_closed() {
             "{value}"
         );
         assert!(
-            value.contains(&format!("[tests/testthat/helper-z.R]({target}), line 2")),
+            value.contains(&format!("[tests/testthat/helper-z.R](<{target}>), line 2")),
             "{value}"
         );
         assert!(!value.contains("Defined in internal"), "{value}");
@@ -126,7 +126,7 @@ async fn script_mode_helper_hover_has_definition_and_location() {
         "{value}"
     );
     assert!(
-        value.contains(&format!("[tests/testthat/setup.R]({target}), line 1")),
+        value.contains(&format!("[tests/testthat/setup.R](<{target}>), line 1")),
         "{value}"
     );
 }
@@ -203,7 +203,7 @@ async fn helper_hover_follows_static_sources_and_backtick_names() {
         "{value}"
     );
     assert!(
-        value.contains(&format!("[scripts/definitions.R]({target}), line 1")),
+        value.contains(&format!("[scripts/definitions.R](<{target}>), line 1")),
         "{value}"
     );
 }
@@ -377,7 +377,7 @@ async fn helper_hover_uses_unsaved_text_opened_through_an_alias() {
         "{value}"
     );
     assert!(
-        value.contains(&format!("[alias.R]({alias}), line 2")),
+        value.contains(&format!("[alias.R](<{alias}>), line 2")),
         "{value}"
     );
 }

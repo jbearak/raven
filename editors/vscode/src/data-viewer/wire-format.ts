@@ -67,12 +67,23 @@ export function decodeNonFinite<T>(value: T): T {
     return mapTree(value) as T;
 }
 
+/** `out[k] = value` as an own data property. Plain assignment of a
+ *  `__proto__` key (which `JSON.parse` and structured clone produce as an
+ *  ordinary own key) would replace the copy's prototype instead. */
+function setOwn(out: Record<string, unknown>, k: string, value: unknown): void {
+    if (k === '__proto__') {
+        Object.defineProperty(out, k, { value, enumerable: true, writable: true, configurable: true });
+    } else {
+        out[k] = value;
+    }
+}
+
 function mapNumbers(v: unknown, f: (x: number) => unknown): unknown {
     if (typeof v === 'number') return f(v);
     if (Array.isArray(v)) return v.map(x => mapNumbers(x, f));
     if (v !== null && typeof v === 'object') {
         const out: Record<string, unknown> = {};
-        for (const [k, x] of Object.entries(v)) out[k] = mapNumbers(x, f);
+        for (const [k, x] of Object.entries(v)) setOwn(out, k, mapNumbers(x, f));
         return out;
     }
     return v;
@@ -82,11 +93,11 @@ function mapTree(v: unknown): unknown {
     if (Array.isArray(v)) return v.map(mapTree);
     if (v !== null && typeof v === 'object') {
         const nf = (v as Partial<NonFiniteNumber>).$nf;
-        if (nf !== undefined && Object.keys(v).length === 1) {
+        if ((nf === 'NaN' || nf === 'Inf' || nf === '-Inf') && Object.keys(v).length === 1) {
             return nf === 'Inf' ? Infinity : nf === '-Inf' ? -Infinity : NaN;
         }
         const out: Record<string, unknown> = {};
-        for (const [k, x] of Object.entries(v)) out[k] = mapTree(x);
+        for (const [k, x] of Object.entries(v)) setOwn(out, k, mapTree(x));
         return out;
     }
     return v;
