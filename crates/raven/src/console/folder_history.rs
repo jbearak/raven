@@ -222,20 +222,22 @@ impl PrivateHistory {
     }
 
     fn sync(&mut self) -> std::io::Result<()> {
-        if let Some(file) = &self.file
-            && let Err(e) = ensure_private(file, self.follow)
-        {
+        let Some(file) = self.file.clone() else {
+            return self.rows.sync();
+        };
+        if let Err(e) = ensure_private(&file, self.follow) {
             self.detach();
             return Err(e);
         }
-        with_private_umask(|| self.rows.sync())?;
-        // Checked again: a default ACL on the folder overrides the umask
-        // for a file reedline re-created, and setting the mode also narrows
-        // the ACL.
-        match &self.file {
-            Some(file) => ensure_private(file, self.follow),
-            None => Ok(()),
+        let synced = with_private_umask(|| self.rows.sync());
+        // Checked again, also when the write failed: a default ACL on the
+        // folder overrides the umask for a file reedline re-created, and
+        // setting the mode also narrows the ACL.
+        if let Err(e) = ensure_private(&file, self.follow) {
+            self.detach();
+            return Err(e);
         }
+        synced
     }
 
     /// Keep the entries in memory from now on.
@@ -256,7 +258,7 @@ impl PrivateHistory {
 impl Drop for PrivateHistory {
     fn drop(&mut self) {
         let _ = self.sync();
-        if self.file.is_some() {
+        if let Some(file) = self.file.take() {
             // reedline syncs again when its history is dropped; nothing is
             // left to write, but a file deleted meanwhile is re-created.
             let rows = std::mem::replace(
@@ -264,6 +266,7 @@ impl Drop for PrivateHistory {
                 FileBackedHistory::new(self.capacity).expect("in-memory history"),
             );
             with_private_umask(|| drop(rows));
+            let _ = ensure_private(&file, self.follow);
         }
     }
 }

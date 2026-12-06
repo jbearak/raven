@@ -120,6 +120,30 @@ describe.if(posix)('data-viewer folder privacy', () => {
         }
     });
 
+    test('the session server refuses a request when the folder is a dangling symlink', async () => {
+        const root = scratchDir();
+        const dir = path.join(root, 'data-viewer');
+        fs.symlinkSync(path.join(root, 'gone'), dir);
+        const server = new RSessionServer(dir);
+        await server.start();
+        try {
+            const res = await fetch(`http://127.0.0.1:${server.port}/view-data`, {
+                method: 'POST',
+                headers: {
+                    'content-type': 'application/json',
+                    'x-raven-session-token': server.token,
+                },
+                body: JSON.stringify({
+                    sessionId: 's', panelName: 'p', filePath: path.join(dir, 'snap.arrow'), nrow: 1,
+                }),
+            });
+            expect(res.status).toBe(403);
+            expect(fs.existsSync(path.join(root, 'gone'))).toBe(false);
+        } finally {
+            await server.stop();
+        }
+    });
+
     test('the session server makes a loose folder private and accepts its file', async () => {
         const dir = path.join(scratchDir(), 'data-viewer');
         fs.mkdirSync(dir, { mode: 0o755 });

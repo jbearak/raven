@@ -193,6 +193,14 @@ export class RSessionServer {
             return;
         }
 
+        // The folder must be private to this user (made so if it is a loose
+        // folder of theirs); a symlinked or foreign folder is refused, so
+        // the viewer never reads, or deletes on close, a file from it.
+        if (!ensurePrivateDataViewerDir(this.allowed_data_viewer_dir).ok) {
+            res.writeHead(403).end();
+            return;
+        }
+
         // Path-trust: canonicalize and require strict containment in the
         // allowed directory. realpathSync also rejects non-existent files.
         // Canonicalize BOTH paths so symlinks in the parent chain (notably
@@ -211,13 +219,6 @@ export class RSessionServer {
         }
         if (canonical !== allowed && !canonical.startsWith(allowed + path.sep)) {
             res.writeHead(400).end();
-            return;
-        }
-        // The folder must be private to this user (made so if it is a loose
-        // folder of theirs); a symlinked or foreign folder is refused, so
-        // the viewer never reads, or deletes on close, a file from it.
-        if (!ensurePrivateDataViewerDir(this.allowed_data_viewer_dir).ok) {
-            res.writeHead(403).end();
             return;
         }
 
