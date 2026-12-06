@@ -457,7 +457,7 @@ Changes apply to newly opened panels. There is no separate on/off setting for th
 ### How it works
 
 1. When Raven starts an R terminal, its startup profile (loaded through `R_PROFILE_USER`) installs Raven's `View()` in the global environment before it sets up the plot viewer. If plot-viewer setup fails, `View()` still works.
-2. `View(df)` writes the data frame to an Apache Arrow (Feather v2) file in the extension's storage folder, including variable labels and value labels.
+2. `View(df)` writes the data frame to an Apache Arrow (Feather v2) file in the extension's storage folder, including variable labels and value labels. On macOS and Linux only you can open that folder (mode `0700`) or read the file (`0600`), so other users on a shared server can't read your data. If the folder is a symlink or belongs to another user, `View()` stops with an error and writes nothing.
 3. The panel reads rows from that file on demand as you scroll, without going back to R. Reads for the visible rows and full-column work (sorting, filtering, counting missing values) each run on their own background thread, so neither blocks the editor or the other. Raven only accepts files from its own data-viewer folder.
 
 The same file backs the panel for as long as it's open, and closing the panel deletes it. When the extension starts, it removes leftover data-viewer files older than 24 hours.

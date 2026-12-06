@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { spawn } from 'bun';
-import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -867,6 +867,97 @@ describe('Data viewer bootstrap (real R subprocess)', () => {
                 ]);
             } finally {
                 await server.stop();
+            }
+        },
+        30_000,
+    );
+});
+
+/**
+ * A snapshot is a full copy of the data frame, so on a shared machine with
+ * the common umask 022 the folder must still end up 0700 and the file
+ * 0600, whether R creates the folder or finds a loose one; a symlinked
+ * folder gets no snapshot at all. R runs under umask 022 (set in the child
+ * only, through /bin/sh).
+ */
+describe.if(process.platform !== 'win32')('Data viewer snapshots are private (real R, umask 022)', () => {
+    async function viewUnderUmask022(
+        cap: { port: number },
+        dvDir: string,
+        tmp: string,
+    ): Promise<{ stderr: string; exitCode: number }> {
+        const profile_path = await write_profile_file(tmp, generate_profile_source());
+        const proc = spawn({
+            cmd: [
+                '/bin/sh', '-c', 'umask 022 && exec "$0" "$@"',
+                R_BIN, '--quiet', '--no-save', '--no-restore', '-e',
+                'tryCatch(View(mtcars), error = function(e) cat("VIEW_ERROR:", conditionMessage(e), file = stderr())); Sys.sleep(0.2)',
+            ],
+            cwd: tmp,
+            env: {
+                ...process.env,
+                R_PROFILE_USER: profile_path,
+                RAVEN_ORIGINAL_R_PROFILE_USER: '',
+                RAVEN_SESSION_PORT: String(cap.port),
+                RAVEN_SESSION_TOKEN: 'test-token-dv',
+                RAVEN_R_SESSION_ID: 'test-rsid',
+                RAVEN_DATA_VIEWER_DIR: dvDir,
+            },
+            stdout: 'pipe', stderr: 'pipe',
+        });
+        const stderr = await new Response(proc.stderr).text();
+        await new Response(proc.stdout).text();
+        return { stderr, exitCode: await proc.exited };
+    }
+
+    const cases: [string, (dvDir: string) => void][] = [
+        ['a folder R creates', () => {}],
+        ['a folder readable by others', dvDir => { mkdirSync(dvDir); chmodSync(dvDir, 0o755); }],
+    ];
+    for (const [name, setup] of cases) {
+        test.skipIf(!HAS_R || !HAS_ARROW)(
+            `${name}: the folder is 0700 and the snapshot 0600`,
+            async () => {
+                const cap = await start_capture_server();
+                try {
+                    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'raven-dv-priv-')));
+                    const dvDir = join(tmp, 'storage', 'data-viewer');
+                    mkdirSync(join(tmp, 'storage'), { mode: 0o755 });
+                    setup(dvDir);
+                    const r = await viewUnderUmask022(cap, dvDir, tmp);
+                    expect(r.stderr).not.toContain('VIEW_ERROR');
+                    const files = readdirSync(dvDir).filter(n => n.endsWith('.arrow'));
+                    expect(files.length).toBe(1);
+                    expect(statSync(dvDir).mode & 0o777).toBe(0o700);
+                    expect(statSync(join(dvDir, files[0])).mode & 0o777).toBe(0o600);
+                } finally {
+                    await cap.close();
+                }
+            },
+            30_000,
+        );
+    }
+
+    test.skipIf(!HAS_R || !HAS_ARROW)(
+        'a symlinked folder gets no snapshot and is left alone',
+        async () => {
+            const cap = await start_capture_server();
+            try {
+                const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'raven-dv-priv-')));
+                const target = join(tmp, 'elsewhere');
+                mkdirSync(target);
+                chmodSync(target, 0o755);
+                const dvDir = join(tmp, 'data-viewer');
+                symlinkSync(target, dvDir);
+                const r = await viewUnderUmask022(cap, dvDir, tmp);
+                expect(r.stderr).toContain('VIEW_ERROR');
+                expect(r.stderr).toContain('not private to you');
+                expect(readdirSync(target)).toEqual([]);
+                expect(statSync(target).mode & 0o777).toBe(0o755);
+                expect(cap.requests.some(q => q.headers.includes('POST /view-data'))).toBe(false);
+                expect(existsSync(dvDir)).toBe(true);
+            } finally {
+                await cap.close();
             }
         },
         30_000,
