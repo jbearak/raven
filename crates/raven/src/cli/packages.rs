@@ -411,10 +411,11 @@ fn resolve_packages_output(root: &Path, output: &Path) -> Result<PathBuf, String
             }
             Component::Normal(name) => {
                 let mut parts = Path::new(name).components();
-                if !matches!(
+                let plain = matches!(
                     (parts.next(), parts.next()),
-                    (Some(Component::Normal(_)), None)
-                ) {
+                    (Some(Component::Normal(reparsed)), None) if reparsed == name
+                );
+                if !plain {
                     return refuse(&format!("{} is not a plain name", name.to_string_lossy()));
                 }
             }
@@ -3164,6 +3165,7 @@ mod tests {
         );
         for refused in [
             r"D:packages.json",
+            r"sub\D:packages.json",
             r"\packages.json",
             r"packages.json\.",
             r"packages.json\",
