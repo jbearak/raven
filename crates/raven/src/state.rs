@@ -1284,6 +1284,11 @@ pub struct WorldState {
     /// project config file is present. Stored raw for the same reason.
     pub raw_project_settings: Option<serde_json::Value>,
 
+    /// Workspace Trust, fixed at `initialize` from the client-only
+    /// `workspaceTrusted` option and never changed for the server's lifetime.
+    /// See [`crate::workspace_trust`] for everything it gates.
+    pub workspace_trust: crate::workspace_trust::WorkspaceTrust,
+
     /// Resolved path of the project config currently in effect, if any.
     /// Reported via `raven/projectConfigLoaded` to the client.
     pub project_config_path: Option<PathBuf>,
@@ -2372,8 +2377,9 @@ pub(crate) struct LibraryRoutingReconcileTelemetry {
 }
 
 /// The settings that determine what a package-library build produces:
-/// whether packages are enabled, the R binary, extra library paths, and the
-/// workspace folders (the first folder is the build's workspace root).
+/// whether packages are enabled, the R binary, extra library paths, the
+/// workspace folders (the first folder is the build's workspace root), and
+/// workspace trust.
 ///
 /// This is the single definition of "library build input". Every routing
 /// basis, reconcile request, and startup build key captures it through
@@ -2392,15 +2398,23 @@ pub(crate) struct LibraryBuildInputs {
     pub(crate) packages_r_path: Option<PathBuf>,
     pub(crate) packages_additional_library_paths: Vec<PathBuf>,
     pub(crate) workspace_folders: Vec<Url>,
+    /// Restricted builds never activate the project's renv library and run R
+    /// outside the workspace (see [`crate::workspace_trust`]).
+    pub(crate) workspace_trust: crate::workspace_trust::WorkspaceTrust,
 }
 
 impl LibraryBuildInputs {
-    pub(crate) fn from_parts(config: &CrossFileConfig, workspace_folders: &[Url]) -> Self {
+    pub(crate) fn from_parts(
+        config: &CrossFileConfig,
+        workspace_folders: &[Url],
+        workspace_trust: crate::workspace_trust::WorkspaceTrust,
+    ) -> Self {
         Self {
             packages_enabled: config.packages_enabled,
             packages_r_path: config.packages_r_path.clone(),
             packages_additional_library_paths: config.packages_additional_library_paths.clone(),
             workspace_folders: workspace_folders.to_vec(),
+            workspace_trust,
         }
     }
 
@@ -5288,10 +5302,29 @@ impl WorldState {
         }
     }
 
+    /// The R a help lookup runs: `packages.rPath` when set, otherwise `R` on
+    /// `PATH`, started according to [`Self::workspace_trust`]. The single
+    /// derivation shared by hover, completion resolve, signature help, and the
+    /// help panel.
+    pub(crate) fn help_runtime(&self) -> crate::help::HelpRuntime {
+        crate::help::HelpRuntime {
+            r_path: self
+                .cross_file_config
+                .packages_r_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("R")),
+            workspace_trust: self.workspace_trust,
+        }
+    }
+
     /// The current [`LibraryBuildInputs`]: what a package-library build
     /// started now would be built from.
     pub(crate) fn library_build_inputs(&self) -> LibraryBuildInputs {
-        LibraryBuildInputs::from_parts(&self.cross_file_config, &self.workspace_folders)
+        LibraryBuildInputs::from_parts(
+            &self.cross_file_config,
+            &self.workspace_folders,
+            self.workspace_trust,
+        )
     }
 
     fn library_watch_settings_are_current(&self, basis: &LibraryRoutingBasis) -> bool {
@@ -7795,6 +7828,7 @@ impl WorldState {
             lint_config: crate::linting::LintConfig::default(),
             raw_client_settings: serde_json::Value::Object(serde_json::Map::new()),
             raw_project_settings: None,
+            workspace_trust: crate::workspace_trust::WorkspaceTrust::Trusted,
             project_config_path: None,
             box_search_paths: Default::default(),
             box_search_generation: 0,

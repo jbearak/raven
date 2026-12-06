@@ -2397,6 +2397,7 @@ impl Backend {
                 basis.key.packages_r_path.clone(),
                 &basis.key.packages_additional_library_paths,
                 basis.key.workspace_root(),
+                basis.key.workspace_trust,
                 true,
                 // didOpen/on-demand initialization is a passive consumer of
                 // the coordinated same-key generation.
@@ -9547,7 +9548,13 @@ fn install_package_seed(
 /// (e.g. sources that commit the `.rda` with no generating script, like
 /// r-lib/cli). Single-sourced here so the LSP startup path and `raven check`
 /// cannot drift on when the fallback fires.
+///
+/// Never in a restricted workspace: the fallback asks R to deserialize a
+/// workspace file (see [`crate::workspace_trust`]).
 pub(crate) fn sysdata_r_fallback_needed(state: &WorldState) -> bool {
+    if !state.workspace_trust.is_trusted() {
+        return false;
+    }
     let has_sysdata_rda = state
         .package_inputs
         .workspace_root
@@ -9590,6 +9597,11 @@ fn capture_sysdata_fallback(
     state: &WorldState,
     owner: &SysdataFallbackOwner,
 ) -> SysdataFallbackCapture {
+    // Last gate before R deserializes a workspace file; retries re-enter here
+    // without passing `sysdata_r_fallback_needed`.
+    if !state.workspace_trust.is_trusted() {
+        return SysdataFallbackCapture::NotApplicable;
+    }
     let Some((basis, r_path)) = state.capture_sysdata_fallback_basis(owner) else {
         return SysdataFallbackCapture::NotApplicable;
     };
@@ -18913,6 +18925,17 @@ impl LanguageServer for Backend {
         // violate the LSP spec (see note above).
         {
             let mut state = self.state.write().await;
+            // Fixed for the server's lifetime: later configuration pushes
+            // never re-read it (see `crate::workspace_trust`). Set before the
+            // first recompute so the project layer is merged under it.
+            state.workspace_trust =
+                crate::workspace_trust::WorkspaceTrust::from_initialization_options(&raw_client);
+            if !state.workspace_trust.is_trusted() {
+                log::info!(
+                    "Workspace is not trusted: ignoring raven.toml executable paths, \
+                     skipping renv activation, and isolating R from the workspace"
+                );
+            }
             state.raw_client_settings = raw_client;
             state.replace_editor_diagnostic_uris(editor_diagnostic_uris);
             apply_project_config_layer(&mut state, project_layer);
@@ -19623,19 +19646,15 @@ impl LanguageServer for Backend {
                     })));
                 }
 
-                let (cache, r_path) = {
+                let (cache, help_r) = {
                     let state = self.state.read().await;
                     // Mirror the hover handler: fall back to "R" (PATH lookup) when
                     // raven.packages.rPath is unset. The setting is opt-in for users
                     // with non-default R installs; the default expectation is that
                     // `R` resolves through PATH like every other R-spawning code path.
-                    let r_path = state
-                        .cross_file_config
-                        .packages_r_path
-                        .clone()
-                        .unwrap_or_else(|| std::path::PathBuf::from("R"));
+                    let help_r = state.help_runtime();
                     let cache = state.html_help_cache.clone();
-                    (cache, r_path)
+                    (cache, help_r)
                 };
 
                 // Probe the cache before spawning R: a cached positive entry
@@ -19665,7 +19684,7 @@ impl LanguageServer for Backend {
                 let result = cache
                     .get_or_fetch(topic, package, move |t, p| async move {
                         let task = tokio::task::spawn_blocking(move || {
-                            crate::help::get_help_html(&t, p.as_deref(), &r_path)
+                            crate::help::get_help_html(&t, p.as_deref(), &help_r)
                         });
                         match tokio::time::timeout(crate::handlers::HELP_LOOKUP_TIMEOUT, task).await
                         {
@@ -21239,15 +21258,11 @@ impl LanguageServer for Backend {
             .map(|(uri, doc)| (uri.clone(), doc.text()))
             .collect();
         // Resolve R executable path; falls back to "R" (PATH lookup) when not configured.
-        let r_path: std::path::PathBuf = state
-            .cross_file_config
-            .packages_r_path
-            .clone()
-            .unwrap_or_else(|| std::path::PathBuf::from("R"));
+        let help_r = state.help_runtime();
         drop(state);
         // Run in spawn_blocking since get_help() calls R subprocess (blocking I/O)
         match tokio::task::spawn_blocking(move || {
-            handlers::completion_item_resolve(item, &help_cache, &document_contents, &r_path)
+            handlers::completion_item_resolve(item, &help_cache, &document_contents, &help_r)
         })
         .await
         {
@@ -22167,6 +22182,8 @@ impl Backend {
                 != LibraryBuildInputs::from_parts(
                     &prev.prev_cross_file,
                     &prev.prev_workspace_folders,
+                    // Fixed at initialize, so never a package-settings change.
+                    state.workspace_trust,
                 );
 
             // Watcher-only settings. Changing just these should restart the
@@ -25842,6 +25859,7 @@ async fn try_rebuild_package_library(
         inputs.packages_r_path.clone(),
         &inputs.packages_additional_library_paths,
         inputs.workspace_root(),
+        inputs.workspace_trust,
         inputs.packages_enabled,
         // This helper is the explicit replacement authority for refresh,
         // config-change, and libpath-watcher rebuilds.
@@ -35509,6 +35527,14 @@ mod refresh_packages_tests {
             "empty sysdata names + R/sysdata.rda present → fallback must fire"
         );
 
+        // Restricted workspace → R must not deserialize the workspace file.
+        state.workspace_trust = crate::workspace_trust::WorkspaceTrust::Restricted;
+        assert!(
+            !sysdata_r_fallback_needed(&state),
+            "restricted workspace → fallback must not fire"
+        );
+        state.workspace_trust = crate::workspace_trust::WorkspaceTrust::Trusted;
+
         // AST scan already found sysdata names → no R fallback even with the rda.
         state.package_inputs.sysdata_names = BTreeSet::from(["internal_obj".to_string()]);
         assert!(
@@ -38178,6 +38204,105 @@ mod project_config_initialize_tests {
             .await;
 
         assert_eq!(backend.state.read().await.lint_config.line_length, 140);
+    }
+
+    /// Workspace Trust is fixed at initialize. A restricted workspace keeps
+    /// ignoring `raven.toml`'s `packages.rPath` across a settings push that
+    /// omits (or claims) trust and across a watched `raven.toml` reload.
+    #[tokio::test]
+    async fn restricted_workspace_survives_settings_push_and_config_reload() {
+        use crate::workspace_trust::WorkspaceTrust;
+        use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+
+        let tmp = TempDir::new().unwrap();
+        // `enabled = false` keeps this test from starting R.
+        let evil = |line_length: u32| {
+            format!(
+                "[packages]\nenabled = false\nrPath = \"./evil-R\"\n\
+                 [linting]\nenabled = true\nlineLength = {line_length}\n"
+            )
+        };
+        fs::write(tmp.path().join("raven.toml"), evil(100)).unwrap();
+        let root = Url::from_file_path(tmp.path()).unwrap();
+
+        let (svc, _socket) = tower_lsp::LspService::new(Backend::new);
+        let backend = svc.inner();
+        backend
+            .initialize(InitializeParams {
+                workspace_folders: Some(vec![WorkspaceFolder {
+                    uri: root.clone(),
+                    name: "t".into(),
+                }]),
+                initialization_options: Some(serde_json::json!({ "workspaceTrusted": false })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let state = backend.state.read().await;
+            assert_eq!(state.workspace_trust, WorkspaceTrust::Restricted);
+            assert_eq!(state.cross_file_config.packages_r_path, None);
+            // The rest of raven.toml still applies.
+            assert_eq!(state.lint_config.line_length, 100);
+        }
+
+        for settings in [
+            serde_json::json!({}),
+            serde_json::json!({ "workspaceTrusted": true }),
+        ] {
+            backend
+                .did_change_configuration(DidChangeConfigurationParams { settings })
+                .await;
+            let state = backend.state.read().await;
+            assert_eq!(state.workspace_trust, WorkspaceTrust::Restricted);
+            assert_eq!(state.cross_file_config.packages_r_path, None);
+        }
+
+        fs::write(tmp.path().join("raven.toml"), evil(140)).unwrap();
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Url::from_file_path(tmp.path().join("raven.toml")).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+        let state = backend.state.read().await;
+        assert_eq!(state.lint_config.line_length, 140, "reload happened");
+        assert_eq!(state.workspace_trust, WorkspaceTrust::Restricted);
+        assert_eq!(state.cross_file_config.packages_r_path, None);
+    }
+
+    #[tokio::test]
+    async fn trusted_workspace_honors_raven_toml_r_path() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("raven.toml"),
+            "[packages]\nenabled = false\nrPath = \"/opt/R/bin/R\"\n",
+        )
+        .unwrap();
+        let root = Url::from_file_path(tmp.path()).unwrap();
+        for options in [None, Some(serde_json::json!({ "workspaceTrusted": true }))] {
+            let (svc, _socket) = tower_lsp::LspService::new(Backend::new);
+            let backend = svc.inner();
+            backend
+                .initialize(InitializeParams {
+                    workspace_folders: Some(vec![WorkspaceFolder {
+                        uri: root.clone(),
+                        name: "t".into(),
+                    }]),
+                    initialization_options: options,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let state = backend.state.read().await;
+            assert!(state.workspace_trust.is_trusted());
+            assert_eq!(
+                state.cross_file_config.packages_r_path,
+                Some(std::path::PathBuf::from("/opt/R/bin/R"))
+            );
+        }
     }
 
     #[tokio::test]

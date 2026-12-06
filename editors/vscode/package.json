@@ -39,7 +39,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Raven: Knit Preview and Quarto Preview/Render execute code from the workspace and are disabled in untrusted workspaces. Executable-path settings are also read from user/global settings only.",
+      "description": "Raven: Knit Preview and Quarto Preview/Render execute code from the workspace and are disabled in untrusted workspaces. The language server runs no workspace code: it doesn't activate the project's renv library or load the workspace .Rprofile and .Renviron for help, and it ignores R and library paths set in raven.toml. Executable-path settings are read from user/global settings only. Trusting the workspace restarts the server with these restored.",
       "restrictedConfigurations": [
         "raven.rTerminal.program",
         "raven.server.path",

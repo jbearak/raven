@@ -88,6 +88,9 @@ function getInitializationOptions(): RavenInitializationOptions {
         // Recomputed on every call so it tracks REditorSupport / Positron and
         // `r.lsp.*` state when settings change (see the config listener below).
         dotLintrAutoEnableAllowed(),
+        // Workspace Trust. The server reads it once, at initialize; granting
+        // trust restarts the server (see onDidGrantWorkspaceTrust below).
+        vscode.workspace.isTrusted,
     );
     return {
         ...options,
@@ -98,6 +101,25 @@ function getInitializationOptions(): RavenInitializationOptions {
 }
 
 let client: LanguageClient;
+
+/**
+ * Restart the language server after the user grants Workspace Trust.
+ *
+ * A grant can arrive while the client is still starting, and stopping a
+ * starting client throws, so wait for the in-flight start first: `start()`
+ * returns the pending start promise rather than starting twice.
+ */
+async function restartAfterTrustGrant(): Promise<void> {
+    try {
+        await client.start();
+        await vscode.commands.executeCommand('raven.restart');
+    } catch (error) {
+        void vscode.window.showWarningMessage(
+            `Raven: run "Raven: Restart" to apply workspace trust (${String(error)}).`,
+        );
+    }
+}
+
 const R_CONSOLE_ENABLED_CONTEXT = 'raven.rConsoleEnabled';
 const WORD_SEPARATORS = "`~!@#$%^&*()-=+[{]}\\|;:'\",<>/?";
 
@@ -407,6 +429,18 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
 
     if (binaryCheck.ok) {
         void client.start();
+        // The server fixes Workspace Trust at initialize: in Restricted Mode it
+        // skips renv activation, ignores raven.toml executable paths, and keeps
+        // R away from the workspace .Rprofile. Granting trust restarts it so
+        // those take effect. Revoking trust reloads the window, so there is no
+        // reverse transition to handle.
+        if (!vscode.workspace.isTrusted) {
+            context.subscriptions.push(
+                vscode.workspace.onDidGrantWorkspaceTrust(() => {
+                    void restartAfterTrustGrant();
+                }),
+            );
+        }
     } else {
         const detail = configuredPath
             ? `Raven LSP cannot start: configured raven.server.path "${serverPath}" is not a usable binary (${binaryCheck.reason}). Update raven.server.path or clear it to use the bundled binary.`

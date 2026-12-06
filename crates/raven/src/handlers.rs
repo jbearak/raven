@@ -27070,7 +27070,7 @@ pub fn completion_item_resolve(
     item: CompletionItem,
     help_cache: &crate::help::HelpCache,
     document_contents: &HashMap<Url, String>,
-    r_path: &std::path::Path,
+    help_r: &crate::help::HelpRuntime,
 ) -> CompletionItem {
     let data = match &item.data {
         Some(data) => data.clone(),
@@ -27086,14 +27086,14 @@ pub fn completion_item_resolve(
     match item_type.as_deref() {
         // Parameter completion resolve (Requirement 7)
         Some("parameter") => {
-            resolve_parameter_documentation(item, &data, help_cache, document_contents, r_path)
+            resolve_parameter_documentation(item, &data, help_cache, document_contents, help_r)
         }
         // User-defined function name completion resolve (Requirement 8)
         Some("user_function") => {
             resolve_user_function_documentation(item, &data, document_contents)
         }
         // Package export completion resolve (existing behavior)
-        _ => resolve_package_export_documentation(item, &data, help_cache, r_path),
+        _ => resolve_package_export_documentation(item, &data, help_cache, help_r),
     }
 }
 
@@ -27107,7 +27107,7 @@ fn resolve_parameter_documentation(
     data: &serde_json::Value,
     help_cache: &crate::help::HelpCache,
     document_contents: &HashMap<Url, String>,
-    r_path: &std::path::Path,
+    help_r: &crate::help::HelpRuntime,
 ) -> CompletionItem {
     let param_name = match data.get("param_name").and_then(|v| v.as_str()) {
         Some(name) => name.to_string(),
@@ -27121,7 +27121,7 @@ fn resolve_parameter_documentation(
 
     let documentation = if let Some(package) = data.get("package").and_then(|v| v.as_str()) {
         // Package function parameter: use structured Rd arguments from help subsystem
-        resolve_package_param_doc(help_cache, &function_name, package, &param_name, r_path)
+        resolve_package_param_doc(help_cache, &function_name, package, &param_name, help_r)
     } else if let (Some(uri_str), Some(func_line)) = (
         data.get("uri").and_then(|v| v.as_str()),
         data.get("func_line").and_then(|v| v.as_u64()),
@@ -27150,9 +27150,9 @@ fn resolve_package_param_doc(
     function_name: &str,
     package: &str,
     param_name: &str,
-    r_path: &std::path::Path,
+    help_r: &crate::help::HelpRuntime,
 ) -> Option<String> {
-    let arguments = help_cache.get_arguments(function_name, Some(package), r_path)?;
+    let arguments = help_cache.get_arguments(function_name, Some(package), help_r)?;
     arguments.get(param_name).cloned()
 }
 
@@ -27214,7 +27214,7 @@ fn resolve_package_export_documentation(
     item: CompletionItem,
     data: &serde_json::Value,
     help_cache: &crate::help::HelpCache,
-    r_path: &std::path::Path,
+    help_r: &crate::help::HelpRuntime,
 ) -> CompletionItem {
     let topic = match data.get("topic").and_then(|v| v.as_str()) {
         Some(t) => t.to_string(),
@@ -27227,7 +27227,7 @@ fn resolve_package_export_documentation(
     };
 
     // get_or_fetch handles cache check, R subprocess call, and caching the result
-    let help_text = help_cache.get_or_fetch(&topic, Some(&package), r_path);
+    let help_text = help_cache.get_or_fetch(&topic, Some(&package), help_r);
 
     let documentation =
         help_text.and_then(|text| crate::help::extract_description_from_help(&text));
@@ -27768,7 +27768,7 @@ async fn get_help_cached(
     cache: &crate::help::HelpCache,
     topic: &str,
     package: Option<&str>,
-    r_path: std::path::PathBuf,
+    help_r: crate::help::HelpRuntime,
 ) -> Option<String> {
     // Fast path: return cached content without spawning a blocking task
     if let Some(cached) = cache.get(topic, package) {
@@ -27780,7 +27780,7 @@ async fn get_help_cached(
     let topic = topic.to_string();
     let package = package.map(|s| s.to_string());
     let task = tokio::task::spawn_blocking(move || {
-        cache.get_or_fetch(&topic, package.as_deref(), &r_path)
+        cache.get_or_fetch(&topic, package.as_deref(), &help_r)
     });
     // Treat both timeout and join-error as "no help available" — the same
     // fallback the cache-miss path already returns.
@@ -27886,7 +27886,7 @@ pub enum HoverPlan {
 /// known.
 pub struct HelpHover {
     help_cache: crate::help::HelpCache,
-    r_path: std::path::PathBuf,
+    help_r: crate::help::HelpRuntime,
     topic: String,
     package: Option<String>,
     missing: Option<String>,
@@ -27900,7 +27900,7 @@ impl HelpHover {
             &self.help_cache,
             &self.topic,
             self.package.as_deref(),
-            self.r_path,
+            self.help_r,
         )
         .await;
         let value = match (help_text, self.package) {
@@ -27983,11 +27983,7 @@ pub fn prepare_hover(state: &WorldState, uri: &Url, position: Position) -> Optio
 
     // Resolve the R executable path once for all help lookups in this hover call.
     // Falls back to "R" (PATH lookup) when no explicit path is configured.
-    let r_path: std::path::PathBuf = state
-        .cross_file_config
-        .packages_r_path
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from("R"));
+    let help_r = state.help_runtime();
 
     let line_text = text.lines().nth(position.line as usize).unwrap_or("");
     let byte_col = utf16_column_to_byte_offset(line_text, position.character);
@@ -28044,7 +28040,7 @@ pub fn prepare_hover(state: &WorldState, uri: &Url, position: Position) -> Optio
     let help = |topic: &str, package: Option<String>, missing: Option<String>| {
         Some(HoverPlan::Help(HelpHover {
             help_cache: state.help_cache.clone(),
-            r_path: r_path.clone(),
+            help_r: help_r.clone(),
             topic: topic.to_string(),
             package,
             missing,
@@ -28575,7 +28571,7 @@ async fn try_build_package_signature(
     display_name: &str,
     topic_name: &str,
     package_name: &str,
-    r_path: std::path::PathBuf,
+    help_r: crate::help::HelpRuntime,
 ) -> Option<SignatureInformation> {
     // Fetch help text from cache (may block on R subprocess). Bound the
     // whole await with `HELP_LOOKUP_TIMEOUT` so a runaway subprocess can't
@@ -28585,8 +28581,8 @@ async fn try_build_package_signature(
         let cache = help_cache.clone();
         let func = topic_name.to_string();
         let pkg = package_name.to_string();
-        let rp = r_path.clone();
-        move || cache.get_or_fetch(&func, Some(&pkg), &rp)
+        let help_r_clone = help_r.clone();
+        move || cache.get_or_fetch(&func, Some(&pkg), &help_r_clone)
     });
     let help_text = tokio::time::timeout(HELP_LOOKUP_TIMEOUT, help_task)
         .await
@@ -28605,7 +28601,7 @@ async fn try_build_package_signature(
         let cache = help_cache.clone();
         let func = topic_name.to_string();
         let pkg = package_name.to_string();
-        move || cache.get_arguments(&func, Some(&pkg), &r_path)
+        move || cache.get_arguments(&func, Some(&pkg), &help_r)
     });
     let param_docs = tokio::time::timeout(HELP_LOOKUP_TIMEOUT, args_task)
         .await
@@ -28786,7 +28782,7 @@ enum SignatureResolution {
         /// Pre-built fallback used when async package lookup returns `None`.
         fallback: SignatureInformation,
         /// Resolved R executable path for spawning the help subprocess.
-        r_path: std::path::PathBuf,
+        help_r: crate::help::HelpRuntime,
     },
     /// Already resolved (user function or fallback).
     Ready(SignatureInformation),
@@ -28955,11 +28951,7 @@ pub fn prepare_signature_help(
 
     // Resolve the R executable path for any package help lookups.
     // Falls back to "R" (PATH lookup) when no explicit path is configured.
-    let r_path: std::path::PathBuf = state
-        .cross_file_config
-        .packages_r_path
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from("R"));
+    let help_r = state.help_runtime();
 
     // Determine resolution strategy
     let resolution = if let Some(symbol) = scope.symbols.get(func_name) {
@@ -28972,7 +28964,7 @@ pub fn prepare_signature_help(
                 topic_name: topic,
                 package_name: pkg.to_string(),
                 fallback: build_fallback_signature(func_name, &scope, uri, state),
-                r_path: r_path.clone(),
+                help_r: help_r.clone(),
             }
         } else {
             resolve_user_or_fallback(state, func_name, uri, position, &scope)
@@ -29001,7 +28993,7 @@ pub fn prepare_signature_help(
                     topic_name: func_name.to_string(),
                     package_name: pkg_name,
                     fallback: build_fallback_signature(func_name, &scope, uri, state),
-                    r_path,
+                    help_r,
                 }
             }
         } else {
@@ -29032,14 +29024,14 @@ pub async fn resolve_signature_help(ctx: SignatureHelpContext) -> Option<Signatu
             topic_name,
             package_name,
             fallback,
-            r_path,
+            help_r,
         } => {
             let sig = try_build_package_signature(
                 &help_cache,
                 &display_name,
                 &topic_name,
                 &package_name,
-                r_path,
+                help_r,
             )
             .await;
             sig.unwrap_or(fallback)
@@ -36561,7 +36553,7 @@ x <- "#;
 
         let cache = crate::help::HelpCache::new();
         let empty_docs = std::collections::HashMap::new();
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item.clone(), &cache, &empty_docs, dummy_r);
         assert!(
             resolved.documentation.is_none(),
@@ -36580,7 +36572,7 @@ x <- "#;
 
         let cache = crate::help::HelpCache::new();
         let empty_docs = std::collections::HashMap::new();
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &empty_docs, dummy_r);
         assert_eq!(resolved.label, "something");
         assert!(
@@ -36610,7 +36602,7 @@ x <- "#;
             ..Default::default()
         };
 
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(
             item,
             &cache,
@@ -36646,7 +36638,7 @@ x <- "#;
     #[test]
     fn test_completion_resolve_caches_negative_on_miss() {
         let r = match crate::r_subprocess::RSubprocess::new(None) {
-            Some(s) => s.r_path().clone(),
+            Some(s) => crate::help::HelpRuntime::trusted(s.r_path().clone()),
             None => {
                 eprintln!("skip: no R");
                 return;
@@ -36716,7 +36708,7 @@ x <- "#;
             ..Default::default()
         };
         let empty_docs = std::collections::HashMap::new();
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item_dplyr, &cache, &empty_docs, dummy_r);
         let doc = resolved
             .documentation
@@ -36765,7 +36757,7 @@ x <- "#;
             data: Some(serde_json::json!({"topic": "read_csv", "package": "readr"})),
             ..Default::default()
         };
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(
             item,
             &cache,
@@ -36810,7 +36802,7 @@ x <- "#;
         };
 
         let empty_docs = std::collections::HashMap::new();
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &empty_docs, dummy_r);
 
         // Should have documentation from the Rd arguments
@@ -36869,7 +36861,7 @@ process_data <- function(data, threshold = 0) {
             ..Default::default()
         };
 
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &document_contents, dummy_r);
 
         // Should have documentation from roxygen @param
@@ -36914,7 +36906,7 @@ process_data <- function(data, threshold = 0) {
         };
 
         let empty_docs = std::collections::HashMap::new();
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &empty_docs, dummy_r);
 
         // No documentation should be added
@@ -36959,7 +36951,7 @@ process_data <- function(data, threshold = 0) {
         };
 
         let empty_docs = std::collections::HashMap::new();
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &empty_docs, dummy_r);
 
         assert!(
@@ -37000,7 +36992,7 @@ process_data <- function(data, threshold = 0) {
             ..Default::default()
         };
 
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &document_contents, dummy_r);
 
         // No roxygen comments, so no documentation
@@ -37048,7 +37040,7 @@ process_data <- function(data, threshold = 0) {
             ..Default::default()
         };
 
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &document_contents, dummy_r);
 
         // Should have documentation from roxygen title + description
@@ -37106,7 +37098,7 @@ process_data <- function(data, threshold = 0) {
             ..Default::default()
         };
 
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &document_contents, dummy_r);
 
         // No roxygen comments, so no documentation
@@ -37150,7 +37142,7 @@ clean_data <- function(x) {
             ..Default::default()
         };
 
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &document_contents, dummy_r);
 
         // Should have documentation from plain comment fallback
@@ -37193,7 +37185,7 @@ clean_data <- function(x) {
             ..Default::default()
         };
 
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let resolved = super::completion_item_resolve(item, &cache, &document_contents, dummy_r);
 
         // No uri/func_line, so no documentation

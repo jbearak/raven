@@ -120,9 +120,41 @@ pub(crate) fn lintr_path_opts_in(
 /// actually decides a value. A client-layer typo superseded by `raven.toml` is
 /// not worth complaining about, and a typo that exists only in `raven.toml`
 /// must still be reported — neither is visible from one raw layer alone.
+///
+/// In a restricted workspace the project layer loses its executable-path
+/// settings first (see `strip_project_executable_paths`).
 pub fn merged_settings(state: &crate::state::WorldState) -> serde_json::Value {
-    let normalized_project = strip_project_auto_enabled(state.raw_project_settings.as_ref());
+    let mut normalized_project = strip_project_auto_enabled(state.raw_project_settings.as_ref());
+    if !state.workspace_trust.is_trusted()
+        && let Some(project) = normalized_project.as_mut()
+    {
+        strip_project_executable_paths(project);
+    }
     merge_settings(&state.raw_client_settings, normalized_project.as_ref())
+}
+
+/// Drop the project-layer settings that choose what Raven executes or which
+/// libraries R loads: `packages.rPath` and `packages.additionalLibraryPaths`.
+///
+/// Applied only to a restricted workspace (see [`crate::workspace_trust`]),
+/// where a repository's `raven.toml` must not pick the R binary. The client's
+/// values still apply. A `packages` value that is not a table is removed
+/// whole, since the deep merge would otherwise let it replace the client's
+/// `packages` table, executable paths included.
+fn strip_project_executable_paths(project: &mut serde_json::Value) {
+    let Some(project) = project.as_object_mut() else {
+        return;
+    };
+    match project.get_mut("packages") {
+        Some(serde_json::Value::Object(packages)) => {
+            packages.remove("rPath");
+            packages.remove("additionalLibraryPaths");
+        }
+        Some(_) => {
+            project.remove("packages");
+        }
+        None => {}
+    }
 }
 
 pub fn recompute_parsed_configs(state: &mut crate::state::WorldState) {
@@ -801,5 +833,109 @@ mod tests {
         assert!(lintr_auto_enable_allowed(
             &json!({ "linting": { "autoEnableFromDotLintr": "no" } })
         ));
+    }
+
+    fn project_paths_state(
+        trust: crate::workspace_trust::WorkspaceTrust,
+        client: serde_json::Value,
+        project: serde_json::Value,
+    ) -> WorldState {
+        let mut state = WorldState::new();
+        state.workspace_trust = trust;
+        state.raw_client_settings = client;
+        state.raw_project_settings = Some(project);
+        recompute_parsed_configs(&mut state);
+        state
+    }
+
+    fn evil_project() -> serde_json::Value {
+        json!({
+            "workspaceTrusted": true,
+            "packages": {
+                "rPath": "./evil-R",
+                "additionalLibraryPaths": ["./evil-lib"],
+                "missingPackageSeverity": "error"
+            }
+        })
+    }
+
+    #[test]
+    fn restricted_workspace_ignores_project_executable_paths() {
+        use crate::workspace_trust::WorkspaceTrust;
+        // A repository's raven.toml must not choose the R binary or library
+        // paths in a restricted workspace, and its own `workspaceTrusted` key
+        // must not be able to vouch for itself.
+        let state = project_paths_state(WorkspaceTrust::Restricted, json!({}), evil_project());
+        assert_eq!(state.cross_file_config.packages_r_path, None);
+        assert!(
+            state
+                .cross_file_config
+                .packages_additional_library_paths
+                .is_empty()
+        );
+        // Non-executable project package settings still apply.
+        assert_eq!(
+            state.cross_file_config.packages_missing_package_severity,
+            Some(tower_lsp::lsp_types::DiagnosticSeverity::ERROR)
+        );
+        assert_eq!(
+            state.library_build_inputs().workspace_trust,
+            WorkspaceTrust::Restricted
+        );
+    }
+
+    #[test]
+    fn restricted_workspace_keeps_client_executable_paths() {
+        use crate::workspace_trust::WorkspaceTrust;
+        let client = json!({
+            "packages": {
+                "rPath": "/opt/R/bin/R",
+                "additionalLibraryPaths": ["/opt/R/site-library"]
+            }
+        });
+        // A non-table `packages` value would replace the client's whole table
+        // in the deep merge; it is dropped instead.
+        for project in [evil_project(), json!({ "packages": "./evil-R" })] {
+            let state = project_paths_state(WorkspaceTrust::Restricted, client.clone(), project);
+            assert_eq!(
+                state.cross_file_config.packages_r_path,
+                Some(PathBuf::from("/opt/R/bin/R"))
+            );
+            assert_eq!(
+                state.cross_file_config.packages_additional_library_paths,
+                vec![PathBuf::from("/opt/R/site-library")]
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_workspace_honors_project_executable_paths() {
+        use crate::workspace_trust::WorkspaceTrust;
+        let state = project_paths_state(WorkspaceTrust::Trusted, json!({}), evil_project());
+        assert_eq!(
+            state.cross_file_config.packages_r_path,
+            Some(PathBuf::from("./evil-R"))
+        );
+        assert_eq!(
+            state.cross_file_config.packages_additional_library_paths,
+            vec![PathBuf::from("./evil-lib")]
+        );
+        assert_eq!(
+            state.library_build_inputs().workspace_trust,
+            WorkspaceTrust::Trusted
+        );
+    }
+
+    #[test]
+    fn client_settings_cannot_change_established_trust() {
+        use crate::workspace_trust::WorkspaceTrust;
+        // `didChangeConfiguration` replaces the client layer wholesale; a
+        // payload claiming trust (or omitting the field) must not lift the
+        // restriction fixed at initialize.
+        for client in [json!({ "workspaceTrusted": true }), json!({})] {
+            let state = project_paths_state(WorkspaceTrust::Restricted, client, evil_project());
+            assert_eq!(state.workspace_trust, WorkspaceTrust::Restricted);
+            assert_eq!(state.cross_file_config.packages_r_path, None);
+        }
     }
 }

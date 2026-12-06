@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::process::Command;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -133,12 +132,12 @@ impl HelpCache {
         &self,
         topic: &str,
         package: Option<&str>,
-        r_path: &std::path::Path,
+        runtime: &super::HelpRuntime,
     ) -> Option<String> {
         if let Some(cached) = self.get(topic, package) {
             return cached;
         }
-        let result = get_help(topic, package, r_path);
+        let result = get_help(topic, package, runtime);
         self.insert(topic, package, result.clone());
         result
     }
@@ -159,7 +158,7 @@ impl HelpCache {
         &self,
         topic: &str,
         package: Option<&str>,
-        r_path: &std::path::Path,
+        runtime: &super::HelpRuntime,
     ) -> Option<HashMap<String, String>> {
         let key = cache_key(topic, package);
 
@@ -174,7 +173,7 @@ impl HelpCache {
 
         // Cache miss — fetch help text and parse arguments
         // Transient R failure — don't cache so retries can succeed later.
-        let help_text = self.get_or_fetch(topic, package, r_path)?;
+        let help_text = self.get_or_fetch(topic, package, runtime)?;
         let map = extract_arguments_from_help(&help_text);
         let args = if map.is_empty() { None } else { Some(map) };
 
@@ -257,12 +256,16 @@ fn timeout_from_env() -> Duration {
 ///
 /// ```no_run
 /// // Attempt to get help for `mean` from the base package
-/// # let r_path = std::path::Path::new("R");
-/// if let Some(text) = raven::help::get_help("mean", Some("base"), r_path) {
+/// # let r = raven::help::HelpRuntime::trusted("R");
+/// if let Some(text) = raven::help::get_help("mean", Some("base"), &r) {
 ///     assert!(text.contains("Usage:"));
 /// }
 /// ```
-pub fn get_help(topic: &str, package: Option<&str>, r_path: &std::path::Path) -> Option<String> {
+pub fn get_help(
+    topic: &str,
+    package: Option<&str>,
+    runtime: &super::HelpRuntime,
+) -> Option<String> {
     let r_code = r#"
 args <- commandArgs(trailingOnly = TRUE)
 topic <- args[1]
@@ -275,7 +278,7 @@ txt <- capture.output(
 )
 cat(paste(txt, collapse = "\n"))
 "#;
-    get_help_inner(topic, package, r_path, r_code, None)
+    get_help_inner(topic, package, runtime, r_code, None)
 }
 
 /// Inner implementation that accepts the R script as a parameter.
@@ -290,7 +293,7 @@ cat(paste(txt, collapse = "\n"))
 fn get_help_inner(
     topic: &str,
     package: Option<&str>,
-    r_path: &std::path::Path,
+    runtime: &super::HelpRuntime,
     r_code: &str,
     pid_capture: Option<&AtomicU32>,
 ) -> Option<String> {
@@ -309,7 +312,14 @@ fn get_help_inner(
 
     let timeout = timeout_from_env();
 
-    let mut cmd = Command::new(r_path);
+    // `_private_dir` must outlive the child (restricted workspaces only).
+    let (mut cmd, _private_dir) = match runtime.command() {
+        Ok(command) => command,
+        Err(e) => {
+            log::trace!("get_help: cannot isolate R from the untrusted workspace: {e}");
+            return None;
+        }
+    };
     cmd.args([
         "--slave",
         "--no-save",
@@ -557,8 +567,8 @@ pub fn extract_signature_from_help(help_text: &str) -> Option<String> {
 /// ```no_run
 /// use raven::help::get_function_signature;
 ///
-/// # let r_path = std::path::Path::new("R");
-/// let sig = get_function_signature("mean", "base", r_path);
+/// # let r = raven::help::HelpRuntime::trusted("R");
+/// let sig = get_function_signature("mean", "base", &r);
 /// if let Some(s) = sig {
 ///     println!("{}", s);
 /// }
@@ -566,9 +576,9 @@ pub fn extract_signature_from_help(help_text: &str) -> Option<String> {
 pub fn get_function_signature(
     topic: &str,
     package: &str,
-    r_path: &std::path::Path,
+    runtime: &super::HelpRuntime,
 ) -> Option<String> {
-    let help_text = get_help(topic, Some(package), r_path)?;
+    let help_text = get_help(topic, Some(package), runtime)?;
     extract_signature_from_help(&help_text)
 }
 
@@ -884,10 +894,10 @@ fn finalize_description(parts: &[String]) -> String {
 pub(crate) fn get_help_with_code(
     topic: &str,
     package: Option<&str>,
-    r_path: &std::path::Path,
+    runtime: &super::HelpRuntime,
     r_code: &str,
 ) -> Option<String> {
-    get_help_inner(topic, package, r_path, r_code, None)
+    get_help_inner(topic, package, runtime, r_code, None)
 }
 
 /// Test-only entry point that injects custom R code and captures the spawned PID.
@@ -898,11 +908,11 @@ pub(crate) fn get_help_with_code(
 pub(crate) fn get_help_with_code_capturing_pid(
     topic: &str,
     package: Option<&str>,
-    r_path: &std::path::Path,
+    runtime: &super::HelpRuntime,
     r_code: &str,
     pid_capture: &AtomicU32,
 ) -> Option<String> {
-    get_help_inner(topic, package, r_path, r_code, Some(pid_capture))
+    get_help_inner(topic, package, runtime, r_code, Some(pid_capture))
 }
 
 /// RAII guard that sets an environment variable on creation and restores the
@@ -1196,12 +1206,12 @@ Arguments:
         // get_or_fetch should return cached content without calling get_help().
         // We verify this by pre-populating the cache with synthetic help text
         // that R would never produce, then checking get_or_fetch returns it.
-        // r_path is required by the signature but never invoked on a cache hit.
+        // the R runtime is required by the signature but never invoked on a cache hit.
         let cache = HelpCache::with_max_entries(10);
         let synthetic = "SYNTHETIC_HELP_TEXT_NOT_FROM_R";
         cache.insert("fake_topic", Some("fake_pkg"), Some(synthetic.to_string()));
 
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let result = cache.get_or_fetch("fake_topic", Some("fake_pkg"), dummy_r);
         assert_eq!(
             result,
@@ -1217,7 +1227,7 @@ Arguments:
         let cache = HelpCache::with_max_entries(10);
 
         let r = match crate::r_subprocess::RSubprocess::new(None) {
-            Some(s) => s.r_path().clone(),
+            Some(s) => crate::help::HelpRuntime::trusted(s.r_path().clone()),
             None => {
                 eprintln!("skip: no R");
                 return;
@@ -1239,7 +1249,7 @@ Arguments:
         // get_or_fetch() re-populates the cache (rather than returning stale data
         // or permanently treating the topic as missing).
         let r = match crate::r_subprocess::RSubprocess::new(None) {
-            Some(s) => s.r_path().clone(),
+            Some(s) => crate::help::HelpRuntime::trusted(s.r_path().clone()),
             None => {
                 eprintln!("skip: no R");
                 return;
@@ -1604,9 +1614,9 @@ Value:
 "#;
         cache.insert("test_fn", Some("test_pkg"), Some(help_text.to_string()));
 
-        // First call should parse and cache; r_path is required by signature
+        // First call should parse and cache; the R runtime is required by signature
         // but never invoked since the help text is already in the cache.
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let args1 = cache.get_arguments("test_fn", Some("test_pkg"), dummy_r);
         assert!(args1.is_some());
         let args1 = args1.unwrap();
@@ -1627,9 +1637,9 @@ Value:
         let help_text = "Test\n\nDescription:\n\n     A test.\n\nValue:\n\n     Result.\n";
         cache.insert("no_args_fn", Some("pkg"), Some(help_text.to_string()));
 
-        // Should return None and cache the negative result; r_path never invoked
+        // Should return None and cache the negative result; R never invoked
         // since the help text (which has no Arguments section) is pre-populated.
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let args = cache.get_arguments("no_args_fn", Some("pkg"), dummy_r);
         assert!(args.is_none());
 
@@ -1653,8 +1663,8 @@ Value:
         let help_text = "Test\n\nDescription:\n\n     A test.\n\nArguments:\n\n       x: an arg.\n\nValue:\n\n     Result.\n";
         cache1.insert("fn1", Some("pkg"), Some(help_text.to_string()));
 
-        // Fetch arguments through clone; r_path never invoked since cache is pre-populated.
-        let dummy_r = std::path::Path::new("R");
+        // Fetch arguments through clone; R never invoked since cache is pre-populated.
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let args = cache2.get_arguments("fn1", Some("pkg"), dummy_r);
         assert!(args.is_some());
 
@@ -1681,7 +1691,7 @@ Value:
     #[ignore]
     fn get_help_timeout_returns_none() {
         let r = match crate::r_subprocess::RSubprocess::new(None) {
-            Some(s) => s.r_path().clone(),
+            Some(s) => crate::help::HelpRuntime::trusted(s.r_path().clone()),
             None => {
                 eprintln!("skip: no R");
                 return;
@@ -1712,7 +1722,7 @@ Value:
     #[ignore]
     fn get_help_timeout_reaps_process() {
         let r = match crate::r_subprocess::RSubprocess::new(None) {
-            Some(s) => s.r_path().clone(),
+            Some(s) => crate::help::HelpRuntime::trusted(s.r_path().clone()),
             None => {
                 eprintln!("skip: no R");
                 return;
@@ -1763,12 +1773,12 @@ Value:
 
         // Populate the arguments cache by inserting help text that has an
         // Arguments section and calling get_arguments (which will cache the
-        // parsed result); r_path is unused because the help text is already
+        // parsed result); R is unused because the help text is already
         // in the main cache.
         let help_text =
             "mean\n\nDescription:\n\n     Mean.\n\nArguments:\n\n       x: numeric vector.\n";
         cache.insert("mean_with_args", Some("base"), Some(help_text.to_string()));
-        let dummy_r = std::path::Path::new("R");
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
         let _ = cache.get_arguments("mean_with_args", Some("base"), dummy_r);
         {
             let guard = cache.arguments.read().unwrap();
@@ -1805,5 +1815,52 @@ Value:
             cache.get("nonexistent", Some("pkg")).is_none(),
             "negative entry should be a cache miss after drain"
         );
+    }
+
+    /// Help R in a restricted workspace must not load the workspace's
+    /// `.Rprofile`/`.Renviron`: `--vanilla`, in a private directory that is
+    /// removed afterwards. A trusted workspace keeps the inherited directory
+    /// (renv projects rely on the workspace `.Rprofile`).
+    #[cfg(unix)]
+    #[test]
+    fn restricted_help_runs_vanilla_r_in_a_private_directory() {
+        use crate::workspace_trust::{WorkspaceTrust, fake_r_calls, recording_fake_r};
+        let tools = tempfile::tempdir().unwrap();
+        let (fake_r, log) = recording_fake_r(tools.path(), "Arithmetic Mean");
+        let inherited = std::env::current_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
+
+        let restricted = crate::help::HelpRuntime {
+            r_path: fake_r.clone(),
+            workspace_trust: WorkspaceTrust::Restricted,
+        };
+        assert!(get_help("mean", Some("base"), &restricted).is_some());
+        let calls = fake_r_calls(&log);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let (cwd, args) = &calls[0];
+        assert!(args.starts_with("--vanilla "), "{args}");
+        assert_ne!(*cwd, inherited, "restricted help must not inherit the cwd");
+        assert!(
+            !std::path::Path::new(cwd).exists(),
+            "private directory is removed after the lookup"
+        );
+
+        std::fs::remove_file(&log).unwrap();
+        assert!(
+            get_help(
+                "mean",
+                Some("base"),
+                &crate::help::HelpRuntime::trusted(fake_r)
+            )
+            .is_some()
+        );
+        let calls = fake_r_calls(&log);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, inherited);
+        assert!(!calls[0].1.contains("--vanilla"), "{}", calls[0].1);
     }
 }

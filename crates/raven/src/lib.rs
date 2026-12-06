@@ -63,3 +63,4 @@ pub mod selective_import;
 pub mod stan_builtins;
 pub mod utf16;
 pub mod workspace_index;
+pub mod workspace_trust;

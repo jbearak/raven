@@ -54,6 +54,12 @@ export interface RavenInitializationOptions {
      * startup. This is client state, not a user-configurable Raven setting.
      */
     diagnosticUris?: string[];
+    /**
+     * VS Code Workspace Trust at LSP startup. Client state, not a
+     * user-configurable Raven setting: `false` (Restricted Mode) stops the
+     * server from running workspace code. Omitted means trusted.
+     */
+    workspaceTrusted?: boolean;
     crossFile?: {
         backwardDependencies?: "auto" | "explicit";
         maxBackwardDepth?: number;
@@ -190,12 +196,20 @@ function getExplicitSetting<T>(config: RavenWorkspaceConfiguration, key: string)
  * setting): when provided it is forwarded under `linting` so the server can
  * gate `.lintr` auto-enable. Omitting it (e.g. the CLI, older callers) leaves
  * the field out, and the server defaults to allowing auto-enable. See #337.
+ *
+ * `workspaceTrusted` is likewise client state (`vscode.workspace.isTrusted`),
+ * never read from configuration. It is sent top-level; omitting it leaves the
+ * server on its trusted default.
  */
 export function getInitializationOptions(
     config: RavenWorkspaceConfiguration,
     autoEnableFromDotLintr?: boolean,
+    workspaceTrusted?: boolean,
 ): RavenInitializationOptions {
     const options: RavenInitializationOptions = {};
+    if (workspaceTrusted !== undefined) {
+        options.workspaceTrusted = workspaceTrusted;
+    }
 
     const respectGitignore = getExplicitSetting<boolean>(config, 'workspace.respectGitignore');
     if (respectGitignore !== undefined) {
