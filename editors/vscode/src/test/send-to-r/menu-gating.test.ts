@@ -414,3 +414,56 @@ suite('File-level Shift+Enter chord', () => {
         );
     });
 });
+
+// In Restricted Mode the R console, the build commands, and Generate Package
+// Database for CI refuse to run (see `src/workspace-trust.ts`). Menus that
+// lead only to them hide; key bindings stay bound so a key press explains why
+// nothing ran instead of falling through to another binding.
+suite('Restricted Mode gating', () => {
+    test('the Send to R and R Package Build editor-title submenus need a trusted workspace', () => {
+        const titles = loadPackageJson().contributes.menus['editor/title'] ?? [];
+        for (const id of ['raven.sendToR', 'raven.build']) {
+            const entry = findSubmenu(titles, id);
+            assert.ok(entry, `expected an editor/title entry for submenu ${id}`);
+            assert.ok(
+                (entry.when ?? '').includes('isWorkspaceTrusted'),
+                `${id} editor/title entry must require isWorkspaceTrusted, got: ${entry.when}`,
+            );
+        }
+    });
+
+    test('build commands and Generate Package Database for CI leave the Command Palette', () => {
+        const palette = loadPackageJson().contributes.menus.commandPalette ?? [];
+        for (const id of [
+            'raven.build.loadAll',
+            'raven.build.document',
+            'raven.build.installAndRestart',
+            'raven.build.testPackage',
+            'raven.build.checkPackage',
+            'raven.build.buildSource',
+            'raven.packages.freeze',
+        ]) {
+            const entry = findCommand(palette, id);
+            assert.ok(entry, `expected a commandPalette entry for ${id}`);
+            assert.ok(
+                (entry.when ?? '').includes('isWorkspaceTrusted'),
+                `${id} commandPalette entry must require isWorkspaceTrusted, got: ${entry.when}`,
+            );
+        }
+    });
+
+    test('run and chunk key bindings stay bound in Restricted Mode', () => {
+        const bindings = loadPackageJson().contributes.keybindings ?? [];
+        const run = bindings.filter((b) =>
+            b.command === 'raven.runLineOrSelection'
+            || b.command === 'raven.sourceFile'
+            || b.command.startsWith('raven.run'));
+        assert.ok(run.length > 0, 'expected run key bindings');
+        for (const b of run) {
+            assert.ok(
+                !(b.when ?? '').includes('isWorkspaceTrusted'),
+                `${b.command} key binding must not require isWorkspaceTrusted (the command explains the refusal), got: ${b.when}`,
+            );
+        }
+    });
+});

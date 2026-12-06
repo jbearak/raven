@@ -67,6 +67,8 @@ The exported file is written next to the source as `<basename>.html`, `.pdf`, or
 - Open in Browser (HTML), Open PDF, or Open in Word, which hand the file to your system's default app. In a remote workspace this becomes Download, which reveals the file in the Explorer and copies it to a local path you pick, because the remote machine can't open your local apps.
 - Open in Editor, which opens the file in VS Code. How PDF and Word files look there depends on which editor or extension handles that file type.
 
+Export needs a trusted workspace, as Knit Preview does. Pandoc runs with the document's `pandoc_args`, and a `--filter` or `--lua-filter` there runs a program. In an untrusted workspace, both kinds of export show a message with a button that opens the trust manager. That includes the Export button of a preview panel restored from an earlier session.
+
 PDF export uses the engine in `raven.pandoc.pdfEngine`: `xelatex` by default, another LaTeX engine, or `wkhtmltopdf`, which renders through WebKit and needs no LaTeX. If the engine isn't found, Raven suggests installing TinyTeX.
 
 Raven refuses to preview or export three kinds of document it doesn't support: Shiny documents (`runtime: shiny` or `server: shiny`), a custom YAML `knit:` hook, and a `site:` field for `rmarkdown::render_site` or `bookdown::bookdown_site`. Each refusal includes an R command you can copy and run in the R console instead.

@@ -263,6 +263,8 @@ In VS Code, when the workspace is an R package (a `DESCRIPTION` with a non-empty
 
 Each command passes the first workspace folder's absolute path, so a stray `setwd()` in the R session, or a terminal started in a subdirectory, can't point the build at the wrong project. The six commands also appear as one `$(package)` submenu in the editor title bar when an R, R Markdown, or Quarto file is open in a package workspace.
 
+Each command starts R in the workspace or sends code to it, so none of them runs in an untrusted workspace (VS Code's Restricted Mode). They leave the Command Palette and the title bar there, and a key binding you gave one shows a message with a Manage Workspace Trust button.
+
 ### Terminal routing
 
 `Load All`, `Document`, and `Install and Restart` change the R session, so they run in the same R terminal that Send-to-R uses, where you'd expect their effects.

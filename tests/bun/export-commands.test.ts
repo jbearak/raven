@@ -10,6 +10,7 @@ type CommandCallback = (...args: unknown[]) => unknown;
 
 const registeredCommands = new Map<string, CommandCallback>();
 const warnings: string[] = [];
+const infos: string[] = [];
 
 mock.module('vscode', () => ({
     ProgressLocation: { Notification: 15 },
@@ -33,13 +34,17 @@ mock.module('vscode', () => ({
             warnings.push(message);
             return undefined;
         },
-        showInformationMessage: async () => undefined,
+        showInformationMessage: async (message: string) => {
+            infos.push(message);
+            return undefined;
+        },
         showErrorMessage: async () => undefined,
         withProgress: async (_opts: unknown, task: (progress: unknown, token: unknown) => Promise<unknown>) => {
             return await task({}, { onCancellationRequested: () => ({ dispose() {} }) });
         },
     },
     workspace: {
+        isTrusted: true,
         fs: {
             readFile: async (uri: { fsPath: string }) => await fs.promises.readFile(uri.fsPath),
         },
@@ -103,6 +108,7 @@ async function loadExportCommands() {
 beforeEach(() => {
     registeredCommands.clear();
     warnings.length = 0;
+    infos.length = 0;
     __resetSessionStateForTests();
     initSessionState({ sessionId: `test-${Date.now()}`, workspaceUri: null });
 });
@@ -322,6 +328,98 @@ describe('export commands', () => {
             expect(busyIdx).toBeGreaterThan(-1);
             expect(progressIdx).toBeLessThan(savedIdx);
             expect(busyIdx).toBeLessThan(savedIdx);
+        });
+    });
+
+    describe('in Restricted Mode', () => {
+        async function setTrusted(trusted: boolean): Promise<void> {
+            const vscodeMod = (await import('vscode')) as unknown as { workspace: { isTrusted: boolean } };
+            vscodeMod.workspace.isTrusted = trusted;
+        }
+
+        afterEach(async () => {
+            await setTrusted(true);
+        });
+
+        // A restored Knit Preview panel keeps its cached .md, and its
+        // Export button reaches `runExport` with `entry: 'webview'`, which
+        // skips the (trust-gated) knit. Pandoc then runs with the
+        // document's own `pandoc_args`, whose `--filter` / `--lua-filter`
+        // run programs.
+        for (const entry of ['webview', 'editor-toolbar'] as const) {
+            it(`runs neither Pandoc nor knit from the ${entry} entry`, async () => {
+                await withTempDir(async (dir) => {
+                    const { runExport } = await loadExportCommands();
+                    const rmdPath = writeRmd(dir);
+                    const previewPaths = previewArtifactPaths(rmdPath);
+                    await fs.promises.mkdir(previewPaths.previewDir, { recursive: true });
+                    await fs.promises.writeFile(previewPaths.mdPath, '# cached\n');
+                    const registry = new OperationRegistry();
+                    let resolved = 0;
+                    let knits = 0;
+                    await setTrusted(false);
+
+                    await runExport(fileUri(rmdPath), 'html', {
+                        resolver: { resolve: async () => { resolved += 1; return fakePandocExecutable(dir); } },
+                        registry,
+                        getOutput: () => outputChannel(),
+                        runKnit: async () => { knits += 1; return { ok: true }; },
+                    }, { entry });
+
+                    expect(resolved).toBe(0);
+                    expect(knits).toBe(0);
+                    expect(fs.existsSync(path.join(dir, 'report.html'))).toBe(false);
+                    expect(fs.readFileSync(previewPaths.mdPath, 'utf8')).toBe('# cached\n');
+                    expect(registry.previewRefs(previewPaths.previewKey)).toBe(0);
+                    expect(infos).toEqual(['Raven: Knit export is disabled in untrusted workspaces.']);
+                });
+            });
+        }
+
+        // The panel's Export button dispatches exactly this command call
+        // (`KnitOutputPanel.runExportFromWebview`).
+        it('refuses the Export button dispatch through the registered command', async () => {
+            await withTempDir(async (dir) => {
+                const { registerExportCommands } = await loadExportCommands();
+                const rmdPath = writeRmd(dir);
+                const previewPaths = previewArtifactPaths(rmdPath);
+                await fs.promises.mkdir(previewPaths.previewDir, { recursive: true });
+                await fs.promises.writeFile(previewPaths.mdPath, '# cached\n');
+                let resolved = 0;
+                registerExportCommands({ subscriptions: [] } as never, {
+                    resolver: { resolve: async () => { resolved += 1; return fakePandocExecutable(dir); } },
+                    registry: new OperationRegistry(),
+                    getOutput: () => outputChannel(),
+                    runKnit: async () => ({ ok: true }),
+                } as never);
+                await setTrusted(false);
+
+                await registeredCommands.get('raven.knit.exportPdf')!(fileUri(rmdPath), { entry: 'webview' });
+
+                expect(resolved).toBe(0);
+                expect(fs.existsSync(path.join(dir, 'report.pdf'))).toBe(false);
+                expect(infos).toEqual(['Raven: Knit export is disabled in untrusted workspaces.']);
+            });
+        });
+
+        it('exports from the webview entry once the workspace is trusted', async () => {
+            await withTempDir(async (dir) => {
+                const { runExport } = await loadExportCommands();
+                const rmdPath = writeRmd(dir);
+                const previewPaths = previewArtifactPaths(rmdPath);
+                await fs.promises.mkdir(previewPaths.previewDir, { recursive: true });
+                await fs.promises.writeFile(previewPaths.mdPath, '# cached\n');
+                await setTrusted(true);
+
+                await runExport(fileUri(rmdPath), 'html', {
+                    resolver: { resolve: async () => fakePandocExecutable(dir) },
+                    registry: new OperationRegistry(),
+                    getOutput: () => outputChannel(),
+                    runKnit: async () => ({ ok: true }),
+                }, { entry: 'webview' });
+
+                expect(fs.existsSync(path.join(dir, 'report.html'))).toBe(true);
+            });
         });
     });
 });
