@@ -1091,6 +1091,7 @@ fn ipc_request(c: &Console, msg: &Value) -> String {
 
 /// The files the console has line breakpoints in, from the summary it
 /// pushes to a subscriber after a mirror that names only a probe path.
+#[cfg(feature = "test-support")]
 fn armed_files(c: &Console) -> Vec<String> {
     let s = UnixStream::connect(c.dir.join("i")).expect("ipc connect");
     s.set_read_timeout(Some(Duration::from_millis(700)))
