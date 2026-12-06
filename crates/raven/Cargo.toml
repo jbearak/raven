@@ -73,7 +73,7 @@ xdg = "2.5.2"
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
 # `raven console`: named pipes, the console API, and R's registry keys.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
