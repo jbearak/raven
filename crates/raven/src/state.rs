@@ -16628,15 +16628,20 @@ tarchetypes::tar_render(nested, "nested.Rmd")
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn read_source_async_refuses_a_fifo_without_blocking() {
+    #[test]
+    fn read_source_async_refuses_a_fifo_without_blocking() {
         let tmp = tempfile::TempDir::new().unwrap();
         let fifo = tmp.path().join("evil.R");
         crate::bounded_read::tests::make_fifo(&fifo);
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(5), read_source_async(&fifo))
-                .await
-                .expect("read_source_async blocked on a FIFO");
+        // The runtime lives on the helper thread: a blocked `spawn_blocking`
+        // read would hold its shutdown, and the test must fail, not hang.
+        let result = crate::bounded_read::tests::within_seconds(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(read_source_async(&fifo))
+        });
         assert!(
             matches!(&result, Err(SourceReadError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
             "expected a not-a-regular-file error, got {result:?}"

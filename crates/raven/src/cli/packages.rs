@@ -390,23 +390,41 @@ fn resolve_packages_output(root: &Path, output: &Path) -> Result<PathBuf, String
     if directory_only {
         return refuse("the output path names a directory, not a file");
     }
-    // Append one plain name. On Windows a name taken out of a longer path
-    // (`C:x`) can carry a drive prefix of its own and replace the whole path
-    // when pushed, so check it parses back as exactly one normal component.
-    let push_plain = |dir: &mut PathBuf, name: &std::ffi::OsStr| -> Result<(), String> {
-        let mut parts = Path::new(name).components();
-        match (parts.next(), parts.next()) {
-            (Some(Component::Normal(_)), None) => {
-                dir.push(name);
-                Ok(())
+    // Refuse Windows spellings whose meaning depends on per-drive state or
+    // that switch off normalization, before walking: `D:x` (drive D's current
+    // directory), `\\x` (the current drive's root), and `.`/`..` inside a
+    // verbatim `\\?\` path. And check every name parses back as exactly one
+    // normal component: on Windows a name taken out of a longer path (`C:x`)
+    // can carry a drive prefix and replace the whole path when pushed alone.
+    let mut verbatim = false;
+    let mut dots = false;
+    for component in output.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                if !output.is_absolute() {
+                    return refuse("a drive-relative path; give the full path");
+                }
+                verbatim = prefix.kind().is_verbatim();
             }
-            _ => Err(format!(
-                "refusing to write {}: {} is not a plain name",
-                requested.display(),
-                name.to_string_lossy()
-            )),
+            Component::RootDir if !output.is_absolute() => {
+                return refuse("a path relative to the current drive; give the full path");
+            }
+            Component::Normal(name) => {
+                let mut parts = Path::new(name).components();
+                if !matches!(
+                    (parts.next(), parts.next()),
+                    (Some(Component::Normal(_)), None)
+                ) {
+                    return refuse(&format!("{} is not a plain name", name.to_string_lossy()));
+                }
+            }
+            Component::CurDir | Component::ParentDir => dots = true,
+            Component::RootDir => {}
         }
-    };
+    }
+    if verbatim && dots {
+        return refuse("`.` or `..` inside a `\\\\?\\` path");
+    }
     let Some(file_name) = output.file_name() else {
         return refuse("the output path names no file");
     };
@@ -429,7 +447,7 @@ fn resolve_packages_output(root: &Path, output: &Path) -> Result<PathBuf, String
             // as real directories.
             match (component, resolved.as_mut()) {
                 (Component::Normal(name), Some(dir)) => {
-                    push_plain(dir, name)?;
+                    dir.push(name);
                     continue;
                 }
                 _ => return refuse("`..` or `.` follows a directory that does not exist"),
@@ -461,7 +479,7 @@ fn resolve_packages_output(root: &Path, output: &Path) -> Result<PathBuf, String
                 let (Component::Normal(name), Some(dir)) = (component, resolved.as_mut()) else {
                     return refuse("`..` or `.` follows a directory that does not exist");
                 };
-                push_plain(dir, name)?;
+                dir.push(name);
                 missing = true;
                 continue;
             }
@@ -491,7 +509,7 @@ fn resolve_packages_output(root: &Path, output: &Path) -> Result<PathBuf, String
     let Some(mut destination) = resolved else {
         return refuse("the output path names no directory");
     };
-    push_plain(&mut destination, file_name)?;
+    destination.push(file_name);
     Ok(destination)
 }
 
@@ -3116,6 +3134,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, root.join("new/dir/packages.json"));
+    }
+
+    /// Windows path forms: ordinary relative and `..` spellings resolve from
+    /// the canonical (verbatim) root; spellings that depend on per-drive state
+    /// are refused.
+    #[cfg(windows)]
+    #[test]
+    fn windows_output_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let root = std::fs::canonicalize(&ws).unwrap();
+        let resolve = |s: &str| super::resolve_packages_output(&root, std::path::Path::new(s));
+        assert_eq!(
+            resolve(r".raven\packages.json").unwrap(),
+            root.join(".raven").join("packages.json")
+        );
+        assert_eq!(
+            resolve(r"..\elsewhere\packages.json").unwrap(),
+            root.parent()
+                .unwrap()
+                .join("elsewhere")
+                .join("packages.json")
+        );
+        assert_eq!(
+            resolve(r"sub\..\packages.json").unwrap(),
+            root.join("packages.json")
+        );
+        for refused in [
+            r"D:packages.json",
+            r"\packages.json",
+            r"packages.json\.",
+            r"packages.json\",
+        ] {
+            assert!(resolve(refused).is_err(), "{refused}");
+        }
+        let verbatim = format!(r"{}\sub\..\packages.json", root.display());
+        assert!(resolve(&verbatim).is_err(), "{verbatim}");
     }
 
     /// An explicit output outside the workspace is the user's own choice.

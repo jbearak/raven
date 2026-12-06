@@ -447,6 +447,10 @@ jobs:
       - name: Windows path display tests
         run: cargo test -p raven --features test-support --lib 'cli::graph::tests::verbatim_root'
 
+      # `raven packages freeze`/`fetch` output resolution under a verbatim root.
+      - name: Windows package output path tests
+        run: cargo test -p raven --features test-support --lib 'cli::packages::tests::windows_output'
+
       - name: Console end-to-end tests (ConPTY)
         run: cargo test -p raven --features test-support --test console_windows -- --nocapture
 
