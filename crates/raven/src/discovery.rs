@@ -125,34 +125,32 @@ const MAX_GITIGNORE_BYTES: u64 = 1024 * 1024;
 /// with a warning.
 const MAX_GITIGNORE_PATTERNS: usize = 20_000;
 
-/// Deepest `{…}` alternate nesting accepted in one pattern. Git itself has no
-/// braces; `globset` compiles nested alternates recursively, and a single line
-/// of ten thousand `{` overflows the stack and aborts the process.
-const MAX_GITIGNORE_BRACE_DEPTH: usize = 32;
+/// Most unescaped `{` accepted in one pattern. Git itself has no braces;
+/// `globset` compiles nested alternates recursively, and a single line of ten
+/// thousand nested `{` overflows the stack and aborts the process. Counting
+/// every `{` (not the nesting depth) needs no knowledge of globset's syntax,
+/// such as a literal `}` inside `[…]`, to bound the depth.
+const MAX_GITIGNORE_BRACES: usize = 32;
 
-/// Deepest unescaped `{` nesting in `line`.
-fn brace_depth(line: &str) -> usize {
-    let (mut depth, mut deepest, mut escaped) = (0usize, 0usize, false);
+/// Number of unescaped `{` in `line`.
+fn brace_count(line: &str) -> usize {
+    let (mut count, mut escaped) = (0usize, false);
     for c in line.chars() {
         match c {
             _ if escaped => escaped = false,
             '\\' => escaped = true,
-            '{' => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            '}' => depth = depth.saturating_sub(1),
+            '{' => count += 1,
             _ => {}
         }
     }
-    deepest
+    count
 }
 
 /// Add the lines of the ignore file at `path` to `builder`, the way
 /// `GitignoreBuilder::add` does, but reading through
 /// [`crate::bounded_read::read_regular_file_with_cap`] and keeping at most
-/// [`MAX_GITIGNORE_PATTERNS`] patterns, skipping any nested deeper than
-/// [`MAX_GITIGNORE_BRACE_DEPTH`]. Only the first error is returned, so a
+/// [`MAX_GITIGNORE_PATTERNS`] patterns, skipping any with more than
+/// [`MAX_GITIGNORE_BRACES`] braces. Only the first error is returned, so a
 /// file of malformed lines can't pile up one retained error per line.
 fn add_ignore_file_lines(builder: &mut GitignoreBuilder, path: &Path) -> Option<ignore::Error> {
     add_ignore_file_lines_with_limits(builder, path, MAX_GITIGNORE_BYTES, MAX_GITIGNORE_PATTERNS)
@@ -201,11 +199,11 @@ fn add_ignore_file_lines_with_limits(
             }
             patterns += 1;
         }
-        if brace_depth(line) > MAX_GITIGNORE_BRACE_DEPTH {
+        if brace_count(line) > MAX_GITIGNORE_BRACES {
             first_error.get_or_insert(ignore::Error::WithLineNumber {
                 line: lineno,
                 err: Box::new(ignore::Error::Io(std::io::Error::other(format!(
-                    "pattern nests `{{` more than {MAX_GITIGNORE_BRACE_DEPTH} deep; skipped"
+                    "pattern has more than {MAX_GITIGNORE_BRACES} `{{`; skipped"
                 )))),
             });
             continue;
@@ -591,13 +589,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(".gitignore");
         let deep = format!("{}a{}", "{".repeat(10_000), "}".repeat(10_000));
-        fs::write(&path, format!("*.tmp\n{deep}\n{{x,y}}.log\n")).unwrap();
+        // A literal `}` in a class closes nothing for globset; it must not
+        // hide the nesting from the guard.
+        let classes = format!("{}a{}", "{[}]".repeat(10_000), "}".repeat(10_000));
+        fs::write(&path, format!("*.tmp\n{deep}\n{classes}\n{{x,y}}.log\n")).unwrap();
         let mut builder = GitignoreBuilder::new("");
         assert!(add_ignore_file_lines(&mut builder, &path).is_some());
         let matcher = builder.build().unwrap();
         assert!(matcher.matched("a.tmp", false).is_ignore());
         assert!(matcher.matched("x.log", false).is_ignore());
-        assert_eq!(brace_depth(r"\{\{\{a"), 0);
+        assert_eq!(brace_count(r"\{\{\{a"), 0);
     }
 
     /// A `.gitignore` swapped for a FIFO is skipped without blocking the walk.
