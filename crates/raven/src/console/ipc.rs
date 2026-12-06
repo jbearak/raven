@@ -527,6 +527,17 @@ mod transport_tests {
         let mut line = String::new();
         r.read_line(&mut line).unwrap();
         assert!(line.contains("\"ok\""), "got {line:?}");
+        // The reply can arrive before the subscriber is registered (#914);
+        // wait for the registration so the overlong line hits a subscribed
+        // connection.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while subscribers.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "subscriber never registered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(subscribers.lock().unwrap().len(), 1);
 
         s.write_all(&vec![b'x'; 64 * 1024 * 1024 + 1]).unwrap();
