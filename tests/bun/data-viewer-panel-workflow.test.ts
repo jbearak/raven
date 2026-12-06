@@ -332,3 +332,39 @@ describe('refresh', () => {
         expect(last(wv, 'replace').sort.keys).toEqual([]);
     });
 });
+
+describe('malformed webview messages', () => {
+    test('are logged and ignored, never thrown into the message listener', async () => {
+        const rejections: unknown[] = [];
+        const onRejection = (err: unknown) => { rejections.push(err); };
+        process.on('unhandledRejection', onRejection);
+        cleanups.push(() => { process.off('unhandledRejection', onRejection); });
+        const { panel, wv } = await setup();
+        // The trace channel is a module singleton made by whichever suite
+        // ran first, so read the panel's log calls directly.
+        const logs: string[] = [];
+        panel.log = (line: string) => { logs.push(line); };
+        const gen = await ready(wv);
+        const before = wv.posted.length;
+        for (const m of [
+            null,
+            42,
+            'getRows',
+            { type: 'toString' },
+            { type: 'getRows', panelGeneration: gen, requestId: 1, viewportGeneration: 1, start: 0, end: 2 },
+            { type: 'copy', panelGeneration: gen, requestId: 2, labelsOn: true, formatOn: true, digits: 3, includeHeader: false },
+            { type: 'setSort', panelGeneration: gen, requestId: 3, keys: 'x', labelsOn: true, formatOn: true, digits: 3 },
+            { type: 'saveLayout', panelGeneration: gen, schemaHash: 'h' },
+        ]) {
+            expect(() => wv.deliver(m)).not.toThrow();
+        }
+        await flush(20);
+        expect(rejections).toEqual([]);
+        expect(wv.posted.length).toBe(before);
+        expect(logs.filter(l => l.includes('ignored a malformed webview message'))).toHaveLength(8);
+        // The panel still serves well-formed requests afterwards.
+        wv.deliver({ type: 'getRows', panelGeneration: gen, requestId: 9, viewportGeneration: 1, start: 0, end: 2, columns: [0] });
+        await flush();
+        expect(last(wv, 'rows')).toMatchObject({ requestId: 9, start: 0, end: 2 });
+    });
+});

@@ -1342,6 +1342,27 @@ describe('DataViewerPanel: non-finite filter values over JSON', () => {
         await flush();
         const applied = fakeWebview.posted.find(m => m.type === 'filterApplied' && m.requestId === 91) as any;
         expect(applied.nrowFiltered).toBe(0);
+        // The echo carries NaN (sent as its sentinel), not null, so the
+        // chip strip can render the bound.
+        expect(applied.filter.entries[0].predicate.value).toEqual({ $nf: 'NaN' });
+    });
+
+    test.each([
+        ['y != null', { kind: 'numCompare', op: '!=', value: null }],
+        ['y not between null and 3', { kind: 'numNotBetween', lo: null, hi: 3, inclusive: true }],
+        ['y != NaN (sentinel)', { kind: 'numCompare', op: '!=', value: { $nf: 'NaN' } }],
+    ])('a non-number bound matches nothing for every operator: %s', async (_name, predicate) => {
+        const { fakeWebview } = await setupPanel();
+        fakeWebview.deliverFromWebview({ type: 'webviewReady' });
+        await flush();
+        const init = fakeWebview.posted.find(m => m.type === 'init') as any;
+        fakeWebview.deliverFromWebview(json({
+            type: 'setFilters', panelGeneration: init.panelGeneration, requestId: 92, labelsOn: true,
+            entries: [{ id: 'e1', columnIndex: 1, predicate, enabled: true, includeMissing: false }],
+        }));
+        await flush();
+        const applied = fakeWebview.posted.find(m => m.type === 'filterApplied' && m.requestId === 92) as any;
+        expect(applied.nrowFiltered).toBe(0);
     });
 
     test('editing y < Inf to y < -Inf refilters (cache keys keep the sign)', async () => {

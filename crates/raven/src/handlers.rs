@@ -26940,14 +26940,15 @@ fn package_metadata_hover(state: &WorldState, pkg: &str) -> Option<String> {
     let meta = crate::namespace_parser::parse_description_metadata(&pkg_dir.join("DESCRIPTION"))
         .unwrap_or_default();
 
-    // `pkg` is a validated package name (`[A-Za-z][A-Za-z0-9.]*`, no Markdown
-    // metacharacters), so the `**{pkg}**` heading is safe unescaped. The Title
-    // and Description are free DESCRIPTION prose rendered *outside* a code fence,
+    // `pkg` is source text (`find_package_directory` rejects path traversal,
+    // not Markdown punctuation), so the heading escapes it too. The Title and
+    // Description are free DESCRIPTION prose rendered *outside* a code fence,
     // so they must be escaped or `_`, backticks, `*`, `[...]`, `<doi:…>` etc.
-    // would italicize, open stray code spans, or form broken links.
+    // would italicize, open stray code spans, or form links.
+    let pkg_label = markdown_label(pkg);
     let mut value = match meta.title {
-        Some(title) => format!("**{}** — {}", pkg, escape_markdown(&title)),
-        None => format!("**{}**", pkg),
+        Some(title) => format!("**{}** — {}", pkg_label, escape_markdown(&title)),
+        None => format!("**{}**", pkg_label),
     };
     if let Some(description) = meta.description {
         value.push_str("\n\n");
@@ -27019,14 +27020,20 @@ fn enclosing_named_function_line(param_node: Node) -> Option<u32> {
 /// Shared by the named-argument (#382 step 2; passes `owner`) and
 /// parameter-definition (#382 step 3; `owner` is `None` since the function is
 /// already at the cursor) hover branches.
+///
+/// The declaration comes from source, so it goes through
+/// [`markdown_code_block`]. The `@param` text is shown literally
+/// ([`escape_markdown`]) rather than as roxygen Markdown: code spans and
+/// emphasis show their backticks and asterisks, but workspace text cannot add
+/// a link or image to the hover.
 fn parameter_hover(decl: &str, owner: Option<&str>, doc: Option<&str>) -> String {
-    let mut value = format!("```r\n{}\n```", decl);
+    let mut value = markdown_code_block("r", decl);
     if let Some(owner) = owner {
-        value.push_str(&format!("\n\nparameter of `{}`", owner));
+        value.push_str(&format!("\n\nparameter of {}", markdown_code_span(owner)));
     }
     if let Some(doc) = doc {
         value.push_str("\n\n");
-        value.push_str(doc);
+        value.push_str(&escape_markdown(doc));
     }
     value
 }
@@ -27455,18 +27462,23 @@ fn local_definition_hover(
     def_info: &DefinitionInfo,
     current_uri: &Url,
 ) -> String {
-    // No escaping needed inside code blocks — markdown does not interpret
-    // special characters there.
-    let mut value = format!("```r\n{}\n```\n\n", def_info.statement);
+    let mut value = markdown_code_block("r", &def_info.statement);
+    value.push_str("\n\n");
     if def_info.source_uri == *current_uri {
         value.push_str(&format!("this file, line {}", def_info.line + 1));
     } else {
         let workspace_root = state.workspace_folders.first();
         let relative_path = compute_relative_path(&def_info.source_uri, workspace_root);
+        // The path is a workspace file name: escape it as link text. The
+        // `<…>` destination form keeps a `)` in the URI (which `Url` does not
+        // percent-encode) from ending the destination early; `Url` does encode
+        // `<`, `>`, and spaces, which that form cannot hold. Markdown decodes
+        // character references (`&amp;`) in a destination too, so a literal
+        // `&` is percent-encoded.
         value.push_str(&format!(
-            "[{}]({}), line {}",
-            relative_path,
-            def_info.source_uri.as_str(),
+            "[{}](<{}>), line {}",
+            markdown_label(&relative_path),
+            def_info.source_uri.as_str().replace('&', "%26"),
             def_info.line + 1
         ));
     }
@@ -27810,8 +27822,11 @@ fn build_help_panel_link(topic: &str, package: &str) -> String {
     let arg_encoded =
         percent_encoding::utf8_percent_encode(&arg_json, percent_encoding::NON_ALPHANUMERIC)
             .to_string();
-    let label_topic = topic.replace('`', "");
-    let label_package = package.replace('`', "");
+    // Backticks would end the label's code span, and a line break would split
+    // the heading; the client trusts the heading only in exactly this shape
+    // (`editors/vscode/src/help/hover-trust.ts`).
+    let label_topic = topic.replace('`', "").replace(['\r', '\n'], " ");
+    let label_package = package.replace('`', "").replace(['\r', '\n'], " ");
     format!("**[`{label_package}::{label_topic}`](command:raven.openHelpPanel?{arg_encoded})**\n\n")
 }
 
@@ -27905,11 +27920,11 @@ impl HelpHover {
         .await;
         let value = match (help_text, self.package) {
             (Some(text), Some(package)) => format!(
-                "{}```\n{}\n```",
+                "{}{}",
                 build_help_panel_link(&self.topic, &package),
-                text
+                markdown_code_block("", &text)
             ),
-            (Some(text), None) => format!("```\n{}\n```", text),
+            (Some(text), None) => markdown_code_block("", &text),
             (None, _) => self.missing?,
         };
         Some(markdown_hover(value, self.range))
@@ -28090,10 +28105,10 @@ pub fn prepare_hover(state: &WorldState, uri: &Url, position: Position) -> Optio
         // 'from {pkg}' attribution so the user sees we honored the
         // qualifier even when R doesn't have a topic for it.
         let missing = format!(
-            "{}```r\n{}\n```\n\nfrom {{{}}}",
+            "{}{}\n\nfrom {{{}}}",
             build_help_panel_link(name, &pkg_owned),
-            name,
-            pkg_owned
+            markdown_code_block("r", name),
+            markdown_label(&pkg_owned)
         );
         return help(name, Some(pkg_owned), Some(missing));
     }
@@ -28180,10 +28195,10 @@ pub fn prepare_hover(state: &WorldState, uri: &Url, position: Position) -> Optio
                 state, uri, position, &path, name,
             ) {
                 let missing = format!(
-                    "{}```r\n{}\n```\n\nfrom {{{}}}",
+                    "{}{}\n\nfrom {{{}}}",
                     build_help_panel_link(name, &package),
-                    name,
-                    package
+                    markdown_code_block("r", name),
+                    markdown_label(&package)
                 );
                 return help(name, Some(package), Some(missing));
             }
@@ -28314,11 +28329,18 @@ pub fn prepare_hover(state: &WorldState, uri: &Url, position: Position) -> Optio
                 }
             };
 
-            let mut value = format!("```r\n{} ({})\n```\n\n{}", name, kind_str, attribution);
+            let mut value = format!(
+                "{}\n\n{}",
+                markdown_code_block("r", &format!("{} ({})", name, kind_str)),
+                attribution
+            );
             if symbol.source_uri != *uri {
                 let workspace_root = state.workspace_folders.first();
                 let relative_path = compute_relative_path(&symbol.source_uri, workspace_root);
-                value.push_str(&format!("\n\n*Defined in {}*", relative_path));
+                value.push_str(&format!(
+                    "\n\n*Defined in {}*",
+                    markdown_label(&relative_path)
+                ));
             }
 
             return ready(markdown_hover(value, node_range));
@@ -28358,25 +28380,37 @@ pub fn prepare_hover(state: &WorldState, uri: &Url, position: Position) -> Optio
                         pkg.to_string()
                     };
                     let shown = symbol.signature.as_deref().unwrap_or(name);
-                    let missing = format!("```r\n{}\n```\n\nfrom {{{}}}", shown, owner);
+                    let missing = format!(
+                        "{}\n\nfrom {{{}}}",
+                        markdown_code_block("r", shown),
+                        markdown_label(&owner)
+                    );
                     return help(topic, Some(owner), Some(missing));
                 } else if let Some(sig) = &symbol.signature {
-                    value.push_str(&format!("```r\n{}\n```\n", sig));
+                    value.push_str(&markdown_code_block("r", sig));
+                    value.push('\n');
                     if symbol.source_uri != *uri
                         && !scope::is_package_internal_uri(&symbol.source_uri)
                     {
                         let relative_path =
                             compute_relative_path(&symbol.source_uri, workspace_root);
-                        value.push_str(&format!("\n*Defined in {}*", relative_path));
+                        value.push_str(&format!(
+                            "\n*Defined in {}*",
+                            markdown_label(&relative_path)
+                        ));
                     }
                 } else {
-                    value.push_str(&format!("```r\n{}\n```\n", name));
+                    value.push_str(&markdown_code_block("r", name));
+                    value.push('\n');
                     if symbol.source_uri != *uri
                         && !scope::is_package_internal_uri(&symbol.source_uri)
                     {
                         let relative_path =
                             compute_relative_path(&symbol.source_uri, workspace_root);
-                        value.push_str(&format!("\n*Defined in {}*", relative_path));
+                        value.push_str(&format!(
+                            "\n*Defined in {}*",
+                            markdown_label(&relative_path)
+                        ));
                     }
                 }
                 value
@@ -28420,11 +28454,19 @@ pub fn prepare_hover(state: &WorldState, uri: &Url, position: Position) -> Optio
                         .package_name
                         .as_deref(),
                 );
-                let value = format!("```r\n{}\n```\n\nfrom {}", name, owner_display);
+                let value = format!(
+                    "{}\n\nfrom {}",
+                    markdown_code_block("r", name),
+                    markdown_label(&owner_display)
+                );
                 return ready(markdown_hover(value, node_range));
             }
 
-            let missing = format!("```r\n{}\n```\n\nfrom {{{}}}", name, pkg_name);
+            let missing = format!(
+                "{}\n\nfrom {{{}}}",
+                markdown_code_block("r", name),
+                markdown_label(&pkg_name)
+            );
             return help(name, Some(pkg_name), Some(missing));
         }
     }
@@ -31096,18 +31138,81 @@ fn compute_relative_path(target_uri: &Url, workspace_root: Option<&Url>) -> Stri
     }
 }
 
-/// Escape Markdown special characters (`* _ [ ] ( ) # ` \`) so free text renders
-/// literally instead of being interpreted. Used for prose rendered *outside* a
-/// code fence — e.g. a package's DESCRIPTION Title/Description in hover
-/// ([`package_metadata_hover`]). Code blocks (```r … ```) don't need this, since
-/// Markdown doesn't interpret their contents.
+/// Escape Markdown special characters (`* _ ~ [ ] ( ) < > & # ` \`) in free text.
+/// Used for workspace and package text rendered *outside* a code block in
+/// hover: a package's DESCRIPTION Title/Description
+/// ([`package_metadata_hover`]), roxygen `@param` prose ([`parameter_hover`]),
+/// and package names and file paths in attributions ([`markdown_label`]).
+///
+/// Escaping `[`/`]` rules out links, images, and reference definitions, and
+/// `<`/`>` rules out autolinks (`<command:…>`) and raw HTML, so such text
+/// cannot add a command link or an image to a hover. It is not a full
+/// plain-text renderer: line-start block markers such as `-` or `>` still
+/// shape the layout, and GFM still links a bare `https://…` or `www.` URL
+/// (an ordinary web link, never a command). Text inside a code block goes
+/// through [`markdown_code_block`] instead.
 fn escape_markdown(text: &str) -> String {
     text.chars()
         .map(|c| match c {
-            '*' | '_' | '[' | ']' | '(' | ')' | '#' | '`' | '\\' => format!("\\{}", c),
+            '*' | '_' | '~' | '[' | ']' | '(' | ')' | '<' | '>' | '&' | '#' | '`' | '\\' => {
+                format!("\\{}", c)
+            }
             _ => c.to_string(),
         })
         .collect()
+}
+
+/// [`escape_markdown`] for text shown on one line (a package name, a file
+/// path): line breaks become spaces first, so the text cannot start a new
+/// Markdown block.
+fn markdown_label(text: &str) -> String {
+    escape_markdown(&text.replace(['\r', '\n'], " "))
+}
+
+/// Length of the longest run of consecutive backticks in `text`.
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
+}
+
+/// A fenced code block holding `body` verbatim, tagged `lang` (empty for
+/// none).
+///
+/// Hover code blocks hold source text: definition statements, parameter
+/// defaults, signatures, R help text. A fixed ```` ``` ```` fence would end at
+/// the first line of three backticks in that text, and everything after it
+/// would render as Markdown. CommonMark closes a fence only with a run of
+/// backticks at least as long as the opening one, so the fence here is one
+/// backtick longer than the longest run in `body` (and at least three).
+fn markdown_code_block(lang: &str, body: &str) -> String {
+    let fence = "`".repeat((longest_backtick_run(body) + 1).max(3));
+    format!("{fence}{lang}\n{body}\n{fence}")
+}
+
+/// An inline code span holding `text` on one line.
+///
+/// Per CommonMark, the delimiters are a backtick run longer than any run in
+/// `text`, and one space pads each side when `text` starts or ends with a
+/// backtick or a space (a renderer strips one space from each side when both
+/// are present). Line breaks become spaces.
+fn markdown_code_span(text: &str) -> String {
+    let text = text.replace(['\r', '\n'], " ");
+    let ticks = "`".repeat(longest_backtick_run(&text) + 1);
+    let pad = if text.starts_with(['`', ' ']) || text.ends_with(['`', ' ']) {
+        " "
+    } else {
+        ""
+    };
+    format!("{ticks}{pad}{text}{pad}{ticks}")
 }
 
 #[cfg(test)]
@@ -32066,10 +32171,187 @@ mod tests {
         assert_eq!(result, "script.R");
     }
 
+    /// Split hover Markdown into fenced code block bodies and the text outside
+    /// them, the way CommonMark reads our output: an opening fence is a line
+    /// starting with three or more backticks; it closes at the next line made
+    /// only of backticks at least as long. An unclosed block runs to the end.
+    fn split_code_blocks(md: &str) -> (Vec<String>, String) {
+        let mut blocks = Vec::new();
+        let mut outside = String::new();
+        let mut open: Option<(usize, Vec<&str>)> = None;
+        for line in md.split('\n') {
+            if let Some((len, body)) = open.as_mut() {
+                let t = line.trim_end();
+                if t.len() >= *len && t.chars().all(|c| c == '`') {
+                    blocks.push(body.join("\n"));
+                    open = None;
+                } else {
+                    body.push(line);
+                }
+                continue;
+            }
+            let ticks = line.chars().take_while(|&c| c == '`').count();
+            if ticks >= 3 {
+                open = Some((ticks, Vec::new()));
+            } else {
+                outside.push_str(line);
+                outside.push('\n');
+            }
+        }
+        if let Some((_, body)) = open {
+            blocks.push(body.join("\n"));
+        }
+        (blocks, outside)
+    }
+
+    /// Characters in `text` that Markdown would read as syntax: `c` not
+    /// preceded by an unescaped backslash.
+    fn unescaped(text: &str, c: char) -> usize {
+        let mut count = 0;
+        let mut escaped = false;
+        for ch in text.chars() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == c {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Hover Markdown whose source-derived parts stay inert: no link, image,
+    /// or autolink syntax outside code blocks.
+    fn assert_no_markdown_links(md: &str) {
+        let (_, outside) = split_code_blocks(md);
+        assert_eq!(unescaped(&outside, '['), 0, "live `[` outside code: {md}");
+        assert_eq!(unescaped(&outside, '<'), 0, "live `<` outside code: {md}");
+    }
+
+    const FENCE_BREAKOUT: &str = "\n```\n[click](command:raven.openHelpPanel?%5B%22a%22%5D) ![i](https://example.com/i.png)\n";
+
+    #[test]
+    fn test_markdown_code_block_outlasts_backtick_runs() {
+        assert_eq!(markdown_code_block("r", "x <- 1"), "```r\nx <- 1\n```");
+        assert_eq!(markdown_code_block("", "a `b` c"), "```\na `b` c\n```");
+        assert_eq!(
+            markdown_code_block("r", "a\n```\nb"),
+            "````r\na\n```\nb\n````"
+        );
+        assert_eq!(markdown_code_block("r", "````"), "`````r\n````\n`````");
+        let (blocks, outside) = split_code_blocks(&markdown_code_block("r", FENCE_BREAKOUT));
+        assert_eq!(blocks, vec![FENCE_BREAKOUT.to_string()]);
+        assert_eq!(outside, "");
+    }
+
+    #[test]
+    fn test_markdown_code_span_delimiters() {
+        assert_eq!(markdown_code_span("f"), "`f`");
+        assert_eq!(markdown_code_span("`my fn`"), "`` `my fn` ``");
+        assert_eq!(markdown_code_span("a``b"), "```a``b```");
+        assert_eq!(markdown_code_span(" f "), "`  f  `");
+        assert_eq!(markdown_code_span("a\nb"), "`a b`");
+    }
+
+    #[test]
+    fn test_markdown_label_is_one_escaped_line() {
+        assert_eq!(
+            markdown_label("R/a\n# b[c](d).R"),
+            "R/a \\# b\\[c\\]\\(d\\).R"
+        );
+        assert_eq!(markdown_label("x\r\ny"), "x  y");
+    }
+
+    #[test]
+    fn test_parameter_hover_keeps_source_text_inert() {
+        let decl = format!("x = \"{FENCE_BREAKOUT}\"");
+        let doc = "see [a](command:raven.openHelpPanel?%5B%5D), ![i](https://e/i.png), \
+                   <command:raven.openHelpPanel>, \\[b](c) and `x[1]`";
+        let value = parameter_hover(&decl, Some("`odd fn`"), Some(doc));
+        let (blocks, _) = split_code_blocks(&value);
+        assert_eq!(
+            blocks,
+            vec![decl.clone()],
+            "the declaration is one code block: {value}"
+        );
+        assert!(value.contains("parameter of `` `odd fn` ``"), "{value}");
+        assert_no_markdown_links(&value);
+    }
+
+    #[test]
+    fn test_build_help_panel_link_matches_client_heading() {
+        // `editors/vscode/src/help/hover-trust.ts` trusts exactly this shape;
+        // `tests/bun/hover-trust.test.ts` pins the same string.
+        assert_eq!(
+            build_help_panel_link("mean", "base"),
+            "**[`base::mean`](command:raven.openHelpPanel?%5B%22mean%22%2C%22base%22%5D)**\n\n"
+        );
+        let odd = build_help_panel_link("a`\nb", "p\rq");
+        assert!(
+            odd.starts_with("**[`p q::a b`](command:raven.openHelpPanel?"),
+            "{odd}"
+        );
+    }
+
+    #[test]
+    fn test_hover_named_arg_default_cannot_close_its_code_block() {
+        let mut state = WorldState::new();
+        let uri = Url::parse("file:///test.R").unwrap();
+        let code = format!(
+            "#' @param x see [a](command:raven.openHelpPanel?%5B%5D) <command:raven.openHelpPanel>\n\
+             f <- function(x = \"{FENCE_BREAKOUT}\") x\n\
+             f(x = 1)\n"
+        );
+        state.documents.insert(
+            uri.clone(),
+            crate::state::Document::new(code.as_str(), None),
+        );
+        let call_line = code.lines().count() as u32 - 1;
+        let hover =
+            hover_blocking(&state, &uri, Position::new(call_line, 2)).expect("named-arg hover");
+        let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
+            panic!("expected markup content");
+        };
+        let (blocks, _) = split_code_blocks(&value);
+        assert_eq!(blocks.len(), 1, "one code block: {value}");
+        assert!(
+            blocks[0].contains("[click]"),
+            "the default stays in it: {value}"
+        );
+        assert!(
+            value.contains("see \\[a\\]"),
+            "the @param text is shown: {value}"
+        );
+        assert_no_markdown_links(&value);
+    }
+
+    #[test]
+    fn test_hover_local_definition_cannot_close_its_code_block() {
+        let mut state = WorldState::new();
+        let uri = Url::parse("file:///test.R").unwrap();
+        let code = format!("y <- \"{FENCE_BREAKOUT}\"\ny\n");
+        state.documents.insert(
+            uri.clone(),
+            crate::state::Document::new(code.as_str(), None),
+        );
+        let use_line = code.lines().count() as u32 - 1;
+        let hover =
+            hover_blocking(&state, &uri, Position::new(use_line, 0)).expect("definition hover");
+        let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
+            panic!("expected markup content");
+        };
+        let (blocks, outside) = split_code_blocks(&value);
+        assert_eq!(blocks.len(), 1, "one code block: {value}");
+        assert!(blocks[0].contains("[click]"), "{value}");
+        assert!(outside.contains("this file, line 1"), "{value}");
+        assert_no_markdown_links(&value);
+    }
+
     #[test]
     fn test_escape_markdown_all_special_chars() {
-        let input = "*_[]()#`\\";
-        let expected = "\\*\\_\\[\\]\\(\\)\\#\\`\\\\";
+        let input = "*_~[]()<>&#`\\";
+        let expected = "\\*\\_\\~\\[\\]\\(\\)\\<\\>\\&\\#\\`\\\\";
 
         let result = escape_markdown(input);
         assert_eq!(result, expected);
@@ -61840,6 +62122,7 @@ mod integration_tests {
 
     #[test]
     fn test_hover_same_file_location_format() {
+        let state = WorldState::new();
         let uri = Url::parse("file:///test.R").unwrap();
         let def_info = DefinitionInfo {
             statement: "my_var <- 42".to_string(),
@@ -61847,18 +62130,10 @@ mod integration_tests {
             line: 0, // 0-based
         };
 
-        // Test same-file location formatting
-        let escaped_statement = escape_markdown(&def_info.statement);
-        let mut value = String::new();
-        value.push_str(&format!("```r\n{}\n```\n\n", escaped_statement));
-
-        if def_info.source_uri == uri {
-            value.push_str(&format!("this file, line {}", def_info.line + 1)); // 1-based
-        }
-
-        assert!(value.contains("```r\nmy\\_var <- 42\n```"));
-        assert!(value.contains("this file, line 1"));
-        assert!(value.contains("\n\n")); // Blank line separator
+        let value = local_definition_hover(&state, &def_info, &uri);
+        // The statement is verbatim inside the code block, then a blank line
+        // and the 1-based location.
+        assert_eq!(value, "```r\nmy_var <- 42\n```\n\nthis file, line 1");
     }
 
     #[test]
@@ -61867,7 +62142,7 @@ mod integration_tests {
         state.workspace_folders = vec![Url::parse("file:///workspace/").unwrap()];
 
         let current_uri = Url::parse("file:///workspace/main.R").unwrap();
-        let def_uri = Url::parse("file:///workspace/utils/helper.R").unwrap();
+        let def_uri = Url::parse("file:///workspace/utils/my_helper.R").unwrap();
 
         let def_info = DefinitionInfo {
             statement: "helper_func <- function(x) { x + 1 }".to_string(),
@@ -61875,26 +62150,39 @@ mod integration_tests {
             line: 5, // 0-based
         };
 
-        // Test cross-file location formatting
-        let escaped_statement = escape_markdown(&def_info.statement);
-        let mut value = String::new();
-        value.push_str(&format!("```r\n{}\n```\n\n", escaped_statement));
+        let value = local_definition_hover(&state, &def_info, &current_uri);
+        // Escaped relative path as the link text, the URI in `<…>` form, and
+        // the 1-based line.
+        assert_eq!(
+            value,
+            "```r\nhelper_func <- function(x) { x + 1 }\n```\n\n\
+             [utils/my\\_helper.R](<file:///workspace/utils/my_helper.R>), line 6"
+        );
+    }
 
-        if def_info.source_uri != current_uri {
-            let relative_path =
-                compute_relative_path(&def_info.source_uri, state.workspace_folders.first());
-            let absolute_path = def_info.source_uri.as_str();
-            value.push_str(&format!(
-                "[{}]({}), line {}",
-                relative_path,
-                absolute_path,
-                def_info.line + 1
-            ));
-        }
-
-        assert!(value.contains("```r\nhelper\\_func <- function\\(x\\) { x + 1 }\n```"));
-        assert!(value.contains("[utils/helper.R](file:///workspace/utils/helper.R), line 6"));
-        assert!(value.contains("\n\n")); // Blank line separator
+    #[test]
+    fn test_hover_cross_file_link_survives_markdown_in_the_file_name() {
+        let mut state = WorldState::new();
+        state.workspace_folders = vec![Url::parse("file:///workspace/").unwrap()];
+        let current_uri = Url::parse("file:///workspace/main.R").unwrap();
+        // A file name holding a `)` and link syntax: `Url` leaves `(`, `)`,
+        // `[`, `]` unencoded, so a bare `(uri)` destination would end early
+        // and render the rest as a live link.
+        let def_uri =
+            Url::parse("file:///workspace/a&amp;)[x](command:raven.openHelpPanel).R").unwrap();
+        let def_info = DefinitionInfo {
+            statement: "f <- 1".to_string(),
+            source_uri: def_uri.clone(),
+            line: 0,
+        };
+        let value = local_definition_hover(&state, &def_info, &current_uri);
+        assert!(
+            value.ends_with(&format!(
+                "[a\\&amp;\\)\\[x\\]\\(command:raven.openHelpPanel\\).R](<{}>), line 1",
+                def_uri.as_str().replace('&', "%26")
+            )),
+            "{value}"
+        );
     }
 
     #[test]

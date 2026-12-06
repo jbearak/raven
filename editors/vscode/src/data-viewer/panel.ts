@@ -28,6 +28,7 @@ import {
     WebviewToExtension,
 } from './messages';
 import { decodeNonFinite, encodeNonFinite, encodeNonFiniteIfAny } from './wire-format';
+import { isWebviewToExtension } from './webview-message-guard';
 import { composeEffectivePermutation } from './effective-permutation';
 import { isAbortError, isInterruption } from './abort';
 import { isNumericArrowType } from './histograms';
@@ -46,7 +47,7 @@ import type { FilterContext } from './filter';
 import { LayoutStore, schemaHash } from './layout-state';
 import { ToolbarState, ToolbarStateStore } from './toolbar-state';
 import { SortStateStore } from './sort-state';
-import { FilterStateStore } from './filter-state';
+import { FilterStateStore, nullBoundsToNaN } from './filter-state';
 import { build_csp } from './csp';
 import { prependRowNumbers, render_tsv, ResolvedLabels } from './tsv';
 import { generateRCode, rString } from './r-code';
@@ -356,10 +357,34 @@ export class DataViewerPanel {
         });
         // The webview encodes non-finite filter values (`Infinity` from a
         // typed bound or a Value Counts pick), which JSON would turn into
-        // `null`; see `post` for the other direction.
-        this.webviewPanel.webview.onDidReceiveMessage(
-            (m: WebviewToExtension) => { void this.handle(decodeNonFinite(m)); },
-        );
+        // `null`; see `post` for the other direction. The webview is a trust
+        // boundary: a message that fails the shape check is dropped, and a
+        // handler failure is logged rather than left as an unhandled
+        // rejection.
+        this.webviewPanel.webview.onDidReceiveMessage((raw: unknown) => {
+            const fail = (what: string, err: unknown) => {
+                if (this.disposed) return;
+                const why = err instanceof Error ? err.message : String(err);
+                this.log(`data viewer ${this.panelName}: ${what} failed: ${why}`);
+            };
+            let m: unknown;
+            try {
+                m = decodeNonFinite(raw);
+            } catch (err) {
+                fail('decoding a webview message', err);
+                return;
+            }
+            if (!isWebviewToExtension(m)) {
+                this.log(`data viewer ${this.panelName}: ignored a malformed webview message`);
+                return;
+            }
+            const msg: WebviewToExtension = m.type === 'setFilters'
+                ? { ...m, entries: nullBoundsToNaN(m.entries) }
+                : m.type === 'saveFilter'
+                    ? { ...m, filter: { ...m.filter, entries: nullBoundsToNaN(m.filter.entries) } }
+                    : m;
+            this.handle(msg).catch((err: unknown) => fail(msg.type, err));
+        });
     }
 
     /** Post to the webview. A message's `filter` (init, replace, rows,
