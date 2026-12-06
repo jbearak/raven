@@ -274,10 +274,14 @@ function readPersistPreview(): boolean {
  */
 async function cleanupPreviewCache(output: vscode.OutputChannel): Promise<void> {
     const currentSessionId = maybeCurrentSession()?.sessionId ?? '';
-    let sessions: Awaited<ReturnType<typeof listSessionDirs>> = [];
+    let sessions: Awaited<ReturnType<typeof listSessionDirs>>;
     try {
         sessions = await listSessionDirs(ravenKnitRoot());
-    } catch { /* no private knit root available */ }
+    } catch (err) {
+        output.appendLine(`[cleanup] no private preview cache directory: ${(err as Error).message}`);
+        void vscode.window.showErrorMessage('Raven: Knit — could not clean up the preview cache. See output for details.');
+        return;
+    }
     const toRemove = selectStaleSessionDirs({
         sessions,
         currentSessionId,

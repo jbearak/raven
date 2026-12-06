@@ -192,7 +192,10 @@ export function resolveRavenKnitRoot(opts: { tmpdir?: string } = {}): KnitRootRe
         // Windows: `os.tmpdir()` is %LOCALAPPDATA%\Temp, already per-user.
         const root = path.join(tmp, 'raven-knit');
         fs.mkdirSync(root, { recursive: true });
-        return { root, status: 'canonical' };
+        const check = checkPrivateOwnedDir(root, uid);
+        if (check.ok) return { root, status: 'canonical' };
+        // A symlink or junction: use a fresh directory, as on POSIX.
+        return { root: fs.mkdtempSync(`${root}-`), status: 'fallback', reason: `${root}: ${check.reason}` };
     }
     const canonical = path.join(tmp, `raven-knit-${uid}`);
     let reason: string | undefined;
