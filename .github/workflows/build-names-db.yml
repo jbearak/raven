@@ -8,6 +8,12 @@ on:
 permissions:
   contents: write   # to update the names-db Release
 
+# A scheduled run and a manual one must not interleave their uploads: each
+# Release's names.db and checksums.sha256 have to come from the same build.
+concurrency:
+  group: build-names-db
+  cancel-in-progress: false
+
 env:
   NAMES_DB_BUILDER_REF: names-db-builder
 
@@ -58,8 +64,19 @@ jobs:
             --title "names.db (Tier 3 package-export DB)" \
             --notes "Auto-updated by build-names-db.yml" \
             --latest=false 2>/dev/null || true
-          gh release upload names-db dist/names.db dist/checksums.sha256 \
-            --repo "$GITHUB_REPOSITORY" --clobber
+          # `raven packages update` refuses a names.db that doesn't match the
+          # checksums.sha256 beside it, so a half-finished upload is retried,
+          # then the pair is checked as users will download it.
+          for attempt in 1 2 3; do
+            gh release upload names-db dist/names.db dist/checksums.sha256 \
+              --repo "$GITHUB_REPOSITORY" --clobber && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
+          check="$(mktemp -d)"
+          gh release download names-db --repo "$GITHUB_REPOSITORY" \
+            --pattern names.db --pattern checksums.sha256 --dir "$check"
+          ( cd "$check" && sha256sum -c checksums.sha256 )
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -75,18 +92,42 @@ jobs:
           fi
           # Release existence is NOT proof its immutable assets are present: a prior
           # run may have created the Release (or this run just did) but failed before
-          # finishing the upload. Upload only the assets that are missing — never
-          # --clobber — so an already-published asset stays untouched (immutability)
-          # while a partial/empty snapshot gets completed instead of retained broken.
+          # finishing the upload. Assets already published are never replaced
+          # (immutability), and the two files must still match each other, since
+          # `raven packages update` checks names.db against checksums.sha256.
           present="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
             --json assets --jq '.assets[].name')"
-          for f in names.db checksums.sha256; do
-            if grep -qxF "$f" <<<"$present"; then
-              echo "$TAG already has $f; leaving the immutable asset untouched"
-            else
-              echo "$TAG is missing $f; uploading it"
-              gh release upload "$TAG" "dist/$f" --repo "$GITHUB_REPOSITORY"
+          has() { grep -qxF "$1" <<<"$present"; }
+          published="$(mktemp -d)"
+          if has names.db && has checksums.sha256; then
+            echo "$TAG already has both assets; leaving them untouched"
+          elif has names.db; then
+            # An earlier run published its names.db but not the checksum. That
+            # database is the immutable one, so publish its checksum.
+            echo "$TAG is missing checksums.sha256; recording the published names.db's"
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern names.db --dir "$published"
+            ( cd "$published" && sha256sum names.db > checksums.sha256 )
+            gh release upload "$TAG" "$published/checksums.sha256" --repo "$GITHUB_REPOSITORY"
+          elif has checksums.sha256; then
+            # Only the build the published checksum names may join it.
+            echo "$TAG is missing names.db; uploading this build only if it matches"
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern checksums.sha256 --dir "$published"
+            if ! ( cd dist && sha256sum -c "$published/checksums.sha256" ); then
+              echo "::error::$TAG has a checksums.sha256 from another build and no names.db; delete the $TAG Release and rerun"
+              exit 1
             fi
-          done
+            gh release upload "$TAG" dist/names.db --repo "$GITHUB_REPOSITORY"
+          else
+            # names.db first: if the checksum upload then fails, a rerun
+            # recovers through the branch above that derives it.
+            gh release upload "$TAG" dist/names.db --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" dist/checksums.sha256 --repo "$GITHUB_REPOSITORY"
+          fi
+          check="$(mktemp -d)"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern names.db --pattern checksums.sha256 --dir "$check"
+          ( cd "$check" && sha256sum -c checksums.sha256 )
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
