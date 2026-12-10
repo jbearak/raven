@@ -142,14 +142,14 @@ jobs:
         run: find artifacts -type f | sort
 
       - name: Re-upload LSP artifacts
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-lsp-artifacts
           path: artifacts/lsp-*/*
           retention-days: 5
 
       - name: Re-upload VSIX artifacts
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-vscode-artifacts
           path: artifacts/vscode-*/*
