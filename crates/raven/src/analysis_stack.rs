@@ -3,12 +3,11 @@
 //! Raven's analysis passes are recursive: each level of syntax nesting adds
 //! native stack frames. R's grammar makes an operator chain a left-nested
 //! tree, so `x1 + x2 + ... + xN`, a long pipeline, or a generated model
-//! formula is `N` levels deep. The most expensive pass, the scope artifact
-//! walk in `cross_file/scope.rs`, uses about 6.3 KiB of stack per level in a
-//! release build and 23 KiB in a debug build (measured on arm64 macOS). On
-//! default stacks that overflowed, and aborted the process, at about 330
-//! levels on a 2 MiB tokio or rayon thread and about 1300 on an 8 MiB main
-//! thread.
+//! formula is `N` levels deep. Analysis uses about 5.9 KiB of stack per level
+//! in a release build and 24.5 KiB in a debug build (measured on arm64 macOS;
+//! see `nesting_limit`). On default stacks that overflowed, and aborted the
+//! process, at about 350 levels on a 2 MiB tokio or rayon thread and about
+//! 1400 on an 8 MiB main thread.
 //!
 //! So every thread that can walk a tree gets [`stack_size`] instead:
 //!
@@ -45,16 +44,53 @@ const MIB: usize = 1024 * 1024;
 
 /// Stack reserved for each analysis thread when address space is not rationed.
 ///
-/// 128 MiB is about 20,000 nesting levels in a release build and 5700 in a
-/// debug build, at the per-level costs in the module docs.
+/// 128 MiB overflows at about 22,500 nesting levels in a release build and
+/// 6000 in a debug build; `nesting_limit` stops well short of both.
 pub const ANALYSIS_STACK_SIZE: usize = 128 * MIB;
 
-/// Allow 24 levels per MiB of reserved stack, or 3072 levels on the usual
-/// 128 MiB stack. At 23 KiB per level that uses about 54% of the stack in
-/// debug builds, leaving room for callers and differences between platforms.
-/// Use the same limit in release builds so diagnostics agree.
+/// Nesting levels allowed per MiB of analysis stack in a release build:
+/// 8192 levels on the usual 128 MiB stack, 128 on the 2 MiB floor.
+///
+/// Measured on arm64 macOS with every command and the language-server
+/// requests an editor sends, the per-level cost was the same within 2% for
+/// operator chains, pipelines, nested `function()` and `\(x)` definitions
+/// (bare and with braced bodies), nested `if` (bare and braced) and `for`,
+/// unary chains (`!!!` and `-(-(...))`), nested calls and subsets, and
+/// assignment chains: about 5.9 KiB. Bare `((( )))` and `{{{ }}}` could not
+/// be measured alone: tree-sitter-r stops matching brackets after about 1024
+/// levels, so deeper input is a syntax error, not a deeper tree. A release build
+/// overflowed at about 352 levels on 2 MiB, 1400 on 8 MiB, 2850 on 16 MiB, and
+/// (`raven check` on nested `function()` definitions) between 22,000 and
+/// 23,000 on 128 MiB. The limit uses about 37% of the
+/// stack, which leaves room for other platforms' frame sizes. R itself stops
+/// a `+` chain or a pipeline at about 5000 terms, so ordinary and generated
+/// code fits.
+const RELEASE_LEVELS_PER_MIB: usize = 64;
+
+/// Nesting levels allowed per MiB in a debug build: 2560 levels on 128 MiB,
+/// 40 on 2 MiB. Unoptimized frames cost about 24.5 KiB per level, overflowing
+/// at about 84 levels on 2 MiB, 335 on 8 MiB, and 6000 on 128 MiB, so the
+/// limit uses about 48% of the stack. Tests run the debug binary at this
+/// limit (`tests/deep_nesting.rs`).
+const DEBUG_LEVELS_PER_MIB: usize = 20;
+
+/// The deepest syntax tree that analysis accepts. Deeper trees are rejected
+/// by `parser_pool::check_depth` before any recursive pass. It scales with
+/// [`stack_size`], so it is lower where address space is rationed.
 pub(crate) fn nesting_limit() -> usize {
-    stack_size() / MIB * 24
+    nesting_limit_for(stack_size(), cfg!(debug_assertions))
+}
+
+/// The limit for a `stack`-byte analysis stack in a debug or release build.
+/// The build profile sets the rate because unoptimized frames are about four
+/// times as large.
+fn nesting_limit_for(stack: usize, debug_build: bool) -> usize {
+    let per_mib = if debug_build {
+        DEBUG_LEVELS_PER_MIB
+    } else {
+        RELEASE_LEVELS_PER_MIB
+    };
+    stack / MIB * per_mib
 }
 
 /// The default stack of a tokio, rayon, or `std` thread: what every analysis
@@ -229,6 +265,20 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn nesting_limit_depends_on_the_build_profile() {
+        // Release: well above R's own ~5000-term limit on the usual stack,
+        // and above ordinary code on the 2 MiB floor.
+        assert_eq!(nesting_limit_for(ANALYSIS_STACK_SIZE, false), 8192);
+        assert_eq!(nesting_limit_for(DEFAULT_THREAD_STACK_SIZE, false), 128);
+        assert_eq!(nesting_limit_for(ANALYSIS_STACK_SIZE, true), 2560);
+        assert_eq!(nesting_limit_for(DEFAULT_THREAD_STACK_SIZE, true), 40);
+        assert_eq!(
+            nesting_limit(),
+            nesting_limit_for(stack_size(), cfg!(debug_assertions))
+        );
+    }
 
     #[test]
     fn unlimited_address_space_gets_the_full_stack() {

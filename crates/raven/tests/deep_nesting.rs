@@ -230,21 +230,78 @@ fn excessive_chain() -> String {
     )
 }
 
-const DEPTH_MESSAGE: &str = "File is nested too deeply to analyze (depth 100001, limit 3072)";
+/// The limit in the message depends on the build profile and the stack.
+const DEPTH_PREFIX: &str = "File is nested too deeply to analyze (depth 100001, limit ";
 
-#[test]
-fn check_reports_excessive_nesting() {
-    let ws = workspace(&[("chain.R", excessive_chain())]);
-    let output = raven(ws.path(), &["check", "--format", "json", "."], 1);
+/// The `(depth, limit)` that `raven check` reports for the one file in `ws`,
+/// which must be over the limit.
+fn rejected_depth(ws: &Path) -> (usize, usize) {
+    let output = raven(ws, &["check", "--format", "json", "."], 1);
     let diagnostics: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
     let diagnostic = &diagnostics[0]["diagnostic"];
     assert_eq!(diagnostic["code"], "nesting-limit");
-    assert_eq!(diagnostic["message"], DEPTH_MESSAGE);
     assert_eq!(
         diagnostic["range"]["start"],
         json!({"line": 0, "character": 0})
     );
+    let message = diagnostic["message"].as_str().unwrap();
+    let numbers = message
+        .strip_prefix("File is nested too deeply to analyze (depth ")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.split_once(", limit "))
+        .unwrap_or_else(|| panic!("unexpected message: {message}"));
+    (numbers.0.parse().unwrap(), numbers.1.parse().unwrap())
+}
+
+#[test]
+fn check_reports_excessive_nesting() {
+    let ws = workspace(&[("chain.R", excessive_chain())]);
+    let (depth, limit) = rejected_depth(ws.path());
+    assert_eq!(depth, 100_001);
+    assert!(limit < depth, "{limit}");
+}
+
+/// `f <- function() function() ... 1`. Nested definitions cost as much stack
+/// per level as any shape measured (see `analysis_stack`), and analysing them
+/// takes linear time, so a test can afford one at the full limit.
+fn nested_functions(levels: usize) -> String {
+    format!("f <- {}1\n", "function() ".repeat(levels))
+}
+
+/// A file exactly at the limit is analysed: `raven check`, `graph`, `parse`,
+/// and `lint` finish, and the language server answers an editor's requests,
+/// with the scan spread over the worker pool. One level more is rejected.
+/// The limit is read from the binary, so this runs at whatever limit the
+/// test profile and this machine give.
+#[test]
+fn file_at_the_nesting_limit_is_analysed() {
+    // Depth is linear in the number of definitions; two rejected files give
+    // the offset, and the message gives the limit.
+    let probe = |levels| rejected_depth(workspace(&[("f.R", nested_functions(levels))]).path());
+    let (depth, limit) = probe(20_000);
+    let offset = depth - 20_000;
+    assert_eq!(probe(19_999), (19_999 + offset, limit));
+    let at_limit = nested_functions(limit - offset);
+
+    let over = workspace(&[("f.R", nested_functions(limit - offset + 1))]);
+    assert_eq!(rejected_depth(over.path()), (limit + 1, limit));
+
+    let ws = with_helpers(("f.R", at_limit.clone()), 8);
+    let output = raven(ws.path(), &["check", "--format", "json", "."], 0);
+    assert_eq!(
+        output.stdout,
+        b"[]\n",
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_graph(ws.path(), 9);
+    parse(ws.path(), &["f.R"]);
+    raven(ws.path(), &["lint", "."], 0);
+
+    let mut server = Server::start(ws.path());
+    open_and_query(&mut server, ws.path(), "f.R", &at_limit, &[], "function", 1);
+    server.shutdown();
 }
 
 /// The top-level members of a JSON object as `(key, raw value)` pairs, found
@@ -669,7 +726,9 @@ fn language_server_recovers_from_excessive_nesting() {
         "textDocument/didOpen",
         json!({"textDocument": {"uri": uri, "languageId": "r", "version": 1, "text": source}}),
     );
-    assert_eq!(server.diagnostics(&uri, |_| true), [DEPTH_MESSAGE]);
+    let published = server.diagnostics(&uri, |_| true);
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert!(published[0].starts_with(DEPTH_PREFIX), "{published:?}");
     let params = json!({"textDocument": {"uri": uri}});
     assert_eq!(
         server.request("textDocument/documentSymbol", params.clone()),

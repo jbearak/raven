@@ -28,8 +28,8 @@ where
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NestingError {
-    depth: usize,
-    limit: usize,
+    pub(crate) depth: usize,
+    pub(crate) limit: usize,
 }
 
 impl std::fmt::Display for NestingError {
