@@ -19,14 +19,18 @@ pub struct LoadedToml {
 /// if the file cannot be read or parsed; warnings are still collected when a
 /// recoverable schema issue is encountered (unknown keys).
 pub fn load(path: &Path) -> Option<LoadedToml> {
-    let text = match crate::bounded_read::read_regular_to_string(path) {
+    load_with_metadata(path).map(|(loaded, _)| loaded)
+}
+
+pub(super) fn load_with_metadata(path: &Path) -> Option<(LoadedToml, std::fs::Metadata)> {
+    let (text, metadata) = match crate::bounded_read::read_regular_to_string_with_metadata(path) {
         Ok(t) => t,
         Err(e) => {
             log::warn!("raven.toml: cannot read {}: {}", path.display(), e);
             return None;
         }
     };
-    load_str(&text, &path.display().to_string())
+    Some((load_str(&text, &path.display().to_string())?, metadata))
 }
 
 /// Pure variant for testing.

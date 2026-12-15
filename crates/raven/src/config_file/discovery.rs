@@ -45,17 +45,6 @@ pub enum DiscoveredConfig {
     None,
 }
 
-/// Walk upward from `start` (inclusive) toward the filesystem root, returning
-/// the first `raven.toml` found. If none is found, return the first `.lintr`
-/// allowed by [`DiscoveryOptions`] on the same walk. The default options skip
-/// the literal home-directory `.lintr`; workspace and non-home ancestor `.lintr`
-/// files are still eligible. Walks at most `MAX_DEPTH` levels.
-///
-/// The walk is **lexical**: it consults `Path::parent` without canonicalizing
-/// symlinks, so opening a symlinked workspace searches the link's parent
-/// chain rather than the real parent chain. Infinite loops are impossible
-/// because of the `MAX_DEPTH` bound, but if a user reports surprising
-/// discovery behavior across symlinks, the canonicalize-once fix lives here.
 pub(crate) const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +130,23 @@ pub(crate) fn ancestor_dirs(start: &Path) -> impl Iterator<Item = &Path> {
     std::iter::successors(Some(start), |dir| dir.parent()).take(MAX_DEPTH)
 }
 
+/// Walk upward from `start` (inclusive) toward the filesystem root, returning
+/// the first `raven.toml` found. If none is found, return the first `.lintr`
+/// allowed by [`DiscoveryOptions`] on the same walk. The default options skip
+/// the literal home-directory `.lintr`; workspace and non-home ancestor `.lintr`
+/// files are still eligible. Walks at most `MAX_DEPTH` levels.
+///
+/// The walk is **lexical**: it consults `Path::parent` without canonicalizing
+/// symlinks, so opening a symlinked workspace searches the link's parent
+/// chain rather than the real parent chain. Infinite loops are impossible
+/// because of the `MAX_DEPTH` bound, but if a user reports surprising
+/// discovery behavior across symlinks, the canonicalize-once fix lives here.
+///
+/// On Unix the shared loader honors executable and library paths from a
+/// `raven.toml` above `start` only when the file belongs to the effective user
+/// or root, has no group or world write bits, and its directory either has no
+/// such bits or is sticky. Windows has no ownership or mode check. Explicit
+/// configs bypass discovery.
 pub fn find_config_with_options(start: &Path, options: &DiscoveryOptions) -> DiscoveredConfig {
     let mut lintr_fallback: Option<PathBuf> = None;
 

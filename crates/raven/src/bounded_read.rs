@@ -122,11 +122,20 @@ pub(crate) async fn read_regular_file_async(path: &Path) -> io::Result<Vec<u8>> 
         .unwrap_or_else(|error| Err(io::Error::other(error)))
 }
 
-/// Read a project file as strict UTF-8 text, like `fs::read_to_string`, through
-/// [`read_regular_file`].
+/// Read a project file as strict UTF-8 text, like `fs::read_to_string`, with
+/// the same limits as [`read_regular_file`].
 pub(crate) fn read_regular_to_string(path: &Path) -> io::Result<String> {
-    String::from_utf8(read_regular_file(path)?)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    read_regular_to_string_with_metadata(path).map(|(text, _)| text)
+}
+
+/// Return metadata from the same handle as the text so permission checks
+/// cannot accidentally inspect a replacement file at the same path.
+pub(crate) fn read_regular_to_string_with_metadata(path: &Path) -> io::Result<(String, Metadata)> {
+    let (file, metadata) = open_regular_file(path)?;
+    let bytes = read_capped(&file, metadata.len(), MAX_UNTRUSTED_FILE_BYTES)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok((text, metadata))
 }
 
 #[cfg(test)]

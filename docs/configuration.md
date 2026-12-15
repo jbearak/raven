@@ -22,6 +22,8 @@ In VS Code, **Raven: Create raven.toml** writes a starter file (see [Scaffold co
 
 Raven walks upward from the active project root looking for `raven.toml`. The active project root is the first workspace folder in editors, `--workspace` for `raven check`, and the working directory for `raven lint`.
 
+On Unix, Raven ignores `packages.rPath` and `packages.additionalLibraryPaths` in a `raven.toml` found above the project root if someone other than you or root owns it, the file is group- or world-writable, or its directory is group- or world-writable without the sticky bit. Other settings still apply, and this check skips files at the project root or passed with `--config`.
+
 If no `raven.toml` is found, Raven reads `.lintr` for linting settings only (a subset; see [Linting](linting.md#migrating-from-lintr)). The literal home-directory `~/.lintr` is ignored by default, so user-level `lintr` preferences don't silently affect every project. In VS Code, set `raven.linting.readHomeLintr = true` to include it; in the CLI, pass it explicitly with `--config ~/.lintr`.
 
 In multi-root workspaces, open a project folder directly when you need a different folder-specific project config.

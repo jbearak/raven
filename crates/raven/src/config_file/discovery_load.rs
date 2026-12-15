@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::{
     ConfigFileKind, DiscoveredConfig, DiscoveryOptions, find_config_with_options, load_lintr,
-    load_toml,
+    strip_project_executable_paths, toml_loader,
 };
 
 /// Outcome of discovering and loading a project config from a directory.
@@ -53,7 +53,7 @@ pub fn resolve_explicit_config_path(base: &Path, explicit: &Path) -> PathBuf {
 }
 
 pub fn load_explicit_config(path: &Path) -> Option<LoadedConfig> {
-    load_config_at_path(path)
+    load_config_at_path(path, None)
 }
 
 pub fn load_explicit_config_from_base(
@@ -64,18 +64,59 @@ pub fn load_explicit_config_from_base(
     load_explicit_config(&path).map(|loaded| (path, loaded))
 }
 
-fn load_config_at_path(path: &Path) -> Option<LoadedConfig> {
+fn load_config_at_path(path: &Path, search_start: Option<&Path>) -> Option<LoadedConfig> {
     let kind = ConfigFileKind::from_path(path).unwrap_or(ConfigFileKind::RavenToml);
     match kind {
         ConfigFileKind::Lintr => load_lintr(path).map(|loaded| LoadedConfig {
             settings: loaded.settings,
             warnings: loaded.warnings,
         }),
-        ConfigFileKind::RavenToml => load_toml(path).map(|loaded| LoadedConfig {
-            settings: loaded.settings,
-            warnings: loaded.warnings,
-        }),
+        ConfigFileKind::RavenToml => {
+            let (mut loaded, metadata) = toml_loader::load_with_metadata(path)?;
+            if let Some(root) = search_start
+                && let Some(dir) = path.parent()
+                && dir != root
+                && let Some(reason) = ancestor_path_rejection(dir, &metadata)
+                && strip_project_executable_paths(&mut loaded.settings)
+            {
+                loaded.warnings.push(format!(
+                    "{}: ignoring packages.rPath and packages.additionalLibraryPaths because {reason}",
+                    path.display()
+                ));
+            }
+            Some(LoadedConfig {
+                settings: loaded.settings,
+                warnings: loaded.warnings,
+            })
+        }
     }
+}
+
+/// Check the opened file, including the target of a symlink. A sticky directory
+/// allows shared writes but prevents other users from replacing an owned file.
+#[cfg(unix)]
+fn ancestor_path_rejection(dir: &Path, file: &std::fs::Metadata) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if file.uid() != 0 && file.uid() != unsafe { libc::geteuid() } {
+        return Some("the ancestor config is owned by neither the current user nor root");
+    }
+    if file.mode() & 0o022 != 0 {
+        return Some("the ancestor config is group- or world-writable");
+    }
+    let Ok(directory) = dir.metadata() else {
+        return Some("the ancestor directory permissions could not be checked");
+    };
+    if directory.mode() & 0o022 != 0 && directory.mode() & 0o1000 == 0 {
+        return Some("the ancestor directory is group- or world-writable without the sticky bit");
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn ancestor_path_rejection(_: &Path, _: &std::fs::Metadata) -> Option<&'static str> {
+    None
 }
 
 /// Discover the nearest project config (`raven.toml` beats `.lintr`) at or above
@@ -92,7 +133,7 @@ pub fn discover_and_load_with_options(
 ) -> DiscoveredLoad {
     match find_config_with_options(search_start, options) {
         DiscoveredConfig::RavenToml(path) | DiscoveredConfig::Lintr(path) => {
-            match load_config_at_path(&path) {
+            match load_config_at_path(&path, Some(search_start)) {
                 Some(loaded) => DiscoveredLoad::Loaded {
                     path,
                     settings: loaded.settings,
@@ -156,6 +197,91 @@ mod tests {
                 assert_eq!(path, tmp.path().join("raven.toml"))
             }
             other => panic!("expected LoadFailed, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    mod ancestor_paths {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn project(file_mode: u32, dir_mode: u32) -> TempDir {
+            let tmp = TempDir::new().unwrap();
+            fs::create_dir(tmp.path().join("proj")).unwrap();
+            let path = tmp.path().join("raven.toml");
+            fs::write(
+                &path,
+                r#"[packages]
+rPath = "/test/R"
+additionalLibraryPaths = ["/test/lib"]
+enabled = true
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(file_mode)).unwrap();
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(dir_mode)).unwrap();
+            tmp
+        }
+
+        fn discover(root: &Path) -> LoadedConfig {
+            let DiscoveredLoad::Loaded {
+                settings, warnings, ..
+            } = discover_and_load(root)
+            else {
+                panic!("expected a loaded config");
+            };
+            assert_eq!(settings["packages"]["enabled"], true);
+            LoadedConfig { settings, warnings }
+        }
+
+        fn assert_paths_kept(loaded: LoadedConfig) {
+            assert_eq!(loaded.settings["packages"]["rPath"], "/test/R");
+            assert_eq!(
+                loaded.settings["packages"]["additionalLibraryPaths"][0],
+                "/test/lib"
+            );
+            assert!(loaded.warnings.is_empty());
+        }
+
+        #[test]
+        fn writable_ancestor_drops_only_executable_paths() {
+            for mode in [0o664, 0o646] {
+                let tmp = project(mode, 0o755);
+                let loaded = discover(&tmp.path().join("proj"));
+                assert_eq!(
+                    loaded.settings["packages"],
+                    serde_json::json!({"enabled": true})
+                );
+                let warning = &loaded.warnings[0];
+                assert!(warning.contains(&tmp.path().join("raven.toml").display().to_string()));
+                assert!(warning.contains("writable"));
+            }
+        }
+
+        #[test]
+        fn owned_ancestor_keeps_paths() {
+            for mode in [0o755, 0o1777] {
+                let tmp = project(0o644, mode);
+                assert_paths_kept(discover(&tmp.path().join("proj")));
+            }
+        }
+
+        #[test]
+        fn writable_non_sticky_directory_drops_paths() {
+            let tmp = project(0o644, 0o775);
+            let loaded = discover(&tmp.path().join("proj"));
+            assert_eq!(
+                loaded.settings["packages"],
+                serde_json::json!({"enabled": true})
+            );
+            assert!(loaded.warnings[0].contains("directory"));
+        }
+
+        #[test]
+        fn workspace_and_explicit_config_keep_paths() {
+            let tmp = project(0o666, 0o775);
+            assert_paths_kept(discover(tmp.path()));
+            assert_paths_kept(load_explicit_config(&tmp.path().join("raven.toml")).unwrap());
         }
     }
 }
