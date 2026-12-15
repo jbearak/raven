@@ -209,8 +209,18 @@ jobs:
     if: inputs.publish_vscode
     runs-on: ubuntu-latest
     environment: marketplace
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      # Use the dispatch revision's locked tools, even when recovering an older tag.
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            editors/vscode/package.json
+            editors/vscode/package-lock.json
+
       - name: Setup Node.js
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -222,8 +232,9 @@ jobs:
           name: release-vscode-artifacts
           path: vscode-artifacts
 
-      - name: Install vsce and ovsx
-        run: npm install -g @vscode/vsce@3.9.2 ovsx@0.10.9
+      - name: Install locked vsce and ovsx
+        working-directory: editors/vscode
+        run: npm ci --ignore-scripts
 
       # See the matching step in release-build.yml for why only vsce gets
       # `--pre-release`.
@@ -236,7 +247,7 @@ jobs:
           fi
           for vsix in vscode-artifacts/**/*.vsix; do
             echo "Publishing $vsix to VS Code Marketplace ($RELEASE_CHANNEL)..."
-            vsce publish --skip-duplicate "${pre_release[@]}" --packagePath "$vsix"
+            editors/vscode/node_modules/.bin/vsce publish --skip-duplicate "${pre_release[@]}" --packagePath "$vsix"
           done
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
@@ -248,7 +259,7 @@ jobs:
           shopt -s globstar
           for vsix in vscode-artifacts/**/*.vsix; do
             echo "Publishing $vsix to Open VSX..."
-            ovsx publish --skip-duplicate "$vsix"
+            editors/vscode/node_modules/.bin/ovsx publish --skip-duplicate "$vsix"
           done
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
