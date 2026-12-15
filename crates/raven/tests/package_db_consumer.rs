@@ -6,6 +6,7 @@
 use raven::package_db::binary_db::{ShippedDbProvenance, write_shipped_db};
 use raven::package_db::model::PackageRecord;
 use raven::package_library::build_package_library;
+use raven::workspace_trust::WorkspaceTrust;
 
 /// Serializes the tests in this (separate) integration-test binary that mutate
 /// the process-global `RAVEN_NAMES_DB`, or call `build_package_library` (which
@@ -101,7 +102,7 @@ async fn tier3_resolves_export_with_no_r() {
     .unwrap();
 
     let _db_guard = NamesDbEnvGuard::set(&db_path);
-    let outcome = build_package_library(None, &[], None, true).await;
+    let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, true).await;
 
     let lib = &outcome.library;
     // Warm the loaded package (mirrors the check-path prefetch).
@@ -181,8 +182,14 @@ async fn empty_offline_dbs_are_not_wired_as_providers() {
     // on it being absent under `cargo test` (a bundled `names.db` ships only in
     // packaged releases, never next to the deps/ test binary). There is no env
     // knob to relocate it, so it is left implicit.
-    let outcome =
-        build_package_library(None, &[], Some(workspace.path().to_path_buf()), true).await;
+    let outcome = build_package_library(
+        None,
+        &[],
+        Some(workspace.path().to_path_buf()),
+        WorkspaceTrust::Trusted,
+        true,
+    )
+    .await;
     assert!(
         !outcome.library.has_providers(),
         "empty offline DBs must not be wired as providers (has_providers() must \
@@ -201,7 +208,7 @@ async fn freeze_round_trip_matches_tier1_when_r_present() {
     use raven::package_db::model::PackageRecord;
 
     let _guard = ENV_LOCK.lock().await;
-    let outcome = build_package_library(None, &[], None, true).await;
+    let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, true).await;
     let lib = &outcome.library;
     if lib.r_subprocess().is_none() {
         eprintln!("skipping freeze_round_trip: R not available");
@@ -299,8 +306,14 @@ async fn tier2_repo_db_from_workspace_outranks_tier3() {
     .unwrap();
 
     let _db_guard = NamesDbEnvGuard::set(&db_path);
-    let outcome =
-        build_package_library(None, &[], Some(workspace.path().to_path_buf()), true).await;
+    let outcome = build_package_library(
+        None,
+        &[],
+        Some(workspace.path().to_path_buf()),
+        WorkspaceTrust::Trusted,
+        true,
+    )
+    .await;
     let lib = &outcome.library;
 
     // Tier 2 wins for the shared package.

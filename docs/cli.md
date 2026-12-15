@@ -26,6 +26,12 @@ raven 0.24.2
 
 To run Raven on every pull request, start with [Automated checks in CI](ci.md). It explains what CI is and has copyable GitHub Actions and Bitbucket Pipelines files.
 
+## Untrusted workspaces
+
+The CLI trusts the workspace by default. For unfamiliar code, run `raven --untrusted check`. The global `--untrusted` flag works before or after the command. You can also set `RAVEN_UNTRUSTED=1` or `RAVEN_UNTRUSTED=true`. Other values have no effect.
+
+In restricted mode, Raven can still query R for package metadata in a private directory. It ignores the project's `packages.rPath` and `packages.additionalLibraryPaths`, skips `renv/activate.R`, and never asks R to load `R/sysdata.rda`. The console refuses to start. For `raven --stdio`, only the [editor's initialization options](editor-integrations.md) control trust.
+
 ## Ubuntu installation
 
 Raven's signed apt repository supplies the same CLI and language server for Ubuntu desktops, servers, and CI runners, with packages for amd64 and arm64. Set it up once:

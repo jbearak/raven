@@ -172,7 +172,7 @@ fn default_history_file() -> Option<PathBuf> {
 
 /// Entry point for `raven console`. Never returns on success: R's main loop
 /// exits the process itself (`q()`).
-pub fn main(args: Vec<OsString>) -> i32 {
+pub fn main(args: Vec<OsString>, trust: crate::workspace_trust::WorkspaceTrust) -> i32 {
     let opts = match parse_args(args) {
         Ok(Some(o)) => o,
         Ok(None) => {
@@ -184,6 +184,11 @@ pub fn main(args: Vec<OsString>) -> i32 {
             return 2;
         }
     };
+
+    if !trust.is_trusted() {
+        eprintln!("raven console: cannot run R in an untrusted workspace");
+        return 2;
+    }
 
     // A console needs a terminal. Anything else (pipes, CI) gets plain R,
     // and so does a program given on the command line (`-e`, `-f`), which

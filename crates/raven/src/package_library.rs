@@ -3409,14 +3409,14 @@ pub async fn build_package_library(
     r_path: Option<PathBuf>,
     additional_paths: &[PathBuf],
     workspace_root: Option<PathBuf>,
+    workspace_trust: WorkspaceTrust,
     packages_enabled: bool,
 ) -> PackageLibraryOutcome {
     match try_build_package_library(
         r_path,
         additional_paths,
         workspace_root,
-        // The CLI and capture paths run on an explicit user request.
-        WorkspaceTrust::Trusted,
+        workspace_trust,
         packages_enabled,
         ProviderLoadPolicy::Share,
     )
@@ -3952,20 +3952,45 @@ pub(crate) async fn try_build_package_library(
 /// initialization, additional-path augmentation, and status classification. It
 /// wires **no** Tier 2/3 providers and does not `Arc`-wrap — callers add
 /// providers (or deliberately omit them) and own the wrapping.
-///
-/// A trusted build runs R in `workspace_root`, where `discover_lib_paths`
-/// activates a project renv library. A [`WorkspaceTrust::Restricted`] build
-/// creates one private directory up front and runs everything there, R
-/// discovery and the `--version` probe included, so no workspace file is
-/// executed (see [`crate::workspace_trust`]). If that directory cannot be
-/// created the build proceeds without R rather than in the workspace.
 async fn build_library_inner(
     r_path: Option<PathBuf>,
     additional_paths: &[PathBuf],
     workspace_root: Option<PathBuf>,
     workspace_trust: WorkspaceTrust,
 ) -> anyhow::Result<(PackageLibrary, PackageLibraryStatus)> {
-    let subprocess = match workspace_trust {
+    let subprocess = package_r_subprocess(r_path, workspace_root, workspace_trust).await?;
+    let r_found = subprocess.is_some();
+    let mut lib = PackageLibrary::with_subprocess(subprocess);
+    let init_error = match lib.initialize().await {
+        Ok(()) => None,
+        Err(error)
+            if error
+                .downcast_ref::<crate::r_subprocess::OuterDeadlineExpired>()
+                .is_some() =>
+        {
+            return Err(error);
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    lib.add_library_paths(additional_paths);
+    let has_lib_paths = !lib.lib_paths().is_empty();
+
+    let status = PackageLibraryStatus::classify(init_error, r_found, has_lib_paths);
+    Ok((lib, status))
+}
+
+/// A trusted build runs R in `workspace_root`, where `discover_lib_paths`
+/// activates a project renv library. A [`WorkspaceTrust::Restricted`] build
+/// creates one private directory up front and runs everything there, R
+/// discovery and the `--version` probe included, so no workspace file is
+/// executed (see [`crate::workspace_trust`]). If that directory cannot be
+/// created the build proceeds without R rather than in the workspace.
+pub(crate) async fn package_r_subprocess(
+    r_path: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    workspace_trust: WorkspaceTrust,
+) -> anyhow::Result<Option<RSubprocess>> {
+    Ok(match workspace_trust {
         WorkspaceTrust::Trusted => match (
             RSubprocess::new_for_routing(r_path, None).await?,
             workspace_root,
@@ -3988,26 +4013,7 @@ async fn build_library_inner(
                 None
             }
         },
-    };
-
-    let r_found = subprocess.is_some();
-    let mut lib = PackageLibrary::with_subprocess(subprocess);
-    let init_error = match lib.initialize().await {
-        Ok(()) => None,
-        Err(error)
-            if error
-                .downcast_ref::<crate::r_subprocess::OuterDeadlineExpired>()
-                .is_some() =>
-        {
-            return Err(error);
-        }
-        Err(error) => Some(error.to_string()),
-    };
-    lib.add_library_paths(additional_paths);
-    let has_lib_paths = !lib.lib_paths().is_empty();
-
-    let status = PackageLibraryStatus::classify(init_error, r_found, has_lib_paths);
-    Ok((lib, status))
+    })
 }
 
 /// Build a Tier-1-only library with **no** fallback providers wired. This is the
@@ -4018,15 +4024,12 @@ pub async fn build_package_library_tier1_only(
     r_path: Option<PathBuf>,
     additional_paths: &[PathBuf],
     workspace_root: Option<PathBuf>,
+    workspace_trust: WorkspaceTrust,
 ) -> PackageLibraryOutcome {
-    let (lib, status) = build_library_inner(
-        r_path,
-        additional_paths,
-        workspace_root,
-        WorkspaceTrust::Trusted,
-    )
-    .await
-    .unwrap_or_else(|_| (PackageLibrary::new_empty(), PackageLibraryStatus::RNotFound));
+    let (lib, status) =
+        build_library_inner(r_path, additional_paths, workspace_root, workspace_trust)
+            .await
+            .unwrap_or_else(|_| (PackageLibrary::new_empty(), PackageLibraryStatus::RNotFound));
     PackageLibraryOutcome {
         library: Arc::new(lib),
         status,
@@ -4816,8 +4819,9 @@ pub(crate) mod tests {
         .unwrap();
 
         let _db_env = NamesDbEnvGuard::set(&db_path);
-        let outcome = build_package_library(None, &[], None, true).await; // runtime path -> wires providers
-        let outcome_t1 = build_package_library_tier1_only(None, &[], None).await; // capture path -> no providers
+        let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, true).await; // runtime path -> wires providers
+        let outcome_t1 =
+            build_package_library_tier1_only(None, &[], None, WorkspaceTrust::Trusted).await; // capture path -> no providers
 
         assert!(
             outcome
@@ -4847,7 +4851,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&empty_user_data).unwrap();
         let _user_data_guard = crate::package_db::test_user_data_dir_guard(empty_user_data);
         let _db_env = NamesDbEnvGuard::set(&bad);
-        let outcome = build_package_library(None, &[], None, true).await;
+        let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, true).await;
 
         // The build degrades (does not panic) AND explains the unreadable DB.
         assert!(
@@ -4897,7 +4901,7 @@ pub(crate) mod tests {
 
         let _user_data_guard = crate::package_db::test_user_data_dir_guard(user_data);
         let _db_env = NamesDbEnvGuard::set(&bad_env_db);
-        let outcome = build_package_library(None, &[], None, true).await;
+        let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, true).await;
 
         assert!(outcome.load_notes.iter().any(|n| n.contains("bad.db")));
         assert!(
@@ -5034,7 +5038,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn build_package_library_disabled_is_empty_and_not_ready() {
-        let outcome = build_package_library(None, &[], None, false).await;
+        let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, false).await;
         assert_eq!(outcome.status, PackageLibraryStatus::Disabled);
         assert!(!outcome.status.is_ready());
         assert!(outcome.library.lib_paths().is_empty());
@@ -5047,8 +5051,14 @@ pub(crate) mod tests {
     async fn build_package_library_honors_additional_paths() {
         let extra = tempfile::TempDir::new().unwrap();
         let extra_path = extra.path().to_path_buf();
-        let outcome =
-            build_package_library(None, std::slice::from_ref(&extra_path), None, true).await;
+        let outcome = build_package_library(
+            None,
+            std::slice::from_ref(&extra_path),
+            None,
+            WorkspaceTrust::Trusted,
+            true,
+        )
+        .await;
         assert!(
             outcome.library.lib_paths().iter().any(|p| p == &extra_path),
             "additional path must appear in lib_paths; got {:?}",
@@ -7167,7 +7177,13 @@ pub(crate) mod tests {
         std::fs::write(pkg.join("DESCRIPTION"), "Package: mypkg\nVersion: 1.0\n").unwrap();
         // No exportPattern() → static parse is exhaustive → Complete.
         std::fs::write(pkg.join("NAMESPACE"), "export(foo)\nexport(bar)\n").unwrap();
-        let lib = build_package_library_tier1_only(None, &[dir.path().to_path_buf()], None).await;
+        let lib = build_package_library_tier1_only(
+            None,
+            &[dir.path().to_path_buf()],
+            None,
+            WorkspaceTrust::Trusted,
+        )
+        .await;
         let info = lib.library.get_package("mypkg").await.expect("loads");
         assert_eq!(info.exports_completeness, MemberCompleteness::Complete);
     }
@@ -7179,9 +7195,14 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&pkg).unwrap();
         std::fs::write(pkg.join("DESCRIPTION"), "Package: mypkg\nVersion: 1.0\n").unwrap();
         std::fs::write(pkg.join("NAMESPACE"), "export(foo)\n").unwrap();
-        let lib = build_package_library_tier1_only(None, &[dir.path().to_path_buf()], None)
-            .await
-            .library;
+        let lib = build_package_library_tier1_only(
+            None,
+            &[dir.path().to_path_buf()],
+            None,
+            WorkspaceTrust::Trusted,
+        )
+        .await
+        .library;
         lib.get_package("mypkg").await; // warm
 
         assert_eq!(

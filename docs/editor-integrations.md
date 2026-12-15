@@ -11,6 +11,8 @@ Raven is a language server, so any editor with an LSP client can use it; this pa
 | VS Code, Cursor, Positron, VSCodium | Install the Raven extension. It bundles the `raven` binary. |
 | Neovim, Zed, Helix, Emacs, or another LSP client | Install the `raven` binary, then point the editor's LSP client at `raven --stdio`. |
 
+For an untrusted workspace, any LSP client can send `initializationOptions.workspaceTrusted=false` when starting Raven to enable [restricted mode](cli.md#untrusted-workspaces).
+
 Every section ends with the same check. Open an R file containing this line:
 
 ```r

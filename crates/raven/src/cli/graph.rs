@@ -28,6 +28,7 @@ use crate::cross_file::dependency::plan::{
 };
 use crate::cross_file::path_resolve::CaseMismatchRegime;
 use crate::cross_file::types::{ForwardSource, SourceBatchKind, SourceLocality};
+use crate::workspace_trust::WorkspaceTrust;
 
 /// JSON schema version. Adding a field or enum value keeps it; removing or
 /// renaming a field, or changing its meaning, increments it.
@@ -118,7 +119,7 @@ Exit codes:
     );
 }
 
-pub async fn run(args: GraphArgs) -> i32 {
+pub async fn run(args: GraphArgs, trust: WorkspaceTrust) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(path) => path,
         Err(e) => {
@@ -126,7 +127,7 @@ pub async fn run(args: GraphArgs) -> i32 {
             return EXIT_OPERATOR_ERROR;
         }
     };
-    match build_graph_report(&args, &cwd).await {
+    match build_graph_report(&args, &cwd, trust).await {
         Ok(report) => write_output(
             "raven graph",
             stdout_writer(),
@@ -151,10 +152,15 @@ fn render(report: &GraphReport, format: GraphFormat) -> String {
 
 /// Run the shared setup with tracing on and build the report. Startup notes
 /// go to stderr.
-pub(crate) async fn build_graph_report(args: &GraphArgs, cwd: &Path) -> Result<GraphReport, i32> {
+pub(crate) async fn build_graph_report(
+    args: &GraphArgs,
+    cwd: &Path,
+    trust: WorkspaceTrust,
+) -> Result<GraphReport, i32> {
     let (root, workspace_url) =
         resolve_workspace_root("raven graph", args.workspace.as_deref(), cwd)?;
     let prepared = prepare_workspace(WorkspaceSetup {
+        trust,
         command: "raven graph",
         root: &root,
         workspace_url: &workspace_url,
@@ -1169,7 +1175,11 @@ mod tests {
     fn report(workspace: &Path, no_config: bool) -> GraphReport {
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(build_graph_report(&args(workspace, no_config), workspace))
+            .block_on(build_graph_report(
+                &args(workspace, no_config),
+                workspace,
+                WorkspaceTrust::Trusted,
+            ))
             .unwrap_or_else(|code| panic!("raven graph setup failed with {code}"))
     }
 
@@ -1306,6 +1316,7 @@ mod tests {
         tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(prepare_workspace(WorkspaceSetup {
+                trust: WorkspaceTrust::Trusted,
                 command: "raven graph",
                 root: &root,
                 workspace_url: &workspace_url,
@@ -1721,7 +1732,11 @@ mod tests {
         let missing = tmp.path().join("no-such-dir");
         let result = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(build_graph_report(&args(&missing, true), tmp.path()));
+            .block_on(build_graph_report(
+                &args(&missing, true),
+                tmp.path(),
+                WorkspaceTrust::Trusted,
+            ));
         assert_eq!(result.err(), Some(EXIT_OPERATOR_ERROR));
     }
 
