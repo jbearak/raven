@@ -144,9 +144,8 @@ pub(crate) fn ancestor_dirs(start: &Path) -> impl Iterator<Item = &Path> {
 ///
 /// On Unix the shared loader honors executable and library paths from a
 /// `raven.toml` above `start` only when the file belongs to the effective user
-/// or root, has no group or world write bits, and its directory either has no
-/// such bits or is sticky. Windows has no ownership or mode check. Explicit
-/// configs bypass discovery.
+/// or root and has no group or world write bits. Windows has no ownership or
+/// mode check. Explicit configs bypass discovery.
 pub fn find_config_with_options(start: &Path, options: &DiscoveryOptions) -> DiscoveredConfig {
     let mut lintr_fallback: Option<PathBuf> = None;
 

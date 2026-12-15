@@ -76,11 +76,16 @@ fn load_config_at_path(path: &Path, search_start: Option<&Path>) -> Option<Loade
             if let Some(root) = search_start
                 && let Some(dir) = path.parent()
                 && dir != root
-                && let Some(reason) = ancestor_path_rejection(dir, &metadata)
+                && let Some(reason) = ancestor_path_rejection(&metadata)
                 && strip_project_executable_paths(&mut loaded.settings)
             {
+                let ignored = if loaded.settings.get("packages").is_some() {
+                    "packages.rPath and packages.additionalLibraryPaths"
+                } else {
+                    "the entire packages value (expected a table)"
+                };
                 loaded.warnings.push(format!(
-                    "{}: ignoring packages.rPath and packages.additionalLibraryPaths because {reason}",
+                    "{}: ignoring {ignored} because {reason}",
                     path.display()
                 ));
             }
@@ -92,10 +97,10 @@ fn load_config_at_path(path: &Path, search_start: Option<&Path>) -> Option<Loade
     }
 }
 
-/// Check the opened file, including the target of a symlink. A sticky directory
-/// allows shared writes but prevents other users from replacing an owned file.
+/// Check ownership and permissions on the same file handle used to read the
+/// config, including when the discovered path is a symlink.
 #[cfg(unix)]
-fn ancestor_path_rejection(dir: &Path, file: &std::fs::Metadata) -> Option<&'static str> {
+fn ancestor_path_rejection(file: &std::fs::Metadata) -> Option<&'static str> {
     use std::os::unix::fs::MetadataExt;
 
     // SAFETY: geteuid has no preconditions and cannot fail.
@@ -105,17 +110,11 @@ fn ancestor_path_rejection(dir: &Path, file: &std::fs::Metadata) -> Option<&'sta
     if file.mode() & 0o022 != 0 {
         return Some("the ancestor config is group- or world-writable");
     }
-    let Ok(directory) = dir.metadata() else {
-        return Some("the ancestor directory permissions could not be checked");
-    };
-    if directory.mode() & 0o022 != 0 && directory.mode() & 0o1000 == 0 {
-        return Some("the ancestor directory is group- or world-writable without the sticky bit");
-    }
     None
 }
 
 #[cfg(not(unix))]
-fn ancestor_path_rejection(_: &Path, _: &std::fs::Metadata) -> Option<&'static str> {
+fn ancestor_path_rejection(_: &std::fs::Metadata) -> Option<&'static str> {
     None
 }
 
@@ -254,27 +253,33 @@ enabled = true
                 );
                 let warning = &loaded.warnings[0];
                 assert!(warning.contains(&tmp.path().join("raven.toml").display().to_string()));
+                assert!(warning.contains("packages.rPath"));
+                assert!(warning.contains("packages.additionalLibraryPaths"));
                 assert!(warning.contains("writable"));
             }
         }
 
         #[test]
         fn owned_ancestor_keeps_paths() {
-            for mode in [0o755, 0o1777] {
+            for mode in [0o755, 0o775, 0o1777] {
                 let tmp = project(0o644, mode);
                 assert_paths_kept(discover(&tmp.path().join("proj")));
             }
         }
 
         #[test]
-        fn writable_non_sticky_directory_drops_paths() {
-            let tmp = project(0o644, 0o775);
-            let loaded = discover(&tmp.path().join("proj"));
-            assert_eq!(
-                loaded.settings["packages"],
-                serde_json::json!({"enabled": true})
-            );
-            assert!(loaded.warnings[0].contains("directory"));
+        fn writable_ancestor_warns_when_dropping_non_table_packages() {
+            let tmp = project(0o664, 0o755);
+            fs::write(tmp.path().join("raven.toml"), "packages = false\n").unwrap();
+            let DiscoveredLoad::Loaded {
+                settings, warnings, ..
+            } = discover_and_load(&tmp.path().join("proj"))
+            else {
+                panic!("expected a loaded config");
+            };
+            assert!(settings.get("packages").is_none());
+            assert!(warnings[0].contains("ignoring the entire packages value"));
+            assert!(warnings[0].contains("writable"));
         }
 
         #[test]
