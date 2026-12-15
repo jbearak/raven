@@ -24,7 +24,7 @@ Raven walks upward from the active project root looking for `raven.toml`. The ac
 
 On Unix, Raven ignores `packages.rPath` and `packages.additionalLibraryPaths` in a `raven.toml` found above the project root if someone other than you or root owns the file or if the file is group- or world-writable. Other settings still apply.
 
-Raven treats a group-writable file as unsafe even if you're the only member of its group. A `umask` of `002`, common on Fedora and RHEL, can create files with these permissions. To remove group write access, run `chmod g-w /path/to/raven.toml`. You can also put the file at the workspace root or pass it explicitly with `--config` on the command line. Raven skips this check in both cases.
+Raven treats a group-writable file as unsafe even if you're the only member of its group. A `umask` of `002`, common on Fedora and RHEL, can create files with these permissions. To remove group write access, run `chmod g-w /path/to/raven.toml`. You can also put the file at the project root or pass it explicitly with `--config` on the command line. Raven skips this check in both cases.
 
 If no `raven.toml` is found, Raven reads `.lintr` for linting settings only (a subset; see [Linting](linting.md#migrating-from-lintr)). The literal home-directory `~/.lintr` is ignored by default, so user-level `lintr` preferences don't silently affect every project. In VS Code, set `raven.linting.readHomeLintr = true` to include it; in the CLI, pass it explicitly with `--config ~/.lintr`.
 
