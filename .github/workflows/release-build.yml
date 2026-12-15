@@ -249,9 +249,6 @@ jobs:
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
 
-      - name: Install vsce
-        run: npm install -g @vscode/vsce@3.9.2
-
       - name: Download LSP artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -306,9 +303,9 @@ jobs:
           # The pre-release marker lives in the VSIX manifest; the Marketplace
           # and Open VSX both read it from there at publish time.
           if [ "$RELEASE_CHANNEL" = "pre-release" ]; then
-            vsce package --target ${{ matrix.target }} --pre-release
+            ./node_modules/.bin/vsce package --target ${{ matrix.target }} --pre-release
           else
-            vsce package --target ${{ matrix.target }}
+            ./node_modules/.bin/vsce package --target ${{ matrix.target }}
           fi
 
       - name: Attest build provenance (VSIX)
@@ -390,8 +387,18 @@ jobs:
     needs: [release-channel, github-release]
     runs-on: ubuntu-latest
     environment: marketplace
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      # Global installs bypass the extension's minimatch overrides.
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            editors/vscode/package.json
+            editors/vscode/package-lock.json
+
       - name: Setup Node.js
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -404,8 +411,9 @@ jobs:
           path: vscode-artifacts
           merge-multiple: true
 
-      - name: Install vsce and ovsx
-        run: npm install -g @vscode/vsce@3.9.2 ovsx@0.10.9
+      - name: Install locked vsce and ovsx
+        working-directory: editors/vscode
+        run: npm ci --ignore-scripts
 
       # The channel comes from the VSIX manifest. `--pre-release` here only makes
       # vsce refuse a VSIX that was not packaged as a pre-release. ovsx ignores
@@ -418,7 +426,7 @@ jobs:
           fi
           for vsix in $(find vscode-artifacts -name '*.vsix' | sort); do
             echo "Publishing $vsix to VS Code Marketplace ($RELEASE_CHANNEL)..."
-            vsce publish --skip-duplicate "${pre_release[@]}" --packagePath "$vsix"
+            editors/vscode/node_modules/.bin/vsce publish --skip-duplicate "${pre_release[@]}" --packagePath "$vsix"
           done
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
@@ -429,7 +437,7 @@ jobs:
         run: |
           for vsix in $(find vscode-artifacts -name '*.vsix' | sort); do
             echo "Publishing $vsix to Open VSX..."
-            ovsx publish --skip-duplicate "$vsix"
+            editors/vscode/node_modules/.bin/ovsx publish --skip-duplicate "$vsix"
           done
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
