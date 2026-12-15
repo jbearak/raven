@@ -2914,13 +2914,16 @@ mod tests {
             tmp.path().join("renv.lock"),
         )
         .unwrap();
-        super::run_fetch(super::FetchArgs {
-            missing_only: false,
-            fail_on_missing: false,
-            output: ".raven/packages.json".into(),
-            workspace: Some(tmp.path().to_owned()),
-            base_urls: vec![server.base_url()],
-        })
+        super::run_fetch(
+            super::FetchArgs {
+                missing_only: false,
+                fail_on_missing: false,
+                output: ".raven/packages.json".into(),
+                workspace: Some(tmp.path().to_owned()),
+                base_urls: vec![server.base_url()],
+            },
+            WorkspaceTrust::Trusted,
+        )
         .await
         .unwrap();
         assert_eq!(
