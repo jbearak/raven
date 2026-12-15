@@ -172,6 +172,10 @@ Raven understands `rm(x)`, `rm(x, y)`, and `rm(list = c("x", "y"))`, bare or as 
 
 ## Path resolution
 
+In source calls and directives, Raven resolves local drive paths on Windows, including `C:\scripts\x.R` and `\\?\C:\scripts\x.R`. It skips network and device paths such as `\\host\share\x.R` and `//host/share/x.R` on every platform.
+
+You can still use network shares for the R executable and library paths in your editor settings and for module directories in the `R_BOX_PATH` environment variable. If a box search path in `raven.toml` or `.Rprofile` points to a network share, Raven ignores that list and doesn't fall back to other module paths, so imports that depend on it stay unresolved.
+
 When a path in one file points at another, the base directory depends on where the path came from:
 
 - **`source()` calls and forward directives** (`# raven: source`, `run`, `include`) resolve relative to the directory of the file they're in, and honor a [`# raven: cd`](directives.md#working-directory-directives) working directory when one is in effect.

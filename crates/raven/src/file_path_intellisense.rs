@@ -20,7 +20,7 @@ use tree_sitter::{Node, Tree};
 use crate::cross_file::directive::{
     BACKWARD_DIRECTIVE_KEYWORDS, DIRECTIVE_PREFIX, FORWARD_DIRECTIVE_KEYWORDS,
 };
-use crate::cross_file::path_resolve::{PathContext, normalize_path_public};
+use crate::cross_file::path_resolve::{PathContext, is_network_path, normalize_path_public};
 use crate::cross_file::types::{CrossFileMetadata, byte_offset_to_utf16_column};
 use crate::utf16::utf16_column_to_byte_offset;
 
@@ -1274,8 +1274,8 @@ pub fn file_path_definition(
         } => (path, true),
     };
 
-    if path_string.is_empty() {
-        log::trace!("file_path_definition: Empty path string");
+    if path_string.is_empty() || is_network_path(&path_string) {
+        log::trace!("file_path_definition: empty or network path");
         return None;
     }
 
@@ -1535,6 +1535,10 @@ fn resolve_completion_base_directories(
         | FilePathContext::Directive { partial_path, .. } => partial_path,
         FilePathContext::None => return Vec::new(),
     };
+    // Separator normalization can collapse a UNC prefix to a single slash.
+    if is_network_path(partial_path) {
+        return Vec::new();
+    }
     let normalized_partial = normalize_path_separators(partial_path);
     let partial_dir = extract_directory_component(&normalized_partial);
 
@@ -1875,6 +1879,30 @@ mod tests {
             assert_eq!(edit.new_text, "../utils.R");
         } else {
             panic!("Expected text_edit to be set");
+        }
+    }
+
+    #[test]
+    fn network_paths_have_no_completion_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Url::from_file_path(dir.path()).unwrap();
+        let file = Url::from_file_path(dir.path().join("main.R")).unwrap();
+        for path in ["//host/share/", r"\\host\share\", r"/\host/share/"] {
+            let context = FilePathContext::SourceCall {
+                partial_path: path.into(),
+                content_start: Position::default(),
+                is_sys_source: false,
+            };
+            assert!(
+                resolve_completion_base_directories(
+                    &context,
+                    &file,
+                    &CrossFileMetadata::default(),
+                    Some(&root)
+                )
+                .is_empty(),
+                "{path}"
+            );
         }
     }
 

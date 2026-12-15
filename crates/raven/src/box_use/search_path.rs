@@ -12,6 +12,7 @@ use tree_sitter::Node;
 use crate::cross_file::binding::{
     extract_plain_string, plain_argument_name, plain_identifier_name,
 };
+use crate::cross_file::path_resolve::{is_network_path, normalize_path_public};
 use crate::cross_file::static_path::StaticBindings;
 
 /// Absent/reset, statically known, or unknowable input. Empty known lists are
@@ -51,10 +52,14 @@ impl SearchPaths {
         let Some(paths) = value.as_array().and_then(|values| {
             values
                 .iter()
-                .map(|value| value.as_str().map(|path| anchor(base, path)))
+                .map(|value| {
+                    value
+                        .as_str()
+                        .and_then(|path| anchor_workspace_path(base, path))
+                })
                 .collect()
         }) else {
-            log::warn!("raven.toml: box.searchPaths must be an array of strings");
+            log::warn!("raven.toml: box.searchPaths must be an array of local path strings");
             return Self::Unknown;
         };
         Self::Known(paths)
@@ -76,8 +81,14 @@ fn split_environment(value: &str, separator: char, cwd: &Path) -> SearchPaths {
 }
 
 fn anchor(base: &Path, value: &str) -> PathBuf {
-    crate::cross_file::path_resolve::normalize_path_public(&base.join(value))
-        .unwrap_or_else(|| base.join(value))
+    let joined = base.join(value);
+    normalize_path_public(&joined).unwrap_or(joined)
+}
+
+/// Only workspace inputs (.Rprofile and raven.toml) need this check.
+/// The inherited R_BOX_PATH may include user-configured network shares.
+fn anchor_workspace_path(base: &Path, value: &str) -> Option<PathBuf> {
+    (!is_network_path(value)).then(|| anchor(base, value))
 }
 
 /// Owned inputs for detached resolution. Defaults preserve Rhino inference for
@@ -319,7 +330,8 @@ fn literal_paths(
         return SearchPaths::Absent;
     }
     if let Some(value) = literal_string(node, text) {
-        return SearchPaths::Known(vec![anchor(root, &value)]);
+        return anchor_workspace_path(root, &value)
+            .map_or(SearchPaths::Unknown, |path| SearchPaths::Known(vec![path]));
     }
     if node.kind() != "call" {
         return SearchPaths::Unknown;
@@ -360,7 +372,7 @@ fn literal_paths(
                 return None;
             }
             let value = arg.child_by_field_name("value")?;
-            literal_string(value, text).map(|value| anchor(root, &value))
+            literal_string(value, text).and_then(|value| anchor_workspace_path(root, &value))
         })
         .collect::<Option<Vec<_>>>()
     else {
@@ -372,6 +384,22 @@ fn literal_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_paths_block_box_search() {
+        let root = Path::new("/project");
+        for text in [
+            "options(box.path='//host/share')",
+            "options(box.path=c('mod', '//host/share'))",
+        ] {
+            assert_eq!(scan_profile(text, root), SearchPaths::Unknown);
+        }
+        let settings = serde_json::json!({"box": {"searchPaths": [r"\\host\share"]}});
+        assert_eq!(
+            SearchPaths::project(Some(&settings), Some(&root.join("raven.toml"))),
+            SearchPaths::Unknown
+        );
+    }
 
     #[test]
     fn profile_order_reset_and_unknown() {
@@ -532,6 +560,17 @@ mod tests {
                 &expected
             );
         }
+    }
+
+    #[test]
+    fn startup_preserves_unc_and_local_box_paths() {
+        assert_eq!(
+            split_environment(r"\\server\share\modules;local", ';', Path::new("")),
+            SearchPaths::Known(vec![
+                PathBuf::from(r"\\server\share\modules"),
+                PathBuf::from("local")
+            ])
+        );
     }
 
     #[test]

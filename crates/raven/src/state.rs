@@ -12191,22 +12191,21 @@ pub(crate) fn prepare_system_file_analysis(
             let Some(call) = source.system_file.as_ref() else {
                 return;
             };
+            // Observations read candidates before resolution, so apply the same
+            // checks to the package and each literal component here too.
+            let Some(relative) = crate::cross_file::path_resolve::system_file_relative_path(
+                &call.parts,
+                &call.package,
+            ) else {
+                return;
+            };
             if basis.routing.workspace_name.as_deref() == Some(call.package.as_str())
                 && let Some(root) = basis.routing.workspace_root.as_ref()
             {
-                considered_external_paths.insert(
-                    call.parts
-                        .iter()
-                        .fold(root.clone(), |path, part| path.join(part)),
-                );
+                considered_external_paths.insert(root.join(&relative));
             }
             for library in &basis.routing.library_paths {
-                let package_root = library.join(&call.package);
-                considered_external_paths.insert(
-                    call.parts
-                        .iter()
-                        .fold(package_root, |path, part| path.join(part)),
-                );
+                considered_external_paths.insert(library.join(&call.package).join(&relative));
             }
         };
         for (_, entry) in &artifacts {
