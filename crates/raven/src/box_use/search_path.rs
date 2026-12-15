@@ -12,6 +12,7 @@ use tree_sitter::Node;
 use crate::cross_file::binding::{
     extract_plain_string, plain_argument_name, plain_identifier_name,
 };
+use crate::cross_file::path_resolve::{is_network_path, normalize_path_public};
 use crate::cross_file::static_path::StaticBindings;
 
 /// Absent/reset, statically known, or unknowable input. Empty known lists are
@@ -51,10 +52,10 @@ impl SearchPaths {
         let Some(paths) = value.as_array().and_then(|values| {
             values
                 .iter()
-                .map(|value| value.as_str().map(|path| anchor(base, path)))
+                .map(|value| value.as_str().and_then(|path| anchor(base, path)))
                 .collect()
         }) else {
-            log::warn!("raven.toml: box.searchPaths must be an array of strings");
+            log::warn!("raven.toml: box.searchPaths must be an array of local path strings");
             return Self::Unknown;
         };
         Self::Known(paths)
@@ -67,17 +68,19 @@ fn split_environment(value: &str, separator: char, cwd: &Path) -> SearchPaths {
     }
     // R's strsplit drops the final empty entry, retaining leading/interior
     // empty entries. split_paths has different quoting/trailing-empty rules.
-    SearchPaths::Known(
-        value
-            .split_terminator(separator)
-            .map(|path| anchor(cwd, path))
-            .collect(),
-    )
+    value
+        .split_terminator(separator)
+        .map(|path| anchor(cwd, path))
+        .collect::<Option<Vec<_>>>()
+        .map_or(SearchPaths::Unknown, SearchPaths::Known)
 }
 
-fn anchor(base: &Path, value: &str) -> PathBuf {
-    crate::cross_file::path_resolve::normalize_path_public(&base.join(value))
-        .unwrap_or_else(|| base.join(value))
+fn anchor(base: &Path, value: &str) -> Option<PathBuf> {
+    if is_network_path(value) {
+        return None;
+    }
+    let joined = base.join(value);
+    Some(normalize_path_public(&joined).unwrap_or(joined))
 }
 
 /// Owned inputs for detached resolution. Defaults preserve Rhino inference for
@@ -319,7 +322,8 @@ fn literal_paths(
         return SearchPaths::Absent;
     }
     if let Some(value) = literal_string(node, text) {
-        return SearchPaths::Known(vec![anchor(root, &value)]);
+        return anchor(root, &value)
+            .map_or(SearchPaths::Unknown, |path| SearchPaths::Known(vec![path]));
     }
     if node.kind() != "call" {
         return SearchPaths::Unknown;
@@ -360,7 +364,7 @@ fn literal_paths(
                 return None;
             }
             let value = arg.child_by_field_name("value")?;
-            literal_string(value, text).map(|value| anchor(root, &value))
+            literal_string(value, text).and_then(|value| anchor(root, &value))
         })
         .collect::<Option<Vec<_>>>()
     else {
@@ -372,6 +376,22 @@ fn literal_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_paths_block_box_search() {
+        let root = Path::new("/project");
+        for text in [
+            "options(box.path='//host/share')",
+            "options(box.path=c('mod', '//host/share'))",
+        ] {
+            assert_eq!(scan_profile(text, root), SearchPaths::Unknown);
+        }
+        let settings = serde_json::json!({"box": {"searchPaths": [r"\\host\share"]}});
+        assert_eq!(
+            SearchPaths::project(Some(&settings), Some(&root.join("raven.toml"))),
+            SearchPaths::Unknown
+        );
+    }
 
     #[test]
     fn profile_order_reset_and_unknown() {

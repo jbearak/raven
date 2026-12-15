@@ -33,6 +33,18 @@ use tower_lsp::lsp_types::Url;
 
 use super::types::CrossFileMetadata;
 
+/// Check workspace text before joining or normalizing it. Even an existence
+/// check on a UNC or device path can make Windows authenticate to a remote
+/// host. Treat two leading separators alike on every platform, except for
+/// verbatim local drive paths such as `\\?\C:\scripts`.
+pub(crate) fn is_network_path(path: &str) -> bool {
+    match path.as_bytes() {
+        [b'\\', b'\\', b'?', b'\\', drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => false,
+        [b'/' | b'\\', b'/' | b'\\', ..] => true,
+        _ => false,
+    }
+}
+
 /// Context for path resolution
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PathContext {
@@ -451,7 +463,7 @@ pub struct ResolveOutcome {
     /// The resolved path, case-corrected to the real on-disk spelling. `Some`
     /// for both a resolved file and an unresolved-but-normalizable path (the
     /// latter so the caller can emit a missing-file diagnostic); `None` only on
-    /// normalization failure or a missing workspace root for a `/`-path.
+    /// rejected input, normalization failure or a missing workspace root.
     pub path: Option<PathBuf>,
     /// `Some` iff the path resolved to an existing file via a case-only
     /// difference from the typed spelling.
@@ -484,7 +496,7 @@ impl ResolveOutcome {
 /// finally the forward-only workspace fallback when no explicit or inherited
 /// `# raven: cd` pins resolution.
 pub(crate) fn forward_path_candidate_tiers(path: &str, context: &PathContext) -> Vec<PathBuf> {
-    if path.is_empty() {
+    if path.is_empty() || is_network_path(path) {
         return Vec::new();
     }
 
@@ -661,8 +673,17 @@ fn resolve_path_rich(
     context: &PathContext,
     try_workspace_fallback: bool,
 ) -> ResolveOutcome {
-    if path.is_empty() {
-        log::trace!("Path resolution: empty path provided");
+    resolve_path_with_probe(path, context, try_workspace_fallback, Path::exists)
+}
+
+fn resolve_path_with_probe(
+    path: &str,
+    context: &PathContext,
+    try_workspace_fallback: bool,
+    exists: impl Fn(&Path) -> bool,
+) -> ResolveOutcome {
+    if path.is_empty() || is_network_path(path) {
+        log::trace!("Path resolution: empty or network path");
         return ResolveOutcome::unresolved(None);
     }
 
@@ -683,7 +704,7 @@ fn resolve_path_rich(
             // the edge target URI matches the index key on case-insensitive
             // filesystems (issue #476). This also covers a workspace-package
             // `system.file()` target, whose `/inst/...` path resolves here.
-            Some(canonical) if canonical.exists() => {
+            Some(canonical) if exists(&canonical) => {
                 let corrected = canonicalize_case_below(workspace_root, &canonical);
                 let mismatch = case_mismatch_if_corrected(
                     &canonical,
@@ -735,7 +756,7 @@ fn resolve_path_rich(
     let scan_prefix = case_scan_prefix(&canonical, &base, context.workspace_root.as_deref());
 
     // Step 1: file-relative exact match (with #476 case-correction).
-    if canonical.exists() {
+    if exists(&canonical) {
         let corrected = canonicalize_case_below(scan_prefix.unwrap_or(&base), &canonical);
         let mismatch = case_mismatch_if_corrected(
             &canonical,
@@ -756,7 +777,7 @@ fn resolve_path_rich(
     if let Some(file_dir) = context.implicit_wd_file_dir_fallback() {
         let fallback_resolved = file_dir.join(path);
         if let Some(fallback_canonical) = normalize_path(&fallback_resolved) {
-            if fallback_canonical.exists() {
+            if exists(&fallback_canonical) {
                 let corrected = canonicalize_case_below(&file_dir, &fallback_canonical);
                 let mismatch = case_mismatch_if_corrected(
                     &fallback_canonical,
@@ -783,7 +804,7 @@ fn resolve_path_rich(
     if let Some(workspace_root) = workspace_fallback_root {
         let workspace_resolved = workspace_root.join(path);
         if let Some(workspace_canonical) = normalize_path(&workspace_resolved)
-            && workspace_canonical.exists()
+            && exists(&workspace_canonical)
         {
             let corrected = canonicalize_case_below(workspace_root, &workspace_canonical);
             let mismatch = case_mismatch_if_corrected(
@@ -900,8 +921,8 @@ fn real_entry_name_unique(dir: &Path, name: &std::ffi::OsStr) -> Option<std::ffi
 /// Resolve a working directory path.
 /// Used for `# raven: cd` directive resolution with workspace-relative and absolute path support.
 pub fn resolve_working_directory(path: &str, context: &PathContext) -> Option<PathBuf> {
-    if path.is_empty() {
-        log::trace!("Working directory resolution: empty path provided");
+    if path.is_empty() || is_network_path(path) {
+        log::trace!("Working directory resolution: empty or network path");
         return None;
     }
 
@@ -1089,10 +1110,16 @@ pub fn normalize_path_public(path: &Path) -> Option<PathBuf> {
 /// `system.file("..", "..", "secret.R", package = "pkg")` would turn
 /// `system.file()` analysis into an arbitrary local-file read for an untrusted
 /// workspace. Returns `None` for empty input or any escaping component.
-fn system_file_relative_path(parts: &[String]) -> Option<PathBuf> {
+pub(crate) fn system_file_relative_path(parts: &[String], package: &str) -> Option<PathBuf> {
     use std::path::Component;
+    if is_network_path(package) {
+        return None;
+    }
     let mut rel = PathBuf::new();
     for part in parts {
+        if is_network_path(part) {
+            return None;
+        }
         let candidate = Path::new(part);
         if candidate.components().any(|c| {
             matches!(
@@ -1114,7 +1141,7 @@ pub fn resolve_system_file(
     workspace_root: Option<&Path>,
     lib_paths: &[PathBuf],
 ) -> Option<PathBuf> {
-    let rel = system_file_relative_path(parts)?;
+    let rel = system_file_relative_path(parts, package)?;
 
     // Branch 1: same as workspace package → source layout with inst/ prefix
     if let (Some(ws_pkg), Some(ws_root)) = (workspace_package_name, workspace_root)
@@ -1197,7 +1224,7 @@ pub fn resolve_system_file_source_entries(
                 && sf.package == ws_pkg
                 && workspace_root.is_some()
             {
-                let Some(rel) = system_file_relative_path(&sf.parts) else {
+                let Some(rel) = system_file_relative_path(&sf.parts, &sf.package) else {
                     continue;
                 };
                 source.path = format!("/inst/{}", rel.display());
@@ -1606,6 +1633,74 @@ mod tests {
             inherited_working_directory: None,
             workspace_root: workspace.map(PathBuf::from),
             implicit_test_working_directory: None,
+        }
+    }
+
+    #[test]
+    fn network_paths_classify_prefixes_before_normalization() {
+        for path in [
+            "//",
+            r"\\",
+            "//host",
+            r"\\host\share\x.R",
+            "//host/share/x.R",
+            r"/\host/share",
+            r"\/host\share",
+            "///host/share",
+            r"\\host@SSL\share",
+            r"\\?\UNC\host\share",
+            r"\\?\unc\host\share",
+            "//?/UNC/host/share",
+            r"\\.\pipe\name",
+            r"\\.\C:\x.R",
+            r"\\?\GLOBALROOT\Device",
+            r"\\?\1:\x.R",
+            r"\\?\C:relative",
+            r"\\主机\share",
+        ] {
+            assert!(is_network_path(path), "{path:?}");
+        }
+        for path in [
+            "",
+            "/",
+            r"\",
+            "/scripts/x.R",
+            r"\scripts\x.R",
+            "scripts//x.R",
+            "C:/x.R",
+            r"C:\x.R",
+            r"\\?\C:\x.R",
+            r"\\?\z:\",
+            "../x.R",
+        ] {
+            assert!(!is_network_path(path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn network_paths_rejected_in_system_file_arguments() {
+        assert!(system_file_relative_path(&["x.R".into()], "//host/share").is_none());
+        assert!(
+            system_file_relative_path(&["scripts".into(), r"\\host\share".into()], "pkg").is_none()
+        );
+    }
+
+    #[test]
+    fn network_paths_never_probe_source_targets() {
+        let ctx = make_context("/project/src/main.R", Some("/project"));
+        for path in [
+            "//host/share/x.R",
+            r"\\host\share\x.R",
+            r"\\?\UNC\host\share\x.R",
+        ] {
+            for forward in [true, false] {
+                let outcome = resolve_path_with_probe(path, &ctx, forward, |candidate| {
+                    panic!("unexpected existence check for {}", candidate.display())
+                });
+                assert_eq!(outcome.path, None);
+            }
+            assert!(forward_path_candidate_tiers(path, &ctx).is_empty());
+            assert_eq!(resolve_working_directory(path, &ctx), None);
         }
     }
 

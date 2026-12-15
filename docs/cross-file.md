@@ -172,6 +172,8 @@ Raven understands `rm(x)`, `rm(x, y)`, and `rm(list = c("x", "y"))`, bare or as 
 
 ## Path resolution
 
+Raven resolves local drive paths on Windows, including `C:\scripts\x.R` and `\\?\C:\scripts\x.R`, but skips network and device paths such as `\\host\share\x.R` and `//host/share/x.R` on every platform.
+
 When a path in one file points at another, the base directory depends on where the path came from:
 
 - **`source()` calls and forward directives** (`# raven: source`, `run`, `include`) resolve relative to the directory of the file they're in, and honor a [`# raven: cd`](directives.md#working-directory-directives) working directory when one is in effect.
