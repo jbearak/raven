@@ -1327,8 +1327,11 @@ listed in the `crates/raven/src/workspace_trust.rs` module doc: project-layer
 `packages.rPath`/`additionalLibraryPaths` are stripped before the merge, the
 package-library build runs R discovery, probes, and queries in a private
 owner-only directory without renv activation, help runs R with `--vanilla` in a
-fresh private directory, and the `R/sysdata.rda` fallback is skipped. The
-`raven check` CLI is always trusted.
+fresh private directory, and the `R/sysdata.rda` fallback is skipped. CLI
+workspace commands default to trusted. `--untrusted` or [`RAVEN_UNTRUSTED`](cli.md#untrusted-workspaces)
+applies the same restrictions and disables console startup. For `raven --stdio`,
+the client can tighten the startup restriction at initialization but cannot
+loosen it.
 
 The VS Code extension gates its own features separately. Each gated command
 reads `vscode.workspace.isTrusted` when it runs, so granting trust needs no

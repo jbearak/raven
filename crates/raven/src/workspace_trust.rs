@@ -9,10 +9,13 @@
 //! that omits the field cannot loosen an established restriction; the extension
 //! restarts the server when the user grants trust. A project `raven.toml` can
 //! never set it, because it is read from the client layer only. An absent or
-//! malformed field means trusted, which keeps the CLI and other editors on
-//! their historical behavior.
+//! malformed field means trusted.
 //!
-//! In [`WorkspaceTrust::Restricted`] mode the server must not execute
+//! Workspace commands default to trusted. `--untrusted` or `RAVEN_UNTRUSTED=1`
+//! selects Restricted Mode before project settings are merged. This includes
+//! `raven --stdio`: the client cannot lift a startup restriction.
+//!
+//! In [`WorkspaceTrust::Restricted`] mode Raven must not execute
 //! workspace-controlled code. Each site that could do so checks the mode:
 //!
 //! - Project-layer `packages.rPath` and `packages.additionalLibraryPaths` are
@@ -23,7 +26,10 @@
 //!   process it starts, including executable discovery (`which`/`where R`) and
 //!   the `R --version` probe, runs in a private directory from
 //!   `private_working_dir` rather than the workspace
-//!   (`package_library::build_library_inner`).
+//!   (`package_library::build_library_inner`). This also covers freeze and
+//!   fetch with `--missing-only`.
+//! - `raven console` refuses to start before R discovery (`console::main`),
+//!   since both embedded and plain R can execute workspace code.
 //! - Help lookups run R with `--vanilla` in a fresh private directory, so the
 //!   workspace `.Rprofile` and `.Renviron` are not loaded (`help::HelpRuntime`).
 //! - The `R/sysdata.rda` fallback, which asks R to deserialize a workspace
@@ -39,7 +45,7 @@ pub enum WorkspaceTrust {
     /// `raven.toml` executable paths, and run R in the workspace directory.
     #[default]
     Trusted,
-    /// VS Code Restricted Mode. See the module docs for what changes.
+    /// Restricted Mode. See the module docs for what changes.
     Restricted,
 }
 

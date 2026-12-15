@@ -29,6 +29,7 @@ pub fn packages_top_level_alias(token: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace_trust::WorkspaceTrust;
 
     #[test]
     fn packages_top_level_alias_recognizes_freeze_and_fetch() {
@@ -46,10 +47,18 @@ mod tests {
         // The alias `raven fetch --help` passes ["fetch", "--help"] to packages::run.
         // The nested `raven packages fetch --help` also passes ["fetch", "--help"] after skip(1).
         // Both must be handled directly by packages::run.
-        let result = packages::run(["fetch", "--help"].into_iter().map(String::from)).await;
+        let result = packages::run(
+            ["fetch", "--help"].into_iter().map(String::from),
+            WorkspaceTrust::Trusted,
+        )
+        .await;
         assert_eq!(result, Ok(()));
 
-        let result = packages::run(["freeze", "--help"].into_iter().map(String::from)).await;
+        let result = packages::run(
+            ["freeze", "--help"].into_iter().map(String::from),
+            WorkspaceTrust::Trusted,
+        )
+        .await;
         assert_eq!(result, Ok(()));
     }
 }

@@ -570,6 +570,8 @@ Run **Raven: Refresh package cache** after changing `.libPaths()` or running `re
 
 When VS Code opens a folder in Restricted Mode, Raven's language server runs none of the workspace's code. It doesn't activate the project's renv library, so package information comes from your own library paths. It ignores `packages.rPath` and `packages.additionalLibraryPaths` in the project's `raven.toml` and uses your user settings instead. Help starts R without the workspace's `.Rprofile` and `.Renviron`. Raven's R processes run in a private temporary folder, never the workspace. Raven also skips asking R for the object names in a package's `R/sysdata.rda`. Static analysis is unchanged. When you trust the workspace, Raven restarts its language server and all of this works as usual. The extension's own features that run R are off in an untrusted workspace as well: the [R console](r-console.md#open-the-console), [package build commands](r-package-dev.md#build-commands), [Knit Preview and export](knit.md#exporting), Quarto Preview and Render, and Generate Package Database for CI.
 
+On the command line, use [`raven --untrusted check`](cli.md#untrusted-workspaces) to apply the same restrictions.
+
 ### Resolving exports without R
 
 When a package isn't in any local library, typically in CI where `.libPaths()` is empty, Raven still resolves its **export names** from an ordered list of sources, per package. What triggers this is a **missing package directory**, not a missing R. A package that *is* installed still resolves from its installed copy even with no R, and only its `exportPattern` exports fall back to the `INDEX` approximation.

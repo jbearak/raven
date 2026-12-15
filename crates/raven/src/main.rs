@@ -12,6 +12,7 @@
 // Re-declaring modules here (`mod foo;`) would resurrect that second tree — a
 // full duplicate compile AND a duplicated unit-test run. Declare new top-level
 // modules in `lib.rs`, never here.
+use raven::workspace_trust::WorkspaceTrust;
 use raven::{backend, cli};
 use std::env;
 
@@ -35,6 +36,9 @@ Usage: raven [OPTIONS]
 
 Available options:
 
+--untrusted                  Restrict workspace code execution, including with --stdio
+                             (also RAVEN_UNTRUSTED=1, true, or yes, case-insensitive)
+                             An LSP client cannot override this restriction
 --stdio                      Start the LSP server using stdio transport
 --version                    Print the version
 --help                       Print this help message
@@ -68,38 +72,78 @@ freeze, fetch                Top-level aliases for raven packages freeze/fetch
     println!("Docs: {}", env!("CARGO_PKG_REPOSITORY"));
 }
 
+fn trust_from_env() -> WorkspaceTrust {
+    let Some(value) = env::var_os("RAVEN_UNTRUSTED") else {
+        return WorkspaceTrust::Trusted;
+    };
+    match value.to_ascii_lowercase().to_str() {
+        Some("1" | "true" | "yes") => WorkspaceTrust::Restricted,
+        Some("0" | "false" | "no" | "") => WorkspaceTrust::Trusted,
+        _ => {
+            eprintln!(
+                "raven: warning: unknown RAVEN_UNTRUSTED value {value:?}, using restricted mode"
+            );
+            WorkspaceTrust::Restricted
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let mut trust = trust_from_env();
+    // Accept the global flag on either side of a subcommand. The console
+    // passes everything after --args verbatim to the user's R program.
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let mut passthrough = false;
+    args.retain(|arg| {
+        passthrough |= arg == "--args";
+        if passthrough {
+            return true;
+        }
+        if arg.as_encoded_bytes().starts_with(b"--untrusted=") {
+            eprintln!("raven: --untrusted takes no value");
+            std::process::exit(2);
+        }
+        if arg == "--untrusted" {
+            trust = WorkspaceTrust::Restricted;
+            return false;
+        }
+        true
+    });
+
     // `raven console` embeds R, which must own the process's main thread, so
     // it is dispatched before any tokio runtime (and its threads) exists.
-    let mut raw = env::args_os().skip(1);
-    if raw.next().is_some_and(|a| a == "console") {
+    if args.first().is_some_and(|a| a == "console") {
         #[cfg(any(unix, windows))]
-        std::process::exit(raven::console::main(raw.collect()));
+        std::process::exit(raven::console::main(
+            args.into_iter().skip(1).collect(),
+            trust,
+        ));
         #[cfg(not(any(unix, windows)))]
         {
             eprintln!("raven console is not available on this platform yet; use R instead.");
             std::process::exit(2);
         }
     }
+    let args = args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| anyhow::anyhow!("invalid UTF-8 argument"))
+        })
+        .collect::<anyhow::Result<_>>()?;
     // Everything below can walk an R syntax tree, so it runs on threads with
     // the analysis stack: see `raven::analysis_stack` (issue #882).
-    raven::analysis_stack::run_main(|| {
+    raven::analysis_stack::run_main(move || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_stack_size(raven::analysis_stack::stack_size())
             .build()?
-            .block_on(async_main())
+            .block_on(async_main(args, trust))
     })?
 }
 
-async fn async_main() -> anyhow::Result<()> {
-    let mut argv = env::args();
-    argv.next(); // skip executable name
-
+async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<()> {
     let mut use_stdio = false;
-
-    // Collect args to peek at the first one for subcommand detection
-    let args: Vec<String> = argv.collect();
 
     match args.first().map(String::as_str) {
         Some("help") => {
@@ -152,7 +196,7 @@ async fn async_main() -> anyhow::Result<()> {
                 Ok(check_args) => {
                     // `main` is already `#[tokio::main]`, so await directly —
                     // no nested runtime.
-                    let code = cli::check::run(check_args).await;
+                    let code = cli::check::run(check_args, trust).await;
                     std::process::exit(code);
                 }
                 Err(msg) if msg == "HELP" => {
@@ -169,7 +213,7 @@ async fn async_main() -> anyhow::Result<()> {
             let rest = args.into_iter().skip(1);
             match cli::graph::parse_args(rest) {
                 Ok(graph_args) => {
-                    let code = cli::graph::run(graph_args).await;
+                    let code = cli::graph::run(graph_args, trust).await;
                     std::process::exit(code);
                 }
                 Err(msg) if msg == "HELP" => {
@@ -186,7 +230,7 @@ async fn async_main() -> anyhow::Result<()> {
             let rest = args.into_iter().skip(1);
             match cli::parse::parse_args(rest) {
                 Ok(parse_args) => {
-                    let code = cli::parse::run(parse_args).await;
+                    let code = cli::parse::run(parse_args, trust).await;
                     std::process::exit(code);
                 }
                 Err(msg) if msg == "HELP" => {
@@ -201,7 +245,7 @@ async fn async_main() -> anyhow::Result<()> {
         Some("packages") => {
             env_logger::init();
             let rest = args.into_iter().skip(1);
-            match cli::packages::run(rest).await {
+            match cli::packages::run(rest, trust).await {
                 Ok(()) => return Ok(()),
                 Err(msg) if msg == "HELP" => {
                     cli::packages::print_help();
@@ -216,7 +260,7 @@ async fn async_main() -> anyhow::Result<()> {
             env_logger::init();
             let alias = args[0].clone();
             let rest = args.into_iter();
-            match cli::packages::run(rest).await {
+            match cli::packages::run(rest, trust).await {
                 Ok(()) => return Ok(()),
                 Err(msg) if msg == "HELP" => {
                     cli::packages::print_help();
@@ -254,5 +298,5 @@ async fn async_main() -> anyhow::Result<()> {
 
     env_logger::init();
 
-    backend::start_lsp().await
+    backend::start_lsp(trust).await
 }

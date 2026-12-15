@@ -1039,11 +1039,14 @@ fn program_arguments_reach_r_unchanged() {
     if !r_available() {
         return;
     }
-    let mut c = Console::spawn(&["--args", "--help", "x"]);
+    let mut c = Console::spawn(&["--args", "--help", "--untrusted", "--untrusted=true", "x"]);
     c.expect("> ");
     c.line("cat(commandArgs(TRUE), 'END\\n', sep = '|')");
     let out = c.expect("|END");
-    assert!(out.contains("--help|x|END"), "{out}");
+    assert!(
+        out.contains("--help|--untrusted|--untrusted=true|x|END"),
+        "{out}"
+    );
 }
 
 /// The SGR parameters in effect where `text` is last drawn in everything

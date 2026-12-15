@@ -69,7 +69,7 @@ Each item below either spans multiple systems or is a discipline that applies in
   - Each diagnostic-eligible URI lifecycle carries a globally unique epoch (#603): minted on `did_open`/tab re-addition, retired on `did_close`/tab removal/shutdown, validated by the atomic commit so retired work can never publish into a reused lifecycle (version + revision cannot distinguish one — `Document::revision` restarts at 0 on reopen). Lifecycle transitions go through `WorldState::begin_diagnostic_lifecycle` / `retire_diagnostic_lifecycle`; mechanics live in the gate's doc comments in `cross_file/revalidation.rs`.
 
 - **Workspace Trust**
-  - The server reads the client-only `workspaceTrusted` initialization option once, at `initialize` (absent means trusted), never from `didChangeConfiguration` or `raven.toml`. The VS Code extension restarts the server when trust is granted.
+  - The server reads the client-only `workspaceTrusted` initialization option once, at `initialize` (absent means trusted), never from `didChangeConfiguration` or `raven.toml`. A startup `--untrusted` flag or `RAVEN_UNTRUSTED` sets a floor that the client can only tighten. The VS Code extension restarts the server when trust is granted.
   - A restricted server must not run workspace code: no R process in the workspace directory, no `renv/activate.R`, no workspace `.Rprofile`/`.Renviron`, no `raven.toml` executable paths, no R deserializing workspace files. Any new R spawn or project-layer executable path must be gated; the module doc of `crates/raven/src/workspace_trust.rs` lists every gated site.
 
 - **LRU caches under locks**

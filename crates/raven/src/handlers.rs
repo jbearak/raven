@@ -43094,7 +43094,14 @@ y <- totally_undefined_baseline()
     async fn data_alias_acceptance_with_real_r() {
         use crate::state::{Document, WorldState};
 
-        let outcome = crate::package_library::build_package_library(None, &[], None, true).await;
+        let outcome = crate::package_library::build_package_library(
+            None,
+            &[],
+            None,
+            crate::workspace_trust::WorkspaceTrust::Trusted,
+            true,
+        )
+        .await;
         if !outcome.consumer_ready() {
             eprintln!("skipping data_alias_acceptance_with_real_r: R/package library not ready");
             return;

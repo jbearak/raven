@@ -22,7 +22,9 @@ The mechanics:
 2. When you push a commit or open a pull request, the service starts a fresh Linux machine, checks out your code, and runs the listed commands.
 3. The result appears on the pull request as a green check mark or a red ✗. Clicking through shows the log: the same output you would see running `raven check` in a terminal, including file names and line numbers for each finding.
 
-Raven's CI command is [`raven check`](cli.md#raven-check). It runs the same static diagnostics the editor publishes, in a batch suited to CI logs and pass/fail gating. It reads `.R`, `.Rmd`, and `.qmd` files, follows `source()` chains, and reports syntax errors, missing source paths, undefined variables, package-scope issues, and enabled style lints. It does **not** run your scripts.
+Raven's CI command is [`raven check`](cli.md#raven-check). It runs the same static diagnostics the editor publishes, in a batch suited to CI logs and pass/fail gating. It analyzes `.R`, `.Rmd`, and `.qmd` files, follows `source()` chains, and reports syntax errors, missing source paths, undefined variables, package-scope issues, and enabled style lints.
+
+**Check unfamiliar code with `raven --untrusted check` or set `RAVEN_UNTRUSTED=1`.** This includes a stranger's repository and fork pull requests, especially in workflows with secrets or `pull_request_target`. By default, Raven trusts the checkout. It can run the program named by `packages.rPath` in `raven.toml`. When R is available, Raven sources the project's `renv/activate.R` if present and may ask R to load `R/sysdata.rda` to find object names in a package. [Restricted mode](cli.md#untrusted-workspaces) skips these steps but can still query R for package metadata in a private directory.
 
 ## Why `raven check` belongs in CI
 
@@ -30,7 +32,7 @@ Most language ecosystems have a CI checker that reads code without running it: `
 
 Raven's core is static analysis with **position-aware scope**: it tracks what's defined at each point in a script, line by line and inside each function, so it can flag an undefined variable, including one used before it's defined. It follows `source()` chains and static `targets::tar_source()` batches, builds a map of how your scripts depend on one another, and resolves scope across them. No other R tool does this, and it makes `raven check` useful for analysis repositories as well as for package development.
 
-If you aren't building a package, you usually don't want CI to *run* your scripts, or to install every package they depend on just to check them. Raven finishes in about a second; compiling a dependency tree can take hours, which makes the check slow and expensive, and at scale pushes avoidable load onto CRAN mirrors. So Raven runs **without R, and without your repo's packages installed**.
+If you aren't building a package, you usually don't want CI to *run* your scripts, or to install every package they depend on just to check them. Raven finishes in about a second; compiling a dependency tree can take hours, which makes the check slow and expensive, and at scale pushes avoidable load onto CRAN mirrors. You can run Raven **without installing R or your repo's packages**.
 
 It still needs each package's **export names** to tell a real function from a typo. [Choose where package names come from](#choose-where-package-names-come-from) lists the options; the templates below use the simplest, `raven packages update`.
 

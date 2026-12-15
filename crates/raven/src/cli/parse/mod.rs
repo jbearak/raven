@@ -38,6 +38,7 @@ use crate::cli::graph::{display_fs_path, display_path};
 use crate::cli::shared::{
     EXIT_OK, EXIT_OPERATOR_ERROR, absolute_path, is_r_file, output_failed, stdout_writer,
 };
+use crate::workspace_trust::WorkspaceTrust;
 
 pub use document::SCHEMA_VERSION;
 
@@ -124,7 +125,7 @@ Exit codes:
     );
 }
 
-pub async fn run(args: ParseArgs) -> i32 {
+pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(path) => path,
         Err(e) => {
@@ -138,6 +139,7 @@ pub async fn run(args: ParseArgs) -> i32 {
             Err(code) => return code,
         };
     let mut prepared = match prepare_workspace(WorkspaceSetup {
+        trust,
         command: "raven parse",
         root: &root,
         workspace_url: &workspace_url,

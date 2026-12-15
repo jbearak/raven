@@ -46,6 +46,7 @@ use crate::state::{
     derive_workspace_dependency_graph,
 };
 use crate::utf16::utf16_column_to_byte_offset;
+use crate::workspace_trust::WorkspaceTrust;
 tokio::task_local! {
     static CURRENT_LSP_REQUEST_ID: JsonRpcId;
 }
@@ -2948,18 +2949,24 @@ impl Backend {
     }
 
     pub fn new(client: Client) -> Self {
-        Self::new_with_request_cancellation(client, Arc::new(RequestCancellationRegistry::new()))
+        Self::new_with_request_cancellation(
+            client,
+            Arc::new(RequestCancellationRegistry::new()),
+            WorkspaceTrust::Trusted,
+        )
     }
 
     fn new_with_request_cancellation(
         client: Client,
         request_cancellation: Arc<RequestCancellationRegistry>,
+        startup_trust: WorkspaceTrust,
     ) -> Self {
-        let state = Arc::new(RwLock::new(WorldState::new()));
+        let mut state = WorldState::new();
+        state.workspace_trust = startup_trust;
 
         Self {
             client,
-            state,
+            state: Arc::new(RwLock::new(state)),
             request_cancellation,
             traversal_truncation: Arc::new(TraversalTruncationState::default()),
             routing_tasks: RoutingTaskOwner::new(),
@@ -18941,11 +18948,11 @@ impl LanguageServer for Backend {
         // violate the LSP spec (see note above).
         {
             let mut state = self.state.write().await;
-            // Fixed for the server's lifetime: later configuration pushes
-            // never re-read it (see `crate::workspace_trust`). Set before the
-            // first recompute so the project layer is merged under it.
-            state.workspace_trust =
-                crate::workspace_trust::WorkspaceTrust::from_initialization_options(&raw_client);
+            // The client can only tighten startup trust. Fix it before the first
+            // project merge and never re-read it on configuration changes.
+            if state.workspace_trust.is_trusted() {
+                state.workspace_trust = WorkspaceTrust::from_initialization_options(&raw_client);
+            }
             if !state.workspace_trust.is_trusted() {
                 log::info!(
                     "Workspace is not trusted: ignoring raven.toml executable paths, \
@@ -25473,13 +25480,17 @@ pub(crate) async fn publish_diagnostics_inner(
         .await;
 }
 
-pub async fn start_lsp() -> anyhow::Result<()> {
+pub async fn start_lsp(startup_trust: WorkspaceTrust) -> anyhow::Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let request_cancellation = Arc::new(RequestCancellationRegistry::new());
     let backend_request_cancellation = Arc::clone(&request_cancellation);
     let (service, socket) = LspService::build(move |client| {
-        Backend::new_with_request_cancellation(client, Arc::clone(&backend_request_cancellation))
+        Backend::new_with_request_cancellation(
+            client,
+            Arc::clone(&backend_request_cancellation),
+            startup_trust,
+        )
     })
     .custom_method(
         "raven/activeDocumentsChanged",
@@ -32538,6 +32549,7 @@ mod tests {
             let backend = Arc::new(Backend::new_with_request_cancellation(
                 client,
                 Arc::clone(&registry),
+                crate::workspace_trust::WorkspaceTrust::Trusted,
             ));
 
             let _state_write_guard = backend.state.write().await;
@@ -35075,6 +35087,7 @@ mod refresh_packages_tests {
         Arc::new(Backend::new_with_request_cancellation(
             client,
             Arc::new(RequestCancellationRegistry::new()),
+            crate::workspace_trust::WorkspaceTrust::Trusted,
         ))
     }
 

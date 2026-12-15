@@ -26,6 +26,7 @@ use crate::package_db::model::PackageRecord;
 use crate::package_db::renv_lock::read_renv_lock_package_names;
 use crate::package_db::runiverse::ingest_runiverse_path;
 use crate::r_subprocess::is_valid_package_name;
+use crate::workspace_trust::WorkspaceTrust;
 
 const DEFAULT_NAMES_DB_RELEASE_BASE: &str =
     "https://github.com/jbearak/raven/releases/download/names-db";
@@ -535,7 +536,7 @@ fn write_repo_db_file_atomic(path: &std::path::Path, db: &RepoDb) -> Result<(), 
 }
 
 /// Fetch package metadata from r-universe, following transitive dependencies.
-pub async fn run_fetch(args: FetchArgs) -> Result<(), String> {
+pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), String> {
     use crate::package_db::renv_lock::read_renv_lock_package_versions;
     use std::collections::HashSet;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -557,8 +558,13 @@ pub async fn run_fetch(args: FetchArgs) -> Result<(), String> {
     // Step 4: tier1 lib for --missing-only
     let lib_outcome = if args.missing_only {
         Some(
-            crate::package_library::build_package_library_tier1_only(None, &[], Some(root.clone()))
-                .await,
+            crate::package_library::build_package_library_tier1_only(
+                None,
+                &[],
+                Some(root.clone()),
+                trust,
+            )
+            .await,
         )
     } else {
         None
@@ -723,13 +729,17 @@ pub async fn run_fetch(args: FetchArgs) -> Result<(), String> {
 /// `library`/`require`/`loadNamespace` call args ∪ `::`/`:::` LHS ∪ the repo's
 /// DESCRIPTION Depends+Imports ∪ renv.lock ∪ transitive Depends. No-op when the
 /// resulting records are unchanged (decision #11).
-pub async fn run_freeze(args: FreezeArgs) -> Result<(), String> {
+pub async fn run_freeze(args: FreezeArgs, trust: WorkspaceTrust) -> Result<(), String> {
     let root = resolve_packages_workspace(args.workspace.as_deref())?;
     // Resolve (and check) the destination before the slow library build.
     let out = resolve_packages_output(&root, &args.output)?;
-    let outcome =
-        crate::package_library::build_package_library_tier1_only(None, &[], Some(root.clone()))
-            .await;
+    let outcome = crate::package_library::build_package_library_tier1_only(
+        None,
+        &[],
+        Some(root.clone()),
+        trust,
+    )
+    .await;
 
     // Freeze snapshots the INSTALLED library (Tier 1), so it needs R and at
     // least one library path. Without a ready library, the `package_exists`
@@ -1112,8 +1122,13 @@ pub async fn run_build_shipped_db(args: BuildShippedDbArgs) -> Result<(), String
         // build auto-detects R and `initialize()` discovers every `.libPaths()`
         // entry, so no library paths need to be passed in. (Tests set
         // `capture_reference = false` to stay deterministic / R-free.)
-        let outcome =
-            crate::package_library::build_package_library_tier1_only(None, &[], None).await;
+        let outcome = crate::package_library::build_package_library_tier1_only(
+            None,
+            &[],
+            None,
+            WorkspaceTrust::Trusted,
+        )
+        .await;
         // Reference capture is always on for this maintainer command. A
         // non-ready build or an empty library would silently ship a names.db
         // with no reference capture, so refuse.
@@ -1835,7 +1850,10 @@ pub async fn run_build_embedded_base(args: BuildEmbeddedBaseArgs) -> Result<(), 
 }
 
 /// Dispatch the `packages` subcommand group on its second token.
-pub async fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
+pub async fn run(
+    mut argv: impl Iterator<Item = String>,
+    trust: WorkspaceTrust,
+) -> Result<(), String> {
     match argv.next().as_deref() {
         Some("--help" | "help") => {
             print_help();
@@ -1853,7 +1871,7 @@ pub async fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
         }
         Some("freeze") => {
             match parse_freeze_args(argv) {
-                Ok(args) => run_freeze(args).await,
+                Ok(args) => run_freeze(args, trust).await,
                 Err(msg) if msg == "HELP" => {
                     print_freeze_help();
                     Ok(())
@@ -1863,7 +1881,7 @@ pub async fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
         }
         Some("fetch") => {
             match parse_fetch_args(argv) {
-                Ok(args) => run_fetch(args).await,
+                Ok(args) => run_fetch(args, trust).await,
                 Err(msg) if msg == "HELP" => {
                     print_fetch_help();
                     Ok(())
@@ -2030,6 +2048,7 @@ mod tests {
         REPO_DB_SCHEMA_VERSION, RepoDb, RepoDbProvenance, read_repo_db_file, write_repo_db_file,
     };
     use crate::package_db::model::PackageRecord;
+    use crate::workspace_trust::WorkspaceTrust;
 
     #[test]
     fn parse_freeze_args_defaults_to_used() {
@@ -3061,7 +3080,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(result.is_ok(), "run_fetch failed: {:?}", result);
 
         let out = root.join(".raven/packages.json");
@@ -3106,7 +3125,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(result.is_ok(), "run_fetch failed: {:?}", result);
 
         let db = read_repo_db_file(&out).unwrap();
@@ -3151,7 +3170,7 @@ mod tests {
                 workspace: Some(root.to_path_buf()),
                 base_urls: vec![server.base_url()],
             };
-            let result = super::run_fetch(args).await;
+            let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
             assert!(
                 result.is_err(),
                 "{output}: expected a refusal, got {result:?}"
@@ -3292,7 +3311,7 @@ mod tests {
             workspace: Some(root.clone()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(result.is_ok(), "run_fetch failed: {result:?}");
         assert!(tmp.path().join("elsewhere/packages.json").is_file());
     }
@@ -3330,7 +3349,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(result.is_ok(), "run_fetch failed: {:?}", result);
 
         let bytes_after = std::fs::read(&out).unwrap();
@@ -3355,7 +3374,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(
             result.is_ok(),
             "expected Ok without --fail-on-missing, got: {:?}",
@@ -3372,7 +3391,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result2 = super::run_fetch(args2).await;
+        let result2 = super::run_fetch(args2, WorkspaceTrust::Trusted).await;
         assert!(result2.is_err(), "expected Err with --fail-on-missing");
         let err = result2.unwrap_err();
         assert!(err.contains("could not be resolved"), "got: {err}");
@@ -3393,7 +3412,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(
             result.is_err(),
             "expected --fail-on-missing to fail when rootpkg's cli dependency is unresolved"
@@ -3422,7 +3441,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(result.is_ok(), "run_fetch failed: {:?}", result);
 
         let out = root.join(".raven/packages.json");
@@ -3457,7 +3476,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![format!("http://127.0.0.1:{}", addr.port())],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(
             result.is_err(),
             "expected hard error on total transport failure"
@@ -3487,7 +3506,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(
             result.is_err(),
             "expected hard error when no records were fetched and any request hit transport failure"
@@ -3517,7 +3536,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(result.is_err(), "expected hard error on a 5xx outage");
         assert!(
             !root.join(".raven/packages.json").exists(),
@@ -3543,7 +3562,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args).await;
+        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
         assert!(result.is_err(), "expected error on corrupt existing file");
         let err = result.unwrap_err();
         assert!(err.contains("unreadable"), "got: {err}");

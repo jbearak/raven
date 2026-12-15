@@ -3409,14 +3409,14 @@ pub async fn build_package_library(
     r_path: Option<PathBuf>,
     additional_paths: &[PathBuf],
     workspace_root: Option<PathBuf>,
+    workspace_trust: WorkspaceTrust,
     packages_enabled: bool,
 ) -> PackageLibraryOutcome {
     match try_build_package_library(
         r_path,
         additional_paths,
         workspace_root,
-        // The CLI and capture paths run on an explicit user request.
-        WorkspaceTrust::Trusted,
+        workspace_trust,
         packages_enabled,
         ProviderLoadPolicy::Share,
     )
@@ -4018,15 +4018,12 @@ pub async fn build_package_library_tier1_only(
     r_path: Option<PathBuf>,
     additional_paths: &[PathBuf],
     workspace_root: Option<PathBuf>,
+    workspace_trust: WorkspaceTrust,
 ) -> PackageLibraryOutcome {
-    let (lib, status) = build_library_inner(
-        r_path,
-        additional_paths,
-        workspace_root,
-        WorkspaceTrust::Trusted,
-    )
-    .await
-    .unwrap_or_else(|_| (PackageLibrary::new_empty(), PackageLibraryStatus::RNotFound));
+    let (lib, status) =
+        build_library_inner(r_path, additional_paths, workspace_root, workspace_trust)
+            .await
+            .unwrap_or_else(|_| (PackageLibrary::new_empty(), PackageLibraryStatus::RNotFound));
     PackageLibraryOutcome {
         library: Arc::new(lib),
         status,
@@ -4816,8 +4813,9 @@ pub(crate) mod tests {
         .unwrap();
 
         let _db_env = NamesDbEnvGuard::set(&db_path);
-        let outcome = build_package_library(None, &[], None, true).await; // runtime path -> wires providers
-        let outcome_t1 = build_package_library_tier1_only(None, &[], None).await; // capture path -> no providers
+        let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, true).await; // runtime path -> wires providers
+        let outcome_t1 =
+            build_package_library_tier1_only(None, &[], None, WorkspaceTrust::Trusted).await; // capture path -> no providers
 
         assert!(
             outcome
@@ -4847,7 +4845,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&empty_user_data).unwrap();
         let _user_data_guard = crate::package_db::test_user_data_dir_guard(empty_user_data);
         let _db_env = NamesDbEnvGuard::set(&bad);
-        let outcome = build_package_library(None, &[], None, true).await;
+        let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, true).await;
 
         // The build degrades (does not panic) AND explains the unreadable DB.
         assert!(
@@ -4897,7 +4895,7 @@ pub(crate) mod tests {
 
         let _user_data_guard = crate::package_db::test_user_data_dir_guard(user_data);
         let _db_env = NamesDbEnvGuard::set(&bad_env_db);
-        let outcome = build_package_library(None, &[], None, true).await;
+        let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, true).await;
 
         assert!(outcome.load_notes.iter().any(|n| n.contains("bad.db")));
         assert!(
@@ -5034,7 +5032,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn build_package_library_disabled_is_empty_and_not_ready() {
-        let outcome = build_package_library(None, &[], None, false).await;
+        let outcome = build_package_library(None, &[], None, WorkspaceTrust::Trusted, false).await;
         assert_eq!(outcome.status, PackageLibraryStatus::Disabled);
         assert!(!outcome.status.is_ready());
         assert!(outcome.library.lib_paths().is_empty());
@@ -5047,8 +5045,14 @@ pub(crate) mod tests {
     async fn build_package_library_honors_additional_paths() {
         let extra = tempfile::TempDir::new().unwrap();
         let extra_path = extra.path().to_path_buf();
-        let outcome =
-            build_package_library(None, std::slice::from_ref(&extra_path), None, true).await;
+        let outcome = build_package_library(
+            None,
+            std::slice::from_ref(&extra_path),
+            None,
+            WorkspaceTrust::Trusted,
+            true,
+        )
+        .await;
         assert!(
             outcome.library.lib_paths().iter().any(|p| p == &extra_path),
             "additional path must appear in lib_paths; got {:?}",
@@ -7167,7 +7171,13 @@ pub(crate) mod tests {
         std::fs::write(pkg.join("DESCRIPTION"), "Package: mypkg\nVersion: 1.0\n").unwrap();
         // No exportPattern() → static parse is exhaustive → Complete.
         std::fs::write(pkg.join("NAMESPACE"), "export(foo)\nexport(bar)\n").unwrap();
-        let lib = build_package_library_tier1_only(None, &[dir.path().to_path_buf()], None).await;
+        let lib = build_package_library_tier1_only(
+            None,
+            &[dir.path().to_path_buf()],
+            None,
+            WorkspaceTrust::Trusted,
+        )
+        .await;
         let info = lib.library.get_package("mypkg").await.expect("loads");
         assert_eq!(info.exports_completeness, MemberCompleteness::Complete);
     }
@@ -7179,9 +7189,14 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&pkg).unwrap();
         std::fs::write(pkg.join("DESCRIPTION"), "Package: mypkg\nVersion: 1.0\n").unwrap();
         std::fs::write(pkg.join("NAMESPACE"), "export(foo)\n").unwrap();
-        let lib = build_package_library_tier1_only(None, &[dir.path().to_path_buf()], None)
-            .await
-            .library;
+        let lib = build_package_library_tier1_only(
+            None,
+            &[dir.path().to_path_buf()],
+            None,
+            WorkspaceTrust::Trusted,
+        )
+        .await
+        .library;
         lib.get_package("mypkg").await; // warm
 
         assert_eq!(

@@ -26,6 +26,7 @@ use crate::cli::shared::{
     parse_severity_level, render, resolve_color_from_env,
 };
 use crate::handlers::MissingFileChecks;
+use crate::workspace_trust::WorkspaceTrust;
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct CheckArgs {
@@ -452,7 +453,7 @@ fn materialize_cli_contextual_provider(
     true
 }
 
-pub async fn run(args: CheckArgs) -> i32 {
+pub async fn run(args: CheckArgs, trust: WorkspaceTrust) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
         Err(e) => {
@@ -460,10 +461,10 @@ pub async fn run(args: CheckArgs) -> i32 {
             return EXIT_OPERATOR_ERROR;
         }
     };
-    run_with_cwd(args, &cwd).await
+    run_with_cwd(args, &cwd, trust).await
 }
 
-async fn run_with_cwd(args: CheckArgs, cwd: &Path) -> i32 {
+async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32 {
     // Workspace root: --workspace (resolved against CWD if relative), else CWD,
     // canonicalized. One that isn't a directory would scan as an empty
     // workspace and report "0 issues", so it is an operator error.
@@ -483,6 +484,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path) -> i32 {
         scan: _,
         package_data: _,
     } = match prepare_workspace(WorkspaceSetup {
+        trust,
         command: "raven check",
         root: &root,
         workspace_url: &workspace_url,
@@ -654,6 +656,7 @@ fn build_indexed_state(
     explicit_config_base: &Path,
 ) -> Result<crate::state::WorldState, i32> {
     let (state, _, notes) = build_indexed_state_reporting(&WorkspaceSetup {
+        trust: WorkspaceTrust::Trusted,
         command: "raven check",
         root,
         workspace_url,
@@ -700,6 +703,7 @@ pub(crate) fn resolve_workspace_root(
 /// workspace and config are, and whether the dependency graph keeps edge plans
 /// (only `raven graph` turns that on).
 pub(crate) struct WorkspaceSetup<'a> {
+    pub(crate) trust: WorkspaceTrust,
     /// For messages, e.g. `"raven check"`.
     pub(crate) command: &'a str,
     /// The canonicalized workspace root.
@@ -811,6 +815,7 @@ fn build_indexed_state_reporting(
     )?;
 
     let mut state = crate::state::WorldState::new();
+    state.workspace_trust = setup.trust;
     // Before the first graph build (inside `apply_workspace_index` below), so
     // the workspace build's plans are kept.
     state.cross_file_graph.set_tracing(setup.trace_graph);
@@ -1104,6 +1109,7 @@ async fn init_r(
         r_path,
         &additional,
         Some(root.to_path_buf()),
+        state.workspace_trust,
         enabled,
     )
     .await;
@@ -2243,7 +2249,9 @@ mod tests {
     use tower_lsp::lsp_types::DiagnosticSeverity;
 
     fn run_blocking(args: CheckArgs) -> i32 {
-        tokio::runtime::Runtime::new().unwrap().block_on(run(args))
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(run(args, WorkspaceTrust::Trusted))
     }
 
     // ---- degraded_env_note (startup-note decision) ------------------------
@@ -2304,7 +2312,7 @@ mod tests {
     fn run_with_cwd_blocking(args: CheckArgs, cwd: &Path) -> i32 {
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(run_with_cwd(args, cwd))
+            .block_on(run_with_cwd(args, cwd, WorkspaceTrust::Trusted))
     }
 
     fn base_args(workspace: &Path) -> CheckArgs {
@@ -3678,6 +3686,7 @@ infixContinuationStyle = "indented"
         let root = std::fs::canonicalize(args.workspace.as_ref().unwrap()).unwrap();
         let workspace_url = Url::from_file_path(&root).unwrap();
         let mut state = prepare_workspace(WorkspaceSetup {
+            trust: WorkspaceTrust::Trusted,
             command: "raven check",
             root: &root,
             workspace_url: &workspace_url,
@@ -3783,6 +3792,7 @@ infixContinuationStyle = "indented"
                     format: crate::cli::graph::GraphFormat::Json,
                 },
                 &root,
+                WorkspaceTrust::Trusted,
             ))
             .unwrap();
         let location = |edge: &crate::cli::graph::EdgeRow| -> (String, u32) {
