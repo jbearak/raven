@@ -35,14 +35,12 @@ pub fn scan_sysdata_generating_scripts_with_exclusions(
     {
         return symbols;
     }
-    let mut budget = exclusions.walk_budget();
-    for entry in budget
-        .walk(workspace_root, &data_raw, false, |entry| {
-            !entry.file_type().is_dir()
-                || (!exclusions.can_prune_directory(entry.path())
-                    && !exclusions.is_gitignored(entry.path(), true))
-        })
-        .flatten()
+    for entry in crate::workspace_walk::walk(workspace_root, &data_raw, false, |entry| {
+        !entry.file_type().is_dir()
+            || (!exclusions.can_prune_directory(entry.path())
+                && !exclusions.is_gitignored(entry.path(), true))
+    })
+    .flatten()
     {
         let ft = entry.file_type();
         let path = entry.path();

@@ -1355,10 +1355,13 @@ project. A committed symlink to `/dev/zero` makes a plain `fs::read` run until
 memory is gone, and a FIFO named `evil.R` makes the `open` block forever (both
 reproduced against `raven check` before the fix).
 
-- **Bound recursive scans with `crate::workspace_walk`.** Skip directory links to
-  the workspace root, its ancestors and filesystem roots, while allowing unrelated
-  external mounts. Count all entries before filtering and stop each walk at
-  250,000 entries, including the walk that reads nested `.gitignore` files.
+- **Check recursive scans with `crate::workspace_walk`.** Compare canonical paths
+  before descending, including when reading nested `.gitignore` files. Skip
+  directory links to the containing workspace folder, its ancestors, or any
+  filesystem root. Unrelated external mounts remain available. Check the starting
+  directory too, even without a symlink. For example, a top-level
+  `targets::tar_source(".")` may scan the workspace, but `tar_source("..")`
+  must skip its parent. Skip the walk if either path cannot be canonicalized.
 - **Reads go through `crate::bounded_read`.** `read_regular_file` /
   `read_regular_to_string` (and `open_regular_file` + `read_capped` where the
   caller needs the handle) refuse anything that isn't a regular file after

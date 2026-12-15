@@ -3754,19 +3754,17 @@ fn collect_package_r_file_inputs_from_disk_with_exclusions(
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
 ) -> std::collections::BTreeMap<std::path::PathBuf, crate::package_state::RFileInput> {
     let mut r_files = std::collections::BTreeMap::new();
-    let mut budget = exclusions.walk_budget();
     for base in [root.join("R"), root.join("tests").join("testthat")] {
         if !base.is_dir() {
             continue;
         }
-        for entry in budget
-            .walk(root, &base, false, |entry| {
-                !entry.file_type().is_dir()
-                    || (!exclusions.can_prune_directory(entry.path())
-                        && !exclusions.is_gitignored(entry.path(), true))
-            })
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_type().is_file())
+        for entry in crate::workspace_walk::walk(root, &base, false, |entry| {
+            !entry.file_type().is_dir()
+                || (!exclusions.can_prune_directory(entry.path())
+                    && !exclusions.is_gitignored(entry.path(), true))
+        })
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_file())
         {
             let path = entry.into_path();
             if exclusions.is_excluded_path(&path) || exclusions.is_gitignored(&path, false) {
@@ -9052,23 +9050,21 @@ fn capture_package_seed_disk_projection(
     exact_paths.dedup();
     let mut paths: std::collections::BTreeSet<std::path::PathBuf> =
         exact_paths.iter().cloned().collect();
-    let mut budget = exclusions.walk_budget();
     for root in &recursive_roots {
         paths.insert(root.clone());
         if root.is_dir() {
             paths.extend(
-                budget
-                    .walk(workspace, root, false, |entry| {
-                        if entry.file_type().is_dir() {
-                            !exclusions.can_prune_directory(entry.path())
-                                && !exclusions.is_gitignored(entry.path(), true)
-                        } else {
-                            !exclusions.is_excluded_path(entry.path())
-                                && !exclusions.is_gitignored(entry.path(), false)
-                        }
-                    })
-                    .filter_map(|entry| entry.ok())
-                    .map(walkdir::DirEntry::into_path),
+                crate::workspace_walk::walk(workspace, root, false, |entry| {
+                    if entry.file_type().is_dir() {
+                        !exclusions.can_prune_directory(entry.path())
+                            && !exclusions.is_gitignored(entry.path(), true)
+                    } else {
+                        !exclusions.is_excluded_path(entry.path())
+                            && !exclusions.is_gitignored(entry.path(), false)
+                    }
+                })
+                .filter_map(|entry| entry.ok())
+                .map(walkdir::DirEntry::into_path),
             );
         }
     }

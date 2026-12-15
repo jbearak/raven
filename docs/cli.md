@@ -182,7 +182,7 @@ Raven indexes the whole workspace, except automatically discovered paths ignored
 - With no `PATHS`, every included R file and standalone `.jags`, `.bugs`, `.bug`, or `.stan` program in the workspace is reported.
 - With `PATHS`, explicit files are reported as named, and directories are walked recursively for included R files and standalone `.jags`, `.bugs`, `.bug`, or `.stan` programs. Extension matching is case-insensitive. `.stanfunctions` files are excluded because they are include fragments, not standalone programs. Indexing still covers the included workspace, so a reported R file's `source()` targets resolve even when you don't name them.
 
-Raven skips directory symlinks to the workspace root, its ancestors, or a filesystem root. Links to other projects still work. Each recursive scan stops after 250,000 directory entries, including files Raven skips. If the scan stops early, `raven check` warns on stderr that results may be incomplete. Exclude large generated directories with `[workspace].exclude` and run the check again.
+Raven skips directory symlinks to the workspace root, its ancestors, or a filesystem root. Links to other projects still work.
 
 Package definitions and testthat helpers remain available when the workspace exceeds the document-cache limit. Unrelated files in a large vendored tree do not remove those definitions from package scope.
 

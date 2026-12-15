@@ -449,22 +449,21 @@ fn walk(
             out.push((path.to_path_buf(), d));
         }
     } else if path.is_dir() {
-        let warnings = crate::workspace_walk::WalkWarnings::default();
-        let mut budget = warnings.budget();
-        for entry in budget.walk(root, path, false, |_| true) {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    eprintln!("raven lint: cannot read dir {}: {error}", path.display());
-                    *operator_error = true;
-                    continue;
-                }
-            };
-            if !entry.file_type().is_file() {
+        let entries = match std::fs::read_dir(path) {
+            Ok(it) => it,
+            Err(e) => {
+                eprintln!("raven lint: cannot read dir {}: {e}", path.display());
+                *operator_error = true;
+                return;
+            }
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_symlink() {
                 continue;
             }
             walk(
-                entry.path(),
+                &p,
                 root,
                 base_section,
                 base_lint,
@@ -473,7 +472,6 @@ fn walk(
                 operator_error,
             );
         }
-        *operator_error |= budget.truncated;
     } else {
         eprintln!("raven lint: path does not exist: {}", path.display());
         *operator_error = true;

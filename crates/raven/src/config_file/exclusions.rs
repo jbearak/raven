@@ -44,10 +44,6 @@ impl PartialEq for CompiledWorkspaceExclusions {
 impl Eq for CompiledWorkspaceExclusions {}
 
 impl CompiledWorkspaceExclusions {
-    pub(crate) fn walk_budget(&self) -> crate::workspace_walk::WalkBudget<'_> {
-        self.gitignore.warnings.budget()
-    }
-
     pub fn respect_gitignore(&self) -> bool {
         self.respect_gitignore
     }
@@ -229,6 +225,30 @@ impl CompiledWorkspaceExclusions {
         })
     }
 
+    /// A caller may scan with the default (unconfigured) policy. Supply its
+    /// missing roots for multi-folder walks without changing exclusion rules.
+    pub(crate) fn for_scan_folders(&self, folders: &[Url]) -> Cow<'_, Self> {
+        if folders.len() < 2 || !self.roots.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(Self {
+            roots: folders
+                .iter()
+                .filter_map(|uri| uri.to_file_path().ok())
+                .collect(),
+            ..self.clone()
+        })
+    }
+
+    /// The nearest configured workspace folder containing this lexical path.
+    pub(crate) fn containing_root(&self, path: &Path) -> Option<&Path> {
+        self.roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .map(PathBuf::as_path)
+    }
+
     /// Return `path` relative to the nearest configured workspace root.
     ///
     /// The serial workspace walk hands this matcher paths produced by joining
@@ -240,12 +260,8 @@ impl CompiledWorkspaceExclusions {
     /// matcher input normalization only; index and graph keys remain
     /// uncanonicalized.
     fn relative_path<'a>(&'a self, path: &'a Path) -> Option<Cow<'a, Path>> {
-        if let Some(rel) = self
-            .roots
-            .iter()
-            .filter_map(|root| path.strip_prefix(root).ok())
-            .min_by_key(|rel| rel.components().count())
-        {
+        if let Some(root) = self.containing_root(path) {
+            let rel = path.strip_prefix(root).ok()?;
             return Some(Cow::Borrowed(rel));
         }
 

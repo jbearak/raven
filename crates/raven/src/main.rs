@@ -190,10 +190,7 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
             }
         }
         Some("check") => {
-            // A partial check must be visible on stderr even without RUST_LOG.
-            env_logger::Builder::from_default_env()
-                .filter_module("raven::workspace_walk::limit", log::LevelFilter::Warn)
-                .init();
+            env_logger::init();
             let rest = args.into_iter().skip(1);
             match cli::check::parse_args(rest) {
                 Ok(check_args) => {

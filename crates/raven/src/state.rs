@@ -13743,9 +13743,9 @@ struct ProcessedFile {
 }
 
 /// Recursively collect file paths under `dir` whose leaf matches `accept`
-/// (serial walk, fast). Symlinked directories ARE followed, with canonical-path
-/// cycle detection to terminate on loops and avoid double-counting; hidden
-/// directories and the non-source directories in [`should_skip_directory`]
+/// (serial walk, fast). Follow directory links except those to the scan root,
+/// its ancestors or filesystem roots. Canonical paths prevent cycles and
+/// double-counting. Hidden directories and those in [`should_skip_directory`]
 /// (`.git`, `.claude`, `node_modules`, `renv`, `target`, …) are pruned.
 /// Results are unsorted; callers that need deterministic order sort afterwards.
 ///
@@ -13771,7 +13771,6 @@ pub(crate) fn collect_files_matching(
         accept,
         None,
         false,
-        &mut crate::workspace_walk::WalkWarnings::default().budget(),
         &mut WalkErrors {
             entry_types: false,
             found: Vec::new(),
@@ -13792,7 +13791,6 @@ pub(crate) fn collect_files_matching_with_exclusions(
         accept,
         (!exclusions.is_empty()).then_some(exclusions),
         false,
-        &mut crate::workspace_walk::WalkWarnings::default().budget(),
         &mut WalkErrors {
             entry_types: false,
             found: Vec::new(),
@@ -13817,14 +13815,7 @@ pub(crate) fn collect_files_matching_for_discovery_with_errors(
     accept: fn(&Path) -> bool,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
 ) -> Vec<(PathBuf, std::io::Error)> {
-    collect_for_discovery(
-        dir,
-        out,
-        accept,
-        exclusions,
-        false,
-        &mut exclusions.walk_budget(),
-    )
+    collect_for_discovery(dir, out, accept, exclusions, false)
 }
 
 /// [`collect_files_matching_for_discovery_with_errors`], also reporting each
@@ -13842,14 +13833,7 @@ pub(crate) fn collect_files_matching_for_discovery_with_entry_errors(
     accept: fn(&Path) -> bool,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
 ) -> Vec<(PathBuf, std::io::Error)> {
-    collect_for_discovery(
-        dir,
-        out,
-        accept,
-        exclusions,
-        true,
-        &mut exclusions.walk_budget(),
-    )
+    collect_for_discovery(dir, out, accept, exclusions, true)
 }
 
 fn collect_for_discovery(
@@ -13858,22 +13842,13 @@ fn collect_for_discovery(
     accept: fn(&Path) -> bool,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
     entry_types: bool,
-    budget: &mut crate::workspace_walk::WalkBudget<'_>,
 ) -> Vec<(PathBuf, std::io::Error)> {
     let mut errors = WalkErrors {
         entry_types,
         found: Vec::new(),
     };
     if !exclusions.is_gitignored(dir, true) {
-        collect_files_matching_impl(
-            dir,
-            out,
-            accept,
-            Some(exclusions),
-            true,
-            budget,
-            &mut errors,
-        );
+        collect_files_matching_impl(dir, out, accept, Some(exclusions), true, &mut errors);
     }
     errors.found
 }
@@ -13893,14 +13868,19 @@ fn collect_files_matching_impl(
     accept: fn(&Path) -> bool,
     exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
     discovery: bool,
-    budget: &mut crate::workspace_walk::WalkBudget<'_>,
     errors: &mut WalkErrors,
 ) {
-    let root = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    let root = match dir.canonicalize() {
+        Ok(root) if root.parent().is_some() => root,
+        Ok(_) => return,
+        Err(error) => {
+            errors.found.push((dir.to_owned(), error));
+            return;
+        }
+    };
     let mut directories = WalkDirectories {
         visited: HashSet::from([root.clone()]),
         root,
-        budget,
     };
     collect_files_matching_inner(
         dir,
@@ -13911,24 +13891,17 @@ fn collect_files_matching_impl(
         discovery,
         errors,
     );
-    if budget.truncated {
-        errors.found.push((
-            dir.to_owned(),
-            std::io::Error::other("workspace scan entry limit reached"),
-        ));
-    }
 }
 
-struct WalkDirectories<'a, 'b> {
+struct WalkDirectories {
     root: PathBuf,
     visited: HashSet<PathBuf>,
-    budget: &'a mut crate::workspace_walk::WalkBudget<'b>,
 }
 
 fn collect_files_matching_inner(
     dir: &Path,
     out: &mut Vec<PathBuf>,
-    directories: &mut WalkDirectories<'_, '_>,
+    directories: &mut WalkDirectories,
     accept: fn(&Path) -> bool,
     exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
     discovery: bool,
@@ -13945,9 +13918,6 @@ fn collect_files_matching_inner(
     // Whether `dir`'s entries already reported that their type can't be read.
     let mut unexamined_reported = false;
     for entry in entries {
-        if !directories.budget.visit(dir) {
-            return;
-        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -14023,10 +13993,7 @@ fn collect_files_matching_inner(
                     continue;
                 }
             };
-            if !directories
-                .budget
-                .allows(&directories.root, &path, &canonical)
-            {
+            if !crate::workspace_walk::allows_directory(&directories.root, &canonical) {
                 continue;
             }
             // A symlink whose own name isn't skip-listed but whose TARGET is a
@@ -14060,9 +14027,6 @@ fn collect_files_matching_inner(
                 discovery,
                 errors,
             );
-            if directories.budget.truncated {
-                return;
-            }
         } else if not_special
             && accept(&path)
             && !exclusions.is_some_and(|exclusions| exclusions.is_excluded_path(&path))
@@ -14365,26 +14329,22 @@ pub(crate) fn scan_workspace_reporting(
 ) -> (WorkspaceScanResult, WorkspaceScanReport) {
     use rayon::prelude::*;
 
-    // Get workspace root for path resolution
+    // Path resolution keeps its first-folder fallback. Recursive source walks
+    // use the caller's containing folder even with an unconfigured policy.
     let workspace_root = folders.first().cloned();
+    let exclusions = &*exclusions.for_scan_folders(folders);
 
     // Phase 1: Collect file paths (serial directory walk — fast, I/O-bound)
     let mut file_paths: Vec<PathBuf> = Vec::new();
     let mut unlisted = Vec::new();
-    let mut budget = exclusions.walk_budget();
     for folder in folders {
-        if budget.truncated {
-            break;
-        }
         log::info!("Scanning folder: {}", folder);
         if let Ok(path) = folder.to_file_path() {
-            let errors = collect_for_discovery(
+            let errors = collect_files_matching_for_discovery_with_entry_errors(
                 &path,
                 &mut file_paths,
                 is_stat_model_extension,
                 exclusions,
-                true,
-                &mut budget,
             );
             unlisted.extend(
                 errors
@@ -16795,29 +16755,27 @@ tarchetypes::tar_render(nested, "nested.Rmd")
         assert_eq!(dependencies[0].to, child);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn scan_bound_counts_directories_and_non_matching_entries() {
+    fn scan_bound_tar_source_uses_containing_workspace_folder() {
+        let first = tempfile::tempdir().unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let nested = temp.path().join("nested");
-        fs::create_dir(&nested).unwrap();
-        for name in ["a.txt", "b.txt", "c.txt"] {
-            fs::write(nested.join(name), "").unwrap();
-        }
-        let warnings = crate::workspace_walk::WalkWarnings::default();
-        for limit in [3, 4] {
-            let mut budget = crate::workspace_walk::WalkBudget::new(&warnings, limit);
-            let mut files = Vec::new();
-            let errors = collect_for_discovery(
-                temp.path(),
-                &mut files,
-                is_stat_model_extension,
-                &Default::default(),
-                true,
-                &mut budget,
-            );
-            assert!(files.is_empty());
-            assert_eq!(budget.truncated, limit < 4);
-            assert_eq!(errors.len(), usize::from(limit < 4));
+        let root = temp.path().join("ws");
+        fs::create_dir(&root).unwrap();
+        fs::write(temp.path().join("outside.R"), "outside <- 1").unwrap();
+        std::os::unix::fs::symlink("..", root.join("up")).unwrap();
+        let parent = root.join("_targets.R");
+        fs::write(&parent, r#"targets::tar_source("up")"#).unwrap();
+        let folders = [
+            Url::from_directory_path(first.path()).unwrap(),
+            Url::from_directory_path(&root).unwrap(),
+        ];
+        let parent = Url::from_file_path(parent).unwrap();
+        for entries in [
+            scan_workspace(&folders, 20),
+            scan_workspace_with_exclusions(&folders, 20, &Default::default()),
+        ] {
+            assert!(entries[&parent].metadata.sources.is_empty());
         }
     }
 

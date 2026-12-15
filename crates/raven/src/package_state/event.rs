@@ -593,8 +593,7 @@ fn collect_r_file_inputs_from_dir_with_exclusions(
     }
 
     let mut complete_scan = true;
-    let mut budget = exclusions.walk_budget();
-    for entry in budget.walk(root, dir, false, |entry| {
+    for entry in crate::workspace_walk::walk(root, dir, false, |entry| {
         !entry.file_type().is_dir()
             || (!exclusions.can_prune_directory(entry.path())
                 && !exclusions.is_gitignored(entry.path(), true))
@@ -646,7 +645,7 @@ fn collect_r_file_inputs_from_dir_with_exclusions(
         );
         deltas.push(PackageInputDelta::RFileChanged { path, kind });
     }
-    complete_scan && !budget.truncated
+    complete_scan
 }
 
 #[cfg(test)]
