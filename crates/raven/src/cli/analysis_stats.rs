@@ -160,7 +160,7 @@ pub fn run_analysis_stats(args: &AnalysisStatsArgs) -> Vec<PhaseResult> {
         let _guard = TimingGuard::new("analysis-stats:parse");
         let start = Instant::now();
         for (path, content) in &r_files {
-            let tree = parser_pool::with_parser(|parser| parser.parse(content, None));
+            let tree = parser_pool::parse_r(content).ok();
             let uri = match Url::from_file_path(path) {
                 Ok(url) => url,
                 Err(_) => {
@@ -186,7 +186,7 @@ pub fn run_analysis_stats(args: &AnalysisStatsArgs) -> Vec<PhaseResult> {
     // If we skipped parse but need trees for later phases, parse without timing
     if parsed_trees.is_empty() && !should_run("parse") {
         for (path, content) in &r_files {
-            let tree = parser_pool::with_parser(|parser| parser.parse(content, None));
+            let tree = parser_pool::parse_r(content).ok();
             let uri = match Url::from_file_path(path) {
                 Ok(url) => url,
                 Err(_) => {
@@ -207,8 +207,10 @@ pub fn run_analysis_stats(args: &AnalysisStatsArgs) -> Vec<PhaseResult> {
         let _guard = TimingGuard::new("analysis-stats:metadata");
         let start = Instant::now();
         for (uri, content, tree) in &parsed_trees {
-            let meta = cross_file::extract_metadata_with_tree(content, tree.as_ref());
-            metadata_map.insert(uri.clone(), meta);
+            if let Some(tree) = tree {
+                let meta = cross_file::extract_metadata_with_tree(content, Some(tree));
+                metadata_map.insert(uri.clone(), meta);
+            }
         }
         let duration = start.elapsed();
         let total_sources: usize = metadata_map.values().map(|m| m.sources.len()).sum();
@@ -229,8 +231,10 @@ pub fn run_analysis_stats(args: &AnalysisStatsArgs) -> Vec<PhaseResult> {
     // If we skipped metadata but need it for scope, extract without timing
     if metadata_map.is_empty() && !should_run("metadata") {
         for (uri, content, tree) in &parsed_trees {
-            let meta = cross_file::extract_metadata_with_tree(content, tree.as_ref());
-            metadata_map.insert(uri.clone(), meta);
+            if let Some(tree) = tree {
+                let meta = cross_file::extract_metadata_with_tree(content, Some(tree));
+                metadata_map.insert(uri.clone(), meta);
+            }
         }
     }
 

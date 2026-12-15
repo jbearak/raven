@@ -7,8 +7,6 @@
 
 use tree_sitter::Node;
 
-use crate::parser_pool::with_parser;
-
 /// Try-parse `text` and decide whether it looks like real R code.
 ///
 /// Requirements:
@@ -45,9 +43,8 @@ pub(crate) fn looks_like_code(stripped: &str) -> bool {
     }
 
     let text = trimmed.to_string();
-    let tree = match with_parser(|p| p.parse(&text, None)) {
-        Some(t) => t,
-        None => return false,
+    let Ok(tree) = crate::parser_pool::parse_r(&text) else {
+        return false;
     };
     let root = tree.root_node();
     if root.has_error() {

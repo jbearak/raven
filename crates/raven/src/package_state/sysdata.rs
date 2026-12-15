@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 /// Scan `data-raw/**/*.R` (recursively) for `use_data(..., internal=TRUE)` and
 /// `save(..., file="...sysdata.rda")` calls. Returns the set of symbol names
@@ -66,14 +66,7 @@ pub(super) fn try_scan_sysdata_generating_scripts(
 
 /// Extract sysdata symbol names from a single R source file's content.
 pub fn extract_sysdata_names_from_source(content: &str, symbols: &mut BTreeSet<String>) {
-    let mut parser = Parser::new();
-    if parser
-        .set_language(&tree_sitter_r::LANGUAGE.into())
-        .is_err()
-    {
-        return;
-    }
-    let Some(tree) = parser.parse(content, None) else {
+    let Ok(tree) = crate::parser_pool::parse_r(content) else {
         return;
     };
     visit_for_sysdata(tree.root_node(), content, symbols);
@@ -238,14 +231,7 @@ fn extract_c_string_literals(node: Node, content: &str) -> Option<Vec<String>> {
 /// - `assign("x", ..., envir = ...)` at top level of the hook body
 /// - `ns$x <- ...` / `topenv()$x <- ...`
 pub fn extract_onload_bindings(content: &str) -> BTreeSet<String> {
-    let mut parser = Parser::new();
-    if parser
-        .set_language(&tree_sitter_r::LANGUAGE.into())
-        .is_err()
-    {
-        return BTreeSet::new();
-    }
-    let Some(tree) = parser.parse(content, None) else {
+    let Ok(tree) = crate::parser_pool::parse_r(content) else {
         return BTreeSet::new();
     };
     let mut symbols = BTreeSet::new();

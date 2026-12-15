@@ -457,7 +457,7 @@ impl LiteralBindings {
     fn new(points: &ScopePoints<'_>, definitions: Option<&HashSet<(u32, u32)>>) -> Self {
         let mut bindings = LiteralBindings::default();
         let text = points.text.as_ref();
-        let Some(tree) = crate::parser_pool::with_parser(|parser| parser.parse(text, None)) else {
+        let Ok(tree) = crate::parser_pool::parse_r(text) else {
             return bindings;
         };
         // Each node with its frame (the enclosing function's or `local()`

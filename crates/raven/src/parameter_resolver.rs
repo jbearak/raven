@@ -586,7 +586,7 @@ pub(crate) fn get_text_and_tree(
     // 1. Open documents. Return the analysis text (masked when required) so
     //    the caller's byte-offset slices into `tree` align.
     if let Some(doc) = state.documents.get(uri) {
-        if doc.file_type != crate::file_type::FileType::R {
+        if doc.file_type != crate::file_type::FileType::R || doc.nesting_error.is_some() {
             return None;
         }
         if let Some(tree) = &doc.tree {
@@ -623,7 +623,7 @@ pub(crate) fn get_text_and_tree(
             return None;
         }
         let analysis = state.analysis_text_for_uri(uri, &content).into_owned();
-        if let Some(tree) = crate::parser_pool::with_parser(|p| p.parse(&analysis, None)) {
+        if let Ok(tree) = crate::parser_pool::parse_r(&analysis) {
             return Some((analysis, tree));
         } else {
             log::debug!("Failed to parse file cache content for: {}", uri);

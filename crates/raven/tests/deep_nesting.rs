@@ -221,6 +221,32 @@ fn pipeline_of_2000_steps_checks_graphs_and_parses() {
     assert_eq!(count(&lines[0], r#""kind":"call""#), 2000);
 }
 
+/// Even the shallow statements and directives in this file must not leak
+/// into analysis. The assignment adds one level to the 100,000-term sum.
+fn excessive_chain() -> String {
+    format!(
+        "# raven: source missing.R\nhelper <- function() 1\nx <- {}1\n",
+        "a + ".repeat(99_999)
+    )
+}
+
+const DEPTH_MESSAGE: &str = "File is nested too deeply to analyze (depth 100001, limit 3072)";
+
+#[test]
+fn check_reports_excessive_nesting() {
+    let ws = workspace(&[("chain.R", excessive_chain())]);
+    let output = raven(ws.path(), &["check", "--format", "json", "."], 1);
+    let diagnostics: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
+    let diagnostic = &diagnostics[0]["diagnostic"];
+    assert_eq!(diagnostic["code"], "nesting-limit");
+    assert_eq!(diagnostic["message"], DEPTH_MESSAGE);
+    assert_eq!(
+        diagnostic["range"]["start"],
+        json!({"line": 0, "character": 0})
+    );
+}
+
 /// The top-level members of a JSON object as `(key, raw value)` pairs, found
 /// with a flat scan so a deeply nested value costs no recursion.
 fn top_level_members(json: &str) -> Vec<(&str, &str)> {
@@ -630,5 +656,37 @@ fn language_server_survives_deep_files() {
         "1)",
         500,
     );
+    server.shutdown();
+}
+
+#[test]
+fn language_server_recovers_from_excessive_nesting() {
+    let source = excessive_chain();
+    let ws = workspace(&[("chain.R", source.clone())]);
+    let uri = url::Url::from_file_path(ws.path().join("chain.R")).unwrap();
+    let mut server = Server::start(ws.path());
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "r", "version": 1, "text": source}}),
+    );
+    assert_eq!(server.diagnostics(&uri, |_| true), [DEPTH_MESSAGE]);
+    let params = json!({"textDocument": {"uri": uri}});
+    assert_eq!(
+        server.request("textDocument/documentSymbol", params.clone()),
+        "null"
+    );
+
+    // The raw buffer must still accept edits, and the next successful
+    // parse must clear the diagnostic and restore ordinary requests.
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"text": "recovered <- function() 1\n"}],
+        }),
+    );
+    server.diagnostics(&uri, |messages| messages.is_empty());
+    let symbols = server.request("textDocument/documentSymbol", params);
+    assert!(symbols.contains(r#""name":"recovered""#), "{symbols}");
     server.shutdown();
 }

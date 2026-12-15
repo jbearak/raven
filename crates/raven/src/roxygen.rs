@@ -1604,15 +1604,7 @@ pub(crate) fn extract_top_level_facts(
     std::collections::BTreeSet<String>,
     std::sync::Arc<crate::cross_file::scope::r6::FileFacts>,
 ) {
-    use tree_sitter::Parser;
-    let mut parser = Parser::new();
-    if parser
-        .set_language(&tree_sitter_r::LANGUAGE.into())
-        .is_err()
-    {
-        return Default::default();
-    }
-    let Some(tree) = parser.parse(text, None) else {
+    let Ok(tree) = crate::parser_pool::parse_r(text) else {
         return Default::default();
     };
     let artifacts = crate::cross_file::scope::compute_artifacts(uri, &tree, text);

@@ -181,18 +181,16 @@ impl SearchPathContext {
 /// unconditional calls establish values. Conditional writes invalidate values;
 /// function bodies and quoted expressions never execute during this scan.
 pub(crate) fn scan_profile(text: &str, root: &Path) -> SearchPaths {
-    crate::parser_pool::with_parser(|parser| {
-        let Some(tree) = parser.parse(text, None) else {
-            return SearchPaths::Unknown;
-        };
-        if tree.root_node().has_error() {
-            return SearchPaths::Unknown;
-        }
-        let bindings = StaticBindings::collect(tree.root_node(), text);
-        let mut paths = SearchPaths::Absent;
-        visit(tree.root_node(), text, root, &bindings, true, &mut paths);
-        paths
-    })
+    let Ok(tree) = crate::parser_pool::parse_r(text) else {
+        return SearchPaths::Unknown;
+    };
+    if tree.root_node().has_error() {
+        return SearchPaths::Unknown;
+    }
+    let bindings = StaticBindings::collect(tree.root_node(), text);
+    let mut paths = SearchPaths::Absent;
+    visit(tree.root_node(), text, root, &bindings, true, &mut paths);
+    paths
 }
 
 /// Match namespace fields, not source spelling: whitespace/backticks are legal.

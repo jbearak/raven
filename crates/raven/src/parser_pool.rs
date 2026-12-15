@@ -5,7 +5,7 @@
 //
 
 use std::cell::RefCell;
-use tree_sitter::Parser;
+use tree_sitter::{Parser, Tree};
 
 thread_local! {
     static PARSER: RefCell<Parser> = RefCell::new({
@@ -18,11 +18,76 @@ thread_local! {
 
 /// Execute a function with a thread-local parser instance.
 /// The parser is reused across calls on the same thread.
+/// Production analysis must use `parse_r` so the tree is depth-checked.
 pub fn with_parser<F, R>(f: F) -> R
 where
     F: FnOnce(&mut Parser) -> R,
 {
     PARSER.with(|parser| f(&mut parser.borrow_mut()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NestingError {
+    depth: usize,
+    limit: usize,
+}
+
+impl std::fmt::Display for NestingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "File is nested too deeply to analyze (depth {}, limit {})",
+            self.depth, self.limit
+        )
+    }
+}
+
+/// Parse R for analysis, including stand-alone snippets and closed files.
+pub(crate) fn parse_r(text: &str) -> Result<Tree, NestingError> {
+    parse_r_with_old_tree(text, None)
+}
+
+pub(crate) fn parse_r_with_old_tree(
+    text: &str,
+    old_tree: Option<&Tree>,
+) -> Result<Tree, NestingError> {
+    let tree = with_parser(|parser| parser.parse(text, old_tree))
+        .expect("the R parser has a language and no timeout");
+    check_depth(tree)
+}
+
+/// Reject the tree before even the first package or metadata walk. Count
+/// edges from the root, including anonymous tokens and recovery nodes.
+/// Small trees cannot exceed the limit. For larger ones track depth on each
+/// move: `TreeCursor::depth()` scans the cursor stack, which would make this
+/// walk quadratic on precisely the chains it must handle.
+pub(crate) fn check_depth(tree: Tree) -> Result<Tree, NestingError> {
+    let limit = crate::analysis_stack::nesting_limit();
+    if tree.root_node().descendant_count() > limit {
+        let mut cursor = tree.walk();
+        let mut depth = 0;
+        let mut max_depth = 0;
+        'walk: loop {
+            if cursor.goto_first_child() {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'walk;
+                }
+                depth -= 1;
+            }
+        }
+        if max_depth > limit {
+            return Err(NestingError {
+                depth: max_depth,
+                limit,
+            });
+        }
+    }
+    Ok(tree)
 }
 
 /// Collect non-extra (non-comment) children of a tree-sitter node.
@@ -76,6 +141,22 @@ pub(crate) fn ancestors<'tree>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nesting_limit_counts_depth_not_siblings_and_is_inclusive() {
+        // Exercise only the iterative check here. Recursive analysis of
+        // a tree at the limit needs the binary's large stacks.
+        let limit = crate::analysis_stack::nesting_limit();
+        let sum = |terms| format!("1\n{}1\n2\n", "1 + ".repeat(terms - 1));
+        assert!(parse_r(&sum(limit)).is_ok());
+        assert_eq!(
+            parse_r(&sum(limit + 1)).unwrap_err(),
+            NestingError {
+                depth: limit + 1,
+                limit
+            }
+        );
+    }
 
     /// Every node of `tree`, in preorder, without recursion.
     fn all_nodes(tree: &tree_sitter::Tree) -> Vec<tree_sitter::Node<'_>> {

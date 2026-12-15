@@ -14330,7 +14330,7 @@ async fn resync_file_from_disk(
         crate::state::Document::analysis_text,
     );
     let tree = non_r_document.as_ref().map_or_else(
-        || crate::parser_pool::with_parser(|parser| parser.parse(&analysis, None)),
+        || crate::parser_pool::parse_r(&analysis).ok(),
         |document| document.tree.clone(),
     );
     let mut cross_file_meta = non_r_document.as_ref().map_or_else(
@@ -21178,14 +21178,13 @@ impl LanguageServer for Backend {
             if doc.file_type != crate::file_type::FileType::R {
                 return Ok(None);
             }
+            let Some(tree) = &doc.tree else {
+                return Ok(None);
+            };
             if doc.is_rmd_document() {
                 Mode::Rmd(doc.text())
             } else {
-                let tree = match &doc.tree {
-                    Some(tree) => tree.clone(),
-                    None => return Ok(None),
-                };
-                Mode::FullR(tree, doc.text())
+                Mode::FullR(tree.clone(), doc.text())
             }
         };
         let join = tokio::task::spawn_blocking(move || match mode {
@@ -23797,7 +23796,7 @@ impl Backend {
             crate::state::Document::analysis_text,
         );
         let tree = non_r_document.as_ref().map_or_else(
-            || crate::parser_pool::with_parser(|parser| parser.parse(&analysis_text, None)),
+            || crate::parser_pool::parse_r(&analysis_text).ok(),
             |document| document.tree.clone(),
         );
         let mut cross_file_meta = non_r_document.as_ref().map_or_else(
@@ -24354,7 +24353,7 @@ impl Backend {
             crate::state::Document::analysis_text,
         );
         let tree = non_r_document.as_ref().map_or_else(
-            || crate::parser_pool::with_parser(|parser| parser.parse(&analysis_text, None)),
+            || crate::parser_pool::parse_r(&analysis_text).ok(),
             |document| document.tree.clone(),
         );
         let mut cross_file_meta = non_r_document.as_ref().map_or_else(

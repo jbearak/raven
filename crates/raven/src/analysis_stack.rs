@@ -29,14 +29,11 @@
 //! [`stack_size`] shrinks the reservation where address space itself is
 //! rationed.
 //!
-//! # Remaining limit
+//! # Nesting limit
 //!
-//! This moves the limit; it does not remove it. At [`ANALYSIS_STACK_SIZE`] a
-//! release build handles about 20,000 levels of nesting and then aborts with
-//! the same stack-overflow message as before. R itself gives up sooner by
-//! default: it stops evaluating a `+` chain at 5000 terms ("evaluation nested
-//! too deeply"), a pipeline at about 5000 steps (C stack), and `terms()` on a
-//! formula somewhere between 5000 and 20,000 terms.
+//! Before handing a tree to any recursive pass, `parser_pool` checks its
+//! depth iteratively. Above `nesting_limit()` the document keeps its text
+//! for edits and reports one diagnostic. No analysis tree is stored.
 //!
 //! Stack depth was not the only cost of deep nesting. Climbing ancestors with
 //! repeated `Node::parent` calls is quadratic in depth; see
@@ -51,6 +48,14 @@ const MIB: usize = 1024 * 1024;
 /// 128 MiB is about 20,000 nesting levels in a release build and 5700 in a
 /// debug build, at the per-level costs in the module docs.
 pub const ANALYSIS_STACK_SIZE: usize = 128 * MIB;
+
+/// Allow 24 levels per MiB of reserved stack, or 3072 levels on the usual
+/// 128 MiB stack. At 23 KiB per level that uses about 54% of the stack in
+/// debug builds, leaving room for callers and differences between platforms.
+/// Use the same limit in release builds so diagnostics agree.
+pub(crate) fn nesting_limit() -> usize {
+    stack_size() / MIB * 24
+}
 
 /// The default stack of a tokio, rayon, or `std` thread: what every analysis
 /// thread had before, and the floor for [`stack_size`].
@@ -108,8 +113,8 @@ fn tokio_workers(worker_threads: Option<&str>, cores: usize) -> usize {
 ///
 /// Without this, a 64-core login node with `ulimit -v` set to 8 GiB could not
 /// start Raven at all: 129 threads at 128 MiB each is 16 GiB of reservations,
-/// and tokio panics when it cannot spawn a worker. Under a limit Raven starts
-/// as it always did and simply overflows at a shallower depth.
+/// and tokio panics when it cannot spawn a worker. [`nesting_limit`] shrinks
+/// with this reservation.
 fn stack_size_within(address_space_limit: Option<u64>, startup_threads: usize) -> usize {
     let Some(limit) = address_space_limit else {
         return ANALYSIS_STACK_SIZE;

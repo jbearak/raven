@@ -64,8 +64,7 @@ pub use types::*;
 /// assert!(meta.library_calls.iter().any(|lc| lc.package == "pkg"));
 /// ```
 pub fn extract_metadata(content: &str) -> CrossFileMetadata {
-    let tree = crate::parser_pool::with_parser(|parser| parser.parse(content, None));
-    extract_metadata_with_tree(content, tree.as_ref())
+    extract_metadata_from_analysis_for_kind(crate::chunks::ChunkKind::R, content)
 }
 
 /// The R-analysis view of `content` for the file identified by `path_or_uri`:
@@ -142,7 +141,7 @@ pub(crate) fn extract_metadata_from_analysis_for_kind(
     chunk_kind: crate::chunks::ChunkKind,
     analysis: &str,
 ) -> CrossFileMetadata {
-    let tree = crate::parser_pool::with_parser(|parser| parser.parse(analysis, None));
+    let tree = crate::parser_pool::parse_r(analysis).ok();
     extract_metadata_with_tree_from_analysis_for_kind(chunk_kind, analysis, tree.as_ref())
 }
 
@@ -156,7 +155,12 @@ pub(crate) fn extract_metadata_with_tree_from_analysis_for_kind(
     analysis: &str,
     tree: Option<&tree_sitter::Tree>,
 ) -> CrossFileMetadata {
-    let mut metadata = extract_metadata_with_tree(analysis, tree);
+    // A depth rejection must not fall back to scanning raw directives.
+    // Otherwise a skipped file could still lend source edges or symbols.
+    let Some(tree) = tree else {
+        return CrossFileMetadata::default();
+    };
+    let mut metadata = extract_metadata_with_tree(analysis, Some(tree));
     if chunk_kind == crate::chunks::ChunkKind::Rmd {
         metadata.target_declarations.clear();
         metadata.tarchetypes_document_links.clear();
