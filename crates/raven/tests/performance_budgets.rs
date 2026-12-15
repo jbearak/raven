@@ -631,6 +631,101 @@ fn budget_scope_resolution_50_file_workspace_auto() {
     );
 }
 
+// Source fan-out (issue #978). Measure one open document, as on didOpen.
+// Cancel a runaway walk so a regression in the cyclic case can't exhaust
+// the test runner before it gets to the time assertion.
+fn check_source_fanout(label: &str, files: Vec<String>) -> Vec<String> {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = Url::from_directory_path(workspace.path().canonicalize().unwrap()).unwrap();
+    let mut state = WorldState::new();
+    state.workspace_scan_complete = true;
+    state.workspace_folders.push(root.clone());
+    for (i, code) in files.iter().enumerate() {
+        let uri = root.join(&format!("f{i}.R")).unwrap();
+        state.open_document(uri.clone(), code, None);
+        state.cross_file_graph.update_file(
+            &uri,
+            &raven::cross_file::extract_metadata(code),
+            Some(&root),
+            |_| None,
+        );
+    }
+    let uri = root.join("f0.R").unwrap();
+    let budget_ms = 750;
+    let deadline = Duration::from_millis(budget_ms).mul_f64(ci_factor());
+    let token = tokio_util::sync::CancellationToken::new();
+    let cancel = DiagCancelToken::from_token(token.clone());
+    let (elapsed, result) = std::thread::scope(|threads| {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        threads.spawn(move || {
+            if wait.recv_timeout(deadline) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                token.cancel();
+            }
+        });
+        let start = Instant::now();
+        let result = raven::handlers::diagnostics_via_snapshot_scope_counts(&state, &uri, &cancel);
+        let elapsed = start.elapsed();
+        drop(done);
+        (elapsed, result)
+    });
+    assert_within_budget(label, elapsed, budget_ms);
+    let (found, counts) = result.expect("diagnostics should finish before cancellation");
+    assert!(counts.full <= 1, "kept {} full scopes", counts.full);
+    found.into_iter().map(|d| d.message).collect()
+}
+
+#[test]
+fn budget_source_fanout_1500_missing() {
+    let mut code: String = (0..1500)
+        .map(|i| format!("source(\"nope{i}.R\")\n"))
+        .collect();
+    code.push_str("unknown_after_sources\n");
+    let messages = check_source_fanout("1500 missing sources", vec![code]);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m == "unknown_after_sources is not defined")
+    );
+}
+
+#[test]
+fn budget_source_fanout_1000_children() {
+    let mut code = String::from("x1000\n");
+    for i in 1..=1000 {
+        writeln!(code, "source(\"f{i}.R\")").unwrap();
+    }
+    code.push_str("x1 + x1000\n");
+    let mut files = vec![code];
+    files.extend((1..=1000).map(|i| format!("x{i} <- 1\n")));
+    let messages = check_source_fanout("1000 sourced children", files);
+    assert!(messages.iter().any(|m| m.contains("sourced on line 1001")));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.ends_with("is not defined") && m.starts_with('x'))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn budget_source_fanout_50_mutual() {
+    let files = (0..50)
+        .map(|i| {
+            (0..50)
+                .filter(|&j| i != j)
+                .map(|j| format!("source(\"f{j}.R\")\n"))
+                .collect()
+        })
+        .collect();
+    let messages = on_analysis_stack(|| check_source_fanout("50 mutually sourcing files", files));
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("Circular dependency:"))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Single-file completion budget
 // Requirements: 2.1 — single-file completion < 20ms

@@ -14,6 +14,7 @@ use tower_lsp::lsp_types::Url;
 use tree_sitter::{Node, Tree};
 
 use super::binding::{CaptureEvaluationFrame, RuntimeFunctionScope};
+use super::dependency::{SourceEdges, source_edges_by_site};
 use super::source_detect::{
     FramedLibraryCall, FramedRmCall, FramedSource, detect_exists_calls_with_bindings,
     detect_library_calls_with_bindings_for_scope, detect_rm_calls_with_bindings_for_scope,
@@ -6381,7 +6382,7 @@ type TopLevelRemoval<'a> = (&'a str, u32);
 /// Each call rebuilds the result with an O(timeline) walk and a fresh
 /// `HashSet<String>` allocation. Callers in hot paths (per-identifier loops,
 /// per-source-call lookups) must memoize the result for the diagnostic pass —
-/// see `source_target_live_exports` and `source_exports_cache` in
+/// see `live_exports_cache` and `first_direct_exports` in
 /// `handlers.rs` for the established pattern.
 pub fn live_top_level_exports(artifacts: &ScopeArtifacts) -> std::collections::HashSet<String> {
     let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -9560,6 +9561,8 @@ where
     // path (which doesn't). This ensures paths like source("subdir/file.R")
     // that rely on workspace-root-relative resolution work correctly in scope
     // resolution, matching the dependency graph's behavior.
+    let package_loads = std::cell::OnceCell::new();
+    let source_edges = std::cell::OnceCell::new();
     let forward_child_uri = |src_line: u32, src_col: u32, source: &ForwardSource| {
         let resolve_lexically = || {
             path_ctx.as_ref().and_then(|ctx| {
@@ -9570,7 +9573,7 @@ where
         };
         let graph_uri = || {
             super::dependency::ordinary_source_edge_at(
-                &graph.get_dependencies(uri),
+                source_edges.get_or_init(|| source_edges_by_site(graph, uri)),
                 src_line,
                 src_col,
                 source,
@@ -9701,7 +9704,14 @@ where
                     let mut extra_attached_packages: HashSet<String> = HashSet::new();
 
                     // Collect packages from this file's timeline that are loaded before the source() call
-                    for pkg_event in &artifacts.timeline {
+                    // Avoid rescanning unrelated events for each sibling.
+                    for pkg_event in package_loads.get_or_init(|| {
+                        artifacts
+                            .timeline
+                            .iter()
+                            .filter(|e| matches!(e, ScopeEvent::PackageLoad { .. }))
+                            .collect::<Vec<_>>()
+                    }) {
                         if let ScopeEvent::PackageLoad {
                             line: pkg_line,
                             column: pkg_col,
@@ -10344,6 +10354,16 @@ where
     scope
 }
 
+/// Apply the same file-level package selection as a full point query to a
+/// package probe whose entire neighborhood has no package-producing events.
+pub(crate) fn seed_contributed_packages(
+    query_uri: &Url,
+    contribution: &crate::package_state::PackageScopeContribution,
+    packages: &mut HashSet<String>,
+) {
+    ScopeContributions::new(query_uri, Some(contribution)).seed_attached_packages(packages);
+}
+
 /// Synthetic `source_uri` used for symbols injected by
 /// `ScopeContributions`.
 ///
@@ -10556,6 +10576,8 @@ where
     queried_uri: &'a Url,
     artifacts: Arc<ScopeArtifacts>,
     r6_methods: Option<r6::ResolvedScopes>,
+    skip_leaf_prefixes: bool,
+    source_edges: std::cell::OnceCell<SourceEdges<'a>>,
     /// Authoritative root identity for R6 creator/package lookup; symbols keep
     /// their display URI for navigation through open aliases.
     r6_creator_uri: &'a Url,
@@ -10955,6 +10977,8 @@ where
         Some(Self {
             queried_uri,
             artifacts,
+            skip_leaf_prefixes: false,
+            source_edges: Default::default(),
             r6_methods: None,
             r6_creator_uri: package_query_uri.unwrap_or(queried_uri),
             prefix_top,
@@ -10990,6 +11014,16 @@ where
             forward_child_memo,
             prefix_forward_child_memo,
         })
+    }
+
+    /// For diagnostics reading only symbols and packages in a neighborhood
+    /// containing only definitions and ordinary source events. A leaf's Defs
+    /// overwrite inherited names and the forward merge discards every other
+    /// inherited binding. Computing each leaf's prefix would replay and retain
+    /// the entire sequence of earlier siblings. Full provenance queries still
+    /// need those chains, so this is opt-in only.
+    pub(crate) fn skip_definition_only_leaf_prefixes(&mut self) {
+        self.skip_leaf_prefixes = true;
     }
 
     /// Construct the ordered attachment projection used by recursive scope
@@ -11059,6 +11093,8 @@ where
         Some(Self {
             queried_uri,
             artifacts,
+            skip_leaf_prefixes: false,
+            source_edges: Default::default(),
             // This stream computes attachment activation, not lexical bindings.
             r6_methods: Some(r6::ResolvedScopes::default()),
             r6_creator_uri: queried_uri,
@@ -12054,6 +12090,37 @@ where
             }
         }
 
+        if with_symbols {
+            self.append_source_provenance(&mut scope);
+        }
+
+        // Project the durable targets worker-package set after timeline
+        // execution. This makes it order-independent for the queried pipeline
+        // without feeding it into ordinary Source events.
+        append_targets_pipeline_packages(
+            &mut scope,
+            self.queried_uri,
+            self.targets_pipeline_packages.iter().map(String::as_str),
+        );
+
+        self.contributions.apply(
+            &mut scope,
+            ScopePhase::from_deferred(self.query_inside_function()),
+        );
+
+        scope
+            .named_search_path
+            .project_fallbacks(&mut scope.symbols);
+        retain_current_namespace_import_aliases(&mut scope);
+        if let Some(symbol) = self.captured_r6_base() {
+            scope.symbols.insert(symbol.name.clone(), symbol.clone());
+        }
+        scope
+    }
+
+    /// Only full snapshots read source history. A package-only query at
+    /// every unresolved name must not copy the growing chain of earlier calls.
+    fn append_source_provenance(&self, scope: &mut ScopeAtPosition) {
         // Extend chain and depth_exceeded from forward source() contributions
         // whose call sites are at or before the cursor.
         //
@@ -12095,29 +12162,6 @@ where
                     .extend(contrib.depth_exceeded.iter().cloned());
             }
         }
-
-        // Project the durable targets worker-package set after timeline
-        // execution. This makes it order-independent for the queried pipeline
-        // without feeding it into ordinary Source events.
-        append_targets_pipeline_packages(
-            &mut scope,
-            self.queried_uri,
-            self.targets_pipeline_packages.iter().map(String::as_str),
-        );
-
-        self.contributions.apply(
-            &mut scope,
-            ScopePhase::from_deferred(self.query_inside_function()),
-        );
-
-        scope
-            .named_search_path
-            .project_fallbacks(&mut scope.symbols);
-        retain_current_namespace_import_aliases(&mut scope);
-        if let Some(symbol) = self.captured_r6_base() {
-            scope.symbols.insert(symbol.name.clone(), symbol.clone());
-        }
-        scope
     }
 
     /// Look up `name` in the layered scope at the cursor and return a
@@ -12725,7 +12769,8 @@ where
         source: &ForwardSource,
     ) -> Option<Url> {
         super::dependency::ordinary_source_edge_at(
-            &self.graph.get_dependencies(self.queried_uri),
+            self.source_edges
+                .get_or_init(|| source_edges_by_site(self.graph, self.queried_uri)),
             src_line,
             src_col,
             source,
@@ -12834,6 +12879,15 @@ where
         // queries always run at (MAX, MAX) which is full-EOF, so the
         // `query_inside_function` bit is always false for child URIs.
         let child_prefix = (self.resolution_depth == 0).then(|| {
+            if (self.get_artifacts)(&child_uri).is_none_or(|child| {
+                self.skip_leaf_prefixes
+                    && child
+                        .timeline
+                        .iter()
+                        .all(|e| matches!(e, ScopeEvent::Def { .. }))
+            }) {
+                return Arc::default();
+            }
             compute_or_get_cached_prefix(
                 &child_uri,
                 false,

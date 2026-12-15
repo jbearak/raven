@@ -1138,11 +1138,16 @@ One cache lives outside the cross-file system: `compile_cached` in `crates/raven
 
 A `ScopeAtPosition` copies every visible symbol, about 3,500 from the default packages alone, so each one costs about 0.7 MB or more. `diagnostics_from_snapshot` shares a small per-pass map of them (`PassScopes` in `handlers.rs`) between the out-of-scope and undefined-variable collectors, and the map must stay small:
 
-- It keeps a full scope at each `source()` call, at the start of the file, and at each use in a file with no artifacts of its own. That last case is a rare fallback with no scope stream to ask.
+- It keeps a full scope at the start of the file when needed. Files without artifacts have no scope stream and fall back to point queries at each use.
+- Resolving and retaining a full scope at every `source()` call replayed all preceding calls and copied their bindings (#978). The out-of-scope collector now checks uses and candidate providers in one forward sweep. At each source site it keeps only the previous origin of names the file uses and the target still exports.
 - At a use the scope stream can't resolve, the undefined-variable collector reads `ScopeStream::package_snapshot()` and drops it. A replacement call (`f(x) <- v`) builds a full scope to look its setter up, then drops it.
 - At a use the out-of-scope collector resolves for its package guard, the pass keeps only the three package sets of that scope and, for a replacement call, the setter it binds (`UseScope`). The undefined-variable collector reads them back at the same use, so both collectors answer from one resolution of the scope even when a package finishes loading between them. A use at the very start of the file keeps the full scope instead, because the undefined-variable collector reads that one anyway.
 
 Keeping a full scope per unresolved use took about 1.3 MB for each undefined name. `pass_scope_retention_tests` in `handlers.rs` count the entries a pass keeps (`diagnostics_via_snapshot_scope_counts`), and the trace line `Diagnostics computed in ...` (`RUST_LOG=raven::handlers=trace`) prints the same counts.
+
+For binding and package queries, a neighborhood containing only source calls has nothing to propagate, even in a cycle. When the only other events are definitions, a sourced leaf contributes its own definitions independently of its callers. Skipping its parent prefix avoids replaying and retaining all earlier siblings. Cycle and depth diagnostics still use the original graph. The graph cache can share identical neighborhoods across roots, and `raven check` releases each target's cached neighborhood once its snapshot owns the data.
+
+The editor also probes package scope before publishing diagnostics. `ScopeProbeSnapshot::packages_by_document` checks the snapshot for package loads and targets worker packages after releasing the state lock. When neither is present, only file-level contributions such as profile and test attachments can supply packages, so the probe can skip the source walk.
 
 ### Self-contained isolated-scope cache (#483 / WI2b)
 

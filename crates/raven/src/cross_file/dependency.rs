@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::{LazyLock, RwLock};
 use tower_lsp::lsp_types::{Diagnostic, Url};
 
 pub(crate) mod export;
@@ -578,6 +579,52 @@ struct DirectiveConflictIdentity {
     to: Url,
 }
 
+/// Preserve all edges at a shared site in graph order so directive-vs-AST
+/// selection stays identical. Build once per timeline, not once per event.
+pub(crate) type SourceEdges<'a> = HashMap<(u32, u32), Vec<&'a DependencyEdge>>;
+
+pub(crate) fn source_edges_by_site<'a>(graph: &'a DependencyGraph, uri: &Url) -> SourceEdges<'a> {
+    let mut sites = SourceEdges::new();
+    for edge in graph.iter_dependencies(uri) {
+        if let (Some(line), Some(column)) = (edge.call_site_line, edge.call_site_column) {
+            sites.entry((line, column)).or_default().push(edge);
+        }
+    }
+    sites
+}
+
+/// The contextual-provider walk asks for every source in a parent together.
+/// Index just that parent's edges, preserving the first match by ordinal and
+/// batch kind. Unlike ordinary scope lookup, this walk ignores provenance.
+pub(crate) fn graph_prefix_lookup<'a>(
+    graph: &'a DependencyGraph,
+    neighborhood: Option<&'a HashSet<Url>>,
+) -> impl Fn(&Url, &ForwardSource) -> super::tar_source::GraphPrefixEdgeLookup + 'a {
+    use super::tar_source::GraphPrefixEdgeLookup;
+    let current = std::cell::RefCell::new(None::<(Url, SourceEdges<'a>)>);
+    move |parent, source| {
+        if neighborhood.is_some_and(|uris| !uris.contains(parent)) {
+            return GraphPrefixEdgeLookup::Unknown;
+        }
+        let mut slot = current.borrow_mut();
+        if slot.as_ref().is_some_and(|(uri, _)| uri != parent) {
+            *slot = None;
+        }
+        let (_, sites) =
+            slot.get_or_insert_with(|| (parent.clone(), source_edges_by_site(graph, parent)));
+        let target = sites.get(&(source.line, source.column)).and_then(|edges| {
+            edges
+                .iter()
+                .find(|edge| {
+                    edge.tar_source_ordinal == source.tar_source_ordinal
+                        && edge.source_batch_kind == source.source_batch_kind
+                })
+                .map(|edge| edge.to.clone())
+        });
+        GraphPrefixEdgeLookup::Known(target)
+    }
+}
+
 /// The ordinary source edge among a file's outgoing `edges` that the timeline
 /// source `source` at (`line`, `column`) stands for.
 ///
@@ -588,16 +635,16 @@ struct DirectiveConflictIdentity {
 /// covers has no edge of its own, and a backward directive's edge can sit on
 /// the call it matched.
 pub(crate) fn ordinary_source_edge_at<'a>(
-    edges: &[&'a DependencyEdge],
+    edges: &SourceEdges<'a>,
     line: u32,
     column: u32,
     source: &ForwardSource,
 ) -> Option<&'a DependencyEdge> {
-    let mut at_site = edges.iter().copied().filter(|edge| {
-        edge.is_ordinary_source()
-            && edge.call_site_line == Some(line)
-            && edge.call_site_column == Some(column)
-    });
+    let mut at_site = edges
+        .get(&(line, column))?
+        .iter()
+        .copied()
+        .filter(|edge| edge.is_ordinary_source());
     let first = at_site.next()?;
     let is_own = |edge: &DependencyEdge| {
         (edge.is_directive && !edge.is_backward_directive) == source.is_directive
@@ -856,10 +903,11 @@ pub struct NeighborhoodSubgraph {
 const CYCLE_CACHE_CAPACITY: usize = 4096;
 const SUBGRAPH_CACHE_CAPACITY: usize = 4096;
 
+type CycleCache = RwLock<lru::LruCache<Url, (u64, Option<CycleDetection>)>>;
+
 /// LRU cache of extracted subgraphs keyed by `(root_uri, max_depth, max_visited)`.
-type SubgraphCache = std::sync::RwLock<
-    lru::LruCache<(Url, usize, usize), (u64, std::sync::Arc<NeighborhoodSubgraph>)>,
->;
+type SubgraphCache =
+    RwLock<lru::LruCache<(Url, usize, usize), (u64, std::sync::Arc<NeighborhoodSubgraph>)>>;
 
 /// Dependency graph tracking source relationships between files.
 ///
@@ -897,7 +945,9 @@ pub struct DependencyGraph {
     /// Cache of `detect_cycle` results keyed by `uri` (and gated by
     /// `edge_revision` per slot). Bounded LRU so long-lived sessions
     /// don't accumulate entries for files that never get queried again.
-    cycle_cache: std::sync::RwLock<lru::LruCache<Url, (u64, Option<CycleDetection>)>>,
+    /// Allocate both LRUs on first use. Every trimmed graph is itself a
+    /// DependencyGraph and almost never needs its own 4096-entry caches.
+    cycle_cache: LazyLock<CycleCache>,
     /// Counter of cache hits — exposed for tests; not used in production.
     cycle_cache_hits: std::sync::atomic::AtomicU64,
     /// Cache of `(neighborhood, extract_subgraph)` results keyed by
@@ -905,7 +955,7 @@ pub struct DependencyGraph {
     /// in the snapshot path do refcount bumps rather than re-walking the
     /// graph and cloning edges. Bounded LRU for the same reason as
     /// `cycle_cache`.
-    subgraph_cache: SubgraphCache,
+    subgraph_cache: LazyLock<SubgraphCache>,
     /// Counter of subgraph cache hits — exposed for tests.
     subgraph_cache_hits: std::sync::atomic::AtomicU64,
     /// Counter of traversals truncated by the max-visited budget.
@@ -939,15 +989,19 @@ impl Default for DependencyGraph {
             forward: HashMap::new(),
             backward: HashMap::new(),
             edge_revision: std::sync::atomic::AtomicU64::new(0),
-            cycle_cache: std::sync::RwLock::new(lru::LruCache::new(super::cache::non_zero_or(
-                CYCLE_CACHE_CAPACITY,
-                CYCLE_CACHE_CAPACITY,
-            ))),
+            cycle_cache: LazyLock::new(|| {
+                RwLock::new(lru::LruCache::new(super::cache::non_zero_or(
+                    CYCLE_CACHE_CAPACITY,
+                    CYCLE_CACHE_CAPACITY,
+                )))
+            }),
             cycle_cache_hits: std::sync::atomic::AtomicU64::new(0),
-            subgraph_cache: std::sync::RwLock::new(lru::LruCache::new(super::cache::non_zero_or(
-                SUBGRAPH_CACHE_CAPACITY,
-                SUBGRAPH_CACHE_CAPACITY,
-            ))),
+            subgraph_cache: LazyLock::new(|| {
+                RwLock::new(lru::LruCache::new(super::cache::non_zero_or(
+                    SUBGRAPH_CACHE_CAPACITY,
+                    SUBGRAPH_CACHE_CAPACITY,
+                )))
+            }),
             subgraph_cache_hits: std::sync::atomic::AtomicU64::new(0),
             visited_budget_truncations: std::sync::atomic::AtomicU64::new(0),
             depth_truncations: std::sync::atomic::AtomicU64::new(0),
@@ -966,21 +1020,7 @@ impl Clone for DependencyGraph {
         Self {
             forward: self.forward.clone(),
             backward: self.backward.clone(),
-            edge_revision: std::sync::atomic::AtomicU64::new(0),
-            cycle_cache: std::sync::RwLock::new(lru::LruCache::new(super::cache::non_zero_or(
-                CYCLE_CACHE_CAPACITY,
-                CYCLE_CACHE_CAPACITY,
-            ))),
-            cycle_cache_hits: std::sync::atomic::AtomicU64::new(0),
-            subgraph_cache: std::sync::RwLock::new(lru::LruCache::new(super::cache::non_zero_or(
-                SUBGRAPH_CACHE_CAPACITY,
-                SUBGRAPH_CACHE_CAPACITY,
-            ))),
-            subgraph_cache_hits: std::sync::atomic::AtomicU64::new(0),
-            visited_budget_truncations: std::sync::atomic::AtomicU64::new(0),
-            depth_truncations: std::sync::atomic::AtomicU64::new(0),
-            any_cycle_cache: std::sync::RwLock::new(None),
-            trace: traces_by_default(),
+            ..Self::default()
         }
     }
 }
@@ -1358,21 +1398,7 @@ impl DependencyGraph {
         Self {
             forward,
             backward,
-            edge_revision: std::sync::atomic::AtomicU64::new(0),
-            cycle_cache: std::sync::RwLock::new(lru::LruCache::new(super::cache::non_zero_or(
-                CYCLE_CACHE_CAPACITY,
-                CYCLE_CACHE_CAPACITY,
-            ))),
-            cycle_cache_hits: std::sync::atomic::AtomicU64::new(0),
-            subgraph_cache: std::sync::RwLock::new(lru::LruCache::new(super::cache::non_zero_or(
-                SUBGRAPH_CACHE_CAPACITY,
-                SUBGRAPH_CACHE_CAPACITY,
-            ))),
-            subgraph_cache_hits: std::sync::atomic::AtomicU64::new(0),
-            visited_budget_truncations: std::sync::atomic::AtomicU64::new(0),
-            depth_truncations: std::sync::atomic::AtomicU64::new(0),
-            any_cycle_cache: std::sync::RwLock::new(None),
-            trace: traces_by_default(),
+            ..Self::default()
         }
     }
 
@@ -2485,12 +2511,25 @@ impl DependencyGraph {
 
         let (neighborhood, truncation) =
             self.collect_neighborhood_with_truncation(uri, max_depth, max_visited);
-        let subgraph = std::sync::Arc::new(self.extract_subgraph(&neighborhood));
-        let payload = std::sync::Arc::new(NeighborhoodSubgraph {
-            neighborhood,
-            subgraph,
-            truncation,
+        // Adjacent checks often cover exactly the same connected component
+        // (e.g. every leaf and its common caller). Retaining a deep graph
+        // clone per root is quadratic. Try one recent payload, requiring
+        // exact membership, revision and truncation equality. A miss only
+        // costs a fresh extraction. Compare outside the lock.
+        let recent = self.subgraph_cache.read().ok().and_then(|guard| {
+            let (_, (rev, cached)) = guard.peek_mru()?;
+            (*rev == revision && cached.truncation == truncation).then(|| cached.clone())
         });
+        let payload = recent
+            .filter(|p| p.neighborhood == neighborhood)
+            .unwrap_or_else(|| {
+                let subgraph = std::sync::Arc::new(self.extract_subgraph(&neighborhood));
+                std::sync::Arc::new(NeighborhoodSubgraph {
+                    neighborhood,
+                    subgraph,
+                    truncation,
+                })
+            });
 
         if let Ok(mut guard) = self.subgraph_cache.write() {
             guard.push(
@@ -2499,6 +2538,15 @@ impl DependencyGraph {
             );
         }
         payload
+    }
+
+    /// A CLI report visits each target once. Release its graph after
+    /// snapshot construction instead of retaining all overlapping windows
+    /// of a long source chain for the lifetime of the report.
+    pub(crate) fn release_neighborhood(&self, uri: &Url, max_depth: usize, max_visited: usize) {
+        if let Ok(mut guard) = self.subgraph_cache.write() {
+            guard.pop(&(uri.clone(), max_depth, max_visited));
+        }
     }
 
     /// Current global edge revision — a monotonic counter bumped whenever the
@@ -2603,20 +2651,19 @@ impl DependencyGraph {
         output
     }
 
-    fn detect_cycle_recursive(
-        &self,
+    fn detect_cycle_recursive<'a>(
+        &'a self,
         start: &Url,
-        current: &Url,
-        visited: &mut HashSet<Url>,
-        path: &mut Vec<DependencyEdge>,
+        current: &'a Url,
+        visited: &mut HashSet<&'a Url>,
+        path: &mut Vec<&'a DependencyEdge>,
     ) -> Option<CycleDetection> {
-        if visited.contains(current) {
+        if !visited.insert(current) {
             return None;
         }
-        visited.insert(current.clone());
 
-        for edge in self.get_dependencies(current) {
-            path.push(edge.clone());
+        for edge in self.iter_dependencies(current) {
+            path.push(edge);
             if &edge.to == start {
                 // path[0] is the outgoing edge from `start`, path[last] closes the cycle
                 return Some(CycleDetection {
@@ -3718,6 +3765,32 @@ mod tests {
             Arc::ptr_eq(&arc1, &arc2),
             "Arc subgraph clones must share storage"
         );
+    }
+
+    #[test]
+    fn identical_neighborhoods_share_storage_but_distinct_windows_do_not() {
+        let mut graph = DependencyGraph::new();
+        let a = url("a.R");
+        let b = url("b.R");
+        graph.update_file(
+            &a,
+            &make_meta_with_source("b.R", 1),
+            Some(&workspace_root()),
+            |_| None,
+        );
+        graph.update_file(
+            &b,
+            &make_meta_with_source("c.R", 1),
+            Some(&workspace_root()),
+            |_| None,
+        );
+        let all = graph.cached_neighborhood_subgraph(&a, 10, 100);
+        let same = graph.cached_neighborhood_subgraph(&b, 10, 100);
+        assert!(Arc::ptr_eq(&all, &same));
+        let left = graph.cached_neighborhood_subgraph(&a, 1, 100);
+        let right = graph.cached_neighborhood_subgraph(&url("c.R"), 1, 100);
+        assert!(!Arc::ptr_eq(&left, &right));
+        assert!(!right.neighborhood.contains(&a));
     }
 
     #[test]

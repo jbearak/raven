@@ -316,20 +316,7 @@ pub(crate) fn prepare_cli_contextual_providers(
             max_depth,
             max_visited,
             &|provider_uri| state.get_enriched_metadata(provider_uri),
-            &|parent_uri, source| {
-                let target = state
-                    .cross_file_graph
-                    .get_dependencies(parent_uri)
-                    .into_iter()
-                    .find(|edge| {
-                        edge.call_site_line == Some(source.line)
-                            && edge.call_site_column == Some(source.column)
-                            && edge.tar_source_ordinal == source.tar_source_ordinal
-                            && edge.source_batch_kind == source.source_batch_kind
-                    })
-                    .map(|edge| edge.to.clone());
-                crate::cross_file::tar_source::GraphPrefixEdgeLookup::Known(target)
-            },
+            &crate::cross_file::dependency::graph_prefix_lookup(&state.cross_file_graph, None),
         );
         let mut installed_any = false;
         let mut attempted = std::collections::HashSet::new();
@@ -347,17 +334,17 @@ pub(crate) fn prepare_cli_contextual_providers(
         }
     }
 
-    let neighborhood: std::collections::HashSet<Url> = state
-        .cross_file_graph
-        .cached_neighborhood_subgraph(
-            uri,
-            state.cross_file_config.max_chain_depth,
-            state.cross_file_config.max_transitive_dependents_visited,
-        )
-        .neighborhood
-        .iter()
-        .cloned()
-        .collect();
+    if collected.providers.is_empty() {
+        return CliContextualProviderPlan {
+            extras: Default::default(),
+            divergence: collected.divergence,
+        };
+    }
+    let neighborhood = state.cross_file_graph.collect_neighborhood(
+        uri,
+        state.cross_file_config.max_chain_depth,
+        state.cross_file_config.max_transitive_dependents_visited,
+    );
     CliContextualProviderPlan {
         extras: collected
             .providers
@@ -1963,6 +1950,11 @@ fn compute_file_diagnostics_sync(
             &contextual_providers.extras,
             contextual_providers.divergence,
         )?;
+    state.cross_file_graph.release_neighborhood(
+        uri,
+        state.cross_file_config.max_chain_depth,
+        state.cross_file_config.max_transitive_dependents_visited,
+    );
     let cancel = crate::handlers::DiagCancelToken::never();
     let sync_diags = crate::handlers::diagnostics_from_snapshot(&snapshot, uri, &cancel)?;
     Some((sync_diags, snapshot.missing_file_checks()))
