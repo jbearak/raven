@@ -1361,7 +1361,10 @@ reproduced against `raven check` before the fix).
   filesystem root. Unrelated external mounts remain available. Check the starting
   directory too, even without a symlink. For example, a top-level
   `targets::tar_source(".")` may scan the workspace, but `tar_source("..")`
-  must skip its parent. Skip the walk if either path cannot be canonicalized.
+  must skip its parent. A workspace can itself be a filesystem root. If a
+  volume doesn't support canonicalization, compare lexically normalized absolute
+  paths for the start check. If those are unavailable too, the package watcher
+  keeps existing inputs. Directory links still require a resolved target.
 - **Reads go through `crate::bounded_read`.** `read_regular_file` /
   `read_regular_to_string` (and `open_regular_file` + `read_capped` where the
   caller needs the handle) refuse anything that isn't a regular file after

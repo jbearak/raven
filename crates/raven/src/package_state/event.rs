@@ -452,16 +452,8 @@ fn translate_watched(
     // dual-concern fold as data/ above).
     let data_raw_dir = root.join("data-raw");
     if path.starts_with(&data_raw_dir) && path != data_raw_dir {
-        inputs.sysdata_names =
-            super::sysdata::scan_sysdata_generating_scripts_with_exclusions(root, exclusions);
-        return fold_prelude_rescan(
-            inputs,
-            root,
-            &path,
-            &canonical_path,
-            Some(PackageInputDelta::SysdataNamesChanged),
-            exclusions,
-        );
+        let delta = refresh_sysdata(inputs, root, exclusions);
+        return fold_prelude_rescan(inputs, root, &path, &canonical_path, delta, exclusions);
     }
 
     // A `.Rprofile` OR a testthat preamble may `source()` a helper that lives
@@ -478,6 +470,16 @@ fn translate_watched(
     }
 
     translate_watched_directory(inputs, root, &path, deleted, exclusions)
+}
+
+fn refresh_sysdata(
+    inputs: &mut PackageInputs,
+    root: &Path,
+    exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+) -> Option<PackageInputDelta> {
+    inputs.sysdata_names =
+        super::sysdata::try_scan_sysdata_generating_scripts(root, exclusions).ok()?;
+    Some(PackageInputDelta::SysdataNamesChanged)
 }
 
 fn translate_watched_directory(
@@ -504,9 +506,7 @@ fn translate_watched_directory(
     // data-raw/ directory: rescan sysdata generating scripts.
     let data_raw_dir = root.join("data-raw");
     if path == data_raw_dir || path.starts_with(&data_raw_dir) {
-        inputs.sysdata_names =
-            super::sysdata::scan_sysdata_generating_scripts_with_exclusions(root, exclusions);
-        return Some(PackageInputDelta::SysdataNamesChanged);
+        return refresh_sysdata(inputs, root, exclusions);
     }
 
     let mut deltas = Vec::new();
@@ -592,12 +592,15 @@ fn collect_r_file_inputs_from_dir_with_exclusions(
         return true;
     }
 
-    let mut complete_scan = true;
-    for entry in crate::workspace_walk::walk(root, dir, false, |entry| {
+    let Ok(entries) = crate::workspace_walk::try_walk(root, dir, false, |entry| {
         !entry.file_type().is_dir()
             || (!exclusions.can_prune_directory(entry.path())
                 && !exclusions.is_gitignored(entry.path(), true))
-    }) {
+    }) else {
+        return false;
+    };
+    let mut complete_scan = true;
+    for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -876,6 +879,21 @@ mod tests {
             },
         );
         assert!(inputs.r_files.is_empty());
+    }
+
+    #[test]
+    fn watched_directory_unresolvable_start_is_incomplete() {
+        // An empty path fails both canonicalize and absolute.
+        let mut inputs = root_inputs();
+        let root = inputs.workspace_root.clone().unwrap();
+        assert!(!collect_r_file_inputs_from_dir_with_exclusions(
+            &mut inputs,
+            &root,
+            Path::new(""),
+            &Default::default(),
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+        ));
     }
 
     #[test]

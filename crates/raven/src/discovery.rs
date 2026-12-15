@@ -327,12 +327,9 @@ impl GitignoreSnapshot {
         };
         let mut ignore_files = IgnoreFileCache::new();
         for path in roots {
-            let Ok(canonical_root) = path.canonicalize() else {
+            let Ok(canonical_root) = crate::workspace_walk::scan_root(path) else {
                 continue;
             };
-            if canonical_root.parent().is_none() {
-                continue;
-            }
             let boundary = path
                 .ancestors()
                 .find(|ancestor| ancestor.join(".git").exists())

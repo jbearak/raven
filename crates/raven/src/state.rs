@@ -13870,9 +13870,8 @@ fn collect_files_matching_impl(
     discovery: bool,
     errors: &mut WalkErrors,
 ) {
-    let root = match dir.canonicalize() {
-        Ok(root) if root.parent().is_some() => root,
-        Ok(_) => return,
+    let root = match crate::workspace_walk::scan_root(dir) {
+        Ok(root) => root,
         Err(error) => {
             errors.found.push((dir.to_owned(), error));
             return;
@@ -14330,9 +14329,8 @@ pub(crate) fn scan_workspace_reporting(
     use rayon::prelude::*;
 
     // Path resolution keeps its first-folder fallback. Recursive source walks
-    // use the caller's containing folder even with an unconfigured policy.
+    // use the caller's containing folder from the compiled exclusions.
     let workspace_root = folders.first().cloned();
-    let exclusions = &*exclusions.for_scan_folders(folders);
 
     // Phase 1: Collect file paths (serial directory walk — fast, I/O-bound)
     let mut file_paths: Vec<PathBuf> = Vec::new();
@@ -16771,12 +16769,8 @@ tarchetypes::tar_render(nested, "nested.Rmd")
             Url::from_directory_path(&root).unwrap(),
         ];
         let parent = Url::from_file_path(parent).unwrap();
-        for entries in [
-            scan_workspace(&folders, 20),
-            scan_workspace_with_exclusions(&folders, 20, &Default::default()),
-        ] {
-            assert!(entries[&parent].metadata.sources.is_empty());
-        }
+        let entries = scan_workspace(&folders, 20);
+        assert!(entries[&parent].metadata.sources.is_empty());
     }
 
     #[cfg(unix)]

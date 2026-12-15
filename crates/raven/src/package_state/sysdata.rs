@@ -27,19 +27,27 @@ pub fn scan_sysdata_generating_scripts_with_exclusions(
     workspace_root: &Path,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
 ) -> BTreeSet<String> {
+    try_scan_sysdata_generating_scripts(workspace_root, exclusions).unwrap_or_default()
+}
+
+/// Let watcher rescans distinguish a failed start check from an empty data-raw/.
+pub(super) fn try_scan_sysdata_generating_scripts(
+    workspace_root: &Path,
+    exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+) -> std::io::Result<BTreeSet<String>> {
     let mut symbols = BTreeSet::new();
     let data_raw = workspace_root.join("data-raw");
     if !data_raw.is_dir()
         || exclusions.can_prune_directory(&data_raw)
         || exclusions.is_gitignored(&data_raw, true)
     {
-        return symbols;
+        return Ok(symbols);
     }
-    for entry in crate::workspace_walk::walk(workspace_root, &data_raw, false, |entry| {
+    for entry in crate::workspace_walk::try_walk(workspace_root, &data_raw, false, |entry| {
         !entry.file_type().is_dir()
             || (!exclusions.can_prune_directory(entry.path())
                 && !exclusions.is_gitignored(entry.path(), true))
-    })
+    })?
     .flatten()
     {
         let ft = entry.file_type();
@@ -53,7 +61,7 @@ pub fn scan_sysdata_generating_scripts_with_exclusions(
             extract_sysdata_names_from_source(&content, &mut symbols);
         }
     }
-    symbols
+    Ok(symbols)
 }
 
 /// Extract sysdata symbol names from a single R source file's content.
