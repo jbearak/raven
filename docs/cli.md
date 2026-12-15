@@ -28,9 +28,13 @@ To run Raven on every pull request, start with [Automated checks in CI](ci.md). 
 
 ## Untrusted workspaces
 
-The CLI trusts the workspace by default. For unfamiliar code, run `raven --untrusted check`. The global `--untrusted` flag works before or after the command. You can also set `RAVEN_UNTRUSTED=1` or `RAVEN_UNTRUSTED=true`. Other values have no effect.
+The CLI trusts the workspace by default. For unfamiliar code, run `raven --untrusted check`. The global `--untrusted` flag works before or after the command and takes no value. The console passes everything after `--args` through to R.
 
-In restricted mode, Raven can still query R for package metadata in a private directory. It ignores the project's `packages.rPath` and `packages.additionalLibraryPaths`, skips `renv/activate.R`, and never asks R to load `R/sysdata.rda`. The console refuses to start. For `raven --stdio`, only the [editor's initialization options](editor-integrations.md) control trust.
+You can also set `RAVEN_UNTRUSTED` to `1`, `true`, or `yes` to enable restricted mode. Raven ignores capitalization. A value of `0`, `false`, `no`, or an empty string has the same effect as leaving the variable unset. For any other value, Raven warns on standard error and enables restricted mode.
+
+In restricted mode, Raven can still query R for package metadata in a private directory. It ignores the project's `packages.rPath` and `packages.additionalLibraryPaths`, skips `renv/activate.R`, and never asks R to load `R/sysdata.rda`. The console refuses to start.
+
+For the language server, use `raven --stdio --untrusted` or set `RAVEN_UNTRUSTED=1`. Your [editor](editor-integrations.md) can also request restricted mode with `initializationOptions.workspaceTrusted=false`. It can't override a restriction set at startup.
 
 ## Ubuntu installation
 

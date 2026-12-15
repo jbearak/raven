@@ -1284,8 +1284,8 @@ pub struct WorldState {
     /// project config file is present. Stored raw for the same reason.
     pub raw_project_settings: Option<serde_json::Value>,
 
-    /// Workspace Trust, fixed at `initialize` from the client-only
-    /// `workspaceTrusted` option and never changed for the server's lifetime.
+    /// Workspace Trust starts with the CLI restriction, if any. The client's
+    /// `workspaceTrusted` option can only tighten it at `initialize`.
     /// See [`crate::workspace_trust`] for everything it gates.
     pub workspace_trust: crate::workspace_trust::WorkspaceTrust,
 

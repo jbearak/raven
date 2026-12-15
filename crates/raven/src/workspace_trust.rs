@@ -11,9 +11,9 @@
 //! never set it, because it is read from the client layer only. An absent or
 //! malformed field means trusted.
 //!
-//! CLI commands default to trusted. `--untrusted` or `RAVEN_UNTRUSTED=1`
-//! (also `true`) selects Restricted Mode before project settings are merged.
-//! Neither affects `raven --stdio`, which follows the client alone.
+//! Workspace commands default to trusted. `--untrusted` or `RAVEN_UNTRUSTED=1`
+//! selects Restricted Mode before project settings are merged. This includes
+//! `raven --stdio`: the client cannot lift a startup restriction.
 //!
 //! In [`WorkspaceTrust::Restricted`] mode Raven must not execute
 //! workspace-controlled code. Each site that could do so checks the mode:
@@ -26,8 +26,8 @@
 //!   process it starts, including executable discovery (`which`/`where R`) and
 //!   the `R --version` probe, runs in a private directory from
 //!   `private_working_dir` rather than the workspace
-//!   (`package_library::package_r_subprocess`). This also covers freeze,
-//!   fetch with `--missing-only`, and both package database builders.
+//!   (`package_library::build_library_inner`). This also covers freeze and
+//!   fetch with `--missing-only`.
 //! - `raven console` refuses to start before R discovery (`console::main`),
 //!   since both embedded and plain R can execute workspace code.
 //! - Help lookups run R with `--vanilla` in a fresh private directory, so the

@@ -286,9 +286,8 @@ struct Server {
 impl Server {
     const TIMEOUT: Duration = Duration::from_secs(180);
 
-    fn start(ws: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_raven"))
-            .arg("--stdio")
+    fn start(ws: &Path, command: &mut Command, options: Value) -> Self {
+        let mut child = command
             .current_dir(ws)
             .env_remove("RUST_MIN_STACK")
             .stdin(Stdio::piped())
@@ -335,6 +334,7 @@ impl Server {
             "initialize",
             json!({
                 "processId": null,
+                "initializationOptions": options,
                 "rootUri": root,
                 "capabilities": {
                     "textDocument": {
@@ -461,6 +461,47 @@ impl Drop for Server {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn stdio_client_cannot_override_untrusted_startup() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = tempfile::tempdir().unwrap();
+    let wrapper = ws.path().join("project-R");
+    let marker = ws.path().join("probed");
+    fs::write(&wrapper, "#!/bin/sh\n: > \"$RPATH_MARKER\"\nexit 1\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        ws.path().join("raven.toml"),
+        format!("[packages]\nenabled = false\nrPath = {wrapper:?}\n"),
+    )
+    .unwrap();
+
+    let probed = |args: &[&str], env: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_raven"));
+        command
+            .arg("--stdio")
+            .args(args)
+            .env("RAVEN_UNTRUSTED", env)
+            .env("RPATH_MARKER", &marker)
+            .env("PATH", ws.path());
+        let mut server = Server::start(ws.path(), &mut command, json!({"workspaceTrusted": true}));
+        server.request(
+            "workspace/executeCommand",
+            json!({"command": "raven.getHelpHtml", "arguments": ["mean"]}),
+        );
+        server.shutdown();
+        fs::remove_file(&marker).is_ok()
+    };
+    assert!(probed(&[], ""), "trusted control must probe the project R");
+    assert_eq!(
+        (probed(&["--untrusted"], ""), probed(&[], "1")),
+        (false, false),
+        "project R ran with (flag, env)"
+    );
+}
+
 /// Open `name` in the server, wait for the diagnostics `expected` describes,
 /// and exercise the requests an editor sends for a visible file. `probe` is
 /// text on line 0 to aim the position-based requests at, and `ancestors` the
@@ -553,7 +594,11 @@ fn language_server_survives_deep_files() {
     // The files are on disk too, so the startup workspace scan meets them
     // before any is opened.
     let ws = workspace(&files);
-    let mut server = Server::start(ws.path());
+    let mut server = Server::start(
+        ws.path(),
+        Command::new(env!("CARGO_BIN_EXE_raven")).arg("--stdio"),
+        Value::Null,
+    );
 
     let undefined_terms: Vec<String> = (0..2000)
         .map(|i| format!("term{i} is not defined"))

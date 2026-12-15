@@ -1064,10 +1064,7 @@ fn record_with_version(
     rec
 }
 
-pub async fn run_build_shipped_db(
-    args: BuildShippedDbArgs,
-    trust: WorkspaceTrust,
-) -> Result<(), String> {
+pub async fn run_build_shipped_db(args: BuildShippedDbArgs) -> Result<(), String> {
     let prior: Vec<PackageRecord> = if args.fresh {
         Vec::new()
     } else {
@@ -1125,8 +1122,13 @@ pub async fn run_build_shipped_db(
         // build auto-detects R and `initialize()` discovers every `.libPaths()`
         // entry, so no library paths need to be passed in. (Tests set
         // `capture_reference = false` to stay deterministic / R-free.)
-        let outcome =
-            crate::package_library::build_package_library_tier1_only(None, &[], None, trust).await;
+        let outcome = crate::package_library::build_package_library_tier1_only(
+            None,
+            &[],
+            None,
+            WorkspaceTrust::Trusted,
+        )
+        .await;
         // Reference capture is always on for this maintainer command. A
         // non-ready build or an empty library would silently ship a names.db
         // with no reference capture, so refuse.
@@ -1778,14 +1780,9 @@ async fn capture_base_datasets(r: &crate::r_subprocess::RSubprocess, pkg: &str) 
 /// come from `getNamespaceExports` and datasets from `data()` (both
 /// authoritative); a fresh, non-initialized `PackageLibrary` supplies `Depends`
 /// and the R-absent fallbacks (static NAMESPACE exports, INDEX dataset topics).
-pub async fn run_build_embedded_base(
-    args: BuildEmbeddedBaseArgs,
-    trust: WorkspaceTrust,
-) -> Result<(), String> {
+pub async fn run_build_embedded_base(args: BuildEmbeddedBaseArgs) -> Result<(), String> {
     use crate::package_library::PackageLibrary;
-    let query_r = crate::package_library::package_r_subprocess(None, None, trust)
-        .await
-        .map_err(|e| e.to_string())?;
+    let query_r = crate::r_subprocess::RSubprocess::new(None);
     let r_version = match &query_r {
         Some(sub) => sub
             .execute_r_code("cat(as.character(getRversion()))")
@@ -1795,7 +1792,7 @@ pub async fn run_build_embedded_base(
     };
     // Fresh library (NOT initialize()d) so `get_package` keeps datasets out of
     // the exports set; its own R subprocess expands base exportPattern.
-    let mut lib = PackageLibrary::with_subprocess(query_r.clone());
+    let mut lib = PackageLibrary::with_subprocess(crate::r_subprocess::RSubprocess::new(None));
     lib.set_lib_paths(vec![args.reference_lib.clone()]);
     let mut pkgs = Vec::new();
     for name in crate::r_subprocess::get_base_priority_packages() {
@@ -1894,7 +1891,7 @@ pub async fn run(
         }
         Some("build-shipped-db") => {
             match parse_build_shipped_db_args(argv) {
-                Ok(args) => run_build_shipped_db(args, trust).await,
+                Ok(args) => run_build_shipped_db(args).await,
                 Err(msg) if msg == "HELP" => {
                     print_build_shipped_db_help();
                     Ok(())
@@ -1904,7 +1901,7 @@ pub async fn run(
         }
         Some("build-embedded-base") => {
             match parse_build_embedded_base_args(argv) {
-                Ok(args) => run_build_embedded_base(args, trust).await,
+                Ok(args) => run_build_embedded_base(args).await,
                 Err(msg) if msg == "HELP" => {
                     print_build_embedded_base_help();
                     Ok(())
@@ -2440,21 +2437,18 @@ mod tests {
         };
         write_shipped_db(&seed, &recs, prov).unwrap();
 
-        super::run_build_shipped_db(
-            super::BuildShippedDbArgs {
-                capture_reference: false,
-                runiverse_cran: None,
-                runiverse_bioc: None,
-                runiverse_cran_min: None,
-                runiverse_bioc_min: None,
-                fresh: false,
-                seed: Some(seed),
-                output: out.clone(),
-                snapshot_date: "2026-06-01".into(),
-                source: "t".into(),
-            },
-            WorkspaceTrust::Trusted,
-        )
+        super::run_build_shipped_db(super::BuildShippedDbArgs {
+            capture_reference: false,
+            runiverse_cran: None,
+            runiverse_bioc: None,
+            runiverse_cran_min: None,
+            runiverse_bioc_min: None,
+            fresh: false,
+            seed: Some(seed),
+            output: out.clone(),
+            snapshot_date: "2026-06-01".into(),
+            source: "t".into(),
+        })
         .await
         .unwrap();
 
@@ -2479,21 +2473,18 @@ mod tests {
         // fires on the path being a non-directory, so a not-yet-existing .bson
         // path exercises it without needing a real dump or R.
         let dir = tempfile::tempdir().unwrap();
-        let err = super::run_build_shipped_db(
-            super::BuildShippedDbArgs {
-                capture_reference: false,
-                runiverse_cran: Some(dir.path().join("cran.bson")),
-                runiverse_bioc: None,
-                runiverse_cran_min: None, // no floor → must be rejected
-                runiverse_bioc_min: None,
-                fresh: true,
-                seed: None,
-                output: dir.path().join("names.db"),
-                snapshot_date: "2026-06-01".into(),
-                source: "t".into(),
-            },
-            WorkspaceTrust::Trusted,
-        )
+        let err = super::run_build_shipped_db(super::BuildShippedDbArgs {
+            capture_reference: false,
+            runiverse_cran: Some(dir.path().join("cran.bson")),
+            runiverse_bioc: None,
+            runiverse_cran_min: None, // no floor → must be rejected
+            runiverse_bioc_min: None,
+            fresh: true,
+            seed: None,
+            output: dir.path().join("names.db"),
+            snapshot_date: "2026-06-01".into(),
+            source: "t".into(),
+        })
         .await
         .unwrap_err();
         assert!(

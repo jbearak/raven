@@ -3952,45 +3952,20 @@ pub(crate) async fn try_build_package_library(
 /// initialization, additional-path augmentation, and status classification. It
 /// wires **no** Tier 2/3 providers and does not `Arc`-wrap — callers add
 /// providers (or deliberately omit them) and own the wrapping.
-async fn build_library_inner(
-    r_path: Option<PathBuf>,
-    additional_paths: &[PathBuf],
-    workspace_root: Option<PathBuf>,
-    workspace_trust: WorkspaceTrust,
-) -> anyhow::Result<(PackageLibrary, PackageLibraryStatus)> {
-    let subprocess = package_r_subprocess(r_path, workspace_root, workspace_trust).await?;
-    let r_found = subprocess.is_some();
-    let mut lib = PackageLibrary::with_subprocess(subprocess);
-    let init_error = match lib.initialize().await {
-        Ok(()) => None,
-        Err(error)
-            if error
-                .downcast_ref::<crate::r_subprocess::OuterDeadlineExpired>()
-                .is_some() =>
-        {
-            return Err(error);
-        }
-        Err(error) => Some(error.to_string()),
-    };
-    lib.add_library_paths(additional_paths);
-    let has_lib_paths = !lib.lib_paths().is_empty();
-
-    let status = PackageLibraryStatus::classify(init_error, r_found, has_lib_paths);
-    Ok((lib, status))
-}
-
+///
 /// A trusted build runs R in `workspace_root`, where `discover_lib_paths`
 /// activates a project renv library. A [`WorkspaceTrust::Restricted`] build
 /// creates one private directory up front and runs everything there, R
 /// discovery and the `--version` probe included, so no workspace file is
 /// executed (see [`crate::workspace_trust`]). If that directory cannot be
 /// created the build proceeds without R rather than in the workspace.
-pub(crate) async fn package_r_subprocess(
+async fn build_library_inner(
     r_path: Option<PathBuf>,
+    additional_paths: &[PathBuf],
     workspace_root: Option<PathBuf>,
     workspace_trust: WorkspaceTrust,
-) -> anyhow::Result<Option<RSubprocess>> {
-    Ok(match workspace_trust {
+) -> anyhow::Result<(PackageLibrary, PackageLibraryStatus)> {
+    let subprocess = match workspace_trust {
         WorkspaceTrust::Trusted => match (
             RSubprocess::new_for_routing(r_path, None).await?,
             workspace_root,
@@ -4013,7 +3988,26 @@ pub(crate) async fn package_r_subprocess(
                 None
             }
         },
-    })
+    };
+
+    let r_found = subprocess.is_some();
+    let mut lib = PackageLibrary::with_subprocess(subprocess);
+    let init_error = match lib.initialize().await {
+        Ok(()) => None,
+        Err(error)
+            if error
+                .downcast_ref::<crate::r_subprocess::OuterDeadlineExpired>()
+                .is_some() =>
+        {
+            return Err(error);
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    lib.add_library_paths(additional_paths);
+    let has_lib_paths = !lib.lib_paths().is_empty();
+
+    let status = PackageLibraryStatus::classify(init_error, r_found, has_lib_paths);
+    Ok((lib, status))
 }
 
 /// Build a Tier-1-only library with **no** fallback providers wired. This is the

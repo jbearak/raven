@@ -36,7 +36,9 @@ Usage: raven [OPTIONS]
 
 Available options:
 
---untrusted                  Restrict CLI access to workspace code (also RAVEN_UNTRUSTED=1 or true)
+--untrusted                  Restrict workspace code execution, including with --stdio
+                             (also RAVEN_UNTRUSTED=1, true, or yes, case-insensitive)
+                             An LSP client cannot override this restriction
 --stdio                      Start the LSP server using stdio transport
 --version                    Print the version
 --help                       Print this help message
@@ -70,18 +72,38 @@ freeze, fetch                Top-level aliases for raven packages freeze/fetch
     println!("Docs: {}", env!("CARGO_PKG_REPOSITORY"));
 }
 
-fn main() -> anyhow::Result<()> {
-    let mut trust = match env::var("RAVEN_UNTRUSTED").as_deref() {
-        Ok("1" | "true") => WorkspaceTrust::Restricted,
-        _ => WorkspaceTrust::Trusted,
+fn trust_from_env() -> WorkspaceTrust {
+    let Some(value) = env::var_os("RAVEN_UNTRUSTED") else {
+        return WorkspaceTrust::Trusted;
     };
+    match value.to_ascii_lowercase().to_str() {
+        Some("1" | "true" | "yes") => WorkspaceTrust::Restricted,
+        Some("0" | "false" | "no" | "") => WorkspaceTrust::Trusted,
+        _ => {
+            eprintln!(
+                "raven: warning: unknown RAVEN_UNTRUSTED value {value:?}, using restricted mode"
+            );
+            WorkspaceTrust::Restricted
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut trust = trust_from_env();
     // Accept the global flag on either side of a subcommand. The console
     // passes everything after --args verbatim to the user's R program.
     let mut args: Vec<_> = env::args_os().skip(1).collect();
     let mut passthrough = false;
     args.retain(|arg| {
         passthrough |= arg == "--args";
-        if !passthrough && arg == "--untrusted" {
+        if passthrough {
+            return true;
+        }
+        if arg.as_encoded_bytes().starts_with(b"--untrusted=") {
+            eprintln!("raven: --untrusted takes no value");
+            std::process::exit(2);
+        }
+        if arg == "--untrusted" {
             trust = WorkspaceTrust::Restricted;
             return false;
         }
@@ -276,6 +298,5 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
 
     env_logger::init();
 
-    // The LSP takes trust only from the client's initialization options.
-    backend::start_lsp().await
+    backend::start_lsp(trust).await
 }

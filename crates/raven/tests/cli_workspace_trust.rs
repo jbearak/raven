@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-fn assert_workspace_hooks(args: &[&str], env: Option<&str>, expected: bool) {
+fn assert_workspace_hooks(args: &[&str], env: Option<&str>, expected: bool) -> String {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     fs::create_dir(root.join(".git")).unwrap();
@@ -45,8 +45,9 @@ fn assert_workspace_hooks(args: &[&str], env: Option<&str>, expected: bool) {
     assert_eq!(
         (renv.exists(), rpath.exists()),
         (expected, expected),
-        "{args:?}: (renv/activate.R, packages.rPath)"
+        "{args:?} RAVEN_UNTRUSTED={env:?}: (renv/activate.R, packages.rPath)"
     );
+    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 #[test]
@@ -56,7 +57,20 @@ fn untrusted_flag_skips_workspace_hooks() {
 
 #[test]
 fn untrusted_env_skips_workspace_hooks() {
-    assert_workspace_hooks(&["check", "a.R"], Some("1"), false);
+    for value in ["1", "TRUE", "yEs"] {
+        let stderr = assert_workspace_hooks(&["check", "a.R"], Some(value), false);
+        assert!(!stderr.contains("RAVEN_UNTRUSTED"), "{stderr}");
+    }
+}
+
+#[test]
+fn unknown_untrusted_env_warns_once_and_skips_workspace_hooks() {
+    let stderr = assert_workspace_hooks(&["check", "a.R"], Some("other"), false);
+    assert_eq!(stderr.matches("RAVEN_UNTRUSTED").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("other") && stderr.contains("warning"),
+        "{stderr}"
+    );
 }
 
 fn r_available() -> bool {
@@ -74,7 +88,9 @@ fn r_available() -> bool {
 fn trusted_check_runs_workspace_hooks() {
     if r_available() {
         assert_workspace_hooks(&["check", "a.R"], None, true);
-        assert_workspace_hooks(&["check", "a.R"], Some("other"), true);
+        for value in ["0", "FALSE", "No", ""] {
+            assert_workspace_hooks(&["check", "a.R"], Some(value), true);
+        }
     }
 }
 
@@ -101,4 +117,21 @@ fn untrusted_console_refuses_to_start_r() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("untrusted"));
+}
+
+#[test]
+fn untrusted_rejects_values_before_dispatch() {
+    for args in [
+        &["console", "--untrusted=true", "--help"][..],
+        &["check", "--untrusted=false"],
+        &["--untrusted=", "--stdio"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_raven"))
+            .args(args)
+            .env_remove("RAVEN_UNTRUSTED")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--untrusted"));
+    }
 }

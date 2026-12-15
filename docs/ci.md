@@ -24,7 +24,7 @@ The mechanics:
 
 Raven's CI command is [`raven check`](cli.md#raven-check). It runs the same static diagnostics the editor publishes, in a batch suited to CI logs and pass/fail gating. It analyzes `.R`, `.Rmd`, and `.qmd` files, follows `source()` chains, and reports syntax errors, missing source paths, undefined variables, package-scope issues, and enabled style lints.
 
-**Check unfamiliar code with `raven --untrusted check` or set `RAVEN_UNTRUSTED=1`.** This includes a stranger's repository and fork pull requests, especially in workflows with secrets or `pull_request_target`. By default, Raven trusts the checkout. It can run the program named by `packages.rPath` in `raven.toml`. When R is available, Raven starts it to read package metadata and sources the project's `renv/activate.R` if present. [Restricted mode](cli.md#untrusted-workspaces) skips both project hooks.
+**Check unfamiliar code with `raven --untrusted check` or set `RAVEN_UNTRUSTED=1`.** This includes a stranger's repository and fork pull requests, especially in workflows with secrets or `pull_request_target`. By default, Raven trusts the checkout. It can run the program named by `packages.rPath` in `raven.toml`. When R is available, Raven sources the project's `renv/activate.R` if present and may ask R to load `R/sysdata.rda` to find object names in a package. [Restricted mode](cli.md#untrusted-workspaces) skips these steps but can still query R for package metadata in a private directory.
 
 ## Why `raven check` belongs in CI
 
