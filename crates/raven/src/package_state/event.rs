@@ -520,8 +520,6 @@ fn translate_watched_directory(
 
     let complete_scan = if deleted {
         true
-    } else if exclusions.is_empty() && !exclusions.respect_gitignore() {
-        collect_r_file_inputs_from_dir(inputs, root, path, &mut seen, &mut deltas)
     } else {
         collect_r_file_inputs_from_dir_with_exclusions(
             inputs,
@@ -582,64 +580,6 @@ fn is_tracked_package_dir(path: &Path, root: &Path) -> bool {
         || path.starts_with(&data_raw_dir)
 }
 
-fn collect_r_file_inputs_from_dir(
-    inputs: &mut PackageInputs,
-    root: &Path,
-    dir: &Path,
-    seen: &mut BTreeSet<std::path::PathBuf>,
-    deltas: &mut Vec<PackageInputDelta>,
-) -> bool {
-    let mut complete_scan = true;
-    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter() {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                complete_scan = false;
-                log::trace!(
-                    "Package R directory scan skipped entry in {}: {}",
-                    dir.display(),
-                    err
-                );
-                continue;
-            }
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.into_path();
-        let Some(kind) = is_r_source_path(&path, root) else {
-            continue;
-        };
-        // BOM-aware decode, matching the bulk scan; an undecodable file is
-        // skipped (and marks the scan incomplete so prior inputs are preserved).
-        let text = match crate::state::read_source(&path) {
-            Ok(text) => text,
-            Err(err) => {
-                complete_scan = false;
-                log::trace!(
-                    "Package R directory scan could not read {}: {}",
-                    path.display(),
-                    err
-                );
-                continue;
-            }
-        };
-        let text: Arc<str> = text.into();
-        let digest = ContentDigest::of(&text);
-        seen.insert(path.clone());
-        inputs.r_files.insert(
-            path.clone(),
-            RFileInput {
-                kind,
-                text,
-                content_digest: digest,
-            },
-        );
-        deltas.push(PackageInputDelta::RFileChanged { path, kind });
-    }
-    complete_scan
-}
-
 fn collect_r_file_inputs_from_dir_with_exclusions(
     inputs: &mut PackageInputs,
     root: &Path,
@@ -653,15 +593,12 @@ fn collect_r_file_inputs_from_dir_with_exclusions(
     }
 
     let mut complete_scan = true;
-    for entry in walkdir::WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            !entry.file_type().is_dir()
-                || (!exclusions.can_prune_directory(entry.path())
-                    && !exclusions.is_gitignored(entry.path(), true))
-        })
-    {
+    let mut budget = exclusions.walk_budget();
+    for entry in budget.walk(root, dir, false, |entry| {
+        !entry.file_type().is_dir()
+            || (!exclusions.can_prune_directory(entry.path())
+                && !exclusions.is_gitignored(entry.path(), true))
+    }) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -709,7 +646,7 @@ fn collect_r_file_inputs_from_dir_with_exclusions(
         );
         deltas.push(PackageInputDelta::RFileChanged { path, kind });
     }
-    complete_scan
+    complete_scan && !budget.truncated
 }
 
 #[cfg(test)]
@@ -916,6 +853,27 @@ mod tests {
             HandlerEvent::DidClose {
                 uri: uri.clone(),
                 on_disk_text: None,
+            },
+        );
+        assert!(inputs.r_files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_skips_package_directory_link_to_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(temp.path().join("outside.R"), "outside <- 1").unwrap();
+        std::os::unix::fs::symlink("..", root.join("R")).unwrap();
+        let mut inputs = PackageInputs::default();
+        inputs.workspace_root = Some(root.clone());
+        translate(
+            &mut inputs,
+            HandlerEvent::WatchedFileChanged {
+                uri: tower_lsp::lsp_types::Url::from_file_path(root.join("R")).unwrap(),
+                on_disk_text: None,
+                deleted: false,
             },
         );
         assert!(inputs.r_files.is_empty());

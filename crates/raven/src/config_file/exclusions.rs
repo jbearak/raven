@@ -44,6 +44,10 @@ impl PartialEq for CompiledWorkspaceExclusions {
 impl Eq for CompiledWorkspaceExclusions {}
 
 impl CompiledWorkspaceExclusions {
+    pub(crate) fn walk_budget(&self) -> crate::workspace_walk::WalkBudget<'_> {
+        self.gitignore.warnings.budget()
+    }
+
     pub fn respect_gitignore(&self) -> bool {
         self.respect_gitignore
     }

@@ -1353,8 +1353,12 @@ reads much of it without being asked: R sources during the workspace scan,
 `.raven/packages.json`, `R/sysdata.rda`, package libraries kept inside the
 project. A committed symlink to `/dev/zero` makes a plain `fs::read` run until
 memory is gone, and a FIFO named `evil.R` makes the `open` block forever (both
-reproduced against `raven check` before the fix). Two rules cover this:
+reproduced against `raven check` before the fix).
 
+- **Bound recursive scans with `crate::workspace_walk`.** Skip directory links to
+  the workspace root, its ancestors and filesystem roots, while allowing unrelated
+  external mounts. Count all entries before filtering and stop each walk at
+  250,000 entries, including the walk that reads nested `.gitignore` files.
 - **Reads go through `crate::bounded_read`.** `read_regular_file` /
   `read_regular_to_string` (and `open_regular_file` + `read_capped` where the
   caller needs the handle) refuse anything that isn't a regular file after
