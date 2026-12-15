@@ -327,7 +327,7 @@ impl GitignoreSnapshot {
         };
         let mut ignore_files = IgnoreFileCache::new();
         for path in roots {
-            let Ok(canonical_root) = crate::workspace_walk::scan_root(path) else {
+            let Ok(scan_root) = crate::workspace_walk::scan_root(path) else {
                 continue;
             };
             let boundary = path
@@ -345,7 +345,7 @@ impl GitignoreSnapshot {
                     context = context.child(directory);
                 }
                 let canonical = if *directory == path {
-                    Some(canonical_root.clone())
+                    Some(scan_root.path().to_owned())
                 } else {
                     directory.canonicalize().ok()
                 };
@@ -365,7 +365,7 @@ impl GitignoreSnapshot {
             }
             let mut root = Root {
                 path: path.clone(),
-                canonical: canonical_root,
+                canonical: scan_root.path().to_owned(),
                 contexts: HashMap::new(),
                 matchers: HashMap::new(),
                 aliases: HashMap::new(),
@@ -396,7 +396,7 @@ impl GitignoreSnapshot {
                         let Ok(canonical) = child.canonicalize() else {
                             continue;
                         };
-                        if !crate::workspace_walk::allows_directory(&root.canonical, &canonical) {
+                        if !scan_root.allows_child(&entry, &canonical) {
                             continue;
                         }
                         root.aliases.insert(child.clone(), canonical.clone());

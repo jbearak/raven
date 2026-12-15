@@ -1364,7 +1364,8 @@ reproduced against `raven check` before the fix).
   must skip its parent. A workspace can itself be a filesystem root. If a
   volume doesn't support canonicalization, compare lexically normalized absolute
   paths for the start check. If those are unavailable too, the package watcher
-  keeps existing inputs. Directory links still require a resolved target.
+  keeps existing inputs. Follow directory links only when both the workspace
+  and the link target resolve to canonical paths.
 - **Reads go through `crate::bounded_read`.** `read_regular_file` /
   `read_regular_to_string` (and `open_regular_file` + `read_capped` where the
   caller needs the handle) refuse anything that isn't a regular file after

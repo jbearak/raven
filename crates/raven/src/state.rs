@@ -13878,7 +13878,7 @@ fn collect_files_matching_impl(
         }
     };
     let mut directories = WalkDirectories {
-        visited: HashSet::from([root.clone()]),
+        visited: HashSet::from([root.path().to_owned()]),
         root,
     };
     collect_files_matching_inner(
@@ -13893,7 +13893,7 @@ fn collect_files_matching_impl(
 }
 
 struct WalkDirectories {
-    root: PathBuf,
+    root: crate::workspace_walk::ScanRoot,
     visited: HashSet<PathBuf>,
 }
 
@@ -13992,7 +13992,7 @@ fn collect_files_matching_inner(
                     continue;
                 }
             };
-            if !crate::workspace_walk::allows_directory(&directories.root, &canonical) {
+            if !directories.root.allows_child(&entry, &canonical) {
                 continue;
             }
             // A symlink whose own name isn't skip-listed but whose TARGET is a
