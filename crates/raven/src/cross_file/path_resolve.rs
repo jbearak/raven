@@ -1112,11 +1112,13 @@ pub fn normalize_path_public(path: &Path) -> Option<PathBuf> {
 /// workspace. Returns `None` for empty input or any escaping component.
 pub(crate) fn system_file_relative_path(parts: &[String], package: &str) -> Option<PathBuf> {
     use std::path::Component;
-    if is_network_path(package) {
+    // The package itself must be a single name under the library directory.
+    if !crate::r_subprocess::is_valid_package_name(package) {
         return None;
     }
     let mut rel = PathBuf::new();
     for part in parts {
+        // Unix path components treat backslashes in UNC paths as ordinary characters.
         if is_network_path(part) {
             return None;
         }
@@ -1674,6 +1676,16 @@ mod tests {
             "../x.R",
         ] {
             assert!(!is_network_path(path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn system_file_rejects_paths_as_package_names() {
+        for package in ["/etc", "C:/x", "..", "../pkg", r"dir\pkg", "dir/pkg"] {
+            assert!(
+                system_file_relative_path(&["x.R".into()], package).is_none(),
+                "{package}"
+            );
         }
     }
 

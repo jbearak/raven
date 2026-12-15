@@ -52,7 +52,11 @@ impl SearchPaths {
         let Some(paths) = value.as_array().and_then(|values| {
             values
                 .iter()
-                .map(|value| value.as_str().and_then(|path| anchor(base, path)))
+                .map(|value| {
+                    value
+                        .as_str()
+                        .and_then(|path| anchor_workspace_path(base, path))
+                })
                 .collect()
         }) else {
             log::warn!("raven.toml: box.searchPaths must be an array of local path strings");
@@ -68,19 +72,23 @@ fn split_environment(value: &str, separator: char, cwd: &Path) -> SearchPaths {
     }
     // R's strsplit drops the final empty entry, retaining leading/interior
     // empty entries. split_paths has different quoting/trailing-empty rules.
-    value
-        .split_terminator(separator)
-        .map(|path| anchor(cwd, path))
-        .collect::<Option<Vec<_>>>()
-        .map_or(SearchPaths::Unknown, SearchPaths::Known)
+    SearchPaths::Known(
+        value
+            .split_terminator(separator)
+            .map(|path| anchor(cwd, path))
+            .collect(),
+    )
 }
 
-fn anchor(base: &Path, value: &str) -> Option<PathBuf> {
-    if is_network_path(value) {
-        return None;
-    }
+fn anchor(base: &Path, value: &str) -> PathBuf {
     let joined = base.join(value);
-    Some(normalize_path_public(&joined).unwrap_or(joined))
+    normalize_path_public(&joined).unwrap_or(joined)
+}
+
+/// Only workspace inputs (.Rprofile and raven.toml) need this check.
+/// The inherited R_BOX_PATH may include user-configured network shares.
+fn anchor_workspace_path(base: &Path, value: &str) -> Option<PathBuf> {
+    (!is_network_path(value)).then(|| anchor(base, value))
 }
 
 /// Owned inputs for detached resolution. Defaults preserve Rhino inference for
@@ -322,7 +330,7 @@ fn literal_paths(
         return SearchPaths::Absent;
     }
     if let Some(value) = literal_string(node, text) {
-        return anchor(root, &value)
+        return anchor_workspace_path(root, &value)
             .map_or(SearchPaths::Unknown, |path| SearchPaths::Known(vec![path]));
     }
     if node.kind() != "call" {
@@ -364,7 +372,7 @@ fn literal_paths(
                 return None;
             }
             let value = arg.child_by_field_name("value")?;
-            literal_string(value, text).and_then(|value| anchor(root, &value))
+            literal_string(value, text).and_then(|value| anchor_workspace_path(root, &value))
         })
         .collect::<Option<Vec<_>>>()
     else {
@@ -552,6 +560,17 @@ mod tests {
                 &expected
             );
         }
+    }
+
+    #[test]
+    fn startup_preserves_unc_and_local_box_paths() {
+        assert_eq!(
+            split_environment(r"\\server\share\modules;local", ';', Path::new("")),
+            SearchPaths::Known(vec![
+                PathBuf::from(r"\\server\share\modules"),
+                PathBuf::from("local")
+            ])
+        );
     }
 
     #[test]

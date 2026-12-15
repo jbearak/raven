@@ -909,6 +909,20 @@ mod tests {
     }
 
     #[test]
+    fn restricted_workspace_keeps_client_unc_paths() {
+        use crate::workspace_trust::WorkspaceTrust;
+        let r = r"\\server\apps\R\bin\R.exe";
+        let library = r"\\server\Rlib";
+        let client = json!({"packages": {"rPath": r, "additionalLibraryPaths": [library]}});
+        let state = project_paths_state(WorkspaceTrust::Restricted, client, evil_project());
+        let cfg = state.cross_file_config;
+        assert_eq!(
+            (cfg.packages_r_path, cfg.packages_additional_library_paths),
+            (Some(PathBuf::from(r)), vec![PathBuf::from(library)])
+        );
+    }
+
+    #[test]
     fn trusted_workspace_honors_project_executable_paths() {
         use crate::workspace_trust::WorkspaceTrust;
         let state = project_paths_state(WorkspaceTrust::Trusted, json!({}), evil_project());

@@ -172,7 +172,9 @@ Raven understands `rm(x)`, `rm(x, y)`, and `rm(list = c("x", "y"))`, bare or as 
 
 ## Path resolution
 
-Raven resolves local drive paths on Windows, including `C:\scripts\x.R` and `\\?\C:\scripts\x.R`, but skips network and device paths such as `\\host\share\x.R` and `//host/share/x.R` on every platform.
+In source calls and directives, Raven resolves local drive paths on Windows, including `C:\scripts\x.R` and `\\?\C:\scripts\x.R`. It skips network and device paths such as `\\host\share\x.R` and `//host/share/x.R` on every platform.
+
+You can still use network shares for the R executable and library paths in your editor settings and for module directories in the `R_BOX_PATH` environment variable. If a box search path in `raven.toml` or `.Rprofile` points to a network share, Raven skips the entire list.
 
 When a path in one file points at another, the base directory depends on where the path came from:
 

@@ -487,7 +487,6 @@ fn cross_file_sections_are_malformed(settings: &serde_json::Value) -> bool {
 pub(crate) fn parse_cross_file_config(
     settings: &serde_json::Value,
 ) -> std::result::Result<Option<crate::cross_file::CrossFileConfig>, String> {
-    use crate::cross_file::path_resolve::is_network_path;
     use crate::cross_file::{CallSiteDefault, CrossFileConfig};
 
     // crossFile section is optional - we can still parse diagnostics and packages without it
@@ -735,14 +734,13 @@ pub(crate) fn parse_cross_file_config(
             config.packages_additional_library_paths = paths
                 .iter()
                 .filter_map(|p| p.as_str())
-                .filter(|s| !s.is_empty() && !s.contains('\0') && !is_network_path(s))
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
                 .map(std::path::PathBuf::from)
                 .collect();
         }
         if let Some(v) = packages.get("rPath").and_then(|v| v.as_str())
             && !v.is_empty()
             && !v.contains('\0')
-            && !is_network_path(v)
         {
             config.packages_r_path = Some(std::path::PathBuf::from(v));
         }
@@ -33708,22 +33706,6 @@ mod tests {
                 err.contains("packages must be an object"),
                 "expected object validation error, got: {}",
                 err
-            );
-        }
-
-        #[test]
-        fn network_paths_excluded_from_package_settings() {
-            let settings = json!({"packages": {
-                "rPath": r"\\host\share\R.exe",
-                "additionalLibraryPaths": ["//host/share", "C:/local"]
-            }});
-            let cfg = crate::backend::parse_cross_file_config(&settings)
-                .unwrap()
-                .unwrap();
-            assert_eq!(cfg.packages_r_path, None);
-            assert_eq!(
-                cfg.packages_additional_library_paths,
-                [std::path::PathBuf::from("C:/local")]
             );
         }
 
