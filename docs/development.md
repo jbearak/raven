@@ -212,6 +212,8 @@ Pushing the tag triggers `release-build.yml`, which:
 2. Packages a platform-specific `.vsix` for each target (the binary is embedded in `bin/`)
 3. Generates a Sigstore-backed build-provenance attestation (`actions/attest-build-provenance`) for each `raven-<platform>.zip` and `.vsix`, so a published artifact can be verified with `gh attestation verify <file> --repo jbearak/raven`
 
+The release and `names.db` workflows build Raven with `--locked` so the build fails if Cargo needs to change the checked-in `Cargo.lock`.
+
 ### Publishing
 
 After the build succeeds, manually run `release-publish.yml` from GitHub Actions:

@@ -116,7 +116,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build raven (release)
-        run: cargo build --release -p raven
+        run: cargo build --locked --release -p raven
 
       - name: Validate names.db with the release raven
         run: ./target/release/raven packages validate-shipped-db dist/names.db
@@ -161,6 +161,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
 
       # Install the toolchain the way the integration.yml gates do: with NO
       # toolchain action, so rustup auto-installs rust-toolchain.toml's channel
@@ -195,9 +197,9 @@ jobs:
       - name: Build LSP
         run: |
           if [ "${{ matrix.use-zigbuild }}" = "true" ]; then
-            cargo zigbuild --release --target ${{ matrix.target }} --bin raven
+            cargo zigbuild --locked --release --target ${{ matrix.target }} --bin raven
           else
-            cargo build --release --target ${{ matrix.target }} --bin raven
+            cargo build --locked --release --target ${{ matrix.target }} --bin raven
           fi
 
       - name: Create archive
@@ -240,6 +242,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
