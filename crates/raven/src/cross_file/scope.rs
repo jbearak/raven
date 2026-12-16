@@ -9325,6 +9325,9 @@ where
                         max_chain_depth: max_depth,
                         hoist_globals,
                         backward_dep_mode,
+                        skip_redundant_child_prefixes: forward_child_memo
+                            .borrow()
+                            .skip_redundant_child_prefixes,
                         package_config_generation: ctx.package_config_generation,
                     };
                     if let Some(cached) = ctx.cache.get(&key, current_depth) {
@@ -17432,6 +17435,76 @@ source("child.R", local = TRUE)
         resolve_eof_cached(&a, &arts, &metas, &graph, &root, &cache, rev, 0);
         let cached = resolve_eof_cached(&b, &arts, &metas, &graph, &root, &cache, rev, 0);
         assert!(cache.hits() >= 1, "b must hit hub's cached scope");
+        assert_standalone_scope_matches_uncached(cached, uncached);
+    }
+
+    #[test]
+    fn standalone_cache_keeps_shortened_walks_separate_from_full_queries() {
+        use crate::cross_file::standalone_cache::{StandaloneCacheCtx, StandaloneScopeCache};
+        let (root, leaf, hub, caller, other) = standard_cache_files();
+        let (arts, metas, graph) = build_cache_scenario(
+            &root,
+            &[
+                (leaf, "cfg <- 1\n"),
+                (hub, "# raven: standalone\nsource(\"leaf.r\")\n"),
+                (caller.clone(), "source(\"hub.r\")\n"),
+                (other.clone(), "x <- 1\nsource(\"leaf.r\")\n"),
+            ],
+        );
+        let cache = Arc::new(StandaloneScopeCache::new());
+        let rev = graph.edge_revision();
+        let ctx = StandaloneCacheCtx {
+            cache: cache.clone(),
+            edge_revision: rev,
+            package_config_generation: 0,
+        };
+        let resolve = |skip: bool, ctx| {
+            let get_artifacts = |u: &Url| arts.get(u).cloned();
+            let get_metadata = |u: &Url| metas.get(u).cloned();
+            let prefix_cache = std::cell::RefCell::new(ParentPrefixCache::new());
+            let base_exports = HashSet::new();
+            let mut stream = ScopeStream::new_with_standalone_cache(
+                &caller,
+                &get_artifacts,
+                &get_metadata,
+                &graph,
+                Some(&root),
+                64,
+                &base_exports,
+                false,
+                crate::cross_file::config::BackwardDependencyMode::Auto,
+                &|| false,
+                &prefix_cache,
+                None,
+                None,
+                ctx,
+            )
+            .unwrap();
+            if skip {
+                stream.skip_redundant_child_prefixes();
+            }
+            stream.advance_to(u32::MAX, u32::MAX);
+            stream.snapshot()
+        };
+
+        resolve(true, Some(ctx.clone()));
+        resolve(true, Some(ctx));
+        assert_eq!(
+            cache.hits(),
+            1,
+            "diagnostics should reuse the shortened walk"
+        );
+
+        let cached = resolve_eof_cached(&caller, &arts, &metas, &graph, &root, &cache, rev, 0);
+        let uncached = resolve(false, None);
+        assert!(uncached.chain.contains(&other));
+        assert_standalone_scope_matches_uncached(cached, uncached);
+    }
+
+    fn assert_standalone_scope_matches_uncached(
+        cached: ScopeAtPosition,
+        uncached: ScopeAtPosition,
+    ) {
         // The merged caller scope must match the uncached resolution across every
         // scope-carrying field, not just the symbol key set — a HIT that diverged
         // in package state (the failure mode found in WI2b review) or in a
@@ -27763,7 +27836,15 @@ sapply(libs, library, character.only = TRUE)
     fn shared_config_in_mixed_graph_has_linear_artifact_lookups() {
         // Count work in the diagnostics stream instead of timing the CLI.
         // Each step sources the same leaf beside an unrelated guarded cycle.
-        const STEPS: usize = 320;
+        let small = shared_config_artifact_lookups(160);
+        let large = shared_config_artifact_lookups(320);
+        assert!(
+            2 * large < 5 * small,
+            "artifact lookups grew from {small} to {large} when doubling the step count"
+        );
+    }
+
+    fn shared_config_artifact_lookups(steps: usize) -> usize {
         let root = Url::parse("file:///project/").unwrap();
         let main = root.join("main.R").unwrap();
         let mut code = String::from("source(\"utils.R\")\n");
@@ -27779,7 +27860,7 @@ sapply(libs, library, character.only = TRUE)
             ),
             (root.join("config.R").unwrap(), "cfg <- 1\n".to_owned()),
         ];
-        for i in 1..=STEPS {
+        for i in 1..=steps {
             code.push_str(&format!("source(\"s{i}.R\")\n"));
             let previous = if i == 1 {
                 String::new()
@@ -27791,7 +27872,7 @@ sapply(libs, library, character.only = TRUE)
                 format!("source(\"config.R\")\nout_{i} <- {previous}cfg + h1()\n"),
             ));
         }
-        code.push_str(&format!("print(out_{STEPS})\n"));
+        code.push_str(&format!("print(out_{steps})\n"));
         files.push((main.clone(), code));
         let borrowed: Vec<_> = files.iter().map(|(u, c)| (u.clone(), c.as_str())).collect();
         let (artifacts, metas, graph) = build_cache_scenario(&root, &borrowed);
@@ -27822,13 +27903,11 @@ sapply(libs, library, character.only = TRUE)
         stream.skip_redundant_child_prefixes();
         stream.advance_to(u32::MAX, u32::MAX);
         assert!(
-            stream.is_visible("cfg") && stream.is_visible("h1") && stream.is_visible("out_320")
+            stream.is_visible("cfg")
+                && stream.is_visible("h1")
+                && stream.is_visible(&format!("out_{steps}"))
         );
-        assert!(
-            lookups.get() < 32 * STEPS,
-            "{} artifact lookups for {STEPS} steps",
-            lookups.get()
-        );
+        lookups.get()
     }
 
     #[test]

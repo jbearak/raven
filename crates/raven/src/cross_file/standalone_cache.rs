@@ -138,6 +138,9 @@ pub struct StandaloneScopeKey {
     pub max_chain_depth: usize,
     pub hoist_globals: bool,
     pub backward_dep_mode: BackwardDependencyMode,
+    /// A shortened diagnostics walk can omit other parents of a shared leaf
+    /// from `chain` and `visible_positions`, which full queries need.
+    pub skip_redundant_child_prefixes: bool,
     pub package_config_generation: u64,
 }
 
@@ -257,6 +260,7 @@ mod tests {
             max_chain_depth: 64,
             hoist_globals: false,
             backward_dep_mode: BackwardDependencyMode::Auto,
+            skip_redundant_child_prefixes: false,
             package_config_generation: 0,
         }
     }
