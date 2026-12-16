@@ -861,6 +861,8 @@ Produce a `.raven/packages.json` from CRAN/Bioconductor r-universe. It is the sa
 raven packages fetch [OPTIONS]
 ```
 
+By default, `raven packages fetch` sends the names of the packages it looks up to r-universe, including any private package names in your project.
+
 There are two modes:
 
 - **Plain `raven packages fetch`** computes the used set without R (a scan of your sources, plus `DESCRIPTION` `Depends`/`Imports`, valid package names in `renv.lock`, and transitive `Depends` from r-universe), skips base and recommended packages (known offline from the embedded base set), and fetches the rest from r-universe.
@@ -975,6 +977,7 @@ raven packages update --base-url https://mirror.example.internal/raven
 
 - `checksums.sha256` is `sha256sum` output with a line for `names.db`, as the `names-db` Release publishes it. Copy both files from the same Release, or create the checksum file next to your own build with `sha256sum names.db > checksums.sha256`.
 - The URL must be `http://` or `https://`; other schemes are refused. Redirects are followed, but a download that starts on `https://` never follows a redirect to plain `http://`. The download is capped at 200 MB, far beyond any real `names.db`, to guard against a misconfigured endpoint serving something much larger.
+- Raven hides usernames and passwords embedded in `--base-url` or `--base-urls` when it prints a mirror URL.
 - Before it replaces the existing database file, `update` checks the download's SHA-256 against `checksums.sha256`. It then opens the file as a Raven database and checks the container header, format version, payload checksum, index bounds, and that every record decodes. A missing checksum file, or one that doesn't match, stops the update and leaves the existing database in place. The checksum catches a truncated or corrupted download and a mirror whose two files are out of step. It does **not** show who produced the file: both files come from the same server, and there is no signature or provenance check. Trust rests on the transport (prefer HTTPS) plus those checks.
 - `--base-url` applies to one invocation; it isn't a persisted setting. (`RAVEN_NAMES_DB` is unrelated: it overrides where the database is *stored*, not where it is downloaded from.) Wrap it in a script or CI step for repeated use.
 - `--base-url` replaces the whole URL, so it can't be combined with the `YYYY-MM-DD` dated-release argument; a self-hosted mirror defines its own layout.

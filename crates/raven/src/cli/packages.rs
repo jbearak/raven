@@ -12,8 +12,9 @@
 //! / `--runiverse-bioc` accept that file, or a legacy per-package JSON directory).
 //! `--runiverse-{cran,bioc}-min` carry the `/api/ls` floor that gates coverage.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::{fs::OpenOptions, io::Write};
 
 use crate::cli::shared::absolute_path;
@@ -1337,6 +1338,27 @@ fn curl_protocols(url: &str) -> Option<&'static str> {
     }
 }
 
+/// Mask userinfo even on rejected URLs. Only an '@' in the authority counts.
+fn redact_url(url: &str) -> Cow<'_, str> {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let rest = &url[start..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    match authority.rfind('@') {
+        Some(i) => Cow::Owned(format!("{}***{}", &url[..start], &rest[i..])),
+        None => Cow::Borrowed(url),
+    }
+}
+
+/// Keep the URL on one quoted curl config line, even for malformed input.
+fn curl_url_config(url: &str) -> String {
+    let escaped = url
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n");
+    format!("url = \"{escaped}\"\n")
+}
+
 /// Run curl with the shared arg list. Both `download_asset_blocking` and
 /// `fetch_one_package_blocking` use this to avoid arg-list drift.
 fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> {
@@ -1346,7 +1368,8 @@ fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> 
             "only http:// and https:// URLs are supported",
         )
     })?;
-    Command::new("curl")
+    // Keep mirror credentials out of curl's process arguments.
+    let mut child = Command::new("curl")
         .args([
             "--globoff",
             "--fail",
@@ -1363,23 +1386,36 @@ fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> 
             "300",
             "--max-filesize",
             &max_bytes.to_string(),
-            url,
+            "--config",
+            "-",
         ])
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped curl stdin");
+    let written = stdin.write_all(curl_url_config(url).as_bytes());
+    drop(stdin);
+    // Reap the child even if it closed stdin early.
+    let output = child.wait_with_output()?;
+    written?;
+    Ok(output)
 }
 
 fn download_asset_blocking(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!(
-            "refusing to download {url}: only http:// and https:// URLs are supported. {}",
+            "refusing to download {}: only http:// and https:// URLs are supported. {}",
+            redact_url(url),
             manual_sidecar_guidance()
         ));
     }
 
     let output = run_curl(url, max_bytes).map_err(|e| {
         format!(
-            "failed to run curl for {url}: {e}. `raven packages update` requires curl; \
+            "failed to run curl for {}: {e}. `raven packages update` requires curl; \
              {}",
+            redact_url(url),
             manual_sidecar_guidance()
         )
     })?;
@@ -1448,14 +1484,14 @@ fn fetch_one_package_blocking(pkg: &str, base_urls: &[String]) -> PackageFetchOu
         let url = format!("{}/api/packages/{}", base.trim_end_matches('/'), pkg);
         match run_curl(&url, MAX_ASSET_BYTES) {
             Err(e) => {
-                last_error = Some(format!("failed to run curl for {url}: {e}"));
+                last_error = Some(format!("failed to run curl for {}: {e}", redact_url(&url)));
             }
             Ok(output) if output.status.success() => {
                 let text = String::from_utf8_lossy(&output.stdout);
                 match parse_runiverse_json(&text) {
                     Ok(rec) => return PackageFetchOutcome::Found(rec),
                     Err(e) => {
-                        last_error = Some(format!("parse error for {url}: {e}"));
+                        last_error = Some(format!("parse error for {}: {e}", redact_url(&url)));
                     }
                 }
             }
@@ -1464,7 +1500,11 @@ fn fetch_one_package_blocking(pkg: &str, base_urls: &[String]) -> PackageFetchOu
                 if output.status.code() == Some(22) && curl_http_error_is_not_found(&stderr) {
                     saw_http_not_found = true;
                 } else {
-                    last_error = Some(stderr.trim().to_string());
+                    last_error = Some(curl_failure_message(
+                        &url,
+                        &output.status.to_string(),
+                        stderr.trim(),
+                    ));
                 }
             }
         }
@@ -1521,9 +1561,21 @@ async fn fetch_packages_wave(
     results
 }
 
+/// Curl's own diagnostics can echo the URL. Keep them only for public URLs.
+fn curl_failure_message(url: &str, status: &str, stderr: &str) -> String {
+    let url = redact_url(url);
+    let mut message = format!("curl failed to download {url} with status {status}");
+    if matches!(url, Cow::Borrowed(_)) {
+        message.push_str(": ");
+        message.push_str(stderr);
+    }
+    message
+}
+
 fn curl_failure_error(url: &str, status: &str, stderr: &str) -> String {
     format!(
-        "curl failed to download {url} with status {status}: {stderr}. {}",
+        "{}. {}",
+        curl_failure_message(url, status, stderr),
         manual_sidecar_guidance()
     )
 }
@@ -2606,6 +2658,53 @@ mod tests {
     }
 
     #[test]
+    fn redact_url_only_masks_userinfo() {
+        for (url, expected) in [
+            ("https://alice:token@mirror/dl", "https://***@mirror/dl"),
+            ("http://alice@mirror:80", "http://***@mirror:80"),
+            ("https://:token@[::1]:443/dl", "https://***@[::1]:443/dl"),
+            ("https://a%40b:p%3Ass@mirror/%40", "https://***@mirror/%40"),
+            ("https://mirror/@name", "https://mirror/@name"),
+            ("https://mirror?q=a@b", "https://mirror?q=a@b"),
+            ("https://mirror#x@y", "https://mirror#x@y"),
+        ] {
+            assert_eq!(super::redact_url(url), expected);
+        }
+    }
+
+    #[test]
+    fn curl_failure_redacts_mirror_credentials() {
+        let url = "https://alice:S3CRET@example.invalid/dl/names.db";
+        let err = super::curl_failure_error(url, "exit status: 7", &format!("failed for {url}"));
+        assert!(
+            !err.contains("S3CRET") && !err.contains("alice"),
+            "got {err}"
+        );
+        assert!(
+            err.contains("https://***@example.invalid/dl/names.db"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn fetch_error_redacts_mirror_credentials() {
+        let bases = ["ftp://alice:S3CRET@example.invalid".to_string()];
+        let super::PackageFetchOutcome::Transport(err) =
+            super::fetch_one_package_blocking("dplyr", &bases)
+        else {
+            panic!("expected an unsupported protocol error");
+        };
+        assert!(
+            !err.contains("S3CRET") && !err.contains("alice"),
+            "got {err}"
+        );
+        assert!(
+            err.contains("ftp://***@example.invalid/api/packages/dplyr"),
+            "got {err}"
+        );
+    }
+
+    #[test]
     fn curl_failure_errors_suggest_manual_sidecars() {
         let err = super::curl_failure_error(
             "https://example.invalid/names.db",
@@ -2894,6 +2993,14 @@ mod tests {
                 let _ = write!(stream, "{not_found}");
             }
         }
+    }
+
+    #[test]
+    fn curl_config_quotes_a_single_url() {
+        assert_eq!(
+            super::curl_url_config("https://mirror/a\\b\"\r\nurl = \"extra"),
+            "url = \"https://mirror/a\\\\b\\\"\\r\\nurl = \\\"extra\"\n"
+        );
     }
 
     #[test]
