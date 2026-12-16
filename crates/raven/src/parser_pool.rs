@@ -1,7 +1,8 @@
 //
 // parser_pool.rs
 //
-// Thread-local parser pool for efficient parser reuse
+// Budgeted R parsing for production code, and a thread-local parser pool
+// for tests and benches
 //
 
 use std::cell::{Cell, RefCell};
@@ -99,10 +100,10 @@ pub(crate) fn parse_r_with_old_tree(
 /// the machine or its load.
 ///
 /// Nor does it depend on what the thread parsed before. A parser keeps the
-/// arrays it grew, and a reused one reallocates less for the same text: one
-/// that had parsed `f(if)` repeated 1,798 times counted 41,137,864 bytes on
-/// the next parse of it, under the budget, where a new one counted
-/// 41,138,248, over it. So each budgeted parse gets a new parser, at a cost
+/// arrays it grew, and a reused one reallocates less for the same text. For
+/// `f(if)` repeated 1,798 times, a reused parser stayed under the budget at
+/// every progress checkpoint (where the budget is checked), while a new one
+/// passed it. So each budgeted parse gets a new parser, at a cost
 /// too small to show in the parse or on-type indentation benchmarks, and a
 /// given text and old tree always count the same.
 pub(crate) fn parse_within_budget(
