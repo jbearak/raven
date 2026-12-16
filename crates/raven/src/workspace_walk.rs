@@ -33,6 +33,12 @@ fn allows_directory(workspace: &Path, target: &Path) -> bool {
 
 type DirectoryId = (u64, u64);
 
+#[derive(Eq, Hash, PartialEq)]
+enum DirectoryKey {
+    Id(DirectoryId),
+    Canonical(PathBuf),
+}
+
 fn directory_id_from_parts(device: u64, index: u64) -> Option<DirectoryId> {
     // Some network and virtual filesystems return zero for every directory.
     (index != 0).then_some((device, index))
@@ -128,13 +134,14 @@ impl ScanRoot {
         }
     }
 
-    fn allowed_link_target(&self, link: &Path) -> std::io::Result<Option<PathBuf>> {
+    fn allowed_link_target(&self, link: &Path) -> std::io::Result<Option<DirectoryKey>> {
         match self {
             Self::Canonical { .. } => {
                 let target = link.canonicalize()?;
+                let id = directory_id(&target);
                 Ok(self
-                    .allows_target(&target, directory_id(&target))
-                    .then_some(target))
+                    .allows_target(&target, id)
+                    .then(|| id.map_or(DirectoryKey::Canonical(target), DirectoryKey::Id)))
             }
             Self::Lexical(_) => Ok(None),
         }
@@ -208,15 +215,17 @@ pub(crate) fn try_walk(
         .flatten())
 }
 
+/// WalkDir detects loops only along the current path. Visit each directory
+/// through links at most once to bound cross-linked siblings, but always keep
+/// its plain spelling for path-based source membership and exclusions.
 fn walk_from(
     root: ScanRoot,
     dir: &Path,
     follow_links: bool,
     mut keep: impl FnMut(&DirEntry) -> bool,
 ) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
-    // WalkDir detects loops only along the current path. Cross-linked siblings
-    // can otherwise be visited once per simple path, even with no R files.
     let mut visited = HashSet::new();
+    let mut link_depth = None;
     WalkDir::new(dir)
         .follow_links(follow_links)
         .into_iter()
@@ -224,28 +233,38 @@ fn walk_from(
             if !keep(entry) {
                 return false;
             }
-            if !entry.file_type().is_dir() {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
                 return true;
             }
-            if entry.depth() > 0 {
-                if entry.path_is_symlink() {
-                    return root
-                        .allowed_link_target(entry.path())
-                        .ok()
-                        .flatten()
-                        .is_some_and(|target| visited.insert(target));
-                }
-                // Bind mounts and the macOS Data mount look like plain directories.
-                if root.aliases_ancestor(directory_id(entry.path())) {
-                    return false;
-                }
+            // WalkDir is depth-first. Track the outermost link below the
+            // start, which itself may have a noncanonical spelling.
+            if link_depth.is_some_and(|depth| entry.depth() <= depth) {
+                link_depth = None;
             }
-            // Keep ordinary directories readable on volumes without canonicalization.
-            !follow_links
-                || entry
+            if entry.path_is_symlink() {
+                link_depth.get_or_insert(entry.depth());
+                return root
+                    .allowed_link_target(entry.path())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|target| visited.insert(target));
+            }
+            // Bind mounts and the macOS Data mount look like plain directories.
+            let id = directory_id(entry.path());
+            if root.aliases_ancestor(id) {
+                return false;
+            }
+            if link_depth.is_none() {
+                return true;
+            }
+            match id {
+                Some(id) => visited.insert(DirectoryKey::Id(id)),
+                // Keep ordinary directories readable without canonicalization.
+                None => entry
                     .path()
                     .canonicalize()
-                    .map_or(true, |path| visited.insert(path))
+                    .map_or(true, |path| visited.insert(DirectoryKey::Canonical(path))),
+            }
         })
 }
 
@@ -261,7 +280,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn follow_links_visits_each_canonical_directory_once() {
+    fn follow_links_bounds_mesh_visits_and_keeps_plain_paths() {
         let temp = tempfile::tempdir().unwrap();
         let scripts = temp.path().join("R");
         for i in 1..=5 {
@@ -276,20 +295,23 @@ mod tests {
         }
 
         let mut visits = std::collections::HashMap::new();
+        let mut plain = HashSet::new();
         for entry in walk(temp.path(), &scripts, true, |_| true) {
             match entry {
                 Ok(entry) => {
                     let target = entry.path().canonicalize().unwrap();
                     *visits.entry(target).or_insert(0) += 1;
+                    if entry.depth() == 1 {
+                        plain.insert(entry.into_path());
+                    }
                 }
                 // WalkDir reports links back to the current path as loops.
                 Err(error) => assert!(error.loop_ancestor().is_some(), "{error}"),
             }
         }
         assert_eq!(visits.len(), 6);
-        for count in visits.values() {
-            assert_eq!(*count, 1);
-        }
+        assert!(visits.values().all(|&count| count <= 2), "{visits:?}");
+        assert_eq!(plain.len(), 5);
     }
 
     #[test]

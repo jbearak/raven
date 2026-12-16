@@ -749,6 +749,8 @@ Raven expands static `targets::tar_source()` calls and adds their `.R`/`.r` scri
 
 Directories are walked recursively in a fixed path order. Hidden entries are skipped unless the hidden path itself was named. Order compares the relative paths' platform bytes or code units, which approximates `sort(..., method = "radix")` under `LC_COLLATE=C`. Locale-specific collation and mixed-case or non-ASCII names can therefore run in a different order in R; use consistently cased ASCII names when sibling order matters. Project-excluded scripts don't take part.
 
+If both a directory and a symlink to it appear under the same search root, Raven includes scripts under both paths and applies project exclusions to each path separately. If several symlink paths reach the same directory, Raven follows only the first one it encounters. Which link comes first depends on the filesystem.
+
 `change_directory = TRUE` is honored, including for ordinary `source()` calls inside a member. The file-level `tar_option_set(packages = ...)` set applies to every member, including the first, while package loads inside members flow through the ordered batch as usual.
 
 Only calls Raven can determine statically take part. Dynamic `files =` expressions, computed `change_directory` values, and calls inside functions or quoted expressions are ignored.
