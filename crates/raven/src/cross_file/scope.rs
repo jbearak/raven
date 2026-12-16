@@ -1759,13 +1759,9 @@ pub(crate) struct ForwardChildMemo {
     /// Scope values cannot be shared between all phases, but a cyclic
     /// traversal must charge all visits to cyclic files to the same budget.
     frames: ScopeFrameBudget,
-    /// Set only for a binding-only diagnostic pass, where a forward child's
-    /// parent prefix cannot change what the child lends its caller (see
-    /// [`child_prefix_skip_facts`]). Interactive queries keep the walk.
+    /// Set only on the diagnostic stream's forward sweep. Prefix and
+    /// provenance queries keep their own memos and need the full walk.
     skip_redundant_child_prefixes: bool,
-    /// [`child_prefix_skip_facts`] per child. They read only the graph and
-    /// artifacts, which are fixed for a query.
-    child_prefix_skips: HashMap<Url, Option<Vec<Vec<Url>>>>,
     /// Value is `(scope, compute_depth)`. Only **depth-truncation-free** scopes
     /// (empty `depth_exceeded`) are stored, and `compute_depth` records the
     /// `current_depth` they were resolved at. A child's EOF scope is otherwise
@@ -1802,16 +1798,37 @@ pub(crate) struct ForwardChildMemo {
 
 /// Cyclic paths depend on the full visited map, including the position
 /// of every ancestor. Memoizing by URI and position alone changes scope.
-/// Count expanded recursive frames (including wider revisits) across both
+/// Charge expanded recursive frames (including wider revisits) across both
 /// directions only for files in a source cycle. Acyclic files in the
 /// same neighborhood and the root file's own events are exempt.
-pub(crate) const CYCLIC_SCOPE_FRAME_LIMIT: usize = 8192;
+///
+/// The limit is in work units, not frames, because a frame's cost grows with
+/// its file: see [`cyclic_frame_cost`]. A refused descent, a depth cutoff and
+/// a skip after exhaustion cost one unit each. A unit is about 0.2 µs in a
+/// release build, so the densest cycles stop after about a third of a
+/// second whatever their file sizes. Steps through a `utils.R` whose helpers
+/// guard a `source()` of it back still fit at twelve steps of sixteen
+/// helpers, and at eight steps of sixteen 50-line helpers.
+pub(crate) const CYCLIC_SCOPE_WORK_LIMIT: usize = 1_500_000;
+
+/// Units one expanded frame of a cyclic file costs. Each timeline event
+/// costs one unit and each `source()` call four more, since the walk tries
+/// to descend into its target. Four units cover the frame itself. Rings of
+/// 300-line files, dense rings of small files and mutually sourcing files
+/// all exhaust [`CYCLIC_SCOPE_WORK_LIMIT`] in about the same time with
+/// these weights.
+fn cyclic_frame_cost(artifacts: &ScopeArtifacts) -> usize {
+    let sources = artifacts
+        .timeline
+        .iter()
+        .filter(|event| matches!(event, ScopeEvent::Source { .. }))
+        .count();
+    4 + artifacts.timeline.len() + 4 * sources
+}
 
 /// Shared by the CLI footer and editor warning.
 pub(crate) fn cyclic_scope_budget_note() -> String {
-    format!(
-        "Some diagnostics were skipped because the cyclic source() graph was too large to resolve within the budget of {CYCLIC_SCOPE_FRAME_LIMIT} recursive steps per file analysis. Break the source() cycle to restore complete analysis."
-    )
+    "Some diagnostics were skipped because the cyclic source() graph was too large to resolve within the work budget per file analysis. Break the source() cycle to restore complete analysis.".to_owned()
 }
 
 /// One counter for a file's diagnostic pass, even when a point query runs
@@ -1823,80 +1840,51 @@ struct ScopeFrameBudget(Arc<AtomicUsize>);
 impl ScopeFrameBudget {
     /// Count every refused descent, including fast skips after exhaustion.
     /// A result is incomplete only if this count changes while computing it.
+    /// An allowed charge never takes the counter past the limit, and a
+    /// refused one always does, so every refusal raises this count.
     fn rejected(&self) -> usize {
         self.0
             .load(Ordering::Relaxed)
-            .saturating_sub(CYCLIC_SCOPE_FRAME_LIMIT)
+            .saturating_sub(CYCLIC_SCOPE_WORK_LIMIT)
     }
 
     fn truncated(&self) -> bool {
         self.rejected() != 0
     }
 
+    /// Charge one unit for a descent that does no walk of its own.
     fn allow_frame(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
+        self.allow_frame_costing(graph, uri, || 1)
+    }
+
+    /// `cost` runs only for a file in a scope-lending cycle.
+    fn allow_frame_costing(
+        &self,
+        graph: &super::dependency::DependencyGraph,
+        uri: &Url,
+        cost: impl FnOnce() -> usize,
+    ) -> bool {
         if !graph.scope_cyclic_files().contains(uri) {
             return true;
         }
-        let count = self.0.fetch_add(1, Ordering::Relaxed);
-        if count == CYCLIC_SCOPE_FRAME_LIMIT {
+        let cost = cost().max(1);
+        let count = self.0.fetch_add(cost, Ordering::Relaxed);
+        let allowed = count + cost <= CYCLIC_SCOPE_WORK_LIMIT;
+        // Only the first refusal starts from at most the limit.
+        if !allowed && count <= CYCLIC_SCOPE_WORK_LIMIT {
             graph.record_scope_frame_truncation();
         }
-        count < CYCLIC_SCOPE_FRAME_LIMIT
+        allowed
     }
 }
 
 impl ForwardChildMemo {
     /// A separate cache for a different resolution context in this query.
     fn isolated(owner: &std::cell::RefCell<Self>) -> std::cell::RefCell<Self> {
-        let owner = owner.borrow();
         std::cell::RefCell::new(Self {
-            frames: owner.frames.clone(),
-            skip_redundant_child_prefixes: owner.skip_redundant_child_prefixes,
+            frames: owner.borrow().frames.clone(),
             ..Self::default()
         })
-    }
-
-    /// Whether this forward child's parent prefix can be left out. The child
-    /// is resolved at EOF at `child_depth` with `visited` as its ancestors.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the resolver state each skip site already holds"
-    )]
-    fn skips_child_prefix<F>(
-        &mut self,
-        graph: &super::dependency::DependencyGraph,
-        get_artifacts: &F,
-        child_uri: &Url,
-        child: &ScopeArtifacts,
-        events: &[ScopeEvent],
-        visited: &HashMap<Url, (u32, u32)>,
-        child_depth: usize,
-        max_depth: usize,
-    ) -> bool
-    where
-        F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
-    {
-        if !self.skip_redundant_child_prefixes {
-            return false;
-        }
-        if definitions_only(events) {
-            return true;
-        }
-        let Some(declarations) = self
-            .child_prefix_skips
-            .entry(child_uri.clone())
-            .or_insert_with(|| child_prefix_skip_facts(graph, get_artifacts, child_uri, child))
-        else {
-            return false;
-        };
-        // Each declaration needs one of its sources to run in full.
-        declarations.is_empty()
-            || child_depth + 1 < max_depth
-                && declarations.iter().all(|sources| {
-                    sources.iter().any(|uri| {
-                        uri != child_uri && visited.get(uri) != Some(&(u32::MAX, u32::MAX))
-                    })
-                })
     }
 
     /// A rejected descent still allocates a depth diagnostic. A dense
@@ -1935,7 +1923,6 @@ impl ForwardChildMemo {
         std::cell::RefCell::new(Self {
             standalone_ctx: ctx,
             frames: prefix_cache.diagnostic_budget.clone().unwrap_or_default(),
-            skip_redundant_child_prefixes: prefix_cache.skip_redundant_child_prefixes,
             ..Self::default()
         })
     }
@@ -2232,161 +2219,6 @@ fn definitions_only(events: &[ScopeEvent]) -> bool {
     events
         .iter()
         .all(|e| matches!(e, ScopeEvent::Def { .. } | ScopeEvent::FunctionScope { .. }))
-}
-
-/// Most files one [`child_prefix_skip_facts`] closure walk visits.
-const DISJOINT_SOURCE_CLOSURE_LIMIT: usize = 4096;
-
-/// Facts that let a binding-only child skip its parent prefix.
-///
-/// In a binding-only stream the prefix lends only names marked as inherited,
-/// and the leak filter drops those from the caller's contribution. A marker
-/// changes the outcome in two ways only:
-///
-/// - The identical-binding no-op in the forward merge keeps the marker to the
-///   end of the timeline, so a later source of the same name with another
-///   binding replaces it instead of losing to it. That needs two of the
-///   child's sources to bind one name, so their forward closures must bind
-///   disjoint names. Sources never re-enter the child: it is visited at EOF.
-/// - A declaration yields to a marked real binding, which the leak filter then
-///   drops, while without the prefix the declaration is lent. So each
-///   declaration needs an earlier event that certainly binds its name: an own
-///   top-level definition, or a source of a file that defines it at top level
-///   and removes nothing. An `exists()`-guarded `source()` has this shape.
-///   Whether that source runs depends on the path, so
-///   [`ForwardChildMemo::skips_child_prefix`] checks those candidates.
-///
-/// `None` keeps the walk, as does any event outside this list.
-fn child_prefix_skip_facts<F>(
-    graph: &super::dependency::DependencyGraph,
-    get_artifacts: &F,
-    child_uri: &Url,
-    child: &ScopeArtifacts,
-) -> Option<Vec<Vec<Url>>>
-where
-    F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
-{
-    // Names a call can bind. Its sources never re-enter the child.
-    let closure_names = |target: &Url| -> Option<HashSet<Arc<str>>> {
-        let mut names = HashSet::new();
-        if target == child_uri {
-            return Some(names);
-        }
-        let mut seen: HashSet<&Url> = HashSet::from([child_uri, target]);
-        let mut queue = vec![target.clone()];
-        while let Some(uri) = queue.pop() {
-            if seen.len() > DISJOINT_SOURCE_CLOSURE_LIMIT {
-                return None;
-            }
-            let Some(artifacts) = get_artifacts(&uri) else {
-                continue;
-            };
-            for event in &artifacts.timeline {
-                match event {
-                    ScopeEvent::Def { symbol, .. } | ScopeEvent::Declaration { symbol, .. } => {
-                        names.insert(symbol.name.clone());
-                    }
-                    ScopeEvent::FunctionScope { parameters, .. } => {
-                        names.extend(parameters.iter().map(|p| p.name.clone()));
-                    }
-                    ScopeEvent::Removal { .. } | ScopeEvent::Source { .. } => {}
-                    // A data() alias binds names its timeline doesn't list.
-                    _ => return None,
-                }
-            }
-            for edge in graph.get_dependencies(&uri) {
-                if seen.insert(&edge.to) {
-                    queue.push(edge.to.clone());
-                }
-            }
-        }
-        Some(names)
-    };
-    // A file whose top-level definition of `name` always survives to EOF.
-    let defines = |target: &Url, name: &str| {
-        get_artifacts(target).is_some_and(|artifacts| {
-            !artifacts
-                .timeline
-                .iter()
-                .any(|e| matches!(e, ScopeEvent::Removal { .. }))
-                && artifacts.timeline.iter().any(|e| {
-                    matches!(e, ScopeEvent::Def { symbol, function_scope: None, .. }
-                        if &*symbol.name == name)
-                })
-        })
-    };
-
-    let edges = graph.get_dependencies(child_uri);
-    let mut matched = vec![false; edges.len()];
-    // An own top-level definition clears a name's marker for good.
-    let mut own: HashSet<&str> = HashSet::new();
-    let mut bound: HashSet<Arc<str>> = HashSet::new();
-    let mut lend = |target: &Url, own: &HashSet<&str>| {
-        let names = closure_names(target)?;
-        names
-            .into_iter()
-            .filter(|name| !own.contains(&**name))
-            .all(|name| bound.insert(name))
-            .then_some(())
-    };
-    let mut sources: Vec<&Url> = Vec::new();
-    let mut declarations = Vec::new();
-    let mut removes = false;
-    for event in &child.timeline {
-        match event {
-            ScopeEvent::Def {
-                symbol,
-                function_scope: None,
-                ..
-            } => {
-                own.insert(&symbol.name);
-            }
-            ScopeEvent::Def { .. } | ScopeEvent::FunctionScope { .. } => {}
-            ScopeEvent::Removal { .. } => removes = true,
-            ScopeEvent::Source {
-                line,
-                column,
-                source,
-                function_scope,
-                ..
-            } => {
-                let runs_in_full =
-                    function_scope.is_none() && source.inherits_symbols() && !source.is_sys_source;
-                for (i, edge) in edges.iter().enumerate() {
-                    if edge.call_site_line == Some(*line) && edge.call_site_column == Some(*column)
-                    {
-                        matched[i] = true;
-                        lend(&edge.to, &own)?;
-                        if runs_in_full {
-                            sources.push(&edge.to);
-                        }
-                    }
-                }
-            }
-            ScopeEvent::Declaration { symbol, .. } => {
-                // A removal could clear the earlier binding first.
-                if removes {
-                    return None;
-                }
-                if !own.contains(&*symbol.name) {
-                    declarations.push(
-                        sources
-                            .iter()
-                            .filter(|target| defines(target, &symbol.name))
-                            .map(|target| (*target).clone())
-                            .collect(),
-                    );
-                }
-            }
-            _ => return None,
-        }
-    }
-    // An edge without a matching call can run anywhere in the file.
-    let none = HashSet::new();
-    for (edge, _) in edges.iter().zip(&matched).filter(|(_, m)| !**m) {
-        lend(&edge.to, &none)?;
-    }
-    Some(declarations)
 }
 
 /// In a mixed graph the child's backward walk can revisit even an acyclic
@@ -7920,10 +7752,6 @@ pub struct ParentPrefixCache {
     /// Point queries and streams already share this cache. Only a diagnostic
     /// pass also shares a budget. Interactive queries keep independent limits.
     diagnostic_budget: Option<ScopeFrameBudget>,
-    /// Seeds [`ForwardChildMemo::skip_redundant_child_prefixes`] in every
-    /// query of a binding-only diagnostic pass, including each prefix walk,
-    /// so the cached prefixes share one walk mode.
-    skip_redundant_child_prefixes: bool,
 }
 
 impl ParentPrefixCache {
@@ -7933,12 +7761,6 @@ impl ParentPrefixCache {
 
     pub(crate) fn start_diagnostic_pass(&mut self) {
         self.diagnostic_budget = Some(ScopeFrameBudget::default());
-    }
-
-    /// Only for a pass whose neighborhood lends bindings alone: no package,
-    /// search-path, R6 or batch effects. Call before the first query.
-    pub(crate) fn skip_redundant_child_prefixes(&mut self) {
-        self.skip_redundant_child_prefixes = true;
     }
 
     pub(crate) fn truncated(&self) -> bool {
@@ -9654,7 +9476,14 @@ where
         false
     };
     // A visit rejected by the position guard does no recursive work.
-    if current_depth > 0 && !forward_child_memo.borrow().frames.allow_frame(graph, uri) {
+    if current_depth > 0
+        && !forward_child_memo
+            .borrow()
+            .frames
+            .allow_frame_costing(graph, uri, || {
+                get_artifacts(uri).map_or(1, |artifacts| cyclic_frame_cost(&artifacts))
+            })
+    {
         return ScopeAtPosition::default();
     }
     visited.insert(uri.clone(), (line, column));
@@ -9775,20 +9604,12 @@ where
                         .extend(origins.iter().cloned());
                 }
             }
-            // A nested binding-only child (e.g. config.R sourced by every
+            // A nested binding-only leaf (e.g. config.R sourced by every
             // step) would otherwise walk all its parents once per step.
             // Only skip on real forward calls, never on a backward visit.
             None if inherited_attached_packages_authoritative
-                && forward_child_memo.borrow_mut().skips_child_prefix(
-                    graph,
-                    get_artifacts,
-                    uri,
-                    &artifacts,
-                    &artifacts.timeline,
-                    visited,
-                    current_depth,
-                    max_depth,
-                ) => {}
+                && forward_child_memo.borrow().skip_redundant_child_prefixes
+                && definitions_only(&artifacts.timeline) => {}
             None => {
                 let prefix = parent_prefix_at(
                     uri,
@@ -11524,9 +11345,8 @@ where
     /// For diagnostics when no inherited package or search-path effects
     /// can flow back through a child. At EOF function frames are inactive.
     /// Definitions overwrite inherited names and the forward merge discards
-    /// remaining inherited bindings; [`child_prefix_skip_facts`] covers the
-    /// cases where a marker survives. Full queries still need the chain.
-    /// A diagnostic pass also sets this on its [`ParentPrefixCache`].
+    /// remaining inherited bindings. A single leading ordinary source also
+    /// preserves this property. Full provenance queries still need the chain.
     pub(crate) fn skip_redundant_child_prefixes(&mut self) {
         self.forward_child_memo
             .get_mut()
@@ -13362,17 +13182,6 @@ where
             return contrib;
         }
 
-        // Seed the visited map with `queried_uri` at `(MAX, MAX)` so a
-        // cyclic source-back chain from `child` to `queried_uri` short-
-        // circuits at the queried URI rather than re-entering its STEP 1
-        // walk. This is the over-approximation `scope_at_position_with_
-        // graph_cached` makes for the prefix; reuse it here so the
-        // contribution is position-invariant and safe to cache. (Seeding
-        // `child_uri` would cause the recursive call to early-return
-        // immediately and lose ALL of child's own symbols.)
-        let mut visited = self.resolution_visited.clone();
-        visited.insert(self.queried_uri.clone(), (u32::MAX, u32::MAX));
-
         // A prefix cut short by the frame budget makes the child's scope
         // incomplete even when the child's own walk is not refused.
         let rejected_before_prefix = self.forward_child_memo.borrow().frames.rejected();
@@ -13385,23 +13194,16 @@ where
                 // definitions. Any names it contributes lose the inherited
                 // marker, even for an identical binding (#476). No later
                 // source can observe the marker or change merge precedence.
-                // Other children need `child_prefix_skip_facts`.
                 let events = match child.timeline.as_slice() {
                     [ScopeEvent::Source { source, .. }, rest @ ..] if source.inherits_symbols() => {
                         rest
                     }
                     events => events,
                 };
-                self.forward_child_memo.borrow_mut().skips_child_prefix(
-                    self.graph,
-                    self.get_artifacts,
-                    &child_uri,
-                    &child,
-                    events,
-                    &visited,
-                    child_depth,
-                    self.max_depth,
-                )
+                self.forward_child_memo
+                    .borrow()
+                    .skip_redundant_child_prefixes
+                    && definitions_only(events)
             }) {
                 return Arc::default();
             }
@@ -13429,6 +13231,17 @@ where
         // because the child is one hop deeper than the queried URI, and
         // an empty `inherited_packages` set because the child's parent
         // walk handles its own package inheritance.
+        //
+        // Seed the visited map with `queried_uri` at `(MAX, MAX)` so a
+        // cyclic source-back chain from `child` to `queried_uri` short-
+        // circuits at the queried URI rather than re-entering its STEP 1
+        // walk. This is the over-approximation `scope_at_position_with_
+        // graph_cached` makes for the prefix; reuse it here so the
+        // contribution is position-invariant and safe to cache. (Seeding
+        // `child_uri` would cause the recursive call to early-return
+        // immediately and lose ALL of child's own symbols.)
+        let mut visited = self.resolution_visited.clone();
+        visited.insert(self.queried_uri.clone(), (u32::MAX, u32::MAX));
         let empty_packages = HashSet::new();
         let package_effects_only = source.locality == super::types::SourceLocality::NonInheriting;
         let attached_packages_for_child = if child_is_standalone || package_effects_only {
@@ -28097,7 +27910,7 @@ sapply(libs, library, character.only = TRUE)
             let mut cache = ParentPrefixCache::new();
             cache.start_diagnostic_pass();
             let memo = ForwardChildMemo::with_standalone_ctx(None, &cache);
-            for _ in 0..=CYCLIC_SCOPE_FRAME_LIMIT {
+            for _ in 0..=CYCLIC_SCOPE_WORK_LIMIT {
                 memo.borrow()
                     .record_depth_cutoff(&graph, 1, &mut Vec::new(), &cycle, (0, 0));
             }
@@ -28178,7 +27991,7 @@ sapply(libs, library, character.only = TRUE)
         let prefix_cache = std::cell::RefCell::new(ParentPrefixCache::new());
         prefix_cache.borrow_mut().start_diagnostic_pass();
         let memo = ForwardChildMemo::with_standalone_ctx(None, &prefix_cache.borrow());
-        for _ in 0..CYCLIC_SCOPE_FRAME_LIMIT {
+        for _ in 0..CYCLIC_SCOPE_WORK_LIMIT {
             memo.borrow()
                 .record_depth_cutoff(&graph, 1, &mut Vec::new(), &cycle, (0, 0));
         }
@@ -28232,7 +28045,7 @@ sapply(libs, library, character.only = TRUE)
         let prefix_cache = std::cell::RefCell::new(ParentPrefixCache::new());
         prefix_cache.borrow_mut().start_diagnostic_pass();
         let memo = ForwardChildMemo::with_standalone_ctx(None, &prefix_cache.borrow());
-        for _ in 0..CYCLIC_SCOPE_FRAME_LIMIT {
+        for _ in 0..CYCLIC_SCOPE_WORK_LIMIT {
             memo.borrow()
                 .record_depth_cutoff(&graph, 1, &mut Vec::new(), &cycle, (0, 0));
         }
@@ -28264,29 +28077,47 @@ sapply(libs, library, character.only = TRUE)
         assert!(!memo.entries.keys().any(|key| key.child_uri == child));
     }
 
-    /// A diagnostic stream's EOF scope, with or without binding-only prefix
-    /// skipping, and the number of cyclic frames it spent.
-    fn binding_stream_scope(
-        root: &Url,
-        uri: &Url,
-        files: &[(Url, &str)],
-        skip: bool,
-    ) -> (ScopeAtPosition, usize) {
-        let (arts, metas, graph) = build_cache_scenario(root, files);
-        let get_artifacts = |u: &Url| arts.get(u).cloned();
-        let get_metadata = |u: &Url| metas.get(u).cloned();
+    #[test]
+    fn long_cyclic_files_cost_more_of_the_budget() {
+        // Ten units would cover a few frames of short files, but not one
+        // expansion of a file with twenty definitions.
+        let root = Url::parse("file:///project/").unwrap();
+        let main = root.join("main.R").unwrap();
+        let cycle = root.join("cyc_a.R").unwrap();
+        let mut long = String::from("source(\"cyc_b.R\")\n");
+        for i in 0..20 {
+            long.push_str(&format!("a{i} <- {i}\n"));
+        }
+        let (arts, metas, graph) = build_cache_scenario(
+            &root,
+            &[
+                (main.clone(), "source(\"cyc_a.R\")\n".to_owned()),
+                (cycle.clone(), long),
+                (
+                    root.join("cyc_b.R").unwrap(),
+                    "b <- 1\nsource(\"cyc_a.R\")\n".to_owned(),
+                ),
+            ]
+            .iter()
+            .map(|(uri, code)| (uri.clone(), code.as_str()))
+            .collect::<Vec<_>>(),
+        );
         let prefix_cache = std::cell::RefCell::new(ParentPrefixCache::new());
         prefix_cache.borrow_mut().start_diagnostic_pass();
-        if skip {
-            prefix_cache.borrow_mut().skip_redundant_child_prefixes();
+        let memo = ForwardChildMemo::with_standalone_ctx(None, &prefix_cache.borrow());
+        for _ in 0..CYCLIC_SCOPE_WORK_LIMIT - 10 {
+            memo.borrow()
+                .record_depth_cutoff(&graph, 1, &mut Vec::new(), &cycle, (0, 0));
         }
+        let get_artifacts = |u: &Url| arts.get(u).cloned();
+        let get_metadata = |u: &Url| metas.get(u).cloned();
         let base_exports = HashSet::new();
         let mut stream = ScopeStream::new(
-            uri,
+            &main,
             &get_artifacts,
             &get_metadata,
             &graph,
-            Some(root),
+            Some(&root),
             64,
             &base_exports,
             true,
@@ -28297,86 +28128,9 @@ sapply(libs, library, character.only = TRUE)
             None,
         )
         .unwrap();
-        if skip {
-            stream.skip_redundant_child_prefixes();
-        }
         stream.advance_to(u32::MAX, u32::MAX);
-        let frames = prefix_cache
-            .borrow()
-            .diagnostic_budget
-            .as_ref()
-            .unwrap()
-            .0
-            .load(Ordering::Relaxed);
-        (stream.snapshot(), frames)
-    }
-
-    #[test]
-    fn guarded_helpers_skip_redundant_prefixes_without_changing_bindings() {
-        // Steps source utils.R, whose helpers guard a source of it back.
-        // Parent walks through every step used to grow polynomially.
-        let root = Url::parse("file:///project/").unwrap();
-        let file = |name: &str| root.join(name).unwrap();
-        let steps = 6;
-        let mut owned = vec![
-            (file("cfg.R"), "cfg <- 1\n".to_owned()),
-            (
-                file("utils.R"),
-                "UTILS_LOADED <- TRUE\nif (!exists(\"h1\")) source(\"h1.R\")\n\
-                 if (!exists(\"h2\")) source(\"h2.R\")\n"
-                    .to_owned(),
-            ),
-        ];
-        for h in 1..=2 {
-            owned.push((
-                file(&format!("h{h}.R")),
-                format!(
-                    "if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh{h} <- function() {h}\n"
-                ),
-            ));
-        }
-        let mut main = String::new();
-        for k in 0..steps {
-            main.push_str(&format!("source(\"s{k}.R\")\n"));
-            owned.push((
-                file(&format!("s{k}.R")),
-                format!(
-                    "source(\"utils.R\")\nsource(\"cfg.R\")\ns{k} <- h{}() + cfg\n",
-                    k % 2 + 1
-                ),
-            ));
-        }
-        owned.push((file("main.R"), main));
-        let files: Vec<(Url, &str)> = owned.iter().map(|(u, c)| (u.clone(), c.as_str())).collect();
-        for target in ["main.R", "s3.R", "utils.R", "h1.R"] {
-            let uri = file(target);
-            let (full, full_frames) = binding_stream_scope(&root, &uri, &files, false);
-            let (short, short_frames) = binding_stream_scope(&root, &uri, &files, true);
-            assert_eq!(short.symbols, full.symbols, "{target}");
-            assert!(short_frames <= full_frames, "{target}");
-            if target == "main.R" || target == "s3.R" {
-                assert!(short_frames < full_frames, "{target} should skip walks");
-            }
-        }
-    }
-
-    #[test]
-    fn sources_binding_one_name_keep_the_child_prefix() {
-        // other.R lends step.R a binding identical to a.R's. That marker lets
-        // b.R replace it, so step.R lends b.R's `x`, not a.R's.
-        let root = Url::parse("file:///project/").unwrap();
-        let file = |name: &str| root.join(name).unwrap();
-        let files = [
-            (file("main.R"), "source(\"step.R\")\n"),
-            (file("other.R"), "source(\"a.R\")\nsource(\"step.R\")\n"),
-            (file("step.R"), "source(\"a.R\")\nsource(\"b.R\")\n"),
-            (file("a.R"), "x <- 1\n"),
-            (file("b.R"), "x <- function() 2\n"),
-        ];
-        let (full, _) = binding_stream_scope(&root, &file("main.R"), &files, false);
-        let (short, _) = binding_stream_scope(&root, &file("main.R"), &files, true);
-        assert_eq!(full.symbols["x"].source_uri, file("b.R"));
-        assert_eq!(short.symbols, full.symbols);
+        assert!(prefix_cache.borrow().truncated());
+        assert!(!stream.is_visible("a0"));
     }
 
     #[test]
@@ -28409,7 +28163,7 @@ sapply(libs, library, character.only = TRUE)
             let mut cache = ParentPrefixCache::new();
             cache.start_diagnostic_pass();
             let memo = ForwardChildMemo::with_standalone_ctx(None, &cache);
-            for _ in 0..=CYCLIC_SCOPE_FRAME_LIMIT {
+            for _ in 0..=CYCLIC_SCOPE_WORK_LIMIT {
                 memo.borrow()
                     .record_depth_cutoff(&graph, 1, &mut Vec::new(), &cycle, (0, 0));
             }

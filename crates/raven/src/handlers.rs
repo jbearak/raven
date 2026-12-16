@@ -2617,15 +2617,10 @@ fn diagnostics_from_snapshot_counting(
 
     let mut diagnostics = Vec::new();
 
-    {
-        let mut cache = snapshot.parent_prefix_cache.borrow_mut();
-        cache.start_diagnostic_pass();
-        // Diagnostics read only lexical bindings from these walks. The
-        // depth-only probe keeps full walks through its isolated cache.
-        if snapshot.source_effects() == SourceEffects::Bindings {
-            cache.skip_redundant_child_prefixes();
-        }
-    }
+    snapshot
+        .parent_prefix_cache
+        .borrow_mut()
+        .start_diagnostic_pass();
 
     // F2 Step 3: the `unused-suppression` sweep. Active when any `expect`
     // directive is present (always reported) OR the project-wide
@@ -68527,7 +68522,7 @@ mod pass_scope_retention_tests {
             complete.iter().any(|m| m.contains("No installed package")),
             "{complete:?}"
         );
-        let truncated = check(21);
+        let truncated = check(60);
         assert!(truncated.is_empty(), "{truncated:?}");
     }
 

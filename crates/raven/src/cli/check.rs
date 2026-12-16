@@ -2581,7 +2581,7 @@ mod tests {
         assert!(note.contains("cyclic source()"));
         assert!(note.contains("Some diagnostics were skipped"));
         assert!(note.contains("per file analysis"));
-        assert!(note.contains(&crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT.to_string()));
+        assert!(note.contains("work budget"));
         assert!(!note.contains("maxChainDepth"));
     }
 

@@ -35904,8 +35904,8 @@ mod refresh_packages_tests {
                 |_| None,
             );
         };
-        for i in 0..6 {
-            let code: String = (0..6)
+        for i in 0..7 {
+            let code: String = (0..7)
                 .filter(|&j| i != j)
                 .map(|j| format!("source('f{j}.R')\n"))
                 .collect();

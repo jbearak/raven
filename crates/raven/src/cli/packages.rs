@@ -3715,7 +3715,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_fetch_truncated_probe_cannot_add_missing_package() {
-        let dir = cyclic_workspace(6);
+        let dir = cyclic_workspace(7);
         let root = dir.path();
         std::fs::write(root.join("g.R"), "source(\"g.R\")\nlibrary(shiny)\n").unwrap();
         // Missing shiny in the partial scope makes reactive() look like an
@@ -3768,7 +3768,7 @@ mod tests {
 
     #[test]
     fn workspace_package_probes_share_one_file_budget() {
-        let dir = cyclic_workspace(5);
+        let dir = cyclic_workspace(6);
         let code = "library(pacman)\nsource(\"f0.R\")\n".to_owned()
             + &"p_load(firstpkg)\n".repeat(30)
             + "p_load(lastpkg)\n";

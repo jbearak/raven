@@ -212,7 +212,7 @@ fn truncated_loader_cannot_affect_another_files_metadata_warning() {
 
 #[test]
 fn conditional_package_probes_share_one_file_budget() {
-    let dir = mutual_sources_with_empty_library(5);
+    let dir = mutual_sources_with_empty_library(6);
     std::fs::write(dir.path().join("other.R"), "unknown_b\n").unwrap();
     let check_loads = |n| {
         let code = "library(pacman)\nsource(\"f0.R\")\n".to_owned()
@@ -270,7 +270,15 @@ fn truncated_cycle_cannot_hide_a_leaf_and_blame_the_caller() {
         ("leaf1", "library(grid)\nsource(\"leaf2.R\")"),
         ("leaf2", "library(splines)"),
     ] {
-        std::fs::write(dir.path().join(format!("{name}.R")), format!("{code}\n")).unwrap();
+        // Unrelated definitions make each visit costly enough to exhaust
+        // the budget, which this graph's short files alone don't.
+        let mut code = format!("{code}\n");
+        if name.starts_with('f') {
+            for i in 0..150 {
+                writeln!(code, "pad_{name}_{i} <- {i}").unwrap();
+            }
+        }
+        std::fs::write(dir.path().join(format!("{name}.R")), code).unwrap();
     }
     check_cycle(dir.path(), 7, true);
 }
@@ -313,7 +321,7 @@ fn selective_module_cycle_does_not_spend_scope_budget() {
 
 #[test]
 fn provenance_queries_share_one_file_budget() {
-    let dir = mutual_sources(5);
+    let dir = mutual_sources(6);
     std::fs::write(dir.path().join("tail.R"), "future_export <- 2\n").unwrap();
     let main = dir.path().join("main.R");
     let mut code = String::from("source(\"f0.R\")\nprint(future_export)\nsource(\"tail.R\")\n");

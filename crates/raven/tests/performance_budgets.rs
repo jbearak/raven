@@ -995,13 +995,13 @@ fn budget_source_fanout_grouped_helpers_beside_cycle() {
 
 // main.R sources each step. Every step sources utils.R and a config, and
 // utils.R loads each helper behind an exists() guard that sources utils.R
-// back. Each step's parent walk used to re-enter main.R at every later
-// step, so the work grew polynomially and spent the cyclic budget at ten
-// steps. Probes sit in main.R and in the middle step.
-fn guarded_helper_steps(steps: usize, helpers: usize) -> tempfile::TempDir {
+// back. Each step's parent walk re-enters main.R at every later step, so
+// the cyclic work grows with steps times helpers. On main these sizes
+// finish in under a second. Probes sit in main.R and in the middle step.
+fn guarded_helper_steps(steps: usize, helpers: usize, prelude: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
-    let mut utils = String::from("UTILS_LOADED <- TRUE\n");
+    let mut utils = format!("{prelude}UTILS_LOADED <- TRUE\n");
     for h in 1..=helpers {
         writeln!(utils, "if (!exists(\"h{h}\")) source(\"h{h}.R\")").unwrap();
         write(
@@ -1030,28 +1030,49 @@ fn guarded_helper_steps(steps: usize, helpers: usize) -> tempfile::TempDir {
     dir
 }
 
-#[test]
-fn budget_source_fanout_guarded_helpers_10_steps() {
-    let dir = guarded_helper_steps(10, 4);
-    check_fanout_file(
-        dir.path(),
-        "main.R",
-        "10 steps with 4 guarded helpers",
-        false,
-    );
-}
-
-#[test]
-fn budget_source_fanout_guarded_helpers_50_steps() {
-    let dir = guarded_helper_steps(50, 8);
-    for file in ["main.R", "s25.R"] {
+fn check_guarded_helpers(steps: usize, helpers: usize, prelude: &str) {
+    let dir = guarded_helper_steps(steps, helpers, prelude);
+    for file in ["main.R".to_owned(), format!("s{}.R", steps / 2)] {
         check_fanout_file(
             dir.path(),
-            file,
-            &format!("50 steps with 8 guarded helpers, {file}"),
+            &file,
+            &format!("{steps} steps with {helpers} guarded helpers, {file}"),
             false,
         );
     }
+}
+
+#[test]
+fn budget_source_fanout_guarded_helpers_10_steps() {
+    check_guarded_helpers(10, 4, "");
+}
+
+#[test]
+fn budget_source_fanout_guarded_helpers_with_library_10_steps() {
+    check_guarded_helpers(10, 4, "library(stats)\n");
+}
+
+#[test]
+fn budget_source_fanout_guarded_helpers_with_library_12_steps_16_helpers() {
+    check_guarded_helpers(12, 16, "library(stats)\n");
+}
+
+#[test]
+fn budget_source_fanout_ring_of_long_files() {
+    // Each visit to a 300-line file costs more than a visit to a short one,
+    // so the cycle still stops quickly. A flat frame count large enough for
+    // the guarded helpers above took seconds here.
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        let mut code = format!("source(\"f{}.R\")\n", (i + 1) % 20).repeat(2);
+        writeln!(code, "x{i} <- 1").unwrap();
+        for j in 0..150 {
+            writeln!(code, "pad{i}_{j} <- {j}\nuse{i}_{j} <- pad{i}_{j} + 1").unwrap();
+        }
+        code.push_str("print(missing_probe)\n");
+        std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
+    }
+    check_fanout_file(dir.path(), "f0.R", "ring of 20 files of 300 lines", true);
 }
 
 // Unlike duplicate sibling calls, each path through this lattice reaches
