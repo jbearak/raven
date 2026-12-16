@@ -209,10 +209,53 @@ pub(crate) fn try_walk(
     follow_links: bool,
     keep: impl FnMut(&DirEntry) -> bool,
 ) -> std::io::Result<impl Iterator<Item = walkdir::Result<DirEntry>>> {
+    let mut walk = WalkDir::new(dir).follow_links(follow_links);
+    // When nested paths converge, choose the same spelling on every walk.
+    if follow_links {
+        walk = walk.sort_by_file_name();
+    }
     Ok(checked_workspace(workspace, dir, Path::canonicalize)?
-        .map(|root| walk_from(root, dir, follow_links, keep))
+        .map(|root| walk_from(root, walk, keep))
         .into_iter()
+        .flatten()
         .flatten())
+}
+
+/// Charge each result, including errors and pruned entries. WalkDir reads and
+/// sorts a directory *before* yielding it. For accepted directories we charge
+/// the children as they arrive. For pruned directories they never arrive, so
+/// charge the sort comparisons instead (at least n - 1 for n readable entries).
+/// The comparison count depends on the order `read_dir` returns entries, so a
+/// tree right at the limit can pass on one filesystem and fail on another; the
+/// editor and the CLI on one machine always agree.
+/// The sorter must be Send + Sync + 'static even though the walk is synchronous.
+pub(crate) fn try_walk_counted(
+    workspace: &Path,
+    dir: &Path,
+    keep: impl FnMut(&DirEntry) -> bool,
+) -> std::io::Result<impl Iterator<Item = (usize, Option<walkdir::Result<DirEntry>>)>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let comparisons = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&comparisons);
+    let walk = WalkDir::new(dir).follow_links(true).sort_by(move |a, b| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        a.file_name().cmp(b.file_name())
+    });
+    Ok(checked_workspace(workspace, dir, Path::canonicalize)?
+        .map(|root| walk_from(root, walk, keep))
+        .into_iter()
+        .flatten()
+        .map(move |entry| {
+            let sorted = comparisons.swap(0, Ordering::Relaxed);
+            let cost = if matches!(entry, Some(Ok(_))) {
+                1
+            } else {
+                1 + sorted
+            };
+            (cost, entry)
+        }))
 }
 
 /// WalkDir detects loops only along the current path. Visit each directory
@@ -220,57 +263,63 @@ pub(crate) fn try_walk(
 /// plain paths and independent aliases for source membership and exclusions.
 fn walk_from(
     root: ScanRoot,
-    dir: &Path,
-    follow_links: bool,
+    walk: WalkDir,
     mut keep: impl FnMut(&DirEntry) -> bool,
-) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
+) -> impl Iterator<Item = Option<walkdir::Result<DirEntry>>> {
     let mut visited = HashSet::new();
     let mut link_depth = None;
-    let mut walk = WalkDir::new(dir);
-    // When nested paths converge, choose the same spelling on every walk.
-    if follow_links {
-        walk = walk.sort_by_file_name();
-    }
-    walk.follow_links(follow_links)
-        .into_iter()
-        .filter_entry(move |entry| {
-            if !keep(entry) {
-                return false;
+    let mut walk = walk.into_iter();
+    let mut accept = move |entry: &DirEntry| {
+        if !keep(entry) {
+            return false;
+        }
+        if entry.depth() == 0 || !entry.file_type().is_dir() {
+            return true;
+        }
+        // WalkDir is depth-first. Track the outermost link below the
+        // start, which itself may have a noncanonical spelling.
+        if link_depth.is_some_and(|depth| entry.depth() <= depth) {
+            link_depth = None;
+            visited.clear();
+        }
+        if entry.path_is_symlink() {
+            link_depth.get_or_insert(entry.depth());
+            return root
+                .allowed_link_target(entry.path())
+                .ok()
+                .flatten()
+                .is_some_and(|target| visited.insert(target));
+        }
+        // Bind mounts and the macOS Data mount look like plain directories.
+        let id = directory_id(entry.path());
+        if root.aliases_ancestor(id) {
+            return false;
+        }
+        if link_depth.is_none() {
+            return true;
+        }
+        match id {
+            Some(id) => visited.insert(DirectoryKey::Id(id)),
+            // Without either key we cannot bound revisits under a link.
+            None => entry
+                .path()
+                .canonicalize()
+                .is_ok_and(|path| visited.insert(DirectoryKey::Canonical(path))),
+        }
+    };
+    // WalkDir's filter_entry hides rejected entries from the caller.
+    std::iter::from_fn(move || {
+        let result = walk.next()?;
+        if let Ok(entry) = &result
+            && !accept(entry)
+        {
+            if entry.file_type().is_dir() {
+                walk.skip_current_dir();
             }
-            if entry.depth() == 0 || !entry.file_type().is_dir() {
-                return true;
-            }
-            // WalkDir is depth-first. Track the outermost link below the
-            // start, which itself may have a noncanonical spelling.
-            if link_depth.is_some_and(|depth| entry.depth() <= depth) {
-                link_depth = None;
-                visited.clear();
-            }
-            if entry.path_is_symlink() {
-                link_depth.get_or_insert(entry.depth());
-                return root
-                    .allowed_link_target(entry.path())
-                    .ok()
-                    .flatten()
-                    .is_some_and(|target| visited.insert(target));
-            }
-            // Bind mounts and the macOS Data mount look like plain directories.
-            let id = directory_id(entry.path());
-            if root.aliases_ancestor(id) {
-                return false;
-            }
-            if link_depth.is_none() {
-                return true;
-            }
-            match id {
-                Some(id) => visited.insert(DirectoryKey::Id(id)),
-                // Without either key we cannot bound revisits under a link.
-                None => entry
-                    .path()
-                    .canonicalize()
-                    .is_ok_and(|path| visited.insert(DirectoryKey::Canonical(path))),
-            }
-        })
+            return Some(None);
+        }
+        Some(Some(result))
+    })
 }
 
 #[cfg(test)]
@@ -355,9 +404,16 @@ mod tests {
             path: temp.path().to_owned(),
             ancestor_ids: vec![directory_id(&alias).unwrap()],
         };
-        let paths: Vec<_> = walk_from(root, temp.path(), true, |_| true)
-            .map(|entry| entry.unwrap().into_path())
-            .collect();
+        let paths: Vec<_> = walk_from(
+            root,
+            WalkDir::new(temp.path())
+                .follow_links(true)
+                .sort_by_file_name(),
+            |_| true,
+        )
+        .flatten()
+        .map(|entry| entry.unwrap().into_path())
+        .collect();
         assert_eq!(paths, [temp.path(), &sibling]);
     }
 
@@ -554,9 +610,14 @@ mod tests {
                 entry.file_name() == "local"
             );
         }
-        let entries: Vec<_> = walk_from(root, &start, true, |_| true)
-            .map(|entry| entry.unwrap().into_path())
-            .collect();
+        let entries: Vec<_> = walk_from(
+            root,
+            WalkDir::new(&start).follow_links(true).sort_by_file_name(),
+            |_| true,
+        )
+        .flatten()
+        .map(|entry| entry.unwrap().into_path())
+        .collect();
         assert!(entries.contains(&start.join("local")));
         assert!(!entries.contains(&start.join("link")));
         assert!(

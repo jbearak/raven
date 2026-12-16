@@ -30,6 +30,9 @@ use super::types::{
 const MAX_LIST_FILES_SOURCE_MEMBERS: usize = 256;
 // Recursive targets projects can have hundreds of helpers across subdirectories.
 const MAX_TAR_SOURCE_MEMBERS: usize = 1_000;
+// Leave ample room for projects with a few hundred helpers and adjacent data,
+// while bounding cross-linked directory searches even when no script is found.
+const MAX_TAR_SOURCE_ENTRIES: usize = 10_000;
 
 /// Detached result of expanding all requests in one metadata record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -361,6 +364,10 @@ enum SourceBatchError {
         directory: PathBuf,
         limit: usize,
     },
+    SearchBudgetExceeded {
+        directory: PathBuf,
+        limit: usize,
+    },
     UnreadableDirectory {
         directory: PathBuf,
         error_kind: std::io::ErrorKind,
@@ -384,6 +391,10 @@ impl std::fmt::Display for SourceBatchError {
                     "member cap exceeded for {directory:?} (limit {limit})"
                 )
             }
+            Self::SearchBudgetExceeded { directory, limit } => write!(
+                formatter,
+                "search budget exceeded for {directory:?} (limit {limit})"
+            ),
             Self::UnreadableDirectory {
                 directory,
                 error_kind,
@@ -439,6 +450,22 @@ pub fn expand_tar_source_requests_with_exclusions(
     workspace_root: Option<&Url>,
     exclusions: &CompiledWorkspaceExclusions,
 ) -> TarSourceExpansion {
+    expand_with_search_limit(
+        metadata,
+        uri,
+        workspace_root,
+        exclusions,
+        MAX_TAR_SOURCE_ENTRIES,
+    )
+}
+
+fn expand_with_search_limit(
+    metadata: &CrossFileMetadata,
+    uri: &Url,
+    workspace_root: Option<&Url>,
+    exclusions: &CompiledWorkspaceExclusions,
+    entry_limit: usize,
+) -> TarSourceExpansion {
     let shiny = super::shiny::discover_shiny_application(uri, exclusions);
     let mut effective_metadata = metadata.clone();
     effective_metadata.application_working_directory = shiny
@@ -457,8 +484,15 @@ pub fn expand_tar_source_requests_with_exclusions(
         selected_shiny_entry: shiny.selected_entry,
         ..TarSourceExpansion::default()
     };
+    let mut budget = SearchBudget::new(entry_limit);
     for request in &metadata.tar_source_requests {
-        let expansion = expand_request(request, &context, exclusions, MAX_TAR_SOURCE_MEMBERS);
+        let expansion = expand_request(
+            request,
+            &context,
+            exclusions,
+            MAX_TAR_SOURCE_MEMBERS,
+            &mut budget,
+        );
         if let Some(failure) = expansion.failure {
             result.batch_failures.push(SourceBatchFailure {
                 call: "tar_source()",
@@ -857,18 +891,42 @@ pub(crate) fn tar_source_lexical_watch_paths(
     paths
 }
 
+/// Shared by all tar_source calls in one expansion. Preserve the first overrun
+/// so later calls report the same cause without starting another search.
+struct SearchBudget {
+    limit: usize,
+    remaining: usize,
+    failure: Option<SourceBatchError>,
+}
+
+impl SearchBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            remaining: limit,
+            failure: None,
+        }
+    }
+}
+
 /// Count distinct R paths across the whole call, before project exclusions.
-/// Stop at the first excess member and publish files only after every input fits.
+/// All calls in the file share one search budget, including pruned entries
+/// and walk errors. Publish files only after every input fits both limits.
 fn expand_request(
     request: &TarSourceRequest,
     context: &PathContext,
     exclusions: &CompiledWorkspaceExclusions,
     member_limit: usize,
+    budget: &mut SearchBudget,
 ) -> RequestExpansion {
     let mut expansion = RequestExpansion::default();
+    if budget.failure.is_some() {
+        expansion.failure = budget.failure.clone();
+        return expansion;
+    }
     let mut files = Vec::new();
     let mut seen = HashSet::new();
-    for raw in &request.files {
+    'inputs: for raw in &request.files {
         let candidates = candidate_watch_paths(raw, context);
         expansion.watch_paths.extend(candidates.iter().cloned());
         for candidate in &candidates {
@@ -892,10 +950,22 @@ fn expand_request(
                 .or(context.workspace_root.as_deref())
                 .or_else(|| context.file_path.parent())
                 .unwrap_or(&path);
-            let entries = crate::workspace_walk::walk(workspace, &path, true, |entry| {
+            let Ok(entries) = crate::workspace_walk::try_walk_counted(workspace, &path, |entry| {
                 entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
-            });
-            for entry in entries {
+            }) else {
+                continue;
+            };
+            for (cost, entry) in entries {
+                let Some(left) = budget.remaining.checked_sub(cost) else {
+                    budget.failure = Some(SourceBatchError::SearchBudgetExceeded {
+                        directory: path.clone(),
+                        limit: budget.limit,
+                    });
+                    expansion.failure = budget.failure.clone();
+                    break 'inputs;
+                };
+                budget.remaining = left;
+                let Some(entry) = entry else { continue };
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
@@ -921,14 +991,14 @@ fn expand_request(
                 directory: path,
                 limit: member_limit,
             });
-            expansion.watch_paths.sort();
-            expansion.watch_paths.dedup();
-            return expansion;
+            break;
         }
         // Keep argument order and approximate LC_COLLATE=C within each directory.
         files[start..].sort_by_cached_key(|file| relative_full_path_key(&path, file));
     }
-    expansion.files = files;
+    if expansion.failure.is_none() {
+        expansion.files = files;
+    }
     expansion.watch_paths.sort();
     expansion.watch_paths.dedup();
     expansion
@@ -1526,6 +1596,7 @@ mod tests {
                 &context,
                 &CompiledWorkspaceExclusions::default(),
                 limit,
+                &mut SearchBudget::new(MAX_TAR_SOURCE_ENTRIES),
             )
         };
         assert_eq!(expand(6).files.len(), 6);
@@ -1537,6 +1608,133 @@ mod tests {
             .collect();
         assert_eq!(visited.len(), 2, "stop at the first excess member");
         assert!(expansion.files.is_empty(), "even setup.R must be dropped");
+    }
+
+    #[test]
+    fn tar_source_search_budget_counts_filtered_entries_across_arguments() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join("first/setup.R"), "");
+        touch(&root.join("second/.hidden"), "");
+        touch(&root.join("second/notes.txt"), "");
+        let metadata =
+            crate::cross_file::extract_metadata(r#"targets::tar_source(c("first", "second"))"#);
+        let context = PathContext::from_metadata(
+            &Url::from_file_path(root.join("_targets.R")).unwrap(),
+            &metadata,
+            Some(&Url::from_directory_path(root).unwrap()),
+        )
+        .unwrap();
+        let expand = |entry_limit| {
+            expand_request(
+                &metadata.tar_source_requests[0],
+                &context,
+                &CompiledWorkspaceExclusions::default(),
+                MAX_TAR_SOURCE_MEMBERS,
+                &mut SearchBudget::new(entry_limit),
+            )
+        };
+        // Two starting directories, one script, one hidden file and one text file.
+        assert_eq!(expand(5).files, [root.join("first/setup.R")]);
+        let expansion = expand(4);
+        assert!(expansion.files.is_empty(), "even setup.R must be dropped");
+        assert_eq!(
+            expansion.failure,
+            Some(SourceBatchError::SearchBudgetExceeded {
+                directory: root.join("second"),
+                limit: 4,
+            })
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tar_source_search_budget_is_shared_across_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join("setup.R"), "");
+        for (dir, other) in [("a", "b"), ("b", "a")] {
+            let path = root.join("R").join(dir);
+            fs::create_dir_all(&path).unwrap();
+            std::os::unix::fs::symlink(format!("../{other}"), path.join("link")).unwrap();
+        }
+        let mut code = "targets::tar_source(c(\"setup.R\", \"R\"))\n".repeat(12);
+        code.push_str(r#"targets::tar_source("setup.R")"#);
+        let metadata = crate::cross_file::extract_metadata(&code);
+        // Each walk yields the root, two directories, two links and two loops.
+        let expansion = expand_with_search_limit(
+            &metadata,
+            &Url::from_file_path(root.join("_targets.R")).unwrap(),
+            Some(&Url::from_directory_path(root).unwrap()),
+            &CompiledWorkspaceExclusions::default(),
+            7 * 2 + 1,
+        );
+        assert_eq!(expansion.sources.len(), 2);
+        assert_eq!(expansion.batch_failures.len(), 11);
+        for (line, failure) in (2..=12).zip(&expansion.batch_failures) {
+            assert_eq!(failure.line, line);
+            assert!(failure.reason.contains("search budget exceeded"));
+            assert_eq!(failure.reason, expansion.batch_failures[0].reason);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tar_source_search_budget_counts_reads_behind_pruned_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join("R/setup.R"), "");
+        for i in 0..20 {
+            touch(&root.join(format!("data/{i}.txt")), "");
+            std::os::unix::fs::symlink("../data", root.join(format!("R/.link{i}"))).unwrap();
+        }
+        let metadata = crate::cross_file::extract_metadata(r#"targets::tar_source("R")"#);
+        // Only 22 results reach the caller, but each hidden link reads 20 more entries.
+        let expansion = expand_with_search_limit(
+            &metadata,
+            &Url::from_file_path(root.join("_targets.R")).unwrap(),
+            Some(&Url::from_directory_path(root).unwrap()),
+            &CompiledWorkspaceExclusions::default(),
+            200,
+        );
+        assert!(expansion.sources.is_empty());
+        assert_eq!(expansion.batch_failures.len(), 1);
+        assert!(
+            expansion.batch_failures[0]
+                .reason
+                .contains("search budget exceeded")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tar_source_search_budget_stops_an_r_free_link_mesh() {
+        const N: usize = 12;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for i in 1..=N {
+            let dir = root.join(format!("R/d{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            for j in 1..=N {
+                if i != j {
+                    std::os::unix::fs::symlink(format!("../d{j}"), dir.join(format!("l{j}")))
+                        .unwrap();
+                }
+            }
+        }
+
+        let metadata = finalize(
+            root,
+            &root.join("_targets.R"),
+            "library(targets); tar_source(); list()",
+        );
+        assert!(metadata.sources.is_empty());
+        assert_eq!(metadata.source_batch_failures.len(), 1);
+        assert!(
+            metadata.source_batch_failures[0]
+                .reason
+                .contains("search budget exceeded")
+        );
     }
 
     #[test]

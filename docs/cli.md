@@ -220,7 +220,9 @@ Raven does not run JAGS or `stanc`, validate dimensions, types, or distribution 
 <details markdown="1">
 <summary><code>targets::tar_source()</code> batches</summary>
 
-Static `targets::tar_source()` batches keep their ordered execution context during CLI analysis, including when the same script is selected more than once with different working-directory behavior. Raven skips the entire batch if a call selects more than 1,000 distinct script paths before project exclusions. Scripts these batches load from outside the initial workspace scan are parsed and indexed before diagnostics run. This affects scope only: navigation, missing-file checks, and re-checking dependents after an edit still treat each source entry as one link.
+Static `targets::tar_source()` batches keep their ordered execution context during CLI analysis, including when the same script is selected more than once with different working-directory behavior. Raven skips the entire batch if a call selects more than 1,000 distinct script paths before project exclusions. All `tar_source()` calls in one file share a [directory search limit of 10,000 entries](cross-file.md#targetstar_source-scripts). Raven skips the call that exceeds it and all later `tar_source()` calls in that file. Run `raven graph` to see why a batch was skipped.
+
+Scripts these batches load from outside the initial workspace scan are parsed and indexed before diagnostics run. This affects scope only: navigation, missing-file checks, and re-checking dependents after an edit still treat each source entry as one link.
 
 </details>
 
