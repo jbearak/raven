@@ -262,6 +262,82 @@ fn check_reports_excessive_nesting() {
     assert!(limit < depth, "{limit}");
 }
 
+/// `x <- f(f(f(...1...)))`, `calls` deep.
+fn nested_calls(calls: usize) -> String {
+    format!("x <- {}1{}\n", "f(".repeat(calls), ")".repeat(calls))
+}
+
+/// How long the nested-call file may take. Before the bracket pre-scan, its
+/// parse alone took 18 seconds in a release build and longer in a debug one.
+const NESTED_CALLS_BUDGET: Duration = Duration::from_secs(30);
+
+const NESTED_CALLS_MESSAGE: &str =
+    "File is nested too deeply to analyze (brackets nested 16000 deep, limit 1024)";
+
+/// Calls nested past the 1024 brackets tree-sitter-r can track made the parse
+/// itself quadratic. The file is now refused before the parse, by `raven
+/// check` and by the language server, which used to stall every other request
+/// behind it.
+#[test]
+fn calls_nested_past_the_parsers_capacity_are_refused_quickly() {
+    let source = nested_calls(16_000);
+    let ws = workspace(&[("calls.R", source.clone())]);
+
+    let started = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_raven"))
+        .args(["check", "--format", "json", "."])
+        .current_dir(ws.path())
+        .env_remove("RUST_MIN_STACK")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > NESTED_CALLS_BUDGET {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("raven check took over {NESTED_CALLS_BUDGET:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(1));
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    let diagnostics: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
+    let diagnostic = &diagnostics[0]["diagnostic"];
+    assert_eq!(diagnostic["code"], "nesting-limit");
+    assert_eq!(diagnostic["message"], NESTED_CALLS_MESSAGE);
+
+    let mut server = Server::start(
+        ws.path(),
+        Command::new(env!("CARGO_BIN_EXE_raven")).arg("--stdio"),
+        Value::Null,
+    );
+    let uri = url::Url::from_file_path(ws.path().join("calls.R")).unwrap();
+    let opened = Instant::now();
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "r", "version": 1, "text": source}}),
+    );
+    let published = server.diagnostics(&uri, |messages| !messages.is_empty());
+    assert_eq!(published, [NESTED_CALLS_MESSAGE]);
+    assert!(
+        opened.elapsed() < NESTED_CALLS_BUDGET,
+        "diagnostics took {:?}",
+        opened.elapsed()
+    );
+    server.shutdown();
+}
+
 /// `f <- function() function() ... 1`. Nested definitions cost as much stack
 /// per level as any shape measured (see `analysis_stack`), and analysing them
 /// takes linear time, so a test can afford one at the full limit.

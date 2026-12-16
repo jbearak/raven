@@ -18402,6 +18402,30 @@ tarchetypes::tar_render(nested, "nested.Rmd")
         assert!(tree_has_identifier(tree, &analysis, "x"));
     }
 
+    /// The bracket pre-scan reads the masked text: prose brackets do not
+    /// count, and calls nested past the parser's capacity in a chunk refuse
+    /// the document before the parse.
+    #[test]
+    fn rmd_bracket_prescan_reads_chunks_only() {
+        let prose = "(".repeat(2000);
+        let shallow = format!("{prose}\n\n```{{r}}\nx <- f(1)\n```\n");
+        let doc = Document::new_with_uri(&shallow, None, &rmd_uri());
+        assert_eq!(doc.nesting_error, None);
+        assert!(doc.tree.is_some());
+
+        let calls = format!("x <- {}1{}", "f(".repeat(1100), ")".repeat(1100));
+        let deep = format!("Prose.\n\n```{{r}}\n{calls}\n```\n");
+        let doc = Document::new_with_uri(&deep, None, &rmd_uri());
+        assert!(doc.tree.is_none());
+        assert_eq!(
+            doc.nesting_error,
+            Some(crate::parser_pool::NestingError::Brackets {
+                depth: 1100,
+                limit: crate::parser_pool::MAX_OPEN_BRACKETS,
+            })
+        );
+    }
+
     #[test]
     fn analysis_text_is_masked_for_rmd_and_raw_for_plain_r() {
         let rmd_src = "prose\n```{r}\nx <- 1\n```\n";
