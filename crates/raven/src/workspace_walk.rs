@@ -6,7 +6,32 @@ use walkdir::{DirEntry, WalkDir};
 /// A filesystem root on another drive or share may
 /// have no relationship to the workspace, so check its parent separately.
 fn allows_directory(workspace: &Path, target: &Path) -> bool {
+    // macOS preserves the Data spelling of firmlinks, and the Data volume
+    // itself has a different inode from /. Compare both spellings.
+    #[cfg(target_os = "macos")]
+    if let Ok(relative) = target.strip_prefix("/System/Volumes/Data")
+        && workspace.starts_with(Path::new("/").join(relative))
+    {
+        return false;
+    }
     target.parent().is_some() && !workspace.starts_with(target)
+}
+
+type DirectoryId = (u64, u64);
+
+#[cfg(unix)]
+fn directory_id(path: &Path) -> Option<DirectoryId> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = path.metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn directory_id(path: &Path) -> Option<DirectoryId> {
+    let handle = winapi_util::Handle::from_path_any(path).ok()?;
+    let info = winapi_util::file::information(&handle).ok()?;
+    Some((info.volume_serial_number(), info.file_index()))
 }
 
 /// Some volumes allow directory reads but cannot canonicalize paths.
@@ -20,26 +45,43 @@ fn normalized_absolute(path: &Path) -> std::io::Result<PathBuf> {
 /// Only a canonical workspace can be compared with a resolved link target.
 /// The lexical fallback still lets us scan ordinary directories.
 pub(crate) enum ScanRoot {
-    Canonical(PathBuf),
+    Canonical {
+        path: PathBuf,
+        // Bind mounts and firmlinks can give an ancestor another canonical
+        // path. Keep the path checks even when metadata is unavailable.
+        ancestor_ids: Vec<DirectoryId>,
+    },
     Lexical(PathBuf),
 }
 
 impl ScanRoot {
     fn resolve(dir: &Path, canonical: std::io::Result<PathBuf>) -> std::io::Result<Self> {
         canonical
-            .map(Self::Canonical)
+            .map(|path| Self::Canonical {
+                ancestor_ids: path.ancestors().filter_map(directory_id).collect(),
+                path,
+            })
             .or_else(|_| normalized_absolute(dir).map(Self::Lexical))
     }
 
     pub(crate) fn path(&self) -> &Path {
         match self {
-            Self::Canonical(path) | Self::Lexical(path) => path,
+            Self::Canonical { path, .. } | Self::Lexical(path) => path,
         }
+    }
+
+    fn aliases_ancestor(&self, target: &Path) -> bool {
+        matches!(self, Self::Canonical { ancestor_ids, .. }
+            if directory_id(target).is_some_and(|id| ancestor_ids.contains(&id)))
+    }
+
+    fn allows_target(&self, target: &Path) -> bool {
+        allows_directory(self.path(), target) && !self.aliases_ancestor(target)
     }
 
     pub(crate) fn allows_child(&self, entry: &std::fs::DirEntry, target: &Path) -> bool {
         match self {
-            Self::Canonical(root) => allows_directory(root, target),
+            Self::Canonical { .. } => self.allows_target(target),
             // DirEntry::file_type does not follow links.
             Self::Lexical(_) => entry.file_type().is_ok_and(|kind| kind.is_dir()),
         }
@@ -47,7 +89,7 @@ impl ScanRoot {
 
     fn allows_link(&self, link: &Path) -> std::io::Result<bool> {
         match self {
-            Self::Canonical(root) => Ok(allows_directory(root, &link.canonicalize()?)),
+            Self::Canonical { .. } => Ok(self.allows_target(&link.canonicalize()?)),
             Self::Lexical(_) => Ok(false),
         }
     }
@@ -68,11 +110,15 @@ fn checked_workspace(
 ) -> std::io::Result<Option<ScanRoot>> {
     let root = ScanRoot::resolve(workspace, canonicalize(workspace))?;
     // Use like spellings for this comparison only. Keep the canonical root for links.
-    let allows_start = |base: &Path, start: &Path| start == base || allows_directory(base, start);
+    // Metadata may still be available when canonicalization fails. Use the
+    // original directory for identity even if the path comparison is lexical.
+    let allows_start = |base: &Path, start: &Path| {
+        start == base || (allows_directory(base, start) && !root.aliases_ancestor(dir))
+    };
     let allowed = match (&root, canonicalize(dir)) {
-        (ScanRoot::Canonical(base), Ok(start)) => allows_start(base, &start),
+        (ScanRoot::Canonical { path, .. }, Ok(start)) => allows_start(path, &start),
         (ScanRoot::Lexical(base), _) => allows_start(base, &normalized_absolute(dir)?),
-        (ScanRoot::Canonical(_), Err(_)) => {
+        (ScanRoot::Canonical { .. }, Err(_)) => {
             allows_start(&normalized_absolute(workspace)?, &normalized_absolute(dir)?)
         }
     };
@@ -137,6 +183,85 @@ fn walk_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_rejects_ancestor_identity_under_another_spelling() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let workspace = base.join("project/ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        symlink(&base, base.join("alias")).unwrap();
+        let ancestor = base.join("alias/project");
+        symlink(&ancestor, workspace.join("up")).unwrap();
+        let entry = std::fs::read_dir(&workspace)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        // Preserve the alternate spelling as a bind mount would. A real
+        // canonicalize would remove the symlink used to simulate it.
+        assert!(
+            !scan_root(&workspace)
+                .unwrap()
+                .allows_child(&entry, &ancestor)
+        );
+        for start in [ancestor.clone(), ancestor.join("ws")] {
+            assert!(
+                checked_workspace(&workspace, &start, |path| Ok(path.to_owned()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                checked_workspace(&workspace, &start, canonicalize_except(&start))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_bound_rejects_data_volume_and_firmlink_prefixes() {
+        let workspace = Path::new("/Users/me/project");
+        let data = Path::new("/System/Volumes/Data");
+        assert!(!allows_directory(workspace, data));
+        assert!(!allows_directory(workspace, &data.join("Users/me")));
+        assert!(!allows_directory(workspace, &data.join("Users/me/project")));
+        assert!(allows_directory(workspace, &data.join("Users/other")));
+        assert!(allows_directory(
+            workspace,
+            Path::new("/System/Volumes/Database")
+        ));
+        assert!(allows_directory(workspace, Path::new("/Volumes/External")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_bound_rejects_firmlinked_ancestor_and_data_root() {
+        let data = Path::new("/System/Volumes/Data");
+        if !data.join("private/tmp").is_dir() {
+            return;
+        }
+        let temp = tempfile::tempdir_in("/private/tmp").unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let ancestor = data.join(temp.path().strip_prefix("/").unwrap());
+        let root = scan_root(&workspace).unwrap();
+        for target in [ancestor.as_path(), data] {
+            let link = workspace.join("up");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert!(!root.allows_link(&link).unwrap());
+            assert!(
+                checked_workspace(&workspace, target, Path::canonicalize)
+                    .unwrap()
+                    .is_none()
+            );
+            std::fs::remove_file(link).unwrap();
+        }
+    }
 
     #[test]
     fn scan_bound_rejects_filesystem_root_start() {
@@ -238,7 +363,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(root, ScanRoot::Canonical(path) if path == temp.path().canonicalize().unwrap())
+            matches!(root, ScanRoot::Canonical { path, .. } if path == temp.path().canonicalize().unwrap())
         );
     }
 
