@@ -113,6 +113,8 @@ pub(crate) const MAX_OPEN_BRACKETS: usize = 1024;
 /// next quote, or swap strings and code there for the rest of the file.
 /// Refusal still needs more than 1,024 unbalanced openers in that exposed
 /// text, which ordinary code does not hold.
+/// Text where no `r` that can start a token comes right before a quote is
+/// read once, since both readings of it agree (see [`may_hold_raw_string`]).
 ///
 /// The limit is independent of [`check_depth`]'s, which counts tree levels.
 /// Before this check, such a file was analysed as a cascade of syntax errors,
@@ -121,7 +123,12 @@ pub(crate) fn check_brackets(text: &str) -> Result<(), NestingError> {
     // An editor buffer can keep a leading BOM; the parser skips it, so a raw
     // string right after it must still be read as one.
     let text = crate::utf16::strip_leading_bom_for_scan(text);
-    let depth = bracket_depth(text).max(bracket_scan(text, Lexing::NoRawStrings).deepest);
+    let no_raw_strings = bracket_scan(text, Lexing::NoRawStrings).deepest;
+    let depth = if may_hold_raw_string(text) {
+        bracket_depth(text).max(no_raw_strings)
+    } else {
+        no_raw_strings
+    };
     if depth > MAX_OPEN_BRACKETS {
         return Err(NestingError::Brackets {
             depth,
@@ -129,6 +136,28 @@ pub(crate) fn check_brackets(text: &str) -> Result<(), NestingError> {
         });
     }
     Ok(())
+}
+
+/// Whether `text` has an `r` or `R` right before a quote, at its start or
+/// after a byte that cannot end a word. Only there can [`bracket_scan`] open a
+/// raw string: [`RawStrings::end`] needs the quote, and the scan tries no `r`
+/// that follows a word byte, since every region it skips ends on a quote,
+/// `%`, or newline. Without such a pair, the two readings in
+/// [`check_brackets`] agree, so every on-type indentation reparse of such
+/// text reads it once. A string that ends in `r`, as `"bar"` does, is no pair.
+fn may_hold_raw_string(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    memchr::memchr2_iter(b'"', b'\'', bytes).any(|quote| {
+        quote > 0
+            && matches!(bytes[quote - 1], b'r' | b'R')
+            && (quote == 1 || !word_byte(bytes[quote - 2]))
+    })
+}
+
+/// Whether `byte` can end an identifier or number, so an `r` after it does
+/// not start a token.
+fn word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte >= 0x80
 }
 
 /// The deepest bracket nesting in `text`, by one pass that tracks brackets as
@@ -185,7 +214,7 @@ fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
     let mut i = 0;
     while i < bytes.len() {
         let byte = bytes[i];
-        let word = byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte >= 0x80;
+        let word = word_byte(byte);
         match byte {
             b'(' | b'{' => open.push(byte),
             b'[' if bytes.get(i + 1) == Some(&b'[') => {
@@ -547,6 +576,52 @@ mod tests {
         let over = format!("x <- r\"(\"{})\"\n", "(".repeat(1025));
         assert_eq!(bracket_depth(&over), 0);
         assert_eq!(check_brackets(&over), refused(1025));
+    }
+
+    /// Where no `r` that can start a token comes right before a quote, the
+    /// readings with and without raw strings agree, so `check_brackets` reads
+    /// the text once.
+    #[test]
+    fn readings_agree_without_a_raw_string_opener() {
+        let mut agreed = 0;
+        for code in corpus() {
+            if !may_hold_raw_string(&code) {
+                assert_eq!(
+                    bracket_depth(&code),
+                    bracket_scan(&code, Lexing::NoRawStrings).deepest,
+                    "{code}"
+                );
+                agreed += 1;
+            }
+        }
+        assert!(agreed > 50, "only {agreed} corpus files read once");
+
+        for code in [
+            "r\"",
+            "R'",
+            "x <- r\"(a)\"",
+            "f(R'[a]')",
+            "'a'r\"",
+            "a %o% r'",
+            "# x\nr\"",
+        ] {
+            assert!(may_hold_raw_string(code), "{code:?}");
+        }
+        for code in [
+            "",
+            "r",
+            "\"r",
+            "'bar'",
+            "x <- \"color\"",
+            "bar\"(\"",
+            "x.r'",
+            "x_R\"",
+            "1r\"",
+            "\u{e9}r\"",
+            "r `x`",
+        ] {
+            assert!(!may_hold_raw_string(code), "{code:?}");
+        }
     }
 
     #[test]
@@ -1028,6 +1103,66 @@ mod property_tests {
             Just("x <- 1\ny <- 2".to_string()),
             Just("for (i in 1:10) print(i)".to_string()),
         ]
+    }
+
+    /// `text` with every `r` or `R` that could open a raw string replaced by
+    /// `x`, which opens none and creates no new opener.
+    fn without_raw_string_openers(text: &str) -> String {
+        let mut bytes = text.as_bytes().to_vec();
+        for i in 0..bytes.len().saturating_sub(1) {
+            if matches!(bytes[i], b'r' | b'R')
+                && matches!(bytes[i + 1], b'"' | b'\'')
+                && (i == 0 || !word_byte(bytes[i - 1]))
+            {
+                bytes[i] = b'x';
+            }
+        }
+        String::from_utf8(bytes).expect("only ASCII bytes were replaced")
+    }
+
+    /// Pieces of R text for the bracket readings: raw-string openers and
+    /// closers, quotes, brackets, and the bytes that change how the scan reads
+    /// an `r`.
+    const R_PIECES: &[&str] = &[
+        "r\"(", ")\"", "R'[", "]'", "r\"-{", "}-\"", "r", "R", "\"", "'", "`", "(", ")", "[", "]",
+        "[[", "]]", "{", "}", "a", "_", ".", "1", "\u{e9}", " ", "\n", "#", "%", "\\", "-",
+    ];
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        /// Text without a raw-string opener reads the same with and without
+        /// raw strings, and `check_brackets` gives the two-reading answer for
+        /// any text.
+        #[test]
+        fn prop_readings_agree_without_a_raw_string_opener(
+            text in prop::collection::vec(prop::sample::select(R_PIECES), 0..40)
+                .prop_map(|pieces| pieces.concat())
+        ) {
+            let readings = |text: &str| {
+                (
+                    bracket_scan(text, Lexing::RawStrings).deepest,
+                    bracket_scan(text, Lexing::NoRawStrings).deepest,
+                )
+            };
+            let plain = without_raw_string_openers(&text);
+            // `may_hold_raw_string` finds exactly the openers replaced here,
+            // and with them gone the two readings agree.
+            prop_assert_eq!(may_hold_raw_string(&text), plain != text);
+            prop_assert!(!may_hold_raw_string(&plain));
+            let (raw, no_raw) = readings(&plain);
+            prop_assert_eq!(raw, no_raw);
+            // Brackets past the limit, so both readings can be refused.
+            let deep = format!("{text}{}", "(".repeat(MAX_OPEN_BRACKETS));
+            let (raw, no_raw) = readings(&deep);
+            let depth = raw.max(no_raw);
+            let expected = if depth > MAX_OPEN_BRACKETS {
+                Err(NestingError::Brackets { depth, limit: MAX_OPEN_BRACKETS })
+            } else {
+                Ok(())
+            };
+            prop_assert_eq!(check_brackets(&deep), expected);
+        }
     }
 
     proptest! {

@@ -1877,6 +1877,7 @@ dependencies = [
  "libloading",
  "log",
  "lru",
+ "memchr",
  "notify",
  "nu-ansi-term",
  "parking_lot",
