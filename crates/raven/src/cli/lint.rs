@@ -417,13 +417,13 @@ fn walk(
         }
         // Use the same thread-local parser pool the LSP uses; avoids
         // per-file Parser construction.
-        let parse_result =
-            crate::parser_pool::with_parser(|p| p.parse(effective_text.as_ref(), None));
-        let tree = match parse_result {
-            Some(t) => t,
-            None => {
-                eprintln!("raven lint: parse failed for {}", path.display());
-                *operator_error = true;
+        let tree = match crate::parser_pool::parse_r(&effective_text) {
+            Ok(tree) => tree,
+            Err(error) => {
+                out.push((
+                    path.to_path_buf(),
+                    crate::handlers::nesting_diagnostic(error),
+                ));
                 return;
             }
         };

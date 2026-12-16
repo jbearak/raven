@@ -107,8 +107,20 @@ pub(crate) fn build_document_body(
     // would run on through the next line. R ends a line there, so parse a copy
     // with each lone `\r` read as `\n`: same length, so every byte offset holds.
     let parse_text = lone_cr_as_lf(text);
-    let tree = crate::parser_pool::with_parser(|parser| parser.parse(parse_text.as_ref(), None))
-        .expect("the R parser has a language and no timeout");
+    let tree = match crate::parser_pool::parse_r(&parse_text) {
+        Ok(tree) => tree,
+        Err(error) => {
+            let error = ParseError {
+                source: "parser",
+                code: crate::diagnostic_code::NESTING_LIMIT.to_string(),
+                severity: "error",
+                message: error.to_string(),
+                range: lines.range(0..0),
+                bytes: 0..0,
+            };
+            return (Vec::new(), Vec::new(), vec![error]);
+        }
+    };
     let root = tree.root_node();
     let errors = super::errors::collect(root, &parse_text, lines);
     let error_spans: Vec<(usize, usize)> = errors

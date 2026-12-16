@@ -764,7 +764,6 @@ fn report_from_prepared(prepared: &PreparedWorkspace, root: &Path) -> GraphRepor
 
     let edges = edge_rows(&traced, root);
     let dropped = dropped_rows(&traced, root);
-    let (complete, warnings) = completeness(prepared, &traced, &artifacts, root);
 
     // Every indexed file and every edge endpoint.
     let mut uris: BTreeSet<Url> = artifacts.keys().cloned().collect();
@@ -772,11 +771,23 @@ fn report_from_prepared(prepared: &PreparedWorkspace, root: &Path) -> GraphRepor
         uris.insert(joined.edge.from.clone());
         uris.insert(joined.edge.to.clone());
     }
+    let mut too_deep = Vec::new();
     let mut files: Vec<FileRow> = uris
         .iter()
-        .map(|uri| file_row(state, uri, artifacts.get(uri), root))
+        .map(|uri| {
+            let (row, nesting) = file_row(state, uri, artifacts.get(uri), root);
+            if let Some(error) = nesting {
+                too_deep.push(format!(
+                    "{} (depth {}, limit {})",
+                    row.path, error.depth, error.limit
+                ));
+            }
+            row
+        })
         .collect();
     files.sort();
+    too_deep.sort();
+    let (complete, warnings) = completeness(prepared, &traced, &artifacts, &too_deep, root);
 
     GraphReport {
         schema_version: SCHEMA_VERSION,
@@ -871,12 +882,15 @@ fn dropped_rows(traced: &TracedGraph<'_>, root: &Path) -> Vec<DroppedRow> {
     rows
 }
 
+/// The file's row, and the depth error when analysis rejected the file as
+/// nested too deeply. Such a file is indexed with no tree, so none of its
+/// call sites reach the graph.
 fn file_row(
     state: &crate::state::WorldState,
     uri: &Url,
     artifact: Option<&crate::workspace_index::ArtifactEntry>,
     root: &Path,
-) -> FileRow {
+) -> (FileRow, Option<crate::parser_pool::NestingError>) {
     let path = uri.to_file_path().ok();
     let exists = path.as_deref().is_some_and(Path::exists);
     let mut row = FileRow {
@@ -888,7 +902,7 @@ fn file_row(
         working_directory: None,
     };
     let Some(artifact) = artifact else {
-        return row;
+        return (row, None);
     };
     let metadata = &artifact.metadata;
     row.self_contained = metadata.standalone;
@@ -906,29 +920,40 @@ fn file_row(
             resolved,
         }
     });
-    row.syntax_errors = match state.workspace_index.get(uri) {
-        Some(entry) => entry.tree.is_some_and(|tree| tree.root_node().has_error()),
-        // Artifact without full text: parse the file once to answer, decoded
-        // as the indexer decodes it (a BOM-marked UTF-16 file included).
-        None => path
+    // An entry with a tree was parsed within the limit. Otherwise parse once
+    // to answer: the stored text of a rejected file, or, for an artifact
+    // without full text, the file decoded as the indexer decodes it (a
+    // BOM-marked UTF-16 file included).
+    let document = match state.workspace_index.get(uri) {
+        Some(entry) => match entry.tree {
+            Some(tree) => {
+                row.syntax_errors = tree.root_node().has_error();
+                return (row, None);
+            }
+            None => crate::state::Document::new_with_uri(&entry.contents.to_string(), None, uri),
+        },
+        None => match path
             .as_deref()
             .and_then(|path| crate::state::read_source(path).ok())
-            .map(|text| {
-                crate::state::Document::new_with_uri(&text, None, uri)
-                    .tree
-                    .is_some_and(|tree| tree.root_node().has_error())
-            })
-            .unwrap_or(false),
+        {
+            Some(text) => crate::state::Document::new_with_uri(&text, None, uri),
+            None => return (row, None),
+        },
     };
-    row
+    row.syntax_errors = document
+        .tree
+        .is_some_and(|tree| tree.root_node().has_error());
+    (row, document.nesting_error)
 }
 
 /// `complete` and the warnings. `complete` means the scan listed every
-/// directory it walked and every file it discovered has a stored plan.
+/// directory it walked, every file it discovered has a stored plan, and no
+/// file was rejected as nested too deeply (`too_deep`, one entry per file).
 fn completeness(
     prepared: &PreparedWorkspace,
     traced: &TracedGraph<'_>,
     artifacts: &BTreeMap<Url, crate::workspace_index::ArtifactEntry>,
+    too_deep: &[String],
     root: &Path,
 ) -> (bool, Vec<String>) {
     let scan = &prepared.scan;
@@ -991,7 +1016,15 @@ fn completeness(
             list(&unlisted)
         ));
     }
-    let complete = failed.is_empty() && evicted.is_empty() && unlisted.is_empty();
+    if !too_deep.is_empty() {
+        warnings.push(format!(
+            "{} file(s) are nested too deeply to analyze, so their links are missing: {}",
+            too_deep.len(),
+            list(too_deep)
+        ));
+    }
+    let complete =
+        failed.is_empty() && evicted.is_empty() && unlisted.is_empty() && too_deep.is_empty();
 
     let mut no_full_text: Vec<String> = artifacts
         .keys()
@@ -1489,6 +1522,29 @@ mod tests {
         assert_eq!(dropped.target, None);
         assert!(report.complete, "{:?}", report.warnings);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// A file rejected as nested too deeply has no tree, so its `source()`
+    /// call never becomes an edge. The graph says so instead of looking
+    /// complete. The depth check is iterative, so a test thread can run it.
+    #[test]
+    fn too_deeply_nested_file_makes_the_graph_incomplete() {
+        let tmp = TempDir::new().unwrap();
+        let limit = crate::analysis_stack::nesting_limit();
+        // One level over: the assignment adds a level to the sum.
+        let deep = format!("source(\"a.R\")\nz <- {}1\n", "a + ".repeat(limit - 1));
+        write(tmp.path(), "deep.R", &deep);
+        write(tmp.path(), "a.R", "x <- 1\n");
+        let report = report(tmp.path(), true);
+        assert!(!report.complete);
+        assert_eq!(
+            report.warnings,
+            [format!(
+                "1 file(s) are nested too deeply to analyze, so their links are missing: deep.R (depth {}, limit {limit})",
+                limit + 1
+            )]
+        );
+        assert!(report.edges.is_empty());
     }
 
     #[test]

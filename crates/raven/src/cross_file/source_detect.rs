@@ -59,7 +59,7 @@ impl StaticPreludeEvent {
 
 impl StaticScriptFacts {
     pub(crate) fn from_text(text: &str) -> Self {
-        let Some(tree) = crate::parser_pool::with_parser(|parser| parser.parse(text, None)) else {
+        let Ok(tree) = crate::parser_pool::parse_r(text) else {
             return Self::default();
         };
         let mut bindings = super::static_path::LazyStaticBindings::new(tree.root_node(), text);
@@ -1885,7 +1885,7 @@ fn detect_library_walk_output<'tree, 'text>(
 /// assert!(none.is_empty());
 /// ```
 pub fn extract_attached_packages(text: &str) -> std::collections::BTreeSet<String> {
-    let Some(tree) = crate::parser_pool::with_parser(|parser| parser.parse(text, None)) else {
+    let Ok(tree) = crate::parser_pool::parse_r(text) else {
         return std::collections::BTreeSet::new();
     };
     let mut bindings = super::static_path::LazyStaticBindings::new(tree.root_node(), text);

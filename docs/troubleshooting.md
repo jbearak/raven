@@ -44,7 +44,7 @@ If the CLI shows the same problem, the cause is in the analysis, and the command
 | `Cmd+Enter` opens a **Run R code** menu with **New R Interactive window** | That menu is vscode-R's. Either vscode-R's `Cmd+Enter` binding won over Raven's, or you chose vscode-R as Raven's console. To make `Cmd+Enter` run Raven's command, run **Raven: Use Raven's Keyboard Shortcuts Instead of vscode-R's**; see [Cmd+Enter next to vscode-R](coexistence.md#cmdenter-next-to-vscode-r). To change the console, run **Raven: Choose R Console**. |
 | A file has no diagnostics | In VS Code, diagnostics are shown for files open in a tab. JAGS and Stan diagnostics are off by default. See [Diagnostics](diagnostics.md). |
 | The server doesn't start in Neovim, Zed, Helix, or Emacs | The editor can't find `raven`. Put it on your `PATH` or use the full path, then use the editor's check in [Editor setup](editor-integrations.md). |
-| Raven stops with `has overflowed its stack` | One expression is nested more than about 20,000 levels deep, such as a generated formula with that many terms. Split the expression. See [Limitations](limitations.md#language-server). |
+| Raven reports `nesting-limit` | A long expression, such as a generated formula or pipeline, can exceed the syntax depth limit. Split it into shorter expressions to restore analysis. See [Limitations](limitations.md#language-server). |
 | `raven check` reports packages as missing in CI | CI usually has no R. Run `raven packages update` first, or commit a package list. See [Raven in CI](ci.md). |
 
 ## 5. File an issue

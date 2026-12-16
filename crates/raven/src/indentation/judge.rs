@@ -8,7 +8,9 @@ use crate::linting::{
     IndentKind, InfixContinuationStyle, LineIndentExpectation, accepted_indents_for_lines,
     leading_space_count,
 };
-use crate::parser_pool::{ancestors, with_parser};
+use crate::parser_pool::ancestors;
+#[cfg(test)]
+use crate::parser_pool::with_parser;
 use crate::utf16::utf16_column_to_byte_offset;
 
 const SENTINEL: &str = "raven_sentinel_";
@@ -145,8 +147,8 @@ pub fn judge_backed_indentation(
     };
     let mut edited_tree = tree.clone();
     edited_tree.edit(&virtual_buffer.edit);
-    let Some(virtual_tree) =
-        with_parser(|parser| parser.parse(&virtual_buffer.text, Some(&edited_tree)))
+    let Ok(virtual_tree) =
+        crate::parser_pool::parse_r_with_old_tree(&virtual_buffer.text, Some(&edited_tree))
     else {
         log::trace!("judge_backed_indentation: bail: virtual parse failed");
         return None;

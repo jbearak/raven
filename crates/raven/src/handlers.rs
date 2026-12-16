@@ -1499,7 +1499,7 @@ pub(crate) fn empty_base_exports() -> &'static Arc<HashSet<String>> {
 /// without holding any lock — preventing write starvation on `did_change`.
 pub(crate) struct DiagnosticsSnapshot {
     // Document data
-    pub tree: tree_sitter::Tree,
+    tree: Result<tree_sitter::Tree, crate::parser_pool::NestingError>,
     /// Analysis text — `doc.analysis_text()`, including any Rmd/Quarto or Stan
     /// directive mask. Paired with `tree`,
     /// whose byte offsets reference this exact text (never `doc.text()`); the
@@ -1894,7 +1894,10 @@ impl DiagnosticsSnapshot {
     ) -> Option<Self> {
         let build_start = std::time::Instant::now();
         let doc = open_documents.document(uri)?;
-        let tree = doc.tree.as_ref()?.clone();
+        let tree = match doc.nesting_error {
+            Some(error) => Err(error),
+            None => Ok(doc.tree.clone()?),
+        };
         // Analysis text (masked for Rmd/Quarto or Stan directives when needed). `tree` was
         // parsed from this exact text, so the two stay consistent and every
         // diagnostic range is a valid document coordinate.
@@ -1908,9 +1911,11 @@ impl DiagnosticsSnapshot {
         // R metadata, scope, graph, package, or lint analyzer can consume a
         // foreign tree. This also keeps the syntax-only path cheap for large
         // models without introducing a second snapshot architecture.
-        if doc.file_type != FileType::R {
+        // A rejected tree uses the same inert snapshot. It contributes no
+        // directives, even to the asynchronous missing-file phase.
+        if tree.is_err() || doc.file_type != FileType::R {
             let file_type = doc.file_type;
-            let directive_meta = if file_type == FileType::Stan {
+            let directive_meta = if tree.is_ok() && file_type == FileType::Stan {
                 let raw_text = doc.text();
                 let eligibility_view = crate::stan::directive_eligibility_view(&raw_text);
                 crate::cross_file::directive::parse_directives_with_same_line_scanner(
@@ -1973,7 +1978,7 @@ impl DiagnosticsSnapshot {
                 crate::cross_file::extract_metadata_with_tree_from_analysis_for_kind(
                     doc.chunk_kind,
                     &text,
-                    Some(&tree),
+                    tree.as_ref().ok(),
                 )
             });
         let metadata_elapsed = build_start.elapsed();
@@ -2480,19 +2485,24 @@ fn diagnostics_from_snapshot_counting(
         return Some(Vec::new());
     }
 
+    let tree = match &snapshot.tree {
+        Ok(tree) => tree,
+        Err(error) => return Some(vec![nesting_diagnostic(*error)]),
+    };
+
     // Dispatch from the document's language identity, not the URI extension:
     // untitled model buffers carry their type only through `languageId`.
     match snapshot.file_type {
         FileType::Stan => {
             let mut diagnostics = collect_stan_syntax_errors(
-                snapshot.tree.root_node(),
+                tree.root_node(),
                 &snapshot.text,
                 cancel,
                 snapshot.cross_file_config.max_syntax_diagnostics_per_file,
             )?;
             if let Some(severity) = snapshot.cross_file_config.undefined_variable_severity {
                 let semantic = crate::stan_diagnostics::collect_undefined_variables(
-                    snapshot.tree.root_node(),
+                    tree.root_node(),
                     &snapshot.text,
                     severity,
                     cancel,
@@ -2533,7 +2543,7 @@ fn diagnostics_from_snapshot_counting(
         }
         FileType::Jags => {
             return collect_jags_syntax_errors(
-                snapshot.tree.root_node(),
+                tree.root_node(),
                 &snapshot.text,
                 cancel,
                 snapshot.cross_file_config.max_syntax_diagnostics_per_file,
@@ -2565,12 +2575,9 @@ fn diagnostics_from_snapshot_counting(
     let mut suppressed_pairs: Vec<(u32, String)> = Vec::new();
 
     // Fast collectors (no scope resolution needed)
-    diagnostics.extend(r_syntax_diagnostics(
-        snapshot.tree.root_node(),
-        &snapshot.text,
-    ));
+    diagnostics.extend(r_syntax_diagnostics(tree.root_node(), &snapshot.text));
     collect_invalid_assignment_targets(
-        snapshot.tree.root_node(),
+        tree.root_node(),
         &snapshot.text,
         is_package_data_file(uri),
         &mut diagnostics,
@@ -2585,7 +2592,7 @@ fn diagnostics_from_snapshot_counting(
     // of the style-lint master switch.
     diagnostics.extend(crate::linting::run_semantic_checks(
         &snapshot.text,
-        snapshot.tree.root_node(),
+        tree.root_node(),
         snapshot.cross_file_config.mixed_logical_severity,
         snapshot.cross_file_config.condition_assignment_severity,
     ));
@@ -2594,7 +2601,7 @@ fn diagnostics_from_snapshot_counting(
     // subprocess. `run_lints` short-circuits when the master switch is off.
     diagnostics.extend(crate::linting::run_lints_with_producer_policy(
         &snapshot.text,
-        snapshot.tree.root_node(),
+        tree.root_node(),
         &snapshot.lint_config,
         snapshot.indentation_producer_policy,
     ));
@@ -2667,6 +2674,7 @@ fn diagnostics_from_snapshot_counting(
     // Static `box::use()` module/export diagnostics.
     collect_box_import_diagnostics_from_snapshot(
         snapshot,
+        tree,
         uri,
         &mut diagnostics,
         if track_unused {
@@ -2677,6 +2685,7 @@ fn diagnostics_from_snapshot_counting(
     );
     collect_import_pkg_diagnostics_from_snapshot(
         snapshot,
+        tree,
         uri,
         &mut diagnostics,
         if track_unused {
@@ -2733,7 +2742,7 @@ fn diagnostics_from_snapshot_counting(
     collect_out_of_scope_diagnostics_from_snapshot(
         snapshot,
         uri,
-        snapshot.tree.root_node(),
+        tree.root_node(),
         &snapshot.text,
         &mut diagnostics,
         &mut scopes,
@@ -2758,7 +2767,7 @@ fn diagnostics_from_snapshot_counting(
         collect_undefined_variables_from_snapshot(
             snapshot,
             uri,
-            snapshot.tree.root_node(),
+            tree.root_node(),
             &snapshot.text,
             severity,
             &mut diagnostics,
@@ -2826,7 +2835,7 @@ fn diagnostics_from_snapshot_counting(
     if track_unused {
         suppressed_pairs.extend(crate::linting::suppressed_lint_pairs(
             &snapshot.text,
-            snapshot.tree.root_node(),
+            tree.root_node(),
             &snapshot.lint_config,
             snapshot.cross_file_config.mixed_logical_severity,
             snapshot.cross_file_config.condition_assignment_severity,
@@ -2999,17 +3008,7 @@ pub fn semantic_tokens_full(tree: &tree_sitter::Tree, text: &str) -> SemanticTok
 ///   Knit Output webview pipeline tokenize each rendered R code block
 ///   without needing the source document open as an LSP document.
 pub fn semantic_tokens_for_r_string(text: &str) -> SemanticTokens {
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_r::LANGUAGE.into())
-        .is_err()
-    {
-        return SemanticTokens {
-            result_id: None,
-            data: Vec::new(),
-        };
-    }
-    let Some(tree) = parser.parse(text, None) else {
+    let Ok(tree) = crate::parser_pool::parse_r(text) else {
         return SemanticTokens {
             result_id: None,
             data: Vec::new(),
@@ -3049,17 +3048,6 @@ pub fn semantic_tokens_for_rmd_document(text: &str) -> SemanticTokens {
         .collect();
     let total_lines = document_lines.len() as u32;
 
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_r::LANGUAGE.into())
-        .is_err()
-    {
-        return SemanticTokens {
-            result_id: None,
-            data: Vec::new(),
-        };
-    }
-
     for chunk in &chunks {
         // Body lines: lines after the header fence, up to but not including the
         // closing fence (end_line is the last content line, inclusive).
@@ -3074,7 +3062,7 @@ pub fn semantic_tokens_for_rmd_document(text: &str) -> SemanticTokens {
         if body_text.is_empty() {
             continue;
         }
-        let Some(tree) = parser.parse(&body_text, None) else {
+        let Ok(tree) = crate::parser_pool::parse_r(&body_text) else {
             continue;
         };
         let mut chunk_tokens: Vec<AbsoluteSemanticToken> = Vec::new();
@@ -6830,10 +6818,6 @@ pub fn diagnostics(state: &WorldState, uri: &Url, cancel: &DiagCancelToken) -> V
         return Vec::new();
     }
 
-    if doc.tree.is_none() {
-        return Vec::new();
-    }
-
     // Rmd/Quarto documents ARE diagnosed (issue #343): the snapshot pipeline
     // analyzes the masked analysis text, so only real R chunk-body content is
     // checked. See `diagnostics_from_snapshot`.
@@ -8308,6 +8292,7 @@ fn collect_report_document_diagnostics_from_snapshot(
 /// fail conservatively and remain silent.
 fn collect_box_import_diagnostics_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
+    tree: &tree_sitter::Tree,
     uri: &Url,
     diagnostics: &mut Vec<Diagnostic>,
     mut suppressed_out: Option<&mut Vec<(u32, String)>>,
@@ -8390,7 +8375,7 @@ fn collect_box_import_diagnostics_from_snapshot(
             continue;
         };
         let attachment_ranges =
-            crate::box_use::detect::attachment_token_ranges(&snapshot.tree, &snapshot.text, import);
+            crate::box_use::detect::attachment_token_ranges(tree, &snapshot.text, import);
         let mut diagnosed = HashSet::new();
         for attach in &request.attach {
             let Some(exported) = attach.exported_name() else {
@@ -8434,6 +8419,7 @@ fn collect_box_import_diagnostics_from_snapshot(
 
 fn collect_import_pkg_diagnostics_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
+    tree: &tree_sitter::Tree,
     uri: &Url,
     diagnostics: &mut Vec<Diagnostic>,
     mut suppressed_out: Option<&mut Vec<(u32, String)>>,
@@ -8516,11 +8502,8 @@ fn collect_import_pkg_diagnostics_from_snapshot(
             continue;
         };
         let mut diagnosed = HashSet::new();
-        let attachment_ranges = crate::import_pkg::detect::attachment_token_ranges(
-            &snapshot.tree,
-            &snapshot.text,
-            import,
-        );
+        let attachment_ranges =
+            crate::import_pkg::detect::attachment_token_ranges(tree, &snapshot.text, import);
         for attach in &request.attach {
             let Some(exported) = attach.exported_name() else {
                 continue;
@@ -12252,6 +12235,19 @@ fn minimize_error_range(node: Node, text: &str) -> Range {
     Range {
         start: Position::new(start_row as u32, start_col_utf16),
         end: Position::new(start_row as u32, end_col_clamped),
+    }
+}
+
+/// The one finding for a document skipped before any recursive analysis.
+pub(crate) fn nesting_diagnostic(error: crate::parser_pool::NestingError) -> Diagnostic {
+    Diagnostic {
+        range: Range::default(),
+        severity: Some(DiagnosticSeverity::ERROR),
+        code: Some(NumberOrString::String(
+            crate::diagnostic_code::NESTING_LIMIT.to_string(),
+        )),
+        message: error.to_string(),
+        ..Default::default()
     }
 }
 
@@ -27355,9 +27351,7 @@ fn parse_and_extract_definition_statement(
     symbol: &ScopedSymbol,
     content: &str,
 ) -> Option<DefinitionInfo> {
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&tree_sitter_r::LANGUAGE.into()).ok()?;
-    let tree = parser.parse(content, None)?;
+    let tree = crate::parser_pool::parse_r(content).ok()?;
     extract_statement_from_tree(&tree, symbol, content)
 }
 
@@ -42250,7 +42244,7 @@ y <- totally_undefined_baseline()
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -42367,7 +42361,7 @@ y <- totally_undefined_baseline()
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -42490,7 +42484,7 @@ y <- totally_undefined_baseline()
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -42672,7 +42666,7 @@ y <- totally_undefined_baseline()
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -65699,7 +65693,7 @@ pacman::p_load(__qualified_missing_package__)";
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -66756,7 +66750,7 @@ pacman::p_load(__qualified_missing_package__)";
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -66827,7 +66821,7 @@ pacman::p_load(__qualified_missing_package__)";
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -66901,7 +66895,7 @@ pacman::p_load(__qualified_missing_package__)";
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -66968,7 +66962,7 @@ pacman::p_load(__qualified_missing_package__)";
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -67034,7 +67028,7 @@ pacman::p_load(__qualified_missing_package__)";
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -67104,7 +67098,7 @@ pacman::p_load(__qualified_missing_package__)";
         collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &main_url,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut std::collections::HashMap::new(),
@@ -68438,7 +68432,7 @@ source(\"provider.R\")
         super::collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &uri,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut scopes,
@@ -68455,7 +68449,7 @@ source(\"provider.R\")
         super::collect_undefined_variables_from_snapshot(
             &snapshot,
             &uri,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             DiagnosticSeverity::WARNING,
             &mut diagnostics,
@@ -68489,7 +68483,7 @@ source(\"provider.R\")
         super::collect_out_of_scope_diagnostics_from_snapshot(
             &snapshot,
             &uri,
-            snapshot.tree.root_node(),
+            snapshot.tree.as_ref().unwrap().root_node(),
             &snapshot.text,
             &mut diagnostics,
             &mut scopes,

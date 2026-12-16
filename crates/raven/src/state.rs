@@ -182,7 +182,6 @@ pub struct DocumentIndentOptions {
 
 use tower_lsp::lsp_types::Url;
 use tree_sitter::InputEdit;
-use tree_sitter::Parser;
 use tree_sitter::Point;
 use tree_sitter::Tree;
 
@@ -240,6 +239,9 @@ use crate::workspace_index::{
 pub struct Document {
     pub contents: Rope,
     pub tree: Option<Tree>,
+    /// An over-limit tree is discarded. Keep the reason so the regular
+    /// diagnostics pipeline can report it while all tree consumers see None.
+    pub(crate) nesting_error: Option<crate::parser_pool::NestingError>,
     pub loaded_packages: Vec<String>,
     /// Packages named in `data(..., package = "pkg")` calls (issue #429). These
     /// are NOT attached like `library()` packages, but their `data/` enumeration
@@ -329,7 +331,7 @@ impl Document {
         // never derive divergent analysis views.
         let masked_text = analysis_mask(chunk_kind, file_type, text);
         let analysis_text = masked_text.as_deref().unwrap_or(text);
-        let tree = parse_document_text(analysis_text, file_type);
+        let (tree, nesting_error) = parse_document_text(analysis_text, file_type, None);
         // Extract from the SAME text the tree was parsed from, so `library()`
         // calls inside chunks are found and prose mentions are not.
         let loaded_packages = if file_type == FileType::R {
@@ -345,6 +347,7 @@ impl Document {
         Self {
             contents,
             tree,
+            nesting_error,
             loaded_packages,
             data_packages,
             file_type,
@@ -469,7 +472,7 @@ impl Document {
         // analysis text equals raw source.
         let analysis_text = self.masked_text.as_deref().unwrap_or(&raw_text);
 
-        self.tree = parse_document_text_with_old_tree(
+        (self.tree, self.nesting_error) = parse_document_text(
             analysis_text,
             self.file_type,
             incremental_jags_tree.as_ref(),
@@ -509,9 +512,10 @@ impl Document {
         if self.file_type != FileType::R {
             crate::cross_file::CrossFileMetadata::default()
         } else {
-            crate::cross_file::extract_metadata_from_analysis_for_kind(
+            crate::cross_file::extract_metadata_with_tree_from_analysis_for_kind(
                 self.chunk_kind,
                 &self.analysis_text(),
+                self.tree.as_ref(),
             )
         }
     }
@@ -561,8 +565,10 @@ impl Document {
     }
 }
 
-/// Project a full closed-index entry into an owned document view without
-/// reading or parsing the file again.
+/// Project a full closed-index entry into an owned document view. Reuse its
+/// tree whenever present. A rejected tree is absent from the index, so only
+/// that exceptional path reparses the cached contents to recover the depth
+/// for diagnostics, without a disk read.
 pub(crate) fn document_from_workspace_entry(
     uri: &Url,
     entry: &crate::workspace_index::IndexEntry,
@@ -570,10 +576,14 @@ pub(crate) fn document_from_workspace_entry(
 ) -> Document {
     let file_type = file_type_from_uri(uri);
     let raw_text = entry.contents.to_string();
+    if entry.tree.is_none() {
+        return Document::new_with_kind(&raw_text, None, file_type, chunk_kind);
+    }
     let masked_text = analysis_mask(chunk_kind, file_type, &raw_text);
     Document {
         contents: entry.contents.clone(),
         tree: entry.tree.clone(),
+        nesting_error: None,
         loaded_packages: entry.loaded_packages.clone(),
         data_packages: entry.data_packages.clone(),
         file_type,
@@ -759,12 +769,6 @@ fn utf16_offset_to_char_offset(line_text: &str, utf16_offset: usize) -> usize {
     char_count
 }
 
-fn parse_r_text(text: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser.set_language(&tree_sitter_r::LANGUAGE.into()).ok()?;
-    parser.parse(text, None)
-}
-
 /// Derive the byte/line-aligned source view used by the file type's parser.
 fn analysis_mask(chunk_kind: ChunkKind, file_type: FileType, text: &str) -> Option<String> {
     match file_type {
@@ -785,28 +789,28 @@ thread_local! {
 
 /// Parse `text` (the already-prepared analysis text) into a
 /// tree-sitter tree appropriate for `file_type`.
-fn parse_document_text(text: &str, file_type: FileType) -> Option<Tree> {
-    parse_document_text_with_old_tree(text, file_type, None)
-}
-
-fn parse_document_text_with_old_tree(
+fn parse_document_text(
     text: &str,
     file_type: FileType,
     old_tree: Option<&Tree>,
-) -> Option<Tree> {
+) -> (Option<Tree>, Option<crate::parser_pool::NestingError>) {
     #[cfg(test)]
     DOCUMENT_PARSE_COUNT.with(|count| count.set(count.get().wrapping_add(1)));
 
-    match file_type {
-        FileType::R => parse_r_text(text),
+    let parsed = match file_type {
+        FileType::R => Some(crate::parser_pool::parse_r(text)),
         FileType::Jags => {
             #[cfg(test)]
             if old_tree.is_some() {
                 JAGS_INCREMENTAL_PARSE_COUNT.with(|count| count.set(count.get().wrapping_add(1)));
             }
-            crate::jags::parse_with_old_tree(text, old_tree)
+            crate::jags::parse_with_old_tree(text, old_tree).map(crate::parser_pool::check_depth)
         }
-        FileType::Stan => crate::stan::parse(text),
+        FileType::Stan => crate::stan::parse(text).map(crate::parser_pool::check_depth),
+    };
+    match parsed.transpose() {
+        Ok(tree) => (tree, None),
+        Err(error) => (None, Some(error)),
     }
 }
 

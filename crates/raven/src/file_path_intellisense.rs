@@ -419,8 +419,7 @@ fn recover_source_file_argument_from_error<'tree>(
     completed_call.push(quote_char);
     completed_call.push(')');
 
-    let recovered_tree =
-        crate::parser_pool::with_parser(|parser| parser.parse(&completed_call, None))?;
+    let recovered_tree = crate::parser_pool::parse_r(&completed_call).ok()?;
     let recovered_root = recovered_tree.root_node();
     let recovered_call = recovered_root.named_child(0)?;
     if classify_source_call(recovered_call, &completed_call)? != is_sys_source {

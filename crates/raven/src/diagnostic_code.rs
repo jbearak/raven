@@ -32,6 +32,8 @@
 pub const UNDEFINED_VARIABLE: &str = "undefined-variable";
 /// Umbrella for parse failures; parent of the concrete `*-paren`/`*-brace`/… kinds.
 pub const SYNTAX_ERROR: &str = "syntax-error";
+/// The file exceeds the depth that Raven can safely analyze.
+pub const NESTING_LIMIT: &str = "nesting-limit";
 /// A `source()` / `# raven: source` path that does not resolve to a file.
 pub const UNRESOLVED_SOURCE_PATH: &str = "unresolved-source-path";
 /// A `source()` / forward-directive path (issue #530) **or** a backward-directive
@@ -94,6 +96,7 @@ pub const SYNTAX_ERROR_CHILDREN: &[&str] = &[
 pub const ANALYZER_CODES: &[&str] = &[
     UNDEFINED_VARIABLE,
     SYNTAX_ERROR,
+    NESTING_LIMIT,
     UNRESOLVED_SOURCE_PATH,
     SOURCE_PATH_CASE_MISMATCH,
     ASSIGN_TO_STRING_LITERAL,
