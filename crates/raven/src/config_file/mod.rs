@@ -136,24 +136,26 @@ pub fn merged_settings(state: &crate::state::WorldState) -> serde_json::Value {
 /// Drop the project-layer settings that choose what Raven executes or which
 /// libraries R loads: `packages.rPath` and `packages.additionalLibraryPaths`.
 ///
-/// Applied only to a restricted workspace (see [`crate::workspace_trust`]),
-/// where a repository's `raven.toml` must not pick the R binary. The client's
+/// Used for restricted workspaces (see [`crate::workspace_trust`]) and unsafe
+/// ancestor configs. Returns whether anything was removed. The client's
 /// values still apply. A `packages` value that is not a table is removed
 /// whole, since the deep merge would otherwise let it replace the client's
 /// `packages` table, executable paths included.
-fn strip_project_executable_paths(project: &mut serde_json::Value) {
+fn strip_project_executable_paths(project: &mut serde_json::Value) -> bool {
     let Some(project) = project.as_object_mut() else {
-        return;
+        return false;
     };
     match project.get_mut("packages") {
         Some(serde_json::Value::Object(packages)) => {
-            packages.remove("rPath");
-            packages.remove("additionalLibraryPaths");
+            let r_path = packages.remove("rPath");
+            let libraries = packages.remove("additionalLibraryPaths");
+            r_path.is_some() || libraries.is_some()
         }
         Some(_) => {
             project.remove("packages");
+            true
         }
-        None => {}
+        None => false,
     }
 }
 
