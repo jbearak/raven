@@ -28,6 +28,8 @@ use super::types::{
 };
 
 const MAX_LIST_FILES_SOURCE_MEMBERS: usize = 256;
+// Recursive targets projects can have hundreds of helpers across subdirectories.
+const MAX_TAR_SOURCE_MEMBERS: usize = 1_000;
 
 /// Detached result of expanding all requests in one metadata record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,23 +46,22 @@ pub struct TarSourceExpansion {
     pub application_working_directory: Option<PathBuf>,
     /// Exact selected Shiny entry used to bootstrap direct support-file opens.
     pub selected_shiny_entry: Option<PathBuf>,
-    /// `list.files()` source batches that failed closed and so contributed no
+    /// Source batches that failed closed and so contributed no
     /// members. Reported by `raven graph`; the editor only logs them.
-    pub list_files_failures: Vec<ListFilesBatchFailure>,
+    pub batch_failures: Vec<SourceBatchFailure>,
 }
 
-/// One `list.files()` source batch that failed closed (see
-/// `ListFilesSourceFailure`): over its member cap, an unreadable directory
-/// or entry, or a matching entry that is a directory. The batch contributes no
-/// members at all.
+/// One source batch that failed closed and contributed no members.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListFilesBatchFailure {
-    /// 0-based line of the `list.files()` source call.
+pub struct SourceBatchFailure {
+    /// Function name for debug logs and graph warnings.
+    pub call: &'static str,
+    /// 0-based line of the source call.
     pub line: u32,
     /// 0-based UTF-16 column of the call.
     pub column: u32,
-    /// The directory argument as written.
-    pub directory: String,
+    /// Directory or files argument formatted for the warning.
+    pub argument: String,
     /// Why the batch failed, for people.
     pub reason: String,
 }
@@ -72,7 +73,7 @@ pub struct FinalizedSourceBatches {
     /// See [`finalize_tar_source_requests_with_exclusions`].
     pub selected_shiny_entry: Option<PathBuf>,
     /// Batches that failed closed during this finalization.
-    pub list_files_failures: Vec<ListFilesBatchFailure>,
+    pub batch_failures: Vec<SourceBatchFailure>,
 }
 
 /// Context-sensitive provider files needed in addition to a URI-global graph
@@ -355,7 +356,7 @@ fn contextual_source_uri(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ListFilesSourceFailure {
+enum SourceBatchError {
     MemberCapExceeded {
         directory: PathBuf,
         limit: usize,
@@ -374,7 +375,7 @@ enum ListFilesSourceFailure {
     },
 }
 
-impl std::fmt::Display for ListFilesSourceFailure {
+impl std::fmt::Display for SourceBatchError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MemberCapExceeded { directory, limit } => {
@@ -409,7 +410,7 @@ impl std::fmt::Display for ListFilesSourceFailure {
 struct RequestExpansion {
     files: Vec<PathBuf>,
     watch_paths: Vec<PathBuf>,
-    list_files_failure: Option<ListFilesSourceFailure>,
+    failure: Option<SourceBatchError>,
 }
 
 /// Expand every static `tar_source()` request without mutating metadata.
@@ -457,7 +458,16 @@ pub fn expand_tar_source_requests_with_exclusions(
         ..TarSourceExpansion::default()
     };
     for request in &metadata.tar_source_requests {
-        let expansion = expand_request(request, &context, exclusions);
+        let expansion = expand_request(request, &context, exclusions, MAX_TAR_SOURCE_MEMBERS);
+        if let Some(failure) = expansion.failure {
+            result.batch_failures.push(SourceBatchFailure {
+                call: "tar_source()",
+                line: request.line,
+                column: request.column,
+                argument: format!("files {:?}", request.files),
+                reason: failure.to_string(),
+            });
+        }
         result.watch_paths.extend(expansion.watch_paths);
         for (ordinal, path) in expansion
             .files
@@ -487,17 +497,12 @@ pub fn expand_tar_source_requests_with_exclusions(
     }
     for request in &metadata.list_files_source_requests {
         let expansion = expand_list_files_request(request, &context, workspace_root);
-        if let Some(failure) = &expansion.list_files_failure {
-            log::debug!(
-                "bounded list.files() source batch failed closed for {uri} at {}:{} (directory {:?}): {failure}",
-                request.line + 1,
-                request.column + 1,
-                request.directory,
-            );
-            result.list_files_failures.push(ListFilesBatchFailure {
+        if let Some(failure) = expansion.failure {
+            result.batch_failures.push(SourceBatchFailure {
+                call: "list.files()",
                 line: request.line,
                 column: request.column,
-                directory: request.directory.clone(),
+                argument: format!("directory {:?}", request.directory),
                 reason: failure.to_string(),
             });
         }
@@ -522,6 +527,16 @@ pub fn expand_tar_source_requests_with_exclusions(
                 ..Default::default()
             });
         }
+    }
+    for failure in &result.batch_failures {
+        log::debug!(
+            "bounded {} source batch failed closed for {uri} at {}:{} ({}): {}",
+            failure.call,
+            failure.line + 1,
+            failure.column + 1,
+            failure.argument,
+            failure.reason,
+        );
     }
     if let Some(path) = shiny.global
         && let Some(resolved_uri) = path_to_uri(&path)
@@ -560,8 +575,7 @@ pub fn expand_tar_source_requests_with_exclusions(
     result
 }
 
-/// Replace the derived tar portion of `metadata` with `expansion`, failed
-/// `list.files()` batches included.
+/// Replace the derived source batches of `metadata` with `expansion`, failures included.
 ///
 /// Syntax-derived requests and ordinary/directive sources are preserved.
 pub fn apply_tar_source_expansion(metadata: &mut CrossFileMetadata, expansion: TarSourceExpansion) {
@@ -571,7 +585,7 @@ pub fn apply_tar_source_expansion(metadata: &mut CrossFileMetadata, expansion: T
     metadata.sources.extend(expansion.sources);
     metadata.tar_source_expansion_watch_paths = expansion.watch_paths;
     metadata.source_batch_exclusion_patterns = expansion.exclusion_patterns;
-    metadata.list_files_batch_failures = expansion.list_files_failures;
+    metadata.source_batch_failures = expansion.batch_failures;
     metadata.application_working_directory = expansion
         .application_working_directory
         .map(|path| path.to_string_lossy().into_owned());
@@ -612,7 +626,7 @@ pub fn finalize_tar_source_requests_with_exclusions(
 }
 
 /// [`finalize_tar_source_requests_with_exclusions`], also returning the
-/// `list.files()` batches that failed closed, which the workspace scan
+/// source batches that failed closed, which the workspace scan
 /// collects for `raven graph`.
 pub fn finalize_source_batches_reporting_failures(
     metadata: &mut CrossFileMetadata,
@@ -624,7 +638,7 @@ pub fn finalize_source_batches_reporting_failures(
         expand_tar_source_requests_with_exclusions(metadata, uri, workspace_root, exclusions);
     let finalized = FinalizedSourceBatches {
         selected_shiny_entry: expansion.selected_shiny_entry.clone(),
-        list_files_failures: expansion.list_files_failures.clone(),
+        batch_failures: expansion.batch_failures.clone(),
     };
     apply_tar_source_expansion(metadata, expansion);
     finalized
@@ -676,7 +690,7 @@ pub fn reuse_tar_source_expansion(
             .as_ref()
             .map(PathBuf::from),
         selected_shiny_entry: None,
-        list_files_failures: previous.list_files_batch_failures.clone(),
+        batch_failures: previous.source_batch_failures.clone(),
     };
     apply_tar_source_expansion(metadata, expansion);
     true
@@ -843,12 +857,16 @@ pub(crate) fn tar_source_lexical_watch_paths(
     paths
 }
 
+/// Count distinct R paths across the whole call, before project exclusions.
+/// Stop at the first excess member and publish files only after every input fits.
 fn expand_request(
     request: &TarSourceRequest,
     context: &PathContext,
     exclusions: &CompiledWorkspaceExclusions,
+    member_limit: usize,
 ) -> RequestExpansion {
     let mut expansion = RequestExpansion::default();
+    let mut files = Vec::new();
     let mut seen = HashSet::new();
     for raw in &request.files {
         let candidates = candidate_watch_paths(raw, context);
@@ -863,8 +881,9 @@ fn expand_request(
         let Some(path) = resolve_path_with_workspace_fallback(raw, context) else {
             continue;
         };
+        let start = files.len();
         if path.is_file() {
-            push_r_file(&mut expansion.files, &mut seen, path);
+            push_r_file(&mut files, &mut seen, path.clone());
         } else if path.is_dir() {
             // The path-resolution fallback can be the first folder in a
             // multi-root workspace. Guard the walk against the caller's own root.
@@ -876,7 +895,6 @@ fn expand_request(
             let entries = crate::workspace_walk::walk(workspace, &path, true, |entry| {
                 entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
             });
-            let mut directory_files = Vec::new();
             for entry in entries {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -891,16 +909,24 @@ fn expand_request(
                     record_symlink_watch_paths(entry.path(), &mut expansion.watch_paths);
                 }
                 if entry.file_type().is_file() {
-                    directory_files.push(entry.into_path());
+                    push_r_file(&mut files, &mut seen, entry.into_path());
+                    if files.len() > member_limit {
+                        break;
+                    }
                 }
             }
-            // Deterministic LC_COLLATE=C approximation over full relative paths.
-            directory_files.sort_by_cached_key(|file| relative_full_path_key(&path, file));
-            for file in directory_files {
-                push_r_file(&mut expansion.files, &mut seen, file);
-            }
         }
+        if files.len() > member_limit {
+            expansion.failure = Some(SourceBatchError::MemberCapExceeded {
+                directory: path,
+                limit: member_limit,
+            });
+            return expansion;
+        }
+        // Keep argument order and approximate LC_COLLATE=C within each directory.
+        files[start..].sort_by_cached_key(|file| relative_full_path_key(&path, file));
     }
+    expansion.files = files;
     expansion.watch_paths.sort();
     expansion.watch_paths.dedup();
     expansion
@@ -920,7 +946,7 @@ pub(crate) fn list_files_batch_members(
     workspace_root: Option<&Url>,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let expansion = expand_list_files_request(request, context, workspace_root);
-    if let Some(failure) = &expansion.list_files_failure {
+    if let Some(failure) = &expansion.failure {
         log::debug!(
             "bounded list.files() source batch failed closed in static scan at {}:{} (directory {:?}): {failure}",
             request.line + 1,
@@ -971,7 +997,7 @@ fn expand_list_files_request_with_probe(
     let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
         Err(error) => {
-            expansion.list_files_failure = Some(ListFilesSourceFailure::UnreadableDirectory {
+            expansion.failure = Some(SourceBatchError::UnreadableDirectory {
                 directory,
                 error_kind: error.kind(),
             });
@@ -983,7 +1009,7 @@ fn expand_list_files_request_with_probe(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                expansion.list_files_failure = Some(ListFilesSourceFailure::UnreadableEntry {
+                expansion.failure = Some(SourceBatchError::UnreadableEntry {
                     path: None,
                     operation: "read directory entry",
                     error_kind: error.kind(),
@@ -1005,7 +1031,7 @@ fn expand_list_files_request_with_probe(
         let symlink_metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
-                expansion.list_files_failure = Some(ListFilesSourceFailure::UnreadableEntry {
+                expansion.failure = Some(SourceBatchError::UnreadableEntry {
                     path: Some(path),
                     operation: "read symlink metadata",
                     error_kind: error.kind(),
@@ -1019,7 +1045,7 @@ fn expand_list_files_request_with_probe(
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
-                expansion.list_files_failure = Some(ListFilesSourceFailure::UnreadableEntry {
+                expansion.failure = Some(SourceBatchError::UnreadableEntry {
                     path: Some(path),
                     operation: "read metadata",
                     error_kind: error.kind(),
@@ -1028,14 +1054,14 @@ fn expand_list_files_request_with_probe(
             }
         };
         if metadata.is_dir() {
-            expansion.list_files_failure = Some(ListFilesSourceFailure::MatchingDirectory { path });
+            expansion.failure = Some(SourceBatchError::MatchingDirectory { path });
             return expansion;
         }
         if !metadata.is_file() || !path_is_within_workspace(&path, workspace_root) {
             return expansion;
         }
         if let Err(error) = can_open(&path) {
-            expansion.list_files_failure = Some(ListFilesSourceFailure::UnreadableEntry {
+            expansion.failure = Some(SourceBatchError::UnreadableEntry {
                 path: Some(path),
                 operation: "open matching entry",
                 error_kind: error.kind(),
@@ -1044,7 +1070,7 @@ fn expand_list_files_request_with_probe(
         }
         files.push(path);
         if files.len() > MAX_LIST_FILES_SOURCE_MEMBERS {
-            expansion.list_files_failure = Some(ListFilesSourceFailure::MemberCapExceeded {
+            expansion.failure = Some(SourceBatchError::MemberCapExceeded {
                 directory,
                 limit: MAX_LIST_FILES_SOURCE_MEMBERS,
             });
@@ -1337,8 +1363,8 @@ mod tests {
             expansion.files
         );
         assert_eq!(
-            expansion.list_files_failure,
-            Some(ListFilesSourceFailure::MatchingDirectory {
+            expansion.failure,
+            Some(SourceBatchError::MatchingDirectory {
                 path: root.join("functions/not-a-file.R"),
             })
         );
@@ -1379,8 +1405,8 @@ mod tests {
             expansion.files
         );
         assert_eq!(
-            expansion.list_files_failure,
-            Some(ListFilesSourceFailure::UnreadableEntry {
+            expansion.failure,
+            Some(SourceBatchError::UnreadableEntry {
                 path: Some(root.join("functions/unopenable.R")),
                 operation: "open matching entry",
                 error_kind: std::io::ErrorKind::PermissionDenied,
@@ -1435,8 +1461,8 @@ mod tests {
 
         assert!(expansion.files.is_empty());
         assert_eq!(
-            expansion.list_files_failure,
-            Some(ListFilesSourceFailure::MemberCapExceeded {
+            expansion.failure,
+            Some(SourceBatchError::MemberCapExceeded {
                 directory: root.join("functions"),
                 limit: MAX_LIST_FILES_SOURCE_MEMBERS,
             })
@@ -1464,6 +1490,51 @@ mod tests {
         finalize_tar_source_requests(&mut metadata, &parent_uri, None);
 
         assert!(metadata.sources.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tar_source_member_cap_stops_the_walk_and_drops_the_whole_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let targets = root.join("targets");
+        let shared = root.join("shared/nested");
+        fs::create_dir_all(&shared).unwrap();
+        // Every visited link leaves a distinct watch path, whatever the walk order.
+        for i in 0..5 {
+            let target = targets.join(format!("{i}.R"));
+            touch(&target, "");
+            std::os::unix::fs::symlink(target, shared.join(format!("{i}.r"))).unwrap();
+        }
+        touch(&workspace.join("setup.R"), "");
+        let parent = workspace.join("_targets.R");
+        let code = r#"targets::tar_source(c("setup.R", "setup.R", "../shared"))"#;
+        touch(&parent, code);
+        let metadata = crate::cross_file::extract_metadata(code);
+        let context = PathContext::from_metadata(
+            &Url::from_file_path(parent).unwrap(),
+            &metadata,
+            Some(&Url::from_directory_path(workspace).unwrap()),
+        )
+        .unwrap();
+        let expand = |limit| {
+            expand_request(
+                &metadata.tar_source_requests[0],
+                &context,
+                &CompiledWorkspaceExclusions::default(),
+                limit,
+            )
+        };
+        assert_eq!(expand(6).files.len(), 6);
+        let expansion = expand(2);
+        let visited: HashSet<_> = expansion
+            .watch_paths
+            .iter()
+            .filter(|path| path.starts_with(&targets))
+            .collect();
+        assert_eq!(visited.len(), 2, "stop at the first excess member");
+        assert!(expansion.files.is_empty(), "even setup.R must be dropped");
     }
 
     #[test]

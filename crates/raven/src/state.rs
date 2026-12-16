@@ -14314,16 +14314,15 @@ pub(crate) struct WorkspaceScanReport {
     /// Discovered files the scan couldn't read or process (unreadable,
     /// undecodable, or without a file URL), so no index entry exists for them.
     pub(crate) unprocessed: Vec<PathBuf>,
-    /// `list.files()` source batches that failed closed, by calling file.
-    pub(crate) failed_list_files_batches:
-        Vec<(Url, crate::cross_file::tar_source::ListFilesBatchFailure)>,
+    /// Source batches that failed closed, by calling file.
+    pub(crate) failed_source_batches: Vec<(Url, crate::cross_file::tar_source::SourceBatchFailure)>,
     /// Directories the walk couldn't list (or an entry it couldn't read),
     /// with the error, so files under them may be missing from `discovered`.
     pub(crate) unlisted: Vec<(PathBuf, String)>,
 }
 
 /// [`scan_workspace_with_box_context`], also reporting the discovered files,
-/// the ones it couldn't process, and failed `list.files()` batches.
+/// the ones it couldn't process, and failed source batches.
 pub(crate) fn scan_workspace_reporting(
     folders: &[Url],
     max_chain_depth: usize,
@@ -14393,7 +14392,7 @@ pub(crate) fn scan_workspace_reporting(
         })
         .cloned()
         .collect();
-    let mut failed_list_files_batches = Vec::new();
+    let mut failed_source_batches = Vec::new();
 
     // Second pass: iteratively enrich metadata with inherited_working_directory
     // Track only files that need enrichment to avoid O(n²) behavior
@@ -14465,7 +14464,7 @@ pub(crate) fn scan_workspace_reporting(
     let mut discovered_modules = 0;
     while let Some((uri, depth)) = module_queue.pop_front() {
         let entry = entries.get_mut(&uri).expect("queued module was installed");
-        failed_list_files_batches.extend(
+        failed_source_batches.extend(
             finish_scanned_entry(
                 &uri,
                 entry,
@@ -14513,20 +14512,20 @@ pub(crate) fn scan_workspace_reporting(
     // The canonical derivation is now single-sourced through the event path
     // (`PackageInputs` → `derive_package_state`).
 
-    failed_list_files_batches.sort_by(|(a, x), (b, y)| {
+    failed_source_batches.sort_by(|(a, x), (b, y)| {
         (a.as_str(), x.line, x.column).cmp(&(b.as_str(), y.line, y.column))
     });
     let report = WorkspaceScanReport {
         discovered: file_paths,
         unprocessed,
-        failed_list_files_batches,
+        failed_source_batches,
         unlisted,
     };
     (entries, report)
 }
 
 /// The scan's last per-file stage: expand source batches, resolve selective
-/// imports, and compute artifacts. Returns the `list.files()` batches that
+/// imports, and compute artifacts. Returns the source batches that
 /// failed closed.
 fn finish_scanned_entry(
     uri: &Url,
@@ -14534,7 +14533,7 @@ fn finish_scanned_entry(
     workspace_root: Option<&Url>,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
     box_context: &crate::box_use::search_path::SearchPathContext,
-) -> Vec<crate::cross_file::tar_source::ListFilesBatchFailure> {
+) -> Vec<crate::cross_file::tar_source::SourceBatchFailure> {
     let metadata = Arc::make_mut(&mut entry.metadata);
     let finalized = crate::cross_file::tar_source::finalize_source_batches_reporting_failures(
         metadata,
@@ -14562,7 +14561,7 @@ fn finish_scanned_entry(
     } else {
         crate::cross_file::scope::ScopeArtifacts::default()
     });
-    finalized.list_files_failures
+    finalized.batch_failures
 }
 
 /// [`derive_workspace_dependency_graph`] over a scan's entries, indexing the
@@ -14577,7 +14576,7 @@ fn finish_scanned_entry(
 /// targets, hence the repeat. Admission follows the scan's own module pass:
 /// the same chain-depth bound and exclusions, and one 50,000-file cap across
 /// all rounds. When `report` is given, admitted files join its `discovered`
-/// list and their failed `list.files()` batches its failures, as scanned
+/// list and their failed source batches its failures, as scanned
 /// files do.
 pub(crate) fn derive_workspace_graph_admitting_modules(
     entries: &mut HashMap<Url, crate::workspace_index::IndexEntry>,
@@ -14616,8 +14615,8 @@ pub(crate) fn derive_workspace_graph_admitting_modules(
             report
                 .discovered
                 .extend(round.iter().filter_map(|uri| uri.to_file_path().ok()));
-            report.failed_list_files_batches.extend(failures);
-            report.failed_list_files_batches.sort_by(|(a, x), (b, y)| {
+            report.failed_source_batches.extend(failures);
+            report.failed_source_batches.sort_by(|(a, x), (b, y)| {
                 (a.as_str(), x.line, x.column).cmp(&(b.as_str(), y.line, y.column))
             });
         }
@@ -14645,7 +14644,7 @@ fn admit_local_module_targets(
     box_context: &crate::box_use::search_path::SearchPathContext,
     max_chain_depth: usize,
     limit: usize,
-    failures: &mut Vec<(Url, crate::cross_file::tar_source::ListFilesBatchFailure)>,
+    failures: &mut Vec<(Url, crate::cross_file::tar_source::SourceBatchFailure)>,
 ) -> Vec<Url> {
     let missing_targets = |entries: &HashMap<Url, crate::workspace_index::IndexEntry>,
                            uri: &Url| {

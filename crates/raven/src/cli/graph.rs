@@ -1039,23 +1039,23 @@ fn completeness(
             list(&no_full_text)
         ));
     }
-    if !scan.failed_list_files_batches.is_empty() {
-        let batches: Vec<String> = scan
-            .failed_list_files_batches
-            .iter()
-            .map(|(uri, failure)| {
-                format!(
-                    "{}:{}:{} (directory {:?}): {}",
-                    display_path(uri, root),
-                    failure.line + 1,
-                    failure.column + 1,
-                    failure.directory,
-                    failure.reason
-                )
-            })
-            .collect();
+    let mut failed_batches = BTreeMap::new();
+    for (uri, failure) in &scan.failed_source_batches {
+        failed_batches
+            .entry(failure.call)
+            .or_insert_with(Vec::new)
+            .push(format!(
+                "{}:{}:{} ({}): {}",
+                display_path(uri, root),
+                failure.line + 1,
+                failure.column + 1,
+                failure.argument,
+                failure.reason
+            ));
+    }
+    for (call, batches) in failed_batches {
         warnings.push(format!(
-            "{} list.files() source batch(es) failed and contributed no members: {}",
+            "{} {call} source batch(es) failed and contributed no members: {}",
             batches.len(),
             batches.join("; ")
         ));
@@ -1674,6 +1674,33 @@ mod tests {
             assert!(!row.syntax_errors, "{} has syntax_errors", row.path);
         }
         assert_eq!(report.files.len(), 2);
+    }
+
+    #[test]
+    fn tar_source_batch_over_cap_warns_and_has_no_members() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        for i in 0..1001 {
+            write(tmp.path(), &format!("shared/f{i}.R"), "");
+        }
+        write(
+            &workspace,
+            "_targets.R",
+            "targets::tar_source(\"../shared\")\n",
+        );
+        let report = report(&workspace, true);
+        assert!(report.edges.iter().all(|e| e.kind != "tar_source"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("1 tar_source() source batch(es) failed")
+                    && w.contains("_targets.R:1:")
+                    && w.contains("limit 1000")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(report.complete);
     }
 
     #[test]

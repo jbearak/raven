@@ -220,7 +220,7 @@ Raven does not run JAGS or `stanc`, validate dimensions, types, or distribution 
 <details markdown="1">
 <summary><code>targets::tar_source()</code> batches</summary>
 
-Static `targets::tar_source()` batches keep their ordered execution context during CLI analysis, including when the same script is selected more than once with different working-directory behavior. Scripts these batches load from outside the initial workspace scan are parsed and indexed before diagnostics run. This affects scope only: navigation, missing-file checks, and re-checking dependents after an edit still treat each source entry as one link.
+Static `targets::tar_source()` batches keep their ordered execution context during CLI analysis, including when the same script is selected more than once with different working-directory behavior. Raven skips the entire batch if a call selects more than 1,000 distinct script paths before project exclusions. Scripts these batches load from outside the initial workspace scan are parsed and indexed before diagnostics run. This affects scope only: navigation, missing-file checks, and re-checking dependents after an edit still treat each source entry as one link.
 
 </details>
 
@@ -383,7 +383,7 @@ Every line number is 0-based and every character counts UTF-16 code units, as in
 
 - `package_mode`: Raven analyzed the workspace as an R package.
 - `complete`: the workspace scan listed every directory it walked, and every file it found went through graph building. When it's `false`, `warnings` names the directories that couldn't be listed, such as one without read permission, says how many files couldn't be read or processed and how many the index's capacity evicted, and names files nested too deeply to analyze (see [Limitations](limitations.md#language-server)), whose links are missing. An oversized file still counts.
-- `warnings`: sentences for people, covering incomplete files, files without full text (backward call sites into them may be unfound), failed `list.files()` batches, and any mismatch between the graph and its records.
+- `warnings`: sentences for people, covering incomplete files, files without full text (backward call sites into them may be unfound), failed `list.files()` and `tar_source()` batches, and any mismatch between the graph and its records.
 - `files`: every indexed file and every edge endpoint, each with `path`, `indexed`, `exists`, `self_contained`, `syntax_errors`, and `working_directory` (`null`, or `{"raw", "resolved"}` for a `# raven: cd`).
 
 Each entry in `edges` is one stored link, including repeated calls and every file of a batch. Edges are sorted by `caller`, call-site position, `batch_ordinal`, `kind`, `origin`, and `target`:
@@ -420,7 +420,7 @@ Each entry in `dropped` is a call site Raven found that produced no edge: `calle
 - **Detected calls only.** A call Raven doesn't detect, such as a path built with `paste0()` or a call lost to a syntax error, is absent. `syntax_errors` flags files where that can happen.
 - **The workspace graph only.** Links that `raven check FILE.Rmd` adds for a named report aren't shown, and `.Rmd` and `.qmd` files appear only as endpoints.
 - **Implicit scope isn't an edge**: a package's `R/` namespace, testthat helpers, and `.Rprofile`.
-- **Losses before the graph sees a call aren't listed.** Batch expansion drops excluded members, and a failed `list.files()` batch contributes no members; `warnings` names each failed batch and why.
+- **Losses before the graph sees a call aren't listed.** Batch expansion drops excluded members, and a failed `list.files()` or `tar_source()` batch contributes no members. The `warnings` field names each failed batch and explains why it failed.
 - **Files indexed from outside the root contribute no edges of their own.**
 
 ## `raven parse`

@@ -740,7 +740,7 @@ This applies only to targets execution. It doesn't reach an ordinary `source()` 
 
 ### `targets::tar_source()` scripts
 
-Raven expands static `targets::tar_source()` calls and adds their `.R`/`.r` scripts to the same dependency and scope model as `source()`. The scripts run as one ordered batch. Each one sees `_targets.R` as it was before the call, plus the definitions, removals, and package attachments from earlier scripts. A later script replaces an earlier binding of the same name, and no script sees a later one.
+Raven expands static `targets::tar_source()` calls and adds their `.R`/`.r` scripts to the same dependency and scope model as `source()`. If a call selects more than 1,000 distinct script paths before project exclusions, Raven stops searching and skips the entire batch. The scripts run as one ordered batch. Each one sees `_targets.R` as it was before the call, plus the definitions, removals, and package attachments from earlier scripts. A later script replaces an earlier binding of the same name, and no script sees a later one.
 
 <details markdown="1">
 <summary>Which calls and files count, and in what order</summary>
