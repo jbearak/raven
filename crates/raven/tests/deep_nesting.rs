@@ -299,7 +299,11 @@ fn file_at_the_nesting_limit_is_analysed() {
     parse(ws.path(), &["f.R"]);
     raven(ws.path(), &["lint", "."], 0);
 
-    let mut server = Server::start(ws.path());
+    let mut server = Server::start(
+        ws.path(),
+        Command::new(env!("CARGO_BIN_EXE_raven")).arg("--stdio"),
+        Value::Null,
+    );
     open_and_query(&mut server, ws.path(), "f.R", &at_limit, &[], "function", 1);
     server.shutdown();
 }
@@ -721,7 +725,11 @@ fn language_server_recovers_from_excessive_nesting() {
     let source = excessive_chain();
     let ws = workspace(&[("chain.R", source.clone())]);
     let uri = url::Url::from_file_path(ws.path().join("chain.R")).unwrap();
-    let mut server = Server::start(ws.path());
+    let mut server = Server::start(
+        ws.path(),
+        Command::new(env!("CARGO_BIN_EXE_raven")).arg("--stdio"),
+        Value::Null,
+    );
     server.notify(
         "textDocument/didOpen",
         json!({"textDocument": {"uri": uri, "languageId": "r", "version": 1, "text": source}}),
