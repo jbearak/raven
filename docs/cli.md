@@ -861,7 +861,7 @@ raven packages fetch [OPTIONS]
 
 There are two modes:
 
-- **Plain `raven packages fetch`** computes the used set without R (a scan of your sources, plus `DESCRIPTION` `Depends`/`Imports`, `renv.lock` names, and transitive `Depends` from r-universe), skips base and recommended packages (known offline from the embedded base set), and fetches the rest from r-universe.
+- **Plain `raven packages fetch`** computes the used set without R (a scan of your sources, plus `DESCRIPTION` `Depends`/`Imports`, valid package names in `renv.lock`, and transitive `Depends` from r-universe), skips base and recommended packages (known offline from the embedded base set), and fetches the rest from r-universe.
 - **`raven packages fetch --missing-only`** is an optimization. When R is present with a populated library, it skips packages that are already installed, since those resolve from your local R library in the same CI run. When R is absent or `.libPaths()` is empty, nothing is skipped and it fetches everything. Passing `--missing-only` without R is **never an error**.
 
 <a id="options-2"></a>
@@ -918,7 +918,7 @@ raven packages freeze [OPTIONS]
 
 #### Freeze options
 
-- `--used` (default): capture only the packages the repo uses. The set is deliberately **broad**: packages referenced through `library`/`require`/`loadNamespace`/`requireNamespace`, the left-hand side of `::`/`:::`, everything in `renv.lock`, the repo's own `DESCRIPTION` `Depends`/`Imports`, and their transitive `Depends`. `LinkingTo` is excluded because it is C-level and has no R exports. For a `:::` reference, the package's exports are captured; its internal object names are not. Including too much costs nothing: the capture skips anything not installed.
+- `--used` (default): capture only the packages the repo uses. The set is deliberately **broad**: packages referenced through `library`/`require`/`loadNamespace`/`requireNamespace`, the left-hand side of `::`/`:::`, all valid package names in `renv.lock`, the repo's own `DESCRIPTION` `Depends`/`Imports`, and their transitive `Depends`. `LinkingTo` is excluded because it is C-level and has no R exports. For a `:::` reference, the package's exports are captured; its internal object names are not. Including too much costs nothing: the capture skips anything not installed.
 - `--installed` / `--all`: capture every package across the renv and system libraries, not just the used set.
 - `--output PATH`: where to write the file (default: `.raven/packages.json` at the workspace root).
 - `--workspace DIR`: workspace root to scan for usage and config (default: current directory).

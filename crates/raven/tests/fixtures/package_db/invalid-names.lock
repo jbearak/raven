@@ -1,0 +1,7 @@
+{
+  "Packages": {
+    "dplyr": { "Version": "1.1.4" },
+    "zz[1-5]": { "Version": "1.0" },
+    "../../etc/x": { "Version": "2.0" }
+  }
+}

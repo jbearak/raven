@@ -1,12 +1,13 @@
-//! Minimal `renv.lock` reader. `renv.lock` is JSON; its `Packages` object's keys
-//! are the locked package names. Per spec §7.2, the lockfile is a **set
-//! selector** (which packages to include), not a version oracle — so only names
-//! are read.
+//! Both `renv.lock` readers ignore invalid `Packages` keys because fetch uses
+//! the names as URL path segments. Names select packages for fetch and freeze.
+//! Pinned versions are used only for version-skew warnings.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Deserialize;
+
+use crate::r_subprocess::is_valid_package_name;
 
 #[derive(Debug, Deserialize)]
 struct RenvLockEntry {
@@ -34,7 +35,11 @@ pub fn read_renv_lock_package_names(path: &Path) -> anyhow::Result<Vec<String>> 
     }
     let text = crate::bounded_read::read_regular_to_string(path)?;
     let lock: RenvLock = serde_json::from_str(&text)?;
-    let mut names: Vec<String> = lock.packages.into_keys().collect();
+    let mut names: Vec<String> = lock
+        .packages
+        .into_keys()
+        .filter(|name| is_valid_package_name(name))
+        .collect();
     names.sort_unstable();
     names.dedup();
     Ok(names)
@@ -52,6 +57,7 @@ pub fn read_renv_lock_package_versions(path: &Path) -> anyhow::Result<HashMap<St
     Ok(lock
         .packages
         .into_iter()
+        .filter(|(name, _)| is_valid_package_name(name))
         .filter_map(|(name, entry)| entry.version.filter(|v| !v.is_empty()).map(|v| (name, v)))
         .collect())
 }
@@ -60,6 +66,23 @@ pub fn read_renv_lock_package_versions(path: &Path) -> anyhow::Result<HashMap<St
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn names_skip_invalid_lock_keys() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/package_db/invalid-names.lock");
+        assert_eq!(read_renv_lock_package_names(&path).unwrap(), ["dplyr"]);
+    }
+
+    #[test]
+    fn versions_skip_invalid_lock_keys() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/package_db/invalid-names.lock");
+        assert_eq!(
+            read_renv_lock_package_versions(&path).unwrap(),
+            HashMap::from([("dplyr".to_string(), "1.1.4".to_string())])
+        );
+    }
 
     #[test]
     fn reads_locked_package_names() {

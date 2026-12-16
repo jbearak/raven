@@ -1348,6 +1348,7 @@ fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> 
     })?;
     Command::new("curl")
         .args([
+            "--globoff",
             "--fail",
             "--location",
             "--silent",
@@ -2753,6 +2754,7 @@ mod tests {
     /// known packages, 404 for unknown ones.
     struct TestServer {
         addr: std::net::SocketAddr,
+        paths: std::sync::mpsc::Receiver<String>,
         _handle: std::thread::JoinHandle<()>,
     }
 
@@ -2785,14 +2787,17 @@ mod tests {
         fn start_mode(mode: ServerMode) -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
+            let (tx, paths) = std::sync::mpsc::channel();
             let handle = std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    std::thread::spawn(move || Self::handle_conn(stream, mode));
+                    let tx = tx.clone();
+                    std::thread::spawn(move || Self::handle_conn(stream, mode, tx));
                 }
             });
             TestServer {
                 addr,
+                paths,
                 _handle: handle,
             }
         }
@@ -2801,7 +2806,11 @@ mod tests {
             format!("http://127.0.0.1:{}", self.addr.port())
         }
 
-        fn handle_conn(mut stream: std::net::TcpStream, mode: ServerMode) {
+        fn handle_conn(
+            mut stream: std::net::TcpStream,
+            mode: ServerMode,
+            paths: std::sync::mpsc::Sender<String>,
+        ) {
             use std::io::{BufRead, BufReader, Write};
             let reader = BufReader::new(&stream);
             let request_line = match reader.lines().next() {
@@ -2814,6 +2823,7 @@ mod tests {
                 return;
             }
             let path = parts[1];
+            let _ = paths.send(path.to_owned());
 
             let not_found =
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -2884,6 +2894,42 @@ mod tests {
                 let _ = write!(stream, "{not_found}");
             }
         }
+    }
+
+    #[test]
+    fn run_curl_sends_one_literal_url() {
+        let server = TestServer::start(true);
+        let url = format!("{}/zz[1-5]", server.base_url());
+        super::run_curl(&url, super::MAX_ASSET_BYTES).unwrap();
+        assert_eq!(server.paths.try_iter().collect::<Vec<_>>(), ["/zz[1-5]"]);
+    }
+
+    #[tokio::test]
+    async fn run_fetch_skips_invalid_lock_keys() {
+        let server = TestServer::start(false);
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/package_db/invalid-names.lock"),
+            tmp.path().join("renv.lock"),
+        )
+        .unwrap();
+        super::run_fetch(
+            super::FetchArgs {
+                missing_only: false,
+                fail_on_missing: false,
+                output: ".raven/packages.json".into(),
+                workspace: Some(tmp.path().to_owned()),
+                base_urls: vec![server.base_url()],
+            },
+            WorkspaceTrust::Trusted,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            server.paths.try_iter().collect::<Vec<_>>(),
+            ["/api/packages/dplyr"]
+        );
     }
 
     #[test]
