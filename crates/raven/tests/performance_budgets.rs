@@ -729,7 +729,8 @@ fn check_mutual_bindings(n: usize) {
                     writeln!(code, "source(\"f{j}.R\")").unwrap();
                 }
             }
-            writeln!(code, "w{i} <- v{i}").unwrap();
+            // Keep the local use and force a real cross-file lookup too.
+            writeln!(code, "w{i} <- v{i} + v{}", (i + 1) % n).unwrap();
             code
         })
         .collect();
@@ -740,6 +741,7 @@ fn check_mutual_bindings(n: usize) {
             .any(|m| m.starts_with("Circular dependency:"))
     );
     assert!(!messages.iter().any(|m| m.contains("v0 is not defined")));
+    assert!(!messages.iter().any(|m| m.contains("v1 is not defined")));
 }
 
 #[test]

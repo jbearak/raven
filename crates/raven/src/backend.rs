@@ -2085,7 +2085,7 @@ struct TraversalTruncationState {
     depth_baseline: AtomicU64,
     visited_budget_notified: AtomicBool,
     scope_frames_baseline: AtomicU64,
-    scope_frames_notified: AtomicBool,
+    scope_frames_notified_revision: AtomicU64,
 }
 
 impl TraversalTruncationState {
@@ -2114,9 +2114,18 @@ impl TraversalTruncationState {
         !self.visited_budget_notified.swap(true, Ordering::AcqRel)
     }
 
+    fn should_show_scope_frames_notice(&self, revision: u64) -> bool {
+        // Reserve zero for "no notice yet", including on a fresh graph at revision 0.
+        let stamp = revision.wrapping_add(1);
+        self.scope_frames_notified_revision
+            .swap(stamp, Ordering::AcqRel)
+            != stamp
+    }
+
     fn reset_notice_throttle(&self) {
         self.visited_budget_notified.store(false, Ordering::Release);
-        self.scope_frames_notified.store(false, Ordering::Release);
+        self.scope_frames_notified_revision
+            .store(0, Ordering::Release);
     }
 }
 
@@ -17195,19 +17204,23 @@ async fn check_and_warn_traversal_truncation(
     client: &Client,
     traversal_truncation: &TraversalTruncationState,
 ) {
-    let (visited_budget_total, depth_total, scope_frames_total, max_visited, max_chain_depth) = {
+    let (delta, show_scope_notice, max_visited, max_chain_depth) = {
         let state = state_arc.read().await;
+        let graph = &state.cross_file_graph;
+        let delta = traversal_truncation.consume_delta(
+            graph.visited_budget_truncations(),
+            graph.depth_truncations(),
+            graph.scope_frame_truncations(),
+        );
+        let show_scope_notice = delta.scope_frames > 0
+            && traversal_truncation.should_show_scope_frames_notice(graph.edge_revision());
         (
-            state.cross_file_graph.visited_budget_truncations(),
-            state.cross_file_graph.depth_truncations(),
-            state.cross_file_graph.scope_frame_truncations(),
+            delta,
+            show_scope_notice,
             state.cross_file_config.max_transitive_dependents_visited,
             state.cross_file_config.max_chain_depth,
         )
     };
-
-    let delta =
-        traversal_truncation.consume_delta(visited_budget_total, depth_total, scope_frames_total);
     if delta.total() == 0 {
         return;
     }
@@ -17230,13 +17243,9 @@ async fn check_and_warn_traversal_truncation(
         }
     }
 
-    if delta.scope_frames > 0
-        && !traversal_truncation
-            .scope_frames_notified
-            .swap(true, Ordering::AcqRel)
-    {
+    if show_scope_notice {
         client.show_message(MessageType::WARNING, format!(
-            "Raven reached the limit of {} recursive steps per scope query in a source() cycle. Some diagnostics may be incomplete. Break the cycle to restore complete analysis.",
+            "Raven reached the limit of {} recursive steps per file analysis in a source() cycle. Some diagnostics may be incomplete. Break the cycle to restore complete analysis.",
             crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT,
         )).await;
     }
@@ -33261,6 +33270,16 @@ mod tests {
             assert_eq!(delta.scope_frames, 2);
             assert_eq!(delta.visited_budget, 2);
             assert_eq!(delta.depth, 2);
+        }
+
+        #[test]
+        fn scope_frames_notice_is_throttled_per_graph_revision() {
+            let state = TraversalTruncationState::default();
+
+            assert!(state.should_show_scope_frames_notice(0));
+            assert!(!state.should_show_scope_frames_notice(0));
+            assert!(state.should_show_scope_frames_notice(1));
+            assert!(!state.should_show_scope_frames_notice(1));
         }
 
         #[test]

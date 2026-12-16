@@ -39,9 +39,9 @@
 //     scope is the full closure, and a shallower-or-equal reach has at least as
 //     much depth budget, so it resolves the identical full subtree; the deepest
 //     `compute_depth` seen is kept to maximize reuse.
-// The cache is consulted only in acyclic graphs (a cycle makes the scope
-// visited-dependent — the same guard `ForwardChildMemo` uses), and only at full
-// EOF (`MAX,MAX`) resolutions of a standalone file at `current_depth >= 1` (so
+// This persistent cache has no visited-path key, so it still requires an
+// acyclic graph even when the per-query memo can reuse some children. Only full
+// EOF (`MAX,MAX`) resolutions of a standalone file at `current_depth >= 1` qualify (so
 // the depth-0 `base_exports` injection, which only the own-root query receives,
 // never enters a cached scope).
 //

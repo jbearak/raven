@@ -1800,7 +1800,7 @@ fn format_traversal_budget_note(state: &crate::state::WorldState) -> Option<Stri
     }
     if frame_trunc > 0 {
         lines.push(format!(
-            "cyclic source() resolution reached the limit of {} recursive steps per scope query. Some bindings may be missing and undefined-variable warnings may be false positives. Break the source() cycle to restore complete analysis.",
+            "cyclic source() resolution reached the limit of {} recursive steps per file analysis. Some bindings may be missing and undefined-variable warnings may be false positives. Break the source() cycle to restore complete analysis.",
             crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT
         ));
     }
@@ -2574,9 +2574,10 @@ mod tests {
     fn traversal_budget_note_reports_cyclic_scope_truncation_from_snapshot() {
         let state = crate::state::WorldState::new();
         let snapshot = state.cross_file_graph.extract_subgraph(&Default::default());
-        snapshot.record_scope_frame_truncation();
+        snapshot.clone().record_scope_frame_truncation();
         let note = super::format_traversal_budget_note(&state).unwrap();
         assert!(note.contains("cyclic source()"));
+        assert!(note.contains("per file analysis"));
         assert!(note.contains(&crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT.to_string()));
         assert!(!note.contains("maxChainDepth"));
     }

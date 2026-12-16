@@ -508,7 +508,7 @@ Two settings limit how much of the `source()` graph Raven explores.
 - **`raven.crossFile.maxTransitiveDependentsVisited`** (default `50000`): the most files Raven visits while building one file's neighborhood.
 - **`raven.crossFile.maxChainDepth`** (default `64`): the deepest chain Raven follows.
 
-A cycle can send Raven through the same files in many different orders. When a graph contains a cycle, Raven also limits each scope query to 8,192 recursive steps, including repeat visits. This limit is fixed. Raven still checks definitions in the file you opened.
+A cycle can send Raven through the same files in many different orders. Raven allows 8,192 recursive steps per file analysis for files in a cycle, including repeat visits. Steps through files outside the cycle don't count toward this fixed limit. Raven still checks definitions in the file you opened.
 
 If Raven stops following links, some definitions may be missing from scope and you may see **false `undefined-variable` warnings**. The editor warns you when Raven reaches the file count or cyclic scope limit. `raven check` includes a note with the diagnostics on stdout for `text` output, or on stderr for `json` and `sarif` (see [Output streams](cli.md#output-streams)).
 

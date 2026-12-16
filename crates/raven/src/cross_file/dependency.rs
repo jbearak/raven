@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 use tower_lsp::lsp_types::{Diagnostic, Url};
 
 pub(crate) mod export;
@@ -965,12 +965,9 @@ pub struct DependencyGraph {
     /// Resolution happens on detached subgraphs. Share this counter with
     /// the owning graph so both CLI and editor can report partial results.
     scope_frame_truncations: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Memoized "does this graph contain any source cycle" answer, tagged with
-    /// the `edge_revision` it was computed at. Consumed by the forward-child
-    /// scope memo (issue #472), which must disable itself on cyclic graphs
-    /// because a child's resolved scope is only a pure function of its key when
-    /// no cycle is reachable from it. Recomputed on edge-revision change.
-    any_cycle_cache: std::sync::RwLock<Option<(u64, bool)>>,
+    /// Files in cyclic strongly connected components of the forward graph.
+    /// Cleared by `bump_edge_revision`, initialized once even for concurrent readers.
+    cyclic_files: OnceLock<HashSet<Url>>,
     /// Each file's latest edge plan, kept only when tracing is on (`raven
     /// graph`, and every graph under `cfg(test)`). The language server never
     /// traces. Clones and extracted subgraphs start with an empty trace.
@@ -1009,7 +1006,7 @@ impl Default for DependencyGraph {
             visited_budget_truncations: std::sync::atomic::AtomicU64::new(0),
             depth_truncations: std::sync::atomic::AtomicU64::new(0),
             scope_frame_truncations: Default::default(),
-            any_cycle_cache: std::sync::RwLock::new(None),
+            cyclic_files: OnceLock::new(),
             trace: traces_by_default(),
         }
     }
@@ -1024,6 +1021,7 @@ impl Clone for DependencyGraph {
         Self {
             forward: self.forward.clone(),
             backward: self.backward.clone(),
+            scope_frame_truncations: self.scope_frame_truncations.clone(),
             ..Self::default()
         }
     }
@@ -1047,6 +1045,12 @@ impl std::fmt::Debug for DependencyGraph {
 impl DependencyGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn bump_edge_revision(&mut self) {
+        self.cyclic_files.take();
+        self.edge_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Turn plan tracing on (an empty trace) or off. Set before the first
@@ -1284,8 +1288,7 @@ impl DependencyGraph {
         // non_lending flip invalidates those caches too, but deliberately does
         // not set `edges_changed`: lending policy is not a revalidation edge.
         if revision_identity_changed {
-            self.edge_revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.bump_edge_revision();
         }
 
         // Log total edge count after update
@@ -1408,8 +1411,7 @@ impl DependencyGraph {
         // Remove edges where this file is the child
         self.remove_backward_edges(uri);
         if had_forward || had_backward {
-            self.edge_revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.bump_edge_revision();
         }
     }
 
@@ -2108,8 +2110,7 @@ impl DependencyGraph {
         }
 
         if changed {
-            self.edge_revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.bump_edge_revision();
         }
 
         changed
@@ -2379,83 +2380,67 @@ impl DependencyGraph {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Whether this graph contains **any** `source()` cycle.
-    ///
-    /// Used by the forward-child scope memo (issue #472): a child file's
-    /// resolved scope is only a pure function of its memo key
-    /// `(child_uri, path_fp, pkg_fp)` when no cycle is reachable from it. A
-    /// cycle anywhere in the child's neighborhood (including its *backward*
-    /// parent walk) makes parts of the scope (e.g. the visited-order `chain`,
-    /// and potentially the parent-prefix symbol set) depend on traversal state,
-    /// so the memo must disable itself on cyclic graphs. Computing this once
-    /// (cached by `edge_revision`) lets the resolver gate cheaply.
-    ///
-    /// Iterative 3-color DFS over forward edges; `O(V + E)` on a miss, `O(1)`
-    /// on a hit.
+    /// Whether this graph contains any `source()` cycle, including self-sources.
     pub fn contains_cycle(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        let revision = self.edge_revision.load(Ordering::Acquire);
-        if let Ok(guard) = self.any_cycle_cache.read()
-            && let Some((cached_rev, cached)) = *guard
-            && cached_rev == revision
-        {
-            return cached;
-        }
+        !self.cyclic_files().is_empty()
+    }
 
-        // 3-color DFS: White (unseen), Gray (on stack), Black (done). A forward
-        // edge into a Gray node is a back-edge → cycle.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Color {
-            Gray,
-            Black,
-        }
-        let mut color: HashMap<&Url, Color> = HashMap::new();
-        let mut found = false;
-        // Rooting over `self.forward.keys()` is complete: every node on a cycle
-        // has an outgoing edge that continues the cycle, so it appears as a
-        // `forward` key. `update_file` records both `source()` and
-        // backward-directive edges in `forward` (see
-        // `test_backward_directive_creates_edge`), so no cycle-capable node is
-        // reachable only through the `backward` map.
-        // Stack frames: (node, index-of-next-child-to-visit).
-        'outer: for root in self.forward.keys() {
-            if color.contains_key(root) {
-                continue;
-            }
-            let mut stack: Vec<(&Url, usize)> = vec![(root, 0)];
-            color.insert(root, Color::Gray);
-            while let Some(&(node, idx)) = stack.last() {
-                let next = self.forward.get(node).and_then(|e| e.get(idx));
-                match next {
-                    Some(edge) => {
-                        if let Some(top) = stack.last_mut() {
-                            top.1 += 1;
-                        }
-                        let to = &edge.to;
-                        match color.get(to) {
-                            Some(Color::Gray) => {
-                                found = true;
-                                break 'outer;
-                            }
-                            Some(Color::Black) => {}
-                            None => {
-                                color.insert(to, Color::Gray);
-                                stack.push((to, 0));
-                            }
-                        }
-                    }
-                    None => {
-                        color.insert(node, Color::Black);
+    /// Only members of a cycle spend the scope frame budget. Iterative
+    /// Kosaraju traversal keeps long chains off the call stack and costs
+    /// O(V + E) once per edge revision. Build the transpose from `forward`:
+    /// a trimmed graph's `backward` index omits non-lending edges. Files
+    /// without outgoing edges cannot be in a cycle.
+    pub(crate) fn cyclic_files(&self) -> &HashSet<Url> {
+        self.cyclic_files.get_or_init(|| {
+            let mut seen = HashSet::new();
+            let mut order = Vec::new();
+            let mut reverse: HashMap<&Url, Vec<&Url>> = HashMap::new();
+            let mut cyclic = HashSet::new();
+            let mut stack = Vec::new();
+            for root in self.forward.keys() {
+                if !seen.insert(root) {
+                    continue;
+                }
+                stack.push((root, self.forward[root].iter()));
+                while let Some((node, edges)) = stack.last_mut() {
+                    let Some(edge) = edges.next() else {
+                        order.push(*node);
                         stack.pop();
+                        continue;
+                    };
+                    let child = &edge.to;
+                    let Some(children) = self.forward.get(child) else {
+                        continue;
+                    };
+                    if child == *node {
+                        cyclic.insert(child.clone());
+                    }
+                    reverse.entry(child).or_default().push(*node);
+                    if seen.insert(child) {
+                        stack.push((child, children.iter()));
                     }
                 }
             }
-        }
 
-        if let Ok(mut guard) = self.any_cycle_cache.write() {
-            *guard = Some((revision, found));
-        }
-        found
+            // Each reverse walk in decreasing finish order is one SCC.
+            let mut pending = Vec::new();
+            for root in order.into_iter().rev() {
+                if !seen.remove(root) {
+                    continue;
+                }
+                pending.push(root);
+                while let Some(node) = pending.pop() {
+                    for &parent in reverse.get(node).into_iter().flatten() {
+                        if seen.remove(parent) {
+                            cyclic.insert(root.clone());
+                            cyclic.insert(parent.clone());
+                            pending.push(parent);
+                        }
+                    }
+                }
+            }
+            cyclic
+        })
     }
 
     /// Return the `(neighborhood, subgraph)` pair for `uri`, sharing the
@@ -4014,6 +3999,19 @@ mod tests {
             graph.contains_cycle(),
             "adding c -> a must flip the cached contains_cycle answer"
         );
+        assert_eq!(graph.cyclic_files().len(), 3);
+
+        // Changing c -> a to c -> b leaves the graph cyclic, but a is
+        // now only an upstream caller and must regain ordinary memoization.
+        graph.update_file(
+            &c,
+            &make_meta_with_source("b.R", 1),
+            Some(&workspace_root()),
+            |_| None,
+        );
+        assert_eq!(graph.cyclic_files(), &HashSet::from([b, c.clone()]));
+        graph.remove_file(&c);
+        assert!(!graph.contains_cycle());
     }
 
     #[test]

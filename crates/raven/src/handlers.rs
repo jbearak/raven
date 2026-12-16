@@ -2384,7 +2384,7 @@ impl DiagnosticsSnapshot {
         if let Some(stream) = &mut stream
             && self.source_effects() == SourceEffects::Bindings
         {
-            stream.skip_definition_only_leaf_prefixes();
+            stream.skip_redundant_child_prefixes();
         }
         f(stream.as_mut())
     }
@@ -10373,6 +10373,36 @@ fn first_direct_exports(snapshot: &DiagnosticsSnapshot, uri: &Url) -> HashMap<St
     exports
 }
 
+/// On a cycle, avoid a potentially truncated walk when every use is
+/// already bound by an earlier top-level definition. Ordinary forward
+/// sources only fill missing names. Removals, local sources and other
+/// effects require the normal resolver. Compare the effect line, not the
+/// assignment anchor: an assignment does not bind its own RHS.
+fn uses_only_earlier_bindings(artifacts: &scope::ScopeArtifacts, used: &[(String, Node)]) -> bool {
+    let mut bound = HashMap::new();
+    for event in &artifacts.timeline {
+        match event {
+            scope::ScopeEvent::Def {
+                symbol,
+                visible_from_line,
+                function_scope: None,
+                ..
+            } => {
+                bound
+                    .entry(symbol.name.as_ref())
+                    .or_insert(*visible_from_line);
+            }
+            scope::ScopeEvent::Source { source, .. } if source.inherits_symbols() => {}
+            _ => return false,
+        }
+    }
+    used.iter().all(|(name, node)| {
+        bound
+            .get(name.as_str())
+            .is_some_and(|&line| (line as usize) < node.start_position().row)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_undefined_variables_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
@@ -10472,7 +10502,14 @@ fn collect_undefined_variables_from_snapshot(
     // A file can consist entirely of source() calls. These names never
     // produce a finding here, so discard them before building either scope.
     used.retain(|(name, _)| !is_reserved_word(name) && !is_builtin(name));
-    if used.is_empty() {
+    if used.is_empty()
+        || (snapshot.cross_file_graph.cyclic_files().contains(uri)
+            && snapshot.source_effects() == SourceEffects::Bindings
+            && snapshot
+                .artifacts_map
+                .get(uri)
+                .is_some_and(|a| uses_only_earlier_bindings(a, &used)))
+    {
         return;
     }
 

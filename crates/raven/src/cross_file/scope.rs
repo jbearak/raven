@@ -1723,13 +1723,10 @@ fn merge_child_source_attachments(
 /// (parent-prefix) walk's `visited` map, a child file the backward walk already
 /// resolved gets re-resolved when reached again as a forward source — a ~7%
 /// regression on `raven check` of dense, hub-heavy workspaces. A forward
-/// `source()` always resolves its child at EOF `(MAX, MAX)`, and the child's
-/// resolved scope is a deterministic function of `(child_uri, path context,
-/// attached package set)` *as long as the child is not part of a source cycle*
-/// (a cyclic child's scope additionally depends on which ancestors were already
-/// visited — see the revisit guard in `scope_at_position_with_graph_recursive`).
-/// This memo caches that scope so each distinct `(child, context, packages)` is
-/// resolved once per top-level query.
+/// `source()` always resolves its child at EOF `(MAX, MAX)`. Cache acyclic
+/// children per context and package set, distinguishing any cyclic ancestors
+/// by their visited positions. Cyclic children and revisits in a cyclic
+/// neighborhood still use the resolver's path-sensitive position guard.
 ///
 /// Lifetime discipline mirrors [`ParentPrefixCache`]: one instance per
 /// top-level scope query (or per [`ScopeStream`]); **never** shared across
@@ -1739,26 +1736,20 @@ fn merge_child_source_attachments(
 #[derive(Debug, Default)]
 pub(crate) struct ForwardChildMemo {
     /// Scope values cannot be shared between all phases, but a cyclic
-    /// traversal must charge every recursive call to the same query.
+    /// traversal must charge all visits to cyclic files to the same budget.
     frames: std::rc::Rc<std::cell::Cell<usize>>,
     /// Value is `(scope, compute_depth)`. Only **depth-truncation-free** scopes
     /// (empty `depth_exceeded`) are stored, and `compute_depth` records the
     /// `current_depth` they were resolved at. A child's EOF scope is otherwise
     /// independent of `current_depth` (the only depth effect is max-depth
     /// truncation, and cycles — the other source of depth/visited dependence —
-    /// are excluded wholesale). A stored entry is therefore safe to reuse for
+    /// are excluded from reuse). A stored entry is therefore safe to reuse for
     /// any reach at depth `<= compute_depth` (equal-or-larger budget yields the
     /// identical full subtree); reuse at a deeper reach is refused because the
     /// deeper reach might truncate. This keeps the memo byte-equivalent to the
     /// un-memoized resolver even when `maxChainDepth` is small enough to
     /// truncate (issue #472 / #473).
     entries: HashMap<ForwardChildKey, (Arc<ScopeAtPosition>, usize)>,
-    /// Cached "does the graph contain a source cycle" answer for this query.
-    /// The memo must disable itself on cyclic graphs; the answer is invariant
-    /// for the memo's lifetime, so it is computed once (via the graph's own
-    /// edge-revision-cached `contains_cycle`) and reused, avoiding a per-child
-    /// atomic load + `RwLock` read in dense graphs.
-    graph_has_cycle: std::cell::Cell<Option<bool>>,
     /// Issue #483 (WI2b): handle to the persistent cross-snapshot
     /// `StandaloneScopeCache` plus the `WorldState`-captured key components
     /// (`edge_revision`, `package_config_generation`). `None` outside the
@@ -1783,8 +1774,9 @@ pub(crate) struct ForwardChildMemo {
 
 /// Cyclic paths depend on the full visited map, including the position
 /// of every ancestor. Memoizing by URI and position alone changes scope.
-/// Count attempted recursive frames (including revisits) across both
-/// directions. Acyclic walks and the root file's own events are exempt.
+/// Count expanded recursive frames (including wider revisits) across both
+/// directions only for files in a source cycle. Acyclic files in the
+/// same neighborhood and the root file's own events are exempt.
 pub(crate) const CYCLIC_SCOPE_FRAME_LIMIT: usize = 8192;
 
 impl ForwardChildMemo {
@@ -1796,16 +1788,16 @@ impl ForwardChildMemo {
         })
     }
 
-    fn allow_frame(&self, graph: &super::dependency::DependencyGraph) -> bool {
+    fn allow_frame(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
+        if !graph.cyclic_files().contains(uri) {
+            return true;
+        }
         let count = self.frames.get();
         if count < CYCLIC_SCOPE_FRAME_LIMIT {
             self.frames.set(count + 1);
             return true;
         }
         if count == CYCLIC_SCOPE_FRAME_LIMIT {
-            if !graph.contains_cycle() {
-                return true;
-            }
             graph.record_scope_frame_truncation();
             self.frames.set(count + 1);
         }
@@ -1823,13 +1815,18 @@ impl ForwardChildMemo {
         uri: &Url,
         site: (u32, u32),
     ) {
-        if depth == 0 || self.allow_frame(graph) {
+        if depth == 0 || self.allow_frame(graph, uri) {
             cutoffs.push((uri.clone(), site.0, site.1));
         }
     }
 
     fn truncated(&self) -> bool {
         self.frames.get() > CYCLIC_SCOPE_FRAME_LIMIT
+    }
+
+    /// An exhausted cyclic walk must still follow unrelated acyclic edges.
+    fn blocked(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
+        self.truncated() && graph.cyclic_files().contains(uri)
     }
 
     /// Construct a memo seeded with the WI2b persistent-cache context (issue
@@ -1842,26 +1839,6 @@ impl ForwardChildMemo {
             standalone_ctx: ctx,
             ..Self::default()
         })
-    }
-}
-
-/// Whether the graph contains any source cycle, cached on the memo for the
-/// query's lifetime (the answer is invariant within a query). Shared by
-/// [`resolve_forward_child_memoized`] and the WI2b standalone-cache hook so
-/// both gate on the identical "acyclic" precondition without each re-locking
-/// the graph per call.
-fn forward_memo_graph_has_cycle(
-    memo: &std::cell::RefCell<ForwardChildMemo>,
-    graph: &super::dependency::DependencyGraph,
-) -> bool {
-    let m = memo.borrow();
-    match m.graph_has_cycle.get() {
-        Some(c) => c,
-        None => {
-            let c = graph.contains_cycle();
-            m.graph_has_cycle.set(Some(c));
-            c
-        }
     }
 }
 
@@ -2037,6 +2014,8 @@ where
 /// changes a forward child's EOF scope, so a hit is byte-for-byte identical to
 /// a fresh resolution:
 /// - `child_uri`
+/// - `cycle_fp`: visited positions in cyclic components (see
+///   [`forward_child_cycle_fingerprint`]).
 /// - `path_fp`: hash of the child's effective [`crate::cross_file::path_resolve::PathContext`] (file_path,
 ///   working_directory, inherited_working_directory, workspace_root), which
 ///   governs how the child resolves *its own* `source()` paths (and whether the
@@ -2065,6 +2044,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ForwardChildKey {
     child_uri: Url,
+    cycle_fp: u64,
     path_fp: u64,
     pkg_fp: u64,
     attached_pkg_fp: u64,
@@ -2147,20 +2127,35 @@ fn bump_forward_child_compute_count() {
 #[inline(always)]
 fn bump_forward_child_compute_count() {}
 
+/// An acyclic child shared by both sides of a cycle can inherit a different
+/// prefix depending on which side has already been visited. Separate those
+/// contexts without distinguishing unrelated acyclic paths. Return `None`
+/// for a cyclic child or a revisit in a mixed graph: the recursive position
+/// guard can return an empty or partial scope, which must never be reused.
+fn forward_child_cycle_fingerprint(
+    graph: &super::dependency::DependencyGraph,
+    child_uri: &Url,
+    visited: &HashMap<Url, (u32, u32)>,
+) -> Option<u64> {
+    let cyclic = graph.cyclic_files();
+    if cyclic.is_empty() {
+        return Some(0);
+    }
+    if cyclic.contains(child_uri) || visited.contains_key(child_uri) {
+        return None;
+    }
+    let mut positions: Vec<_> = visited
+        .iter()
+        .filter(|(u, _)| cyclic.contains(*u))
+        .collect();
+    positions.sort_unstable();
+    let mut hash = DefaultHasher::new();
+    positions.hash(&mut hash);
+    Some(hash.finish())
+}
+
 /// Resolve a forward-sourced child's EOF scope, consulting [`ForwardChildMemo`].
-///
-/// `compute` is the closure that performs the actual (expensive) recursive
-/// resolution on a miss. Memoization is skipped — `compute` is run directly and
-/// nothing is cached — when the graph contains **any** source cycle
-/// (`graph.contains_cycle()`). A cycle reachable from the child (including
-/// through its *backward* parent walk) makes parts of the resolved scope depend
-/// on traversal/`visited` state, so the scope is no longer a pure function of
-/// the key. Checking "the child itself is in a cycle" is insufficient: an
-/// acyclic child whose ancestors form a cycle (e.g. a shared file sourced by
-/// both legs of an `a ↔ b` cycle) is also visited-dependent. Cycles are rare;
-/// disabling the memo wholesale on cyclic graphs keeps the common acyclic case
-/// (the `worldwide` repo) fully memoized. On a hit the cached scope is cloned
-/// (cheap relative to re-resolution — see the issue's lazy-clone finding).
+/// A missing `cycle_fp` forces a fresh resolution.
 ///
 /// `provider_fp` is the `DataAliasProvider` identity (see [`ForwardChildKey`]);
 /// it keeps the backward walk's `None`-provider children from colliding with
@@ -2175,8 +2170,8 @@ fn bump_forward_child_compute_count() {}
 #[allow(clippy::too_many_arguments)]
 fn resolve_forward_child_memoized(
     memo: &std::cell::RefCell<ForwardChildMemo>,
-    graph: &super::dependency::DependencyGraph,
     child_uri: &Url,
+    cycle_fp: Option<u64>,
     path_fp: u64,
     provider_fp: usize,
     prefer_supplied_path_context: bool,
@@ -2186,14 +2181,10 @@ fn resolve_forward_child_memoized(
     is_cancelled: &dyn Fn() -> bool,
     compute: impl FnOnce() -> ScopeAtPosition,
 ) -> ScopeAtPosition {
-    // A cycle anywhere in the graph makes child scopes visited-dependent.
-    // `contains_cycle` is invariant for this query, so compute it once and
-    // cache it on the memo rather than re-locking the graph for every child.
-    let has_cycle = forward_memo_graph_has_cycle(memo, graph);
-    if forward_child_memo_disabled() || has_cycle {
+    let Some(cycle_fp) = cycle_fp.filter(|_| !forward_child_memo_disabled()) else {
         bump_forward_child_compute_count();
         return compute();
-    }
+    };
     let pkg_fp = package_set_fingerprint(packages_for_child);
     let attached_pkg_fp = if packages_for_child == attached_packages_for_child {
         // `library()` / `require()` are overwhelmingly the common case: every
@@ -2205,6 +2196,7 @@ fn resolve_forward_child_memoized(
     };
     let key = ForwardChildKey {
         child_uri: child_uri.clone(),
+        cycle_fp,
         path_fp,
         pkg_fp,
         attached_pkg_fp,
@@ -2225,10 +2217,10 @@ fn resolve_forward_child_memoized(
     }
     bump_forward_child_compute_count();
     let computed = compute();
-    // Never cache a scope produced by a cancelled (hence partial) resolution: it
+    // Never cache a scope cut short by cancellation or the frame limit: it
     // can have an empty `depth_exceeded` yet be incomplete, which would fail the
     // "empty depth_exceeded ⟹ fully resolved" invariant the reuse rule relies on.
-    if is_cancelled() {
+    if is_cancelled() || memo.borrow().truncated() {
         return computed;
     }
     // Cache only depth-truncation-free scopes (depth-independent for any
@@ -8264,8 +8256,8 @@ where
     });
 
     for edge in parent_edges {
-        if forward_child_memo.borrow().truncated() {
-            break;
+        if forward_child_memo.borrow().blocked(graph, &edge.from) {
+            continue;
         }
         // Get call site position for filtering
         let call_site_line = edge.call_site_line.unwrap_or(u32::MAX);
@@ -8833,7 +8825,7 @@ where
     let mut rolling_origins = initial_scope.package_origins.clone();
 
     for source in members {
-        if is_cancelled() || forward_child_memo.borrow().truncated() {
+        if is_cancelled() {
             break;
         }
         let ordinal = source.tar_source_ordinal;
@@ -8854,6 +8846,9 @@ where
         let Some(child_uri) = child_uri else {
             continue;
         };
+        if forward_child_memo.borrow().blocked(graph, &child_uri) {
+            continue;
+        }
         if current_depth + 1 >= max_depth {
             forward_child_memo.borrow().record_depth_cutoff(
                 graph,
@@ -9144,10 +9139,6 @@ where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
     G: Fn(&Url) -> Option<std::sync::Arc<super::types::CrossFileMetadata>>,
 {
-    if current_depth > 0 && !forward_child_memo.borrow().allow_frame(graph) {
-        return ScopeAtPosition::default();
-    }
-
     // Issue #483 (WI2b): persistent cross-snapshot cache for a `# raven:
     // standalone` callee's isolated EOF scope. The hook fires only for an EOF
     // resolution of a standalone file at depth >= 1 with canonical inputs (no
@@ -9201,7 +9192,7 @@ where
         // between the two borrows, so the clone is guaranteed `Some`.
         let ctx = if forward_child_memo.borrow().standalone_ctx.is_some()
             && get_metadata(uri).is_some_and(|m| m.standalone)
-            && !forward_memo_graph_has_cycle(forward_child_memo, graph)
+            && !graph.contains_cycle()
         {
             forward_child_memo.borrow().standalone_ctx.clone()
         } else {
@@ -9305,6 +9296,10 @@ where
     } else {
         false
     };
+    // A visit rejected by the position guard does no recursive work.
+    if current_depth > 0 && !forward_child_memo.borrow().allow_frame(graph, uri) {
+        return ScopeAtPosition::default();
+    }
     visited.insert(uri.clone(), (line, column));
     if !is_revisit {
         scope.chain.push(uri.clone());
@@ -9664,13 +9659,6 @@ where
         }
     };
     for event in &artifacts.timeline {
-        if matches!(
-            event,
-            ScopeEvent::Source { .. } | ScopeEvent::SourceBatch { .. }
-        ) && forward_child_memo.borrow().truncated()
-        {
-            continue;
-        }
         let (event_owner, visibility) = query.evaluate(event);
         if visibility == EventVisibility::Hidden {
             // A `source(local = TRUE)` inside a top-level `local()` block is
@@ -9772,6 +9760,9 @@ where
                 }
 
                 if let Some(child_uri) = child_uri {
+                    if forward_child_memo.borrow().blocked(graph, &child_uri) {
+                        continue;
+                    }
                     // Check if we would exceed max depth
                     if current_depth + 1 >= max_depth {
                         forward_child_memo.borrow().record_depth_cutoff(
@@ -9986,8 +9977,12 @@ where
                         );
                         resolve_forward_child_memoized(
                             forward_child_memo,
-                            graph,
                             &child_uri,
+                            forward_child_cycle_fingerprint(
+                                graph,
+                                &child_uri,
+                                forward_visited_base.as_ref().unwrap_or(visited),
+                            ),
                             path_fp,
                             provider_fp,
                             child_prefer_supplied_path_context,
@@ -10699,7 +10694,7 @@ where
     queried_uri: &'a Url,
     artifacts: Arc<ScopeArtifacts>,
     r6_methods: Option<r6::ResolvedScopes>,
-    skip_leaf_prefixes: bool,
+    skip_redundant_child_prefixes: bool,
     source_edges: std::cell::OnceCell<SourceEdges<'a>>,
     /// Authoritative root identity for R6 creator/package lookup; symbols keep
     /// their display URI for navigation through open aliases.
@@ -11108,7 +11103,7 @@ where
         Some(Self {
             queried_uri,
             artifacts,
-            skip_leaf_prefixes: false,
+            skip_redundant_child_prefixes: false,
             source_edges: Default::default(),
             r6_methods: None,
             r6_creator_uri: package_query_uri.unwrap_or(queried_uri),
@@ -11149,13 +11144,12 @@ where
     }
 
     /// For diagnostics when no inherited package or search-path effects
-    /// can flow back through a leaf. At EOF function frames are inactive.
-    /// Leaf definitions overwrite inherited names and the forward merge
-    /// discards all remaining inherited bindings. Computing each leaf's prefix would replay and retain
-    /// the entire sequence of earlier siblings. Full provenance queries still
-    /// need those chains, so this is opt-in only.
-    pub(crate) fn skip_definition_only_leaf_prefixes(&mut self) {
-        self.skip_leaf_prefixes = true;
+    /// can flow back through a child. At EOF function frames are inactive.
+    /// Definitions overwrite inherited names and the forward merge discards
+    /// remaining inherited bindings. A single leading ordinary source also
+    /// preserves this property. Full provenance queries still need the chain.
+    pub(crate) fn skip_redundant_child_prefixes(&mut self) {
+        self.skip_redundant_child_prefixes = true;
     }
 
     /// Construct the ordered attachment projection used by recursive scope
@@ -11226,7 +11220,7 @@ where
         Some(Self {
             queried_uri,
             artifacts,
-            skip_leaf_prefixes: false,
+            skip_redundant_child_prefixes: false,
             source_edges: Default::default(),
             // This stream computes attachment activation, not lexical bindings.
             r6_methods: Some(r6::ResolvedScopes::default()),
@@ -12888,9 +12882,6 @@ where
         source: &ForwardSource,
         attached: &HashSet<String>,
     ) -> Arc<ChildSourceContribution> {
-        if self.forward_child_memo.borrow().truncated() {
-            return Arc::default();
-        }
         let packages = package_set_fingerprint(attached);
         let site = (line, column, source.is_directive, packages);
         if let Some(contribution) = self.source_contributions.get(&site) {
@@ -12899,6 +12890,9 @@ where
         let Some(child) = self.forward_child_uri(line, column, source) else {
             return self.source_contributions.entry(site).or_default().clone();
         };
+        if self.forward_child_memo.borrow().blocked(self.graph, &child) {
+            return Arc::default();
+        }
         let contribution = if self.resolution_depth + 1 >= self.max_depth {
             // A first-hop cutoff belongs to this site, not to the child.
             Arc::new(ChildSourceContribution {
@@ -12970,8 +12964,18 @@ where
         // `query_inside_function` bit is always false for child URIs.
         let child_prefix = (self.resolution_depth == 0).then(|| {
             if (self.get_artifacts)(&child_uri).is_none_or(|child| {
-                self.skip_leaf_prefixes
-                    && child.timeline.iter().all(|e| {
+                // One leading ordinary source can also precede the leaf's
+                // definitions. Any names it contributes lose the inherited
+                // marker, even for an identical binding (#476). No later
+                // source can observe the marker or change merge precedence.
+                let events = match child.timeline.as_slice() {
+                    [ScopeEvent::Source { source, .. }, rest @ ..] if source.inherits_symbols() => {
+                        rest
+                    }
+                    events => events,
+                };
+                self.skip_redundant_child_prefixes
+                    && events.iter().all(|e| {
                         matches!(e, ScopeEvent::Def { .. } | ScopeEvent::FunctionScope { .. })
                     })
             }) {
@@ -13028,8 +13032,8 @@ where
         );
         let child_scope = resolve_forward_child_memoized(
             &self.forward_child_memo,
-            self.graph,
             &child_uri,
+            forward_child_cycle_fingerprint(self.graph, &child_uri, &visited),
             path_fp,
             provider_fp,
             false,
