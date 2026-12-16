@@ -916,7 +916,7 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
                 crate::cross_file::source_detect::position_before_library_call(call);
             let key = (line, column, required);
             let active = *activation_cache.entry(key).or_insert_with(|| {
-                crate::cross_file::scope::scope_at_position_with_graph_cached(
+                crate::cross_file::scope::scope_at_position_with_graph_budgeted(
                     uri,
                     line,
                     column,
@@ -929,7 +929,9 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
                     true,
                     crate::cross_file::config::BackwardDependencyMode::Auto,
                     &|| false,
-                    &mut prefix_cache,
+                    &prefix_cache,
+                    None,
+                    None,
                     None,
                     None,
                 )
@@ -3728,6 +3730,26 @@ mod tests {
             ),
         )
         .unwrap();
+        assert_fetch_only_pacman_and_shiny(root).await;
+    }
+
+    #[tokio::test]
+    async fn run_fetch_repeated_source_respects_previous_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // The first execution of a.R attaches shiny via g.R. On the second,
+        // reactive() defers library(pacman), so p_load() is inactive.
+        std::fs::write(root.join("b.R"), "source(\"a.R\")\nsource(\"a.R\")\n").unwrap();
+        std::fs::write(
+            root.join("a.R"),
+            "reactive({library(pacman)})\np_load(zzzzNonexistentPackage)\nsource(\"g.R\")\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("g.R"), "library(shiny)\n").unwrap();
+        assert_fetch_only_pacman_and_shiny(root).await;
+    }
+
+    async fn assert_fetch_only_pacman_and_shiny(root: &std::path::Path) {
         let server = TestServer::start(false);
         let args = super::FetchArgs {
             missing_only: false,

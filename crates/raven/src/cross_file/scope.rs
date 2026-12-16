@@ -7513,6 +7513,57 @@ where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
     G: Fn(&Url) -> Option<std::sync::Arc<super::types::CrossFileMetadata>>,
 {
+    scope_at_position_with_graph_budgeted(
+        uri,
+        line,
+        column,
+        get_artifacts,
+        get_metadata,
+        graph,
+        workspace_root,
+        max_depth,
+        base_exports,
+        hoist_globals,
+        backward_dep_mode,
+        is_cancelled,
+        &ParentPrefixCache::new(),
+        package_contribution,
+        data_alias_provider,
+        selective_import_provider,
+        package_query_uri,
+    )
+}
+
+/// Resolve a point query sharing only the file's cyclic frame budget. A parent
+/// can source this file twice even in an acyclic graph. Seeding the parent walk
+/// at EOF would hide the earlier execution's effects after the query position.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirrors the public point query with a shared budget"
+)]
+pub(crate) fn scope_at_position_with_graph_budgeted<F, G>(
+    uri: &Url,
+    line: u32,
+    column: u32,
+    get_artifacts: &F,
+    get_metadata: &G,
+    graph: &super::dependency::DependencyGraph,
+    workspace_root: Option<&Url>,
+    max_depth: usize,
+    base_exports: &HashSet<String>,
+    hoist_globals: bool,
+    backward_dep_mode: super::config::BackwardDependencyMode,
+    is_cancelled: &dyn Fn() -> bool,
+    prefix_cache: &ParentPrefixCache,
+    package_contribution: Option<&crate::package_state::PackageScopeContribution>,
+    data_alias_provider: Option<&DataAliasProvider<'_>>,
+    selective_import_provider: Option<&SelectiveImportProvider<'_>>,
+    package_query_uri: Option<&Url>,
+) -> ScopeAtPosition
+where
+    F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
+    G: Fn(&Url) -> Option<std::sync::Arc<super::types::CrossFileMetadata>>,
+{
     // R6 needs the stream's actual frame ownership for local source/import
     // bindings. Internal recursive/EOF walks keep the ordinary point path.
     if get_artifacts(uri).is_some_and(|artifacts| {
@@ -7520,7 +7571,7 @@ where
             .r6
             .contains_scope_point(Position::new(line, column))
     }) {
-        let cache = std::cell::RefCell::new(ParentPrefixCache::new());
+        let cache = std::cell::RefCell::new(prefix_cache.isolated());
         if let Some(mut stream) = ScopeStream::new_with_standalone_cache_and_package_query_uri(
             uri,
             get_artifacts,
@@ -7556,7 +7607,7 @@ where
         });
 
     let empty_packages = HashSet::new();
-    let forward_child_memo = std::cell::RefCell::new(ForwardChildMemo::default());
+    let forward_child_memo = ForwardChildMemo::with_standalone_ctx(None, prefix_cache);
     scope_at_position_with_graph_recursive(
         uri,
         line,
@@ -7651,11 +7702,10 @@ impl ParentPrefixCache {
 /// (the parent walk) per `(uri, query_inside_function)` inside the supplied
 /// `ParentPrefixCache`. STEP 2 still runs per call.
 ///
-/// For acyclic dependency graphs (the common case), the cached prefix is
-/// genuinely position-invariant. For cyclic graphs, the cached value is
-/// approximate — the visited map is seeded with `(u32::MAX, u32::MAX)` so the
-/// prefix covers all positions in the queried URI within the snapshot — but
-/// `entry`/`or_insert` merging keeps STEP 2 sound.
+/// The visited map is seeded at EOF so the prefix covers all positions in
+/// the queried URI. This can suppress revisits through cycles or repeated
+/// sourcing by a parent. Use [`scope_at_position_with_graph`] when the
+/// parent walk must start at the query position.
 ///
 /// This thin wrapper passes no WI2b standalone-scope cache (issue #483); the
 /// diagnostics path calls [`scope_at_position_with_graph_cached_with_standalone_cache`]
@@ -7908,10 +7958,8 @@ where
             // prefix is meant to cover ALL positions in `uri` within the
             // snapshot. Using the same seed here keeps the first-writer-
             // wins cache deterministic regardless of which entry point
-            // populates the slot first. For acyclic graphs (the dominant
-            // case) this is identical to seeding at `(line, column)`;
-            // for cyclic graphs it's a slightly wider over-approximation
-            // and is what the streaming path already used.
+            // populates the slot first. This differs from a point query
+            // when the parent walk can revisit the queried URI.
             visited.insert(uri.clone(), (u32::MAX, u32::MAX));
             let computed = parent_prefix_at(
                 uri,
