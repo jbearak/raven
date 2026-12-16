@@ -91,10 +91,15 @@ pub fn parse_update_args(mut argv: impl Iterator<Item = String>) -> Result<Updat
                 dest_dir = Some(PathBuf::from(argv.next().ok_or("--dest-dir needs a path")?))
             }
             "--help" => return Err("HELP".into()),
-            s if s.starts_with('-') => return Err(format!("unknown flag: {s}")),
-            s if date.is_some() => return Err(format!("unexpected extra argument: {s}")),
+            s if s.starts_with('-') => return Err(format!("unknown flag: {}", redact_url(s))),
+            s if date.is_some() => {
+                return Err(format!("unexpected extra argument: {}", redact_url(s)));
+            }
             s if !is_yyyy_mm_dd(s) => {
-                return Err(format!("expected a release date as YYYY-MM-DD, got: {s}"));
+                return Err(format!(
+                    "expected a release date as YYYY-MM-DD, got: {}",
+                    redact_url(s)
+                ));
             }
             s => date = Some(s.to_string()),
         }
@@ -304,7 +309,11 @@ pub fn parse_fetch_args(mut argv: impl Iterator<Item = String>) -> Result<FetchA
                 base_urls = Some(parsed);
             }
             "--help" => return Err("HELP".into()),
-            s => return Err(format!("unknown flag: {s}")),
+            // A single argument can contain credentials for several mirrors.
+            s if s.starts_with("--base-urls=") => {
+                return Err("use --base-urls followed by a space and the URL list".into());
+            }
+            s => return Err(format!("unknown flag: {}", redact_url(s))),
         }
     }
     Ok(FetchArgs {
@@ -1338,13 +1347,28 @@ fn curl_protocols(url: &str) -> Option<&'static str> {
     }
 }
 
-/// Mask userinfo even on rejected URLs. Only an '@' in the authority counts.
-fn redact_url(url: &str) -> Cow<'_, str> {
+/// Locate userinfo even on rejected URLs. A nonnumeric port can be a
+/// password cut short by an unescaped slash. Only then look into the path
+/// for the last '@', leaving ordinary paths, queries and fragments alone.
+fn url_userinfo(url: &str) -> Option<std::ops::Range<usize>> {
     let start = url.find("://").map_or(0, |i| i + 3);
-    let rest = &url[start..];
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    match authority.rfind('@') {
-        Some(i) => Cow::Owned(format!("{}***{}", &url[..start], &rest[i..])),
+    let rest = url[start..].split(['?', '#']).next().unwrap_or_default();
+    let authority = rest.split('/').next().unwrap_or_default();
+    let end = authority.rfind('@').or_else(|| {
+        let (_, port) = authority.split_once(':')?;
+        if authority.starts_with('[')
+            || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        rest.rfind('@')
+    })?;
+    Some(start..start + end)
+}
+
+fn redact_url(url: &str) -> Cow<'_, str> {
+    match url_userinfo(url) {
+        Some(range) => Cow::Owned(format!("{}***{}", &url[..range.start], &url[range.end..])),
         None => Cow::Borrowed(url),
     }
 }
@@ -1369,7 +1393,7 @@ fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> 
         )
     })?;
     // Keep mirror credentials out of curl's process arguments.
-    let mut child = Command::new("curl")
+    let child = Command::new("curl")
         .args([
             "--globoff",
             "--fail",
@@ -1393,12 +1417,21 @@ fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    send_curl_config(child, url)
+}
+
+fn send_curl_config(
+    mut child: std::process::Child,
+    url: &str,
+) -> std::io::Result<std::process::Output> {
     let mut stdin = child.stdin.take().expect("piped curl stdin");
     let written = stdin.write_all(curl_url_config(url).as_bytes());
     drop(stdin);
-    // Reap the child even if it closed stdin early.
+    // If curl exited early, its diagnostic is more useful than a broken pipe.
     let output = child.wait_with_output()?;
-    written?;
+    if output.status.success() {
+        written?;
+    }
     Ok(output)
 }
 
@@ -1561,15 +1594,20 @@ async fn fetch_packages_wave(
     results
 }
 
-/// Curl's own diagnostics can echo the URL. Keep them only for public URLs.
+/// Curl can echo raw or decoded credentials alongside useful HTTP errors.
 fn curl_failure_message(url: &str, status: &str, stderr: &str) -> String {
-    let url = redact_url(url);
-    let mut message = format!("curl failed to download {url} with status {status}");
-    if matches!(url, Cow::Borrowed(_)) {
-        message.push_str(": ");
-        message.push_str(stderr);
-    }
-    message
+    let stderr = match url_userinfo(url) {
+        Some(range) if !range.is_empty() => {
+            let raw = &url[range];
+            let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+            Cow::Owned(stderr.replace(raw, "***").replace(decoded.as_ref(), "***"))
+        }
+        _ => Cow::Borrowed(stderr),
+    };
+    format!(
+        "curl failed to download {} with status {status}: {stderr}",
+        redact_url(url)
+    )
 }
 
 fn curl_failure_error(url: &str, status: &str, stderr: &str) -> String {
@@ -2658,6 +2696,33 @@ mod tests {
     }
 
     #[test]
+    fn update_parse_errors_redact_mirror_credentials() {
+        let url = "https://alice:S3CRET@mirror/x";
+        for args in [
+            vec![format!("--base-url={url}")],
+            vec![url.to_string()],
+            vec!["2026-06-02".to_string(), url.to_string()],
+        ] {
+            let err = super::parse_update_args(args.into_iter()).unwrap_err();
+            assert!(
+                !err.contains("alice") && !err.contains("S3CRET"),
+                "got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_parse_errors_redact_mirror_credentials() {
+        let arg = "--base-urls=https://alice:S3CRET@mirror/x,https://bob:TOKEN@other/y";
+        let err = super::parse_fetch_args([arg.to_string()].into_iter()).unwrap_err();
+        assert!(
+            !err.contains("alice") && !err.contains("S3CRET"),
+            "got {err}"
+        );
+        assert!(!err.contains("bob") && !err.contains("TOKEN"), "got {err}");
+    }
+
+    #[test]
     fn redact_url_only_masks_userinfo() {
         for (url, expected) in [
             ("https://alice:token@mirror/dl", "https://***@mirror/dl"),
@@ -2665,11 +2730,30 @@ mod tests {
             ("https://:token@[::1]:443/dl", "https://***@[::1]:443/dl"),
             ("https://a%40b:p%3Ass@mirror/%40", "https://***@mirror/%40"),
             ("https://mirror/@name", "https://mirror/@name"),
+            ("https://mirror:443/@name", "https://mirror:443/@name"),
+            ("https://[::1]:443/@name", "https://[::1]:443/@name"),
             ("https://mirror?q=a@b", "https://mirror?q=a@b"),
             ("https://mirror#x@y", "https://mirror#x@y"),
+            (
+                "https://ci:abc/def==@mirror/raven",
+                "https://***@mirror/raven",
+            ),
         ] {
             assert_eq!(super::redact_url(url), expected);
         }
+    }
+
+    #[test]
+    fn curl_failure_masks_raw_and_decoded_userinfo_in_stderr() {
+        let err = super::curl_failure_message(
+            "https://a%40b:p%3Ass@mirror/x",
+            "exit status: 7",
+            "failed for a%40b:p%3Ass and a@b:p:ss",
+        );
+        assert_eq!(
+            err,
+            "curl failed to download https://***@mirror/x with status exit status: 7: failed for *** and ***"
+        );
     }
 
     #[test]
@@ -2864,6 +2948,7 @@ mod tests {
         Fixtures,
         /// Always 404 (used to exercise the CRAN→Bioc fallback).
         NotFound,
+        Unauthorized,
         /// Always 500 (used to prove a 5xx outage is a hard Transport error,
         /// not a soft NotFound that silently drops a package).
         ServerError,
@@ -2927,6 +3012,13 @@ mod tests {
             let not_found =
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             match mode {
+                ServerMode::Unauthorized => {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    return;
+                }
                 ServerMode::NotFound => {
                     let _ = write!(stream, "{not_found}");
                     return;
@@ -3001,6 +3093,32 @@ mod tests {
             super::curl_url_config("https://mirror/a\\b\"\r\nurl = \"extra"),
             "url = \"https://mirror/a\\\\b\\\"\\r\\nurl = \\\"extra\"\n"
         );
+    }
+
+    #[test]
+    fn curl_failure_keeps_http_status_for_credentialed_mirror() {
+        let server = TestServer::start_mode(ServerMode::Unauthorized);
+        let url = format!("http://alice:S3CRET@{}/names.db", server.addr);
+        let err = super::download_asset_blocking(&url, super::MAX_ASSET_BYTES).unwrap_err();
+        assert!(err.contains("returned error: 401"), "got {err}");
+        assert!(
+            !err.contains("alice") && !err.contains("S3CRET"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn curl_failure_survives_closed_stdin() {
+        let child = std::process::Command::new("curl")
+            .arg("--invalid-raven-option")
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Exceed the pipe buffer so the write fails even if we beat curl to it.
+        let output = super::send_curl_config(child, &"x".repeat(1024 * 1024)).unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--invalid-raven-option"));
     }
 
     #[test]
