@@ -777,10 +777,7 @@ fn report_from_prepared(prepared: &PreparedWorkspace, root: &Path) -> GraphRepor
         .map(|uri| {
             let (row, nesting) = file_row(state, uri, artifacts.get(uri), root);
             if let Some(error) = nesting {
-                too_deep.push(format!(
-                    "{} (depth {}, limit {})",
-                    row.path, error.depth, error.limit
-                ));
+                too_deep.push(format!("{} ({})", row.path, error.detail()));
             }
             row
         })

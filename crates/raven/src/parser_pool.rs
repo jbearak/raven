@@ -26,18 +26,37 @@ where
     PARSER.with(|parser| f(&mut parser.borrow_mut()))
 }
 
+/// Why a file is not analysed. Each variant's `depth` and `limit` are in
+/// its own unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NestingError {
-    pub(crate) depth: usize,
-    pub(crate) limit: usize,
+pub(crate) enum NestingError {
+    /// The syntax tree is deeper than `analysis_stack::nesting_limit()`
+    /// levels; see [`check_depth`].
+    Tree { depth: usize, limit: usize },
+    /// Brackets nest deeper than tree-sitter-r can parse, so the text was
+    /// never parsed; see [`check_brackets`].
+    Brackets { depth: usize, limit: usize },
+}
+
+impl NestingError {
+    /// The measurement in parentheses after the message, shared by the
+    /// diagnostic and `raven graph`'s warning.
+    pub(crate) fn detail(&self) -> String {
+        match self {
+            Self::Tree { depth, limit } => format!("depth {depth}, limit {limit}"),
+            Self::Brackets { depth, limit } => {
+                format!("brackets nested {depth} deep, limit {limit}")
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for NestingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "File is nested too deeply to analyze (depth {}, limit {})",
-            self.depth, self.limit
+            "File is nested too deeply to analyze ({})",
+            self.detail()
         )
     }
 }
@@ -51,6 +70,7 @@ pub(crate) fn parse_r_with_old_tree(
     text: &str,
     old_tree: Option<&Tree>,
 ) -> Result<Tree, NestingError> {
+    check_brackets(text)?;
     let tree = with_parser(|parser| parser.parse(text, old_tree))
         .expect("the R parser has a language and no timeout");
     check_depth(tree)
@@ -61,8 +81,288 @@ pub(crate) fn parse_r_with_old_tree(
 pub(crate) fn check_depth(tree: Tree) -> Result<Tree, NestingError> {
     let limit = crate::analysis_stack::nesting_limit();
     match walk_depth(&tree, limit).over_limit {
-        Some(depth) => Err(NestingError { depth, limit }),
+        Some(depth) => Err(NestingError::Tree { depth, limit }),
         None => Ok(tree),
+    }
+}
+
+/// How many brackets tree-sitter-r can hold open at once. Its external
+/// scanner keeps one stack, shared by `(`, `{`, `[`, and `[[`, in the
+/// 1024-byte state buffer tree-sitter serializes
+/// (`TREE_SITTER_SERIALIZATION_BUFFER_SIZE`), and fails every opener past it.
+/// A test pins this against the grammar.
+pub(crate) const MAX_OPEN_BRACKETS: usize = 1024;
+
+/// Refuse `text` before parsing when its brackets nest deeper than
+/// [`MAX_OPEN_BRACKETS`].
+///
+/// tree-sitter-r cannot parse such text: every opener past the limit is a
+/// syntax error. Error recovery from it is quadratic for nested calls: 16,000
+/// nested `f(` took 18 seconds to parse in a release build, and a language
+/// server parsing that file answered nothing else meanwhile. So no such file
+/// reaches the parser. It is not valid R either, since R's own parser stops at
+/// 50 nested brackets.
+///
+/// The text is read twice, once with raw strings ([`bracket_depth`]) and
+/// once without, and the deeper reading counts. Whether `r"` opens a raw
+/// string depends on the grammar's context (in a formal list, `r` is a
+/// parameter name), and a raw string read where the parser reads none can
+/// hide every bracket after it. Text must mislead both readings to get past
+/// the check. The cost is an over-count: a real raw string holding its own
+/// quote can expose the brackets after it to the second reading, up to the
+/// next quote, or swap strings and code there for the rest of the file.
+/// Refusal still needs more than 1,024 unbalanced openers in that exposed
+/// text, which ordinary code does not hold.
+/// Text where no `r` that can start a token comes right before a quote is
+/// read once, since both readings of it agree (see [`may_hold_raw_string`]).
+///
+/// The limit is independent of [`check_depth`]'s, which counts tree levels.
+/// Before this check, such a file was analysed as a cascade of syntax errors,
+/// one for each opener past the limit.
+pub(crate) fn check_brackets(text: &str) -> Result<(), NestingError> {
+    // An editor buffer can keep a leading BOM; the parser skips it, so a raw
+    // string right after it must still be read as one.
+    let text = crate::utf16::strip_leading_bom_for_scan(text);
+    let no_raw_strings = bracket_scan(text, Lexing::NoRawStrings).deepest;
+    let depth = if may_hold_raw_string(text) {
+        bracket_depth(text).max(no_raw_strings)
+    } else {
+        no_raw_strings
+    };
+    if depth > MAX_OPEN_BRACKETS {
+        return Err(NestingError::Brackets {
+            depth,
+            limit: MAX_OPEN_BRACKETS,
+        });
+    }
+    Ok(())
+}
+
+/// Whether `text` has an `r` or `R` right before a quote, at its start or
+/// after a byte that cannot end a word. Only there can [`bracket_scan`] open a
+/// raw string: [`RawStrings::end`] needs the quote, and the scan tries no `r`
+/// that follows a word byte, since every region it skips ends on a quote,
+/// `%`, or newline. Without such a pair, the two readings in
+/// [`check_brackets`] agree, so every on-type indentation reparse of such
+/// text reads it once. A string that ends in `r`, as `"bar"` does, is no pair.
+fn may_hold_raw_string(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    memchr::memchr2_iter(b'"', b'\'', bytes).any(|quote| {
+        quote > 0
+            && matches!(bytes[quote - 1], b'r' | b'R')
+            && (quote == 1 || !word_byte(bytes[quote - 2]))
+    })
+}
+
+/// Whether `byte` can end an identifier or number, so an `r` after it does
+/// not start a token.
+fn word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte >= 0x80
+}
+
+/// The deepest bracket nesting in `text`, by one pass that tracks brackets as
+/// tree-sitter-r's scanner does.
+///
+/// - `(`, `{`, `[`, and `[[` each open one level.
+/// - A closer closes a level only when it matches the innermost opener (`]]`
+///   for `[[`). The scanner rejects any other closer, and a rejected closer
+///   leaves its stack as it was, so here it is skipped.
+/// - Strings (`'...'`, `"..."`, with backslash escapes), raw strings
+///   (`r"(...)"`, `R'[...]'`, `r"--{...}--"`), backtick names, `%op%`
+///   operators, and comments are skipped. Like the parser, an unterminated
+///   string or name runs to the end of the text. A raw string with no
+///   terminator is read as `r` followed by an ordinary string, and, as in the
+///   scanner, a later `r"` is still tried as a raw string (see
+///   [`RawStrings`]).
+fn bracket_depth(text: &str) -> usize {
+    bracket_scan(text, Lexing::RawStrings).deepest
+}
+
+/// Whether [`bracket_scan`] reads raw strings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lexing {
+    /// At every `r` or `R` that can start a token, as tree-sitter-r's scanner
+    /// tries them.
+    RawStrings,
+    /// Never: `r"` is `r` followed by an ordinary string. The pass is then
+    /// linear.
+    NoRawStrings,
+}
+
+/// What [`bracket_scan`] found, and how many bytes its raw-string searches
+/// read to find it.
+struct BracketScan {
+    deepest: usize,
+    #[cfg_attr(not(test), expect(dead_code, reason = "tests check the bound"))]
+    raw_searched: usize,
+}
+
+/// [`bracket_depth`]'s pass, or with [`Lexing::NoRawStrings`], the same
+/// pass reading no raw strings.
+fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
+    const PAREN: u8 = b'(';
+    const BRACE: u8 = b'{';
+    const BRACKET: u8 = b'[';
+    const BRACKET2: u8 = b'B';
+    let bytes = text.as_bytes();
+    let mut open: Vec<u8> = Vec::new();
+    let mut deepest = 0;
+    let mut raw_strings = RawStrings::default();
+    // Whether the previous byte can end an identifier or number, so an `r`
+    // here does not start a token.
+    let mut after_word = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        let word = word_byte(byte);
+        match byte {
+            b'(' | b'{' => open.push(byte),
+            b'[' if bytes.get(i + 1) == Some(&b'[') => {
+                open.push(BRACKET2);
+                i += 1;
+            }
+            b'[' => open.push(BRACKET),
+            b')' | b'}' => {
+                let opener = if byte == b')' { PAREN } else { BRACE };
+                if open.last() == Some(&opener) {
+                    open.pop();
+                }
+            }
+            b']' => match open.last() {
+                Some(&BRACKET) => {
+                    open.pop();
+                }
+                Some(&BRACKET2) if bytes.get(i + 1) == Some(&b']') => {
+                    open.pop();
+                    i += 1;
+                }
+                _ => {}
+            },
+            b'#' => {
+                i = memchr_from(bytes, i + 1, b'\n');
+                continue;
+            }
+            b'%' => {
+                // As in the grammar, `%op%` holds no `%`, `\`, or newline.
+                // A `%` that opens none is skipped alone, and the bytes
+                // after it are scanned as code.
+                let stop = bytes[i + 1..]
+                    .iter()
+                    .position(|&byte| matches!(byte, b'%' | b'\\' | b'\n'))
+                    .map(|offset| i + 1 + offset);
+                if let Some(end) = stop.filter(|&end| bytes[end] == b'%') {
+                    i = end + 1;
+                    after_word = false;
+                    continue;
+                }
+            }
+            b'"' | b'\'' | b'`' => {
+                i = quoted_end(bytes, i);
+                after_word = false;
+                continue;
+            }
+            b'r' | b'R' if !after_word && lexing == Lexing::RawStrings => {
+                if let Some(end) = raw_strings.end(bytes, i) {
+                    i = end;
+                    after_word = false;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        deepest = deepest.max(open.len());
+        after_word = word;
+        i += 1;
+    }
+    BracketScan {
+        deepest,
+        raw_searched: raw_strings.searched,
+    }
+}
+
+/// The index of the first `needle` at or after `from`, or `bytes.len()`.
+fn memchr_from(bytes: &[u8], from: usize, needle: u8) -> usize {
+    bytes[from.min(bytes.len())..]
+        .iter()
+        .position(|&byte| byte == needle)
+        .map_or(bytes.len(), |offset| from + offset)
+}
+
+/// The index just past the string or backtick name whose opening quote is at
+/// `start`, or `bytes.len()` when it is never closed.
+fn quoted_end(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            byte if byte == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Raw strings for [`bracket_scan`], tried at every `r` or `R` that can start
+/// a token, as tree-sitter-r's scanner tries them.
+///
+/// A raw string's terminator is fixed by its quote, its bracket, and its
+/// count of dashes. When a search for one terminator from some position finds
+/// none before the end of the text, a search from any later position finds
+/// none either, so each such key is searched for to the end at most once and
+/// later openers with it fail at once. Every opener spends its dashes plus
+/// four bytes, so `n` bytes of text hold `O(sqrt(n))` distinct keys, and
+/// failed searches cost `O(n sqrt(n))` at worst. A search that succeeds reads
+/// only the raw string, which the scan then skips. In practice a file has a
+/// handful of keys and the scan is linear.
+#[derive(Default)]
+struct RawStrings {
+    /// `(quote, closing bracket, dashes)` of terminators not found.
+    unclosed: std::collections::HashSet<(u8, u8, usize)>,
+    /// Bytes read by terminator searches.
+    searched: usize,
+}
+
+impl RawStrings {
+    /// For a raw string opening at `start` (on its `r` or `R`), the index
+    /// just past it. `None` when no raw string opens there or it is never
+    /// closed; the parser then reads `r` and, after it, an ordinary string.
+    fn end(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
+        let quote = *bytes.get(start + 1).filter(|&&q| q == b'"' || q == b'\'')?;
+        let dashes = bytes[start + 2..]
+            .iter()
+            .take_while(|&&byte| byte == b'-')
+            .count();
+        let body = start + 2 + dashes + 1;
+        let closer = match bytes.get(body - 1)? {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            _ => return None,
+        };
+        let key = (quote, closer, dashes);
+        if self.unclosed.contains(&key) {
+            return None;
+        }
+        let mut i = body;
+        while i < bytes.len() {
+            i = memchr_from(bytes, i, closer);
+            let after = i + 1;
+            if after + dashes < bytes.len()
+                && bytes[after..after + dashes]
+                    .iter()
+                    .all(|&byte| byte == b'-')
+                && bytes[after + dashes] == quote
+            {
+                let end = after + dashes + 1;
+                self.searched += end - body;
+                return Some(end);
+            }
+            i = after;
+        }
+        self.searched += bytes.len().saturating_sub(body);
+        self.unclosed.insert(key);
+        None
     }
 }
 
@@ -172,11 +472,292 @@ mod tests {
         assert!(parse_r(&sum(limit)).is_ok());
         assert_eq!(
             parse_r(&sum(limit + 1)).unwrap_err(),
-            NestingError {
+            NestingError::Tree {
                 depth: limit + 1,
                 limit
             }
         );
+    }
+
+    /// tree-sitter-r's scanner tracks at most 1024 open brackets, shared by
+    /// `(`, `{`, `[`, and `[[`; every opener past that is a syntax error, and
+    /// recovering from nested calls past it is quadratic. Such text is refused
+    /// before the parse. Exactly 1024 still parses cleanly, so this also pins
+    /// the capacity against a grammar upgrade.
+    #[test]
+    fn brackets_past_the_parsers_capacity_are_refused_before_parsing() {
+        let raw = |code: &str| with_parser(|parser| parser.parse(code, None)).unwrap();
+        let parens = |depth: usize| format!("x <- {}1{}\n", "(".repeat(depth), ")".repeat(depth));
+        // `(`, `{`, and `[[` in turn, three levels per repetition.
+        let mixed =
+            |reps: usize| format!("x <- {}1{}\n", "y[[f({".repeat(reps), "})]]".repeat(reps));
+        let calls = |depth: usize| format!("x <- {}1{}\n", "f(".repeat(depth), ")".repeat(depth));
+        let message = |depth| {
+            format!(
+                "File is nested too deeply to analyze (brackets nested {depth} deep, limit 1024)"
+            )
+        };
+
+        for fits in [parens(1024), mixed(341), calls(1024)] {
+            assert!(!raw(&fits).root_node().has_error(), "{}", &fits[..20]);
+            // A call adds three tree levels, so a debug build's tree limit
+            // (2560) rejects 1024 nested calls. That is the tree check, run
+            // after the parse, not this one.
+            if let Err(error) = parse_r(&fits) {
+                assert!(!error.to_string().contains("brackets"), "{error}");
+            }
+        }
+        for (depth, over) in [
+            (1025, parens(1025)),
+            (1026, mixed(342)),
+            (1025, calls(1025)),
+        ] {
+            assert!(raw(&over).root_node().has_error(), "{}", &over[..20]);
+            assert_eq!(parse_r(&over).unwrap_err().to_string(), message(depth));
+        }
+
+        // A closer that does not match the open bracket does not close it,
+        // for the scanner or for the pre-scan.
+        let mismatched = format!("x <- {}\n", "f(}".repeat(1100));
+        assert_eq!(parse_r(&mismatched).unwrap_err().to_string(), message(1100));
+        // Brackets inside strings, raw strings, backtick names, `%op%`
+        // operators, and comments are not brackets.
+        let quoted = format!(
+            "a <- \"{0}\"\nb <- '{0}'\nc <- r\"-({0})-\"\n`{0}` <- 1\nd <- a %{1}% b\n# {0}\n",
+            "(".repeat(2000),
+            "[",
+        );
+        assert!(parse_r(&quoted).is_ok());
+    }
+
+    /// Read with the BOM as a word byte, the first `r"(` would not open a raw
+    /// string, and `r"[ " ]"` would then hide the brackets' closing quote.
+    #[test]
+    fn bom_before_a_raw_string_is_not_a_word() {
+        let text = format!("\u{feff}r\"( \" r\"[ \" ]\" {} \" )\"", "(".repeat(1025));
+        assert!(check_brackets(&text).is_ok());
+    }
+
+    /// The pre-scan reads the text twice, with raw strings and without, and
+    /// refuses it when either reading nests past the limit. Where the
+    /// parser's context makes `r` an identifier (a formal, say), `r"[` is no
+    /// raw string, so a raw-string reading alone would hide brackets the
+    /// parser sees.
+    #[test]
+    fn brackets_are_refused_when_either_reading_is_too_deep() {
+        let calls = format!("x <- {}1{}\n", "f(".repeat(1100), ")".repeat(1100));
+        let refused = |depth| {
+            Err(NestingError::Brackets {
+                depth,
+                limit: MAX_OPEN_BRACKETS,
+            })
+        };
+
+        // Without raw strings: `r` in a formal list, then an ordinary string.
+        let formal = format!("bad <- r\"( \"\nfunction(r\"[\" ) 1\n{calls}# ]\"\n");
+        assert_eq!(bracket_depth(&formal), 1);
+        assert_eq!(bracket_scan(&formal, Lexing::NoRawStrings).deepest, 1100);
+        assert_eq!(check_brackets(&formal), refused(1100));
+
+        // With raw strings: `r"[" ]"` is one, and the calls follow it.
+        let raw = format!("bad <- r\"( \"\ngood <- r\"[\" ]\"\n{calls}");
+        assert_eq!(bracket_depth(&raw), 1100);
+        assert_eq!(bracket_scan(&raw, Lexing::NoRawStrings).deepest, 0);
+        assert_eq!(check_brackets(&raw), refused(1100));
+
+        // Both readings shallow: accepted.
+        let shallow = "f(r\"(a b)\", g(r'[x]'))\n";
+        assert_eq!(bracket_depth(shallow), 2);
+        assert_eq!(bracket_scan(shallow, Lexing::NoRawStrings).deepest, 2);
+        assert!(check_brackets(shallow).is_ok());
+
+        // The cost: a raw string holding a quote and more than 1,024
+        // unbalanced brackets is refused, though the parser reads it.
+        let over = format!("x <- r\"(\"{})\"\n", "(".repeat(1025));
+        assert_eq!(bracket_depth(&over), 0);
+        assert_eq!(check_brackets(&over), refused(1025));
+    }
+
+    /// Where no `r` that can start a token comes right before a quote, the
+    /// readings with and without raw strings agree, so `check_brackets` reads
+    /// the text once.
+    #[test]
+    fn readings_agree_without_a_raw_string_opener() {
+        let mut agreed = 0;
+        for code in corpus() {
+            if !may_hold_raw_string(&code) {
+                assert_eq!(
+                    bracket_depth(&code),
+                    bracket_scan(&code, Lexing::NoRawStrings).deepest,
+                    "{code}"
+                );
+                agreed += 1;
+            }
+        }
+        assert!(agreed > 50, "only {agreed} corpus files read once");
+
+        for code in [
+            "r\"",
+            "R'",
+            "x <- r\"(a)\"",
+            "f(R'[a]')",
+            "'a'r\"",
+            "a %o% r'",
+            "# x\nr\"",
+        ] {
+            assert!(may_hold_raw_string(code), "{code:?}");
+        }
+        for code in [
+            "",
+            "r",
+            "\"r",
+            "'bar'",
+            "x <- \"color\"",
+            "bar\"(\"",
+            "x.r'",
+            "x_R\"",
+            "1r\"",
+            "\u{e9}r\"",
+            "r `x`",
+        ] {
+            assert!(!may_hold_raw_string(code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn bracket_depth_counts_open_brackets() {
+        for (code, depth) in [
+            ("", 0),
+            ("x <- 1", 0),
+            ("f(g(1))", 2),
+            ("f(1)(2)(3)", 1),
+            ("{ if (a) { b[1] } }", 3),
+            // `[[` is one level, closed by `]]`; a `]` inside closes a `[`.
+            ("x[[1]]", 1),
+            ("x[[y[1]]]", 2),
+            ("x[y[[1]]]", 2),
+            ("x[[1]][[2]][[3]]", 1),
+            // A `]` cannot close `[[` alone, and a closer that does not match
+            // the innermost opener closes nothing.
+            ("x[[1] (", 2),
+            ("f(} (", 2),
+            ("f(] (", 2),
+            (") ) } ] (", 1),
+            ("(((", 3),
+        ] {
+            assert_eq!(bracket_depth(code), depth, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn bracket_depth_skips_strings_names_operators_and_comments() {
+        for code in [
+            r#""(((""#,
+            "'((('",
+            r#""\"(((" "#,
+            r"'\'((('",
+            "\"multi\nline (((\"",
+            "`(((` <- 1",
+            "`a\\`(((`",
+            "# (((",
+            "x <- 1 # ((( 'unbalanced\n",
+            "'# (((' ",
+            "a %(% b",
+            "a %[[% b",
+            r#"r"((((()))"#,
+            r#"R'[(((]'"#,
+            r#"r"{(((}""#,
+            // `)-"` does not close a raw string opened with two dashes.
+            r#"r"--( )-" ((( )--""#,
+            r#"r"-[ ]" ]-( ]-""#,
+            // Unterminated: the rest of the text is the string or name.
+            "\"((((",
+            "`((((",
+        ] {
+            assert_eq!(bracket_depth(code), 0, "{code:?}");
+        }
+        // Not strings or operators.
+        for (code, depth) in [
+            // `%` with no closing `%` on its line, or a `\` before it.
+            ("a % (\n%", 1),
+            (r"a %\ ( % b", 1),
+            // `r` inside an identifier does not open a raw string.
+            (r#"bar"(""#, 0),
+            (r#"bar"x" ("#, 1),
+            // `r` followed by an ordinary string.
+            (r#"r"x" ("#, 1),
+            // After the comment, the line's brackets count.
+            ("# x\nf((", 2),
+            ("'a' (", 1),
+        ] {
+            assert_eq!(bracket_depth(code), depth, "{code:?}");
+        }
+    }
+
+    /// An unterminated raw string is read like the parser reads it, `r`
+    /// followed by an ordinary string. Its terminator is searched for once:
+    /// each later opener of the same kind would otherwise rescan the rest of
+    /// the text.
+    #[test]
+    fn bracket_depth_after_an_unterminated_raw_string() {
+        assert_eq!(bracket_depth(r#"r"( " ((("#), 3);
+        let many = r#"r"(" "#.repeat(20_000);
+        let scan = bracket_scan(&many, Lexing::RawStrings);
+        assert_eq!(scan.deepest, 0);
+        assert!(scan.raw_searched <= many.len(), "{}", scan.raw_searched);
+    }
+
+    /// Unterminated raw strings with many dash counts, each count repeated,
+    /// cost one search to the end per count, not one per opener. A raw string
+    /// of another kind after them is still read.
+    #[test]
+    fn unterminated_raw_strings_cost_one_search_per_terminator() {
+        const COUNTS: usize = 40;
+        let block: String = (0..COUNTS)
+            .map(|dashes| format!("r\"{}( \"\n", "-".repeat(dashes)))
+            .collect();
+        let text = format!("{}r\"-[ ((( ]-\" (((", block.repeat(50));
+        let scan = bracket_scan(&text, Lexing::RawStrings);
+        assert_eq!(scan.deepest, 3);
+        assert!(
+            scan.raw_searched <= COUNTS * text.len(),
+            "searched {} bytes of {}",
+            scan.raw_searched,
+            text.len()
+        );
+    }
+
+    /// The scanner tries a raw string at every `r"`, so an unterminated one
+    /// does not stop a later one from being read. Read as an ordinary string,
+    /// `r"[" ]"` would leave a quote open to the end of the text and hide every
+    /// bracket after it.
+    #[test]
+    fn a_raw_string_after_an_unterminated_one_is_still_read() {
+        let prefix = "bad <- r\"( \"\ngood <- r\"[\" ]\"\n";
+        let code = format!("{prefix}x <- f(f(1))\n");
+        let tree = with_parser(|parser| parser.parse(&code, None)).unwrap();
+        assert!(!tree.root_node().has_error(), "{code}");
+        assert!(
+            all_nodes(&tree)
+                .iter()
+                .any(|node| node.utf8_text(code.as_bytes()) == Ok(r#"r"[" ]""#)),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        assert_eq!(bracket_depth(&code), parsed_bracket_depth(&tree));
+        assert_eq!(bracket_depth(&code), 2);
+
+        let calls = format!(
+            "{prefix}x <- {}1{}\n",
+            "f(".repeat(16_000),
+            ")".repeat(16_000)
+        );
+        let refused = NestingError::Brackets {
+            depth: 16_000,
+            limit: MAX_OPEN_BRACKETS,
+        };
+        assert_eq!(check_brackets(&calls), Err(refused));
+        assert_eq!(parse_r(&calls).unwrap_err(), refused);
     }
 
     /// The depth of `tree` from a walk of every node.
@@ -334,13 +915,26 @@ mod tests {
     /// the claim that `ancestors` is a drop-in for a `Node::parent` climb.
     #[test]
     fn ancestors_match_repeated_parent_calls_across_the_corpus() {
+        let files = corpus();
+        for code in &files {
+            assert_ancestors_match_parent_calls(code);
+        }
+        assert!(
+            files.len() > 50,
+            "corpus walk found only {} R files",
+            files.len()
+        );
+    }
+
+    /// Every R file in the repo's fixture, demo, and docs-example corpora.
+    fn corpus() -> Vec<String> {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut pending = vec![
             repo.join("crates/raven/tests/fixtures"),
             repo.join("demo"),
             repo.join("docs/examples"),
         ];
-        let mut files = 0;
+        let mut files = Vec::new();
         while let Some(dir) = pending.pop() {
             for entry in std::fs::read_dir(&dir).expect("corpus directory is readable") {
                 let path = entry.expect("corpus entry is readable").path();
@@ -351,12 +945,71 @@ mod tests {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("r"))
                     && let Ok(code) = std::fs::read_to_string(&path)
                 {
-                    assert_ancestors_match_parent_calls(&code);
-                    files += 1;
+                    files.push(code);
                 }
             }
         }
-        assert!(files > 50, "corpus walk found only {files} R files");
+        files
+    }
+
+    /// The deepest nesting of the bracket tokens in `tree`.
+    fn parsed_bracket_depth(tree: &tree_sitter::Tree) -> usize {
+        let mut depth = 0usize;
+        let mut deepest = 0;
+        for node in all_nodes(tree) {
+            match node.kind() {
+                "(" | "{" | "[" | "[[" if node.child_count() == 0 => {
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                ")" | "}" | "]" | "]]" if node.child_count() == 0 => depth -= 1,
+                _ => {}
+            }
+        }
+        deepest
+    }
+
+    /// The pre-scan agrees with the parser on real code: strings, comments,
+    /// and operators it skips are the ones the parser does not read as
+    /// brackets. The raw-string reading matches the parsed brackets, and
+    /// neither reading refuses any file. The corpus has no raw strings, so
+    /// typical ones are added here.
+    #[test]
+    fn bracket_depth_matches_the_parser_across_the_corpus() {
+        let raw_strings = [
+            r#"pattern <- r"(\d+\.\d*)"
+path <- R"(C:\Users\me\data (copy).csv)"
+"#,
+            r#"sql <- r"[SELECT "name", count(*) FROM t WHERE x IN ('a', 'b')]"
+glue::glue(r"{({ value })}")
+"#,
+            r#"msg <- r"-(she said "hi" (twice))-"
+html <- R'{<div class="a">)</div>}'
+f(r"(x)", g(r'[y]'))
+"#,
+        ];
+        let mut compared = 0;
+        let mut with_raw = 0;
+        for code in corpus().into_iter().chain(raw_strings.map(String::from)) {
+            assert!(check_brackets(&code).is_ok(), "{code}");
+            let tree = with_parser(|parser| parser.parse(&code, None)).unwrap();
+            if tree.root_node().has_error() {
+                continue;
+            }
+            assert_eq!(bracket_depth(&code), parsed_bracket_depth(&tree), "{code}");
+            compared += 1;
+            with_raw += usize::from(all_nodes(&tree).iter().any(|node| {
+                node.kind() == "string"
+                    && node
+                        .utf8_text(code.as_bytes())
+                        .is_ok_and(|text| text.starts_with(['r', 'R']))
+            }));
+        }
+        assert!(compared > 50, "only {compared} corpus files parsed cleanly");
+        assert!(
+            with_raw >= raw_strings.len(),
+            "only {with_raw} files with raw strings parsed cleanly"
+        );
     }
 
     #[test]
@@ -450,6 +1103,66 @@ mod property_tests {
             Just("x <- 1\ny <- 2".to_string()),
             Just("for (i in 1:10) print(i)".to_string()),
         ]
+    }
+
+    /// `text` with every `r` or `R` that could open a raw string replaced by
+    /// `x`, which opens none and creates no new opener.
+    fn without_raw_string_openers(text: &str) -> String {
+        let mut bytes = text.as_bytes().to_vec();
+        for i in 0..bytes.len().saturating_sub(1) {
+            if matches!(bytes[i], b'r' | b'R')
+                && matches!(bytes[i + 1], b'"' | b'\'')
+                && (i == 0 || !word_byte(bytes[i - 1]))
+            {
+                bytes[i] = b'x';
+            }
+        }
+        String::from_utf8(bytes).expect("only ASCII bytes were replaced")
+    }
+
+    /// Pieces of R text for the bracket readings: raw-string openers and
+    /// closers, quotes, brackets, and the bytes that change how the scan reads
+    /// an `r`.
+    const R_PIECES: &[&str] = &[
+        "r\"(", ")\"", "R'[", "]'", "r\"-{", "}-\"", "r", "R", "\"", "'", "`", "(", ")", "[", "]",
+        "[[", "]]", "{", "}", "a", "_", ".", "1", "\u{e9}", " ", "\n", "#", "%", "\\", "-",
+    ];
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        /// Text without a raw-string opener reads the same with and without
+        /// raw strings, and `check_brackets` gives the two-reading answer for
+        /// any text.
+        #[test]
+        fn prop_readings_agree_without_a_raw_string_opener(
+            text in prop::collection::vec(prop::sample::select(R_PIECES), 0..40)
+                .prop_map(|pieces| pieces.concat())
+        ) {
+            let readings = |text: &str| {
+                (
+                    bracket_scan(text, Lexing::RawStrings).deepest,
+                    bracket_scan(text, Lexing::NoRawStrings).deepest,
+                )
+            };
+            let plain = without_raw_string_openers(&text);
+            // `may_hold_raw_string` finds exactly the openers replaced here,
+            // and with them gone the two readings agree.
+            prop_assert_eq!(may_hold_raw_string(&text), plain != text);
+            prop_assert!(!may_hold_raw_string(&plain));
+            let (raw, no_raw) = readings(&plain);
+            prop_assert_eq!(raw, no_raw);
+            // Brackets past the limit, so both readings can be refused.
+            let deep = format!("{text}{}", "(".repeat(MAX_OPEN_BRACKETS));
+            let (raw, no_raw) = readings(&deep);
+            let depth = raw.max(no_raw);
+            let expected = if depth > MAX_OPEN_BRACKETS {
+                Err(NestingError::Brackets { depth, limit: MAX_OPEN_BRACKETS })
+            } else {
+                Ok(())
+            };
+            prop_assert_eq!(check_brackets(&deep), expected);
+        }
     }
 
     proptest! {

@@ -262,6 +262,101 @@ fn check_reports_excessive_nesting() {
     assert!(limit < depth, "{limit}");
 }
 
+/// `x <- f(f(f(...1...)))`, `calls` deep.
+fn nested_calls(calls: usize) -> String {
+    format!("x <- {}1{}\n", "f(".repeat(calls), ")".repeat(calls))
+}
+
+/// How long the nested-call file may take. Before the bracket pre-scan, its
+/// parse alone took 18 seconds in a release build and longer in a debug one.
+const NESTED_CALLS_BUDGET: Duration = Duration::from_secs(30);
+
+const NESTED_CALLS_MESSAGE: &str =
+    "File is nested too deeply to analyze (brackets nested 16000 deep, limit 1024)";
+
+/// Calls nested past the 1024 brackets tree-sitter-r can track made the parse
+/// itself quadratic. The file is now refused before the parse, by `raven
+/// check` and by the language server, which used to stall every other request
+/// behind it.
+#[test]
+fn calls_nested_past_the_parsers_capacity_are_refused_quickly() {
+    assert_nested_calls_refused_quickly(nested_calls(16_000));
+}
+
+/// The pre-scan once stopped looking for raw strings after an unterminated
+/// one, so it read `r"[" ]"` as `r` and an ordinary string whose last quote
+/// hid the nested calls, and the file reached the slow parse.
+#[test]
+fn calls_nested_after_an_unterminated_raw_string_are_refused_quickly() {
+    let prefix = "bad <- r\"( \"\ngood <- r\"[\" ]\"\n";
+    assert_nested_calls_refused_quickly(format!("{prefix}{}", nested_calls(16_000)));
+}
+
+/// In a formal list, `r` is a parameter name, so `r"[" ) 1` is no raw string
+/// to the parser, which sees the nested calls. Read only with raw strings,
+/// `r"[` ran to the final `]"` and hid them.
+#[test]
+fn calls_nested_after_a_formal_named_r_are_refused_quickly() {
+    let prefix = "bad <- r\"( \"\nfunction(r\"[\" ) 1\n";
+    assert_nested_calls_refused_quickly(format!("{prefix}{}# ]\"\n", nested_calls(16_000)));
+}
+
+/// `raven check` and the language server refuse `source`, nested 16,000
+/// brackets deep, within [`NESTED_CALLS_BUDGET`].
+fn assert_nested_calls_refused_quickly(source: String) {
+    let ws = workspace(&[("calls.R", source.clone())]);
+
+    let started = Instant::now();
+    // A file, not a pipe: unread output past the pipe buffer would block the
+    // child and look like a slow check.
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_raven"))
+        .args(["check", "--format", "json", "."])
+        .current_dir(ws.path())
+        .env_remove("RUST_MIN_STACK")
+        .stdout(out.reopen().unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > NESTED_CALLS_BUDGET {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("raven check took over {NESTED_CALLS_BUDGET:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(1));
+    let diagnostics: Value = serde_json::from_slice(&std::fs::read(out.path()).unwrap()).unwrap();
+    assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
+    let diagnostic = &diagnostics[0]["diagnostic"];
+    assert_eq!(diagnostic["code"], "nesting-limit");
+    assert_eq!(diagnostic["message"], NESTED_CALLS_MESSAGE);
+
+    let mut server = Server::start(
+        ws.path(),
+        Command::new(env!("CARGO_BIN_EXE_raven")).arg("--stdio"),
+        Value::Null,
+    );
+    let uri = url::Url::from_file_path(ws.path().join("calls.R")).unwrap();
+    let opened = Instant::now();
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "r", "version": 1, "text": source}}),
+    );
+    let published = server.diagnostics(&uri, |messages| !messages.is_empty());
+    assert_eq!(published, [NESTED_CALLS_MESSAGE]);
+    assert!(
+        opened.elapsed() < NESTED_CALLS_BUDGET,
+        "diagnostics took {:?}",
+        opened.elapsed()
+    );
+    server.shutdown();
+}
+
 /// `f <- function() function() ... 1`. Nested definitions cost as much stack
 /// per level as any shape measured (see `analysis_stack`), and analysing them
 /// takes linear time, so a test can afford one at the full limit.
