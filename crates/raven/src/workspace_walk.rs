@@ -1,5 +1,6 @@
 //! Directory checks shared by workspace discovery and package/source scans.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use walkdir::{DirEntry, WalkDir};
 
@@ -127,13 +128,15 @@ impl ScanRoot {
         }
     }
 
-    fn allows_link(&self, link: &Path) -> std::io::Result<bool> {
+    fn allowed_link_target(&self, link: &Path) -> std::io::Result<Option<PathBuf>> {
         match self {
             Self::Canonical { .. } => {
                 let target = link.canonicalize()?;
-                Ok(self.allows_target(&target, directory_id(&target)))
+                Ok(self
+                    .allows_target(&target, directory_id(&target))
+                    .then_some(target))
             }
-            Self::Lexical(_) => Ok(false),
+            Self::Lexical(_) => Ok(None),
         }
     }
 }
@@ -173,7 +176,7 @@ fn checked_workspace(
         .ancestors()
         .take_while(|p| *p != workspace && (p.starts_with(workspace) || *p == dir))
     {
-        if path.is_symlink() && !root.allows_link(path)? {
+        if path.is_symlink() && root.allowed_link_target(path)?.is_none() {
             return Ok(None);
         }
     }
@@ -211,6 +214,9 @@ fn walk_from(
     follow_links: bool,
     mut keep: impl FnMut(&DirEntry) -> bool,
 ) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
+    // WalkDir detects loops only along the current path. Cross-linked siblings
+    // can otherwise be visited once per simple path, even with no R files.
+    let mut visited = HashSet::new();
     WalkDir::new(dir)
         .follow_links(follow_links)
         .into_iter()
@@ -218,15 +224,28 @@ fn walk_from(
             if !keep(entry) {
                 return false;
             }
-            if entry.depth() == 0 || !entry.file_type().is_dir() {
+            if !entry.file_type().is_dir() {
                 return true;
             }
-            if entry.path_is_symlink() {
-                root.allows_link(entry.path()).unwrap_or(false)
-            } else {
+            if entry.depth() > 0 {
+                if entry.path_is_symlink() {
+                    return root
+                        .allowed_link_target(entry.path())
+                        .ok()
+                        .flatten()
+                        .is_some_and(|target| visited.insert(target));
+                }
                 // Bind mounts and the macOS Data mount look like plain directories.
-                !root.aliases_ancestor(directory_id(entry.path()))
+                if root.aliases_ancestor(directory_id(entry.path())) {
+                    return false;
+                }
             }
+            // Keep ordinary directories readable on volumes without canonicalization.
+            !follow_links
+                || entry
+                    .path()
+                    .canonicalize()
+                    .map_or(true, |path| visited.insert(path))
         })
 }
 
@@ -238,6 +257,39 @@ mod tests {
     fn zero_directory_index_is_unavailable() {
         assert_eq!(directory_id_from_parts(7, 0), None);
         assert_eq!(directory_id_from_parts(0, 42), Some((0, 42)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_links_visits_each_canonical_directory_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let scripts = temp.path().join("R");
+        for i in 1..=5 {
+            let dir = scripts.join(format!("d{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for j in 1..=5 {
+                if i != j {
+                    std::os::unix::fs::symlink(format!("../d{j}"), dir.join(format!("l{j}")))
+                        .unwrap();
+                }
+            }
+        }
+
+        let mut visits = std::collections::HashMap::new();
+        for entry in walk(temp.path(), &scripts, true, |_| true) {
+            match entry {
+                Ok(entry) => {
+                    let target = entry.path().canonicalize().unwrap();
+                    *visits.entry(target).or_insert(0) += 1;
+                }
+                // WalkDir reports links back to the current path as loops.
+                Err(error) => assert!(error.loop_ancestor().is_some(), "{error}"),
+            }
+        }
+        assert_eq!(visits.len(), 6);
+        for count in visits.values() {
+            assert_eq!(*count, 1);
+        }
     }
 
     #[test]
@@ -361,7 +413,7 @@ mod tests {
         for target in [ancestor.as_path(), data] {
             let link = workspace.join("up");
             std::os::unix::fs::symlink(target, &link).unwrap();
-            assert!(!root.allows_link(&link).unwrap());
+            assert!(root.allowed_link_target(&link).unwrap().is_none());
             assert!(
                 checked_workspace(&workspace, target, Path::canonicalize)
                     .unwrap()
