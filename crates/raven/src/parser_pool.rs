@@ -107,7 +107,9 @@ pub(crate) const MAX_OPEN_BRACKETS: usize = 1024;
 /// Before this check, such a file was analysed as a cascade of syntax errors,
 /// one for each opener past the limit.
 pub(crate) fn check_brackets(text: &str) -> Result<(), NestingError> {
-    let depth = bracket_depth(text);
+    // An editor buffer can keep a leading BOM; the parser skips it, so a raw
+    // string right after it must still be read as one.
+    let depth = bracket_depth(crate::utf16::strip_leading_bom_for_scan(text));
     if depth > MAX_OPEN_BRACKETS {
         return Err(NestingError::Brackets {
             depth,
@@ -428,6 +430,12 @@ mod tests {
             "[",
         );
         assert!(parse_r(&quoted).is_ok());
+    }
+
+    #[test]
+    fn bom_before_a_raw_string_is_not_a_word() {
+        let text = format!("\u{feff}r\"(\"{})\"", "(".repeat(1025));
+        assert!(check_brackets(&text).is_ok());
     }
 
     #[test]
