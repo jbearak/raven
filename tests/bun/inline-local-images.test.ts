@@ -12,6 +12,7 @@
  * as long as the contract holds.
  */
 import { describe, test, expect } from 'bun:test';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -60,17 +61,36 @@ describe('inlineLocalImagesAsDataUrls', () => {
         withTempDir((dir) => {
             const preview = path.join(dir, 'preview');
             fs.mkdirSync(preview);
-            const large = Buffer.alloc(1024 * 1024 + 1);
-            fs.writeFileSync(path.join(dir, 'large.png'), large);
-            fs.writeFileSync(path.join(dir, 'small.png'), TINY_PNG);
-            fs.writeFileSync(path.join(preview, 'plot.png'), large);
+            for (const file of [path.join(dir, 'large.png'), path.join(preview, 'plot.png')]) {
+                fs.writeFileSync(file, TINY_PNG);
+                fs.truncateSync(file, 64 * 1024 * 1024 + 1);
+            }
+            fs.writeFileSync(path.join(dir, 'photo.png'), TINY_PNG);
+            fs.truncateSync(path.join(dir, 'photo.png'), 2 * 1024 * 1024);
             const render = (name: string, restoring: boolean) => inlineLocalImagesAsDataUrls(
                 `<img src="${name}">`, preview, undefined, { resolveBases: [dir], restoring },
             );
             expect(render('large.png', true).includes('data:')).toBe(false);
-            expect(render('small.png', true)).toContain('data:image/png');
+            expect(render('photo.png', true)).toContain('data:image/png');
             expect(render('plot.png', true)).toContain('data:image/png');
             expect(render('large.png', false)).toContain('data:image/png');
+        });
+    });
+
+    test.skipIf(ON_WINDOWS)('leaves a workspace FIFO unchanged on restore and explicit knit', () => {
+        withTempDir((dir) => {
+            fs.mkdirSync(path.join(dir, 'preview'));
+            execFileSync('mkfifo', [path.join(dir, 'x.png')]);
+            // A blocking open would also block the test runner's timeout.
+            const modulePath = require.resolve('../../editors/vscode/src/knit/inline-images');
+            const result = execFileSync(process.execPath, ['-e', `
+                import { inlineLocalImagesAsDataUrls } from ${JSON.stringify(modulePath)};
+                for (const restoring of [true, false]) {
+                    console.log(inlineLocalImagesAsDataUrls('<img src="x.png">', 'preview', undefined,
+                        { resolveBases: ['.'], restoring }));
+                }
+            `], { cwd: dir, encoding: 'utf8', timeout: 3000, killSignal: 'SIGKILL' });
+            expect(result.trim().split('\n')).toEqual(['<img src="x.png">', '<img src="x.png">']);
         });
     });
 

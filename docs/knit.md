@@ -178,7 +178,7 @@ The preview shows local images, both knitr's generated `figure/` plots and exist
 
 - A relative image path is looked up in the preview's output directory first (where generated plots live), then in the knit working directory (where `include_graphics("images/logo.png")` is rooted). An absolute path is used as-is.
 - An image is shown only if its real path, after following symlinks, is inside the temp preview directory, the workspace folder containing the document (or the document's own folder when no workspace is open), or the knit working directory. Other images are left out.
-- When VS Code restores a preview, Raven skips images larger than 1 MiB outside the temp preview directory. Press Knit again to load them.
+- When VS Code restores a preview, Raven skips images larger than 64 MiB outside the temp preview directory. Press Knit again to load them.
 - The knit working directory here is the one `raven.knit.workingDirectory` sets. If R changes directory at run time, through a setup chunk's `knitr::opts_knit$set(root.dir = …)` or a `setwd()` in `.Rprofile`, relative images don't follow it. Use absolute paths (for example with `normalizePath(...)`) for those.
 - The `.html` file keeps the original image paths, so Open in Browser stays small. As a result, a relative `include_graphics` path rooted at the working directory shows in the panel but not in the browser, which looks for it next to the temp `.html`. Use an absolute path if you need the image in both. Generated `figure/` plots work in both, because knitr writes them next to the `.html`.
 
