@@ -2617,10 +2617,15 @@ fn diagnostics_from_snapshot_counting(
 
     let mut diagnostics = Vec::new();
 
-    snapshot
-        .parent_prefix_cache
-        .borrow_mut()
-        .start_diagnostic_pass();
+    {
+        let mut cache = snapshot.parent_prefix_cache.borrow_mut();
+        cache.start_diagnostic_pass();
+        // Diagnostics read only lexical bindings from these walks. The
+        // depth-only probe keeps full walks through its isolated cache.
+        if snapshot.source_effects() == SourceEffects::Bindings {
+            cache.skip_redundant_child_prefixes();
+        }
+    }
 
     // F2 Step 3: the `unused-suppression` sweep. Active when any `expect`
     // directive is present (always reported) OR the project-wide

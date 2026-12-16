@@ -993,6 +993,67 @@ fn budget_source_fanout_grouped_helpers_beside_cycle() {
     check_fanout_file(root, "step19.R", "20 grouped steps beside a cycle", false);
 }
 
+// main.R sources each step. Every step sources utils.R and a config, and
+// utils.R loads each helper behind an exists() guard that sources utils.R
+// back. Each step's parent walk used to re-enter main.R at every later
+// step, so the work grew polynomially and spent the cyclic budget at ten
+// steps. Probes sit in main.R and in the middle step.
+fn guarded_helper_steps(steps: usize, helpers: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
+    let mut utils = String::from("UTILS_LOADED <- TRUE\n");
+    for h in 1..=helpers {
+        writeln!(utils, "if (!exists(\"h{h}\")) source(\"h{h}.R\")").unwrap();
+        write(
+            &format!("h{h}.R"),
+            &format!(
+                "if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh{h} <- function() {h}\n"
+            ),
+        );
+    }
+    write("utils.R", &utils);
+    write("cfg.R", "cfg <- 1\n");
+    let mut main = String::new();
+    for k in 0..steps {
+        writeln!(main, "source(\"s{k}.R\")").unwrap();
+        let mut code = format!(
+            "source(\"utils.R\")\nsource(\"cfg.R\")\ns{k} <- h{}() + cfg\n",
+            k % helpers + 1
+        );
+        if k == steps / 2 {
+            code.push_str("print(missing_probe)\n");
+        }
+        write(&format!("s{k}.R"), &code);
+    }
+    writeln!(main, "print(s{} + missing_probe)", steps - 1).unwrap();
+    write("main.R", &main);
+    dir
+}
+
+#[test]
+fn budget_source_fanout_guarded_helpers_10_steps() {
+    let dir = guarded_helper_steps(10, 4);
+    check_fanout_file(
+        dir.path(),
+        "main.R",
+        "10 steps with 4 guarded helpers",
+        false,
+    );
+}
+
+#[test]
+fn budget_source_fanout_guarded_helpers_50_steps() {
+    let dir = guarded_helper_steps(50, 8);
+    for file in ["main.R", "s25.R"] {
+        check_fanout_file(
+            dir.path(),
+            file,
+            &format!("50 steps with 8 guarded helpers, {file}"),
+            false,
+        );
+    }
+}
+
 // Unlike duplicate sibling calls, each path through this lattice reaches
 // the same child with different visited ancestors.
 fn source_lattice(bottom: &str) -> tempfile::TempDir {
