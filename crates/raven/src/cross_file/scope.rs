@@ -1758,7 +1758,7 @@ fn merge_child_source_attachments(
 pub(crate) struct ForwardChildMemo {
     /// Scope values cannot be shared between all phases, but a cyclic
     /// traversal must charge all visits to cyclic files to the same budget.
-    frames: ScopeFrameBudget,
+    frames: Arc<ScopeFrameBudget>,
     /// Set only on the diagnostic stream's forward sweep. Prefix and
     /// provenance queries keep their own memos and need the full walk.
     skip_redundant_child_prefixes: bool,
@@ -1798,9 +1798,9 @@ pub(crate) struct ForwardChildMemo {
 
 /// Cyclic paths depend on the full visited map, including the position
 /// of every ancestor. Memoizing by URI and position alone changes scope.
-/// Count expanded recursive frames (including wider revisits) across both
-/// directions only for files in a source cycle. Acyclic files in the
-/// same neighborhood and the root file's own events are exempt.
+/// Count recursive frames in scope-lending cycles and repeated EOF
+/// expansions elsewhere in a cyclic graph. Acyclic graphs and the root
+/// file's own events are exempt.
 pub(crate) const CYCLIC_SCOPE_FRAME_LIMIT: usize = 8192;
 
 /// Shared by the CLI footer and editor warning.
@@ -1813,19 +1813,65 @@ pub(crate) fn cyclic_scope_budget_note() -> String {
 /// One counter for a file's diagnostic pass, even when a point query runs
 /// during a stream. The snapshot can move between threads. The graph's
 /// workspace-wide truncation count is for notices only.
-#[derive(Clone, Debug, Default)]
-struct ScopeFrameBudget(Arc<AtomicUsize>);
+#[derive(Debug, Default)]
+struct ScopeFrameBudget {
+    attempts: AtomicUsize,
+    expanded_children: parking_lot::Mutex<HashSet<Url>>,
+}
 
 impl ScopeFrameBudget {
-    fn truncated(&self) -> bool {
-        self.0.load(Ordering::Relaxed) > CYCLIC_SCOPE_FRAME_LIMIT
+    /// Count every refused descent, including fast skips after exhaustion.
+    /// A child is incomplete only if this count changes during its walk.
+    fn rejected(&self) -> usize {
+        self.attempts
+            .load(Ordering::Relaxed)
+            .saturating_sub(CYCLIC_SCOPE_FRAME_LIMIT)
     }
 
-    fn allow_frame(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
-        if !graph.scope_cyclic_files().contains(uri) {
+    fn truncated(&self) -> bool {
+        self.rejected() != 0
+    }
+
+    /// In a cyclic graph, different paths through an otherwise acyclic
+    /// lattice can miss the visited-position memo exponentially often.
+    /// Admit one EOF expansion per child outside scope-lending cycles even
+    /// after exhaustion so a later independent source chain still runs.
+    /// Charge repeats after memo hits and position guards have returned.
+    fn allow_expansion(
+        &self,
+        graph: &super::dependency::DependencyGraph,
+        uri: &Url,
+        position: (u32, u32),
+        is_revisit: bool,
+    ) -> bool {
+        if !graph.contains_cycle() {
             return true;
         }
-        let count = self.0.fetch_add(1, Ordering::Relaxed);
+        let cyclic = graph.scope_cyclic_files();
+        if !cyclic.contains(uri) {
+            if position != (u32::MAX, u32::MAX) {
+                return true;
+            }
+            // Widening an ancestor skips its parent walk. If all forward
+            // children are already charged, don't double-charge the step
+            // into a shared cyclic hub. Other widenings can themselves
+            // branch exponentially along a duplicated source chain.
+            if is_revisit
+                && graph
+                    .iter_dependencies(uri)
+                    .all(|edge| cyclic.contains(&edge.to))
+            {
+                return true;
+            }
+            if self.expanded_children.lock().insert(uri.clone()) {
+                return true;
+            }
+        }
+        self.charge(graph)
+    }
+
+    fn charge(&self, graph: &super::dependency::DependencyGraph) -> bool {
+        let count = self.attempts.fetch_add(1, Ordering::Relaxed);
         if count == CYCLIC_SCOPE_FRAME_LIMIT {
             graph.record_scope_frame_truncation();
         }
@@ -1853,7 +1899,7 @@ impl ForwardChildMemo {
         uri: &Url,
         site: (u32, u32),
     ) {
-        if depth == 0 || self.frames.allow_frame(graph, uri) {
+        if depth == 0 || !graph.scope_cyclic_files().contains(uri) || self.frames.charge(graph) {
             cutoffs.push((uri.clone(), site.0, site.1));
         }
     }
@@ -1864,7 +1910,8 @@ impl ForwardChildMemo {
 
     /// An exhausted cyclic walk must still follow unrelated acyclic edges.
     fn blocked(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
-        self.truncated() && graph.scope_cyclic_files().contains(uri)
+        // Count the skip so no enclosing child can cache a partial scope.
+        self.truncated() && graph.scope_cyclic_files().contains(uri) && !self.frames.charge(graph)
     }
 
     /// Construct a memo seeded with the WI2b persistent-cache context (issue
@@ -2179,10 +2226,9 @@ fn definitions_only(events: &[ScopeEvent]) -> bool {
 /// parent at another call site. The position guard consults the whole map,
 /// so hashing only cyclic ancestors can lose packages from that parent.
 /// Use the full dependency graph here, even when only a selective import
-/// closes the cycle. Only children in scope-lending cycles spend the frame
-/// budget. Outside those cycles, identical visits must be reusable or a
-/// duplicated source at each level can expand exponentially. Direct revisits
-/// still go through the position guard.
+/// closes the cycle. Outside scope-lending cycles, identical visits must
+/// be reusable or a duplicated source at each level can expand exponentially.
+/// Direct revisits still go through the position guard.
 /// For a fully acyclic graph we retain main's existing fast path, including
 /// its known gap where a shared child can lose a parent's package load.
 fn forward_child_cycle_fingerprint(
@@ -2272,11 +2318,12 @@ fn resolve_forward_child_memoized(
         return scope.clone();
     }
     bump_forward_child_compute_count();
+    let rejected_before = memo.borrow().frames.rejected();
     let computed = compute();
     // Never cache a scope cut short by cancellation or the frame limit: it
     // can have an empty `depth_exceeded` yet be incomplete, which would fail the
     // "empty depth_exceeded ⟹ fully resolved" invariant the reuse rule relies on.
-    if is_cancelled() || memo.borrow().truncated() {
+    if is_cancelled() || memo.borrow().frames.rejected() != rejected_before {
         return computed;
     }
     // Cache only depth-truncation-free scopes (depth-independent for any
@@ -7704,7 +7751,7 @@ pub struct ParentPrefixCache {
     entries: HashMap<(Url, bool), Arc<ParentPrefix>>,
     /// Point queries and streams already share this cache. Only a diagnostic
     /// pass also shares a budget. Interactive queries keep independent limits.
-    diagnostic_budget: Option<ScopeFrameBudget>,
+    diagnostic_budget: Option<Arc<ScopeFrameBudget>>,
 }
 
 impl ParentPrefixCache {
@@ -7713,12 +7760,12 @@ impl ParentPrefixCache {
     }
 
     pub(crate) fn start_diagnostic_pass(&mut self) {
-        self.diagnostic_budget = Some(ScopeFrameBudget::default());
+        self.diagnostic_budget = Some(Arc::default());
     }
 
     pub(crate) fn truncated(&self) -> bool {
         self.diagnostic_budget
-            .as_ref()
+            .as_deref()
             .is_some_and(ScopeFrameBudget::truncated)
     }
 
@@ -9427,7 +9474,14 @@ where
         false
     };
     // A visit rejected by the position guard does no recursive work.
-    if current_depth > 0 && !forward_child_memo.borrow().frames.allow_frame(graph, uri) {
+    if current_depth > 0
+        && !forward_child_memo.borrow().frames.allow_expansion(
+            graph,
+            uri,
+            (line, column),
+            is_revisit,
+        )
+    {
         return ScopeAtPosition::default();
     }
     visited.insert(uri.clone(), (line, column));
@@ -27799,6 +27853,61 @@ sapply(libs, library, character.only = TRUE)
             off > on,
             "expected the un-memoized path to re-resolve more often: off={off}, on={on}"
         );
+    }
+
+    #[test]
+    fn completed_children_reuse_memo_and_sibling_cutoffs_after_exhaustion() {
+        let root = Url::parse("file:///project/").unwrap();
+        let main = root.join("main.R").unwrap();
+        let cycle = root.join("cycle.R").unwrap();
+        let (arts, metas, graph) = build_cache_scenario(
+            &root,
+            &[
+                (cycle.clone(), "source(\"cycle.R\")\n"),
+                (main.clone(), "source(\"child.R\")\nsource(\"child.R\")\n"),
+                (
+                    root.join("child.R").unwrap(),
+                    "source(\"leaf.R\")\nchild <- 1\n",
+                ),
+                (root.join("leaf.R").unwrap(), "leaf <- 1\n"),
+            ],
+        );
+        // Depth 4 leaves room for the leaf's backward edge as well.
+        for (depth, reaches_leaf, computes) in [(2, false, 1), (4, true, 2)] {
+            let mut cache = ParentPrefixCache::new();
+            cache.start_diagnostic_pass();
+            let memo = ForwardChildMemo::with_standalone_ctx(None, &cache);
+            for _ in 0..=CYCLIC_SCOPE_FRAME_LIMIT {
+                memo.borrow()
+                    .record_depth_cutoff(&graph, 1, &mut Vec::new(), &cycle, (0, 0));
+            }
+            assert!(cache.truncated());
+            FORWARD_CHILD_COMPUTE_COUNT.set(0);
+            let scope = scope_at_position_with_graph_budgeted(
+                &main,
+                u32::MAX,
+                u32::MAX,
+                &|u| arts.get(u).cloned(),
+                &|u| metas.get(u).cloned(),
+                &graph,
+                Some(&root),
+                depth,
+                &HashSet::new(),
+                true,
+                super::super::config::BackwardDependencyMode::Auto,
+                &|| false,
+                &cache,
+                None,
+                None,
+                None,
+                None,
+            );
+            assert!(scope.symbols.contains_key("child"));
+            assert_eq!(scope.symbols.contains_key("leaf"), reaches_leaf);
+            assert_eq!(scope.depth_exceeded.is_empty(), reaches_leaf);
+            // Once for child, plus once for leaf when depth permits.
+            assert_eq!(FORWARD_CHILD_COMPUTE_COUNT.get(), computes);
+        }
     }
 
     #[test]

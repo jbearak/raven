@@ -793,6 +793,131 @@ fn budget_source_fanout_selective_cycle() {
     }
 }
 
+fn check_fanout_file(root: &std::path::Path, file: &str, label: &str, truncated: bool) {
+    std::fs::write(
+        root.join("raven.toml"),
+        "[packages]\nenabled = false\n[crossFile]\nmaxChainDepth = 64\n",
+    )
+    .unwrap();
+    let start = Instant::now();
+    let output = std::process::Command::new(raven_bin())
+        .current_dir(root)
+        .args(["check", "--no-color", file])
+        .output()
+        .unwrap();
+    assert_within_budget(label, start.elapsed(), 1500);
+    assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.contains("cyclic source()"), truncated, "{stdout}");
+    assert!(!stdout.contains("leaf is not defined"), "{stdout}");
+    assert_eq!(
+        stdout.contains("missing_probe is not defined"),
+        !truncated,
+        "{stdout}"
+    );
+}
+
+#[test]
+fn budget_source_fanout_widened_ancestors() {
+    // Starting near the bottom visits the parents at partial positions.
+    // Each earlier call can then widen the next ancestor to EOF twice.
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        let code =
+            format!("source(\"f{}.R\")\n", i + 1).repeat(2) + "print(leaf + missing_probe)\n";
+        std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
+    }
+    std::fs::write(dir.path().join("f20.R"), "leaf <- 1\nbox::use(./f0[v0])\n").unwrap();
+    check_fanout_file(
+        dir.path(),
+        "f19.R",
+        "widened ancestors in a selective cycle",
+        true,
+    );
+}
+
+#[test]
+fn budget_source_fanout_after_cyclic_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // The first branch exhausts the budget. The independent second branch
+    // doubles at each level if completed results stop entering the memo.
+    for i in 0..7 {
+        let mut code = String::new();
+        for j in 0..7 {
+            if i != j {
+                writeln!(code, "source(\"m{j}.R\")").unwrap();
+            }
+        }
+        writeln!(code, "v{i} <- {i}").unwrap();
+        std::fs::write(root.join(format!("m{i}.R")), code).unwrap();
+    }
+    std::fs::write(
+        root.join("f0.R"),
+        "source(\"m0.R\")\nsource(\"f1.R\")\nprint(leaf + missing_probe)\n",
+    )
+    .unwrap();
+    for i in 1..21 {
+        let code = format!("source(\"f{}.R\")\n", i + 1).repeat(2);
+        std::fs::write(root.join(format!("f{i}.R")), code).unwrap();
+    }
+    std::fs::write(root.join("f21.R"), "leaf <- 1\n").unwrap();
+    check_fanout_file(
+        root,
+        "f0.R",
+        "duplicate sources after a cyclic cutoff",
+        true,
+    );
+}
+
+// Unlike duplicate sibling calls, each path through this lattice reaches
+// the same child with different visited ancestors.
+fn source_lattice(bottom: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let level = |i| format!("source(\"a{i}_0.R\")\nsource(\"a{i}_1.R\")\n");
+    std::fs::write(
+        root.join("f0.R"),
+        level(1) + "print(leaf + missing_probe)\n",
+    )
+    .unwrap();
+    for i in 1..=14 {
+        for j in 0..2 {
+            let code = if i == 14 {
+                format!("leaf <- 1\n{bottom}")
+            } else {
+                level(i + 1) + &format!("x{i}_{j} <- 1\nprint(leaf)\n")
+            };
+            std::fs::write(root.join(format!("a{i}_{j}.R")), code).unwrap();
+        }
+    }
+    dir
+}
+
+#[test]
+fn budget_source_fanout_selective_import_lattice() {
+    let dir = source_lattice("box::use(./f0[leaf2])\n");
+    check_fanout_file(dir.path(), "f0.R", "selective import lattice", true);
+}
+
+#[test]
+fn budget_source_fanout_helper_cycle_lattice() {
+    let dir = source_lattice("source(\"h.R\")\n");
+    std::fs::write(dir.path().join("h.R"), "h <- 1\nsource(\"g.R\")\n").unwrap();
+    std::fs::write(
+        dir.path().join("g.R"),
+        "g <- 1\nif (FALSE) source(\"h.R\")\n",
+    )
+    .unwrap();
+    check_fanout_file(dir.path(), "f0.R", "helper cycle lattice", true);
+}
+
+#[test]
+fn budget_source_fanout_acyclic_lattice() {
+    let dir = source_lattice("");
+    check_fanout_file(dir.path(), "f0.R", "acyclic lattice", false);
+}
+
 #[test]
 fn budget_source_fanout_10_mutual_bindings() {
     check_mutual_bindings(10);
