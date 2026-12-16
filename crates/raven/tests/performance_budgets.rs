@@ -744,6 +744,13 @@ fn check_mutual_bindings(n: usize) {
     assert!(!messages.iter().any(|m| m.contains("v1 is not defined")));
 }
 
+/// The `raven` binary for budget tests that run the CLI. CI's Time-Budget
+/// job runs this test binary on a machine without the build tree, so it
+/// passes the downloaded release binary in `RAVEN_BIN`.
+fn raven_bin() -> std::ffi::OsString {
+    std::env::var_os("RAVEN_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_raven").into())
+}
+
 #[test]
 fn budget_source_fanout_selective_cycle() {
     // The import closes a dependency cycle without lending scope. Every
@@ -769,7 +776,7 @@ fn budget_source_fanout_selective_cycle() {
         )
         .unwrap();
         let start = Instant::now();
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_raven"))
+        let output = std::process::Command::new(raven_bin())
             .current_dir(dir.path())
             .args(["check", "--no-color", "f0.R"])
             .output()

@@ -484,10 +484,17 @@ jobs:
           name: raven-perf-test
           path: target/
 
+      # Budget tests that run the CLI need the release binary itself.
+      - name: Download release binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.2.1
+        with:
+          name: raven-release
+          path: target/release/
+
       - name: Run time-budget tests
         run: |
-          chmod +x target/raven-perf-test
-          target/raven-perf-test
+          chmod +x target/raven-perf-test target/release/raven
+          RAVEN_BIN="$PWD/target/release/raven" target/raven-perf-test
 
   # ── Release binary size tracking ───────────────────────────────────────
   binary-size:
