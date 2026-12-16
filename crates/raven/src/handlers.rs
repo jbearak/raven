@@ -9355,7 +9355,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     // A stream seeds its root at EOF. In a cycle the original point
     // query allowed a wider-position revisit through a child, so only a
     // point query can determine the pre-call origin. Keep one site at a time.
-    let cyclic = snapshot.cross_file_graph.contains_cycle();
+    let cyclic = !snapshot.cross_file_graph.scope_cyclic_files().is_empty();
     snapshot.with_scope_stream(uri, cancel, |mut stream| {
         for group in lookups.chunk_by(|a, b| a.0 == b.0) {
             let mut point = None;
@@ -10559,7 +10559,7 @@ fn collect_undefined_variables_from_snapshot(
         return;
     }
     let lines = scope::LineIndex::new(text);
-    if snapshot.cross_file_graph.cyclic_files().contains(uri)
+    if snapshot.cross_file_graph.scope_cyclic_files().contains(uri)
         && snapshot.source_effects() == SourceEffects::Bindings
         && snapshot
             .artifacts_map

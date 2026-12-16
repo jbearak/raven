@@ -1739,6 +1739,9 @@ pub(crate) struct ForwardChildMemo {
     /// Scope values cannot be shared between all phases, but a cyclic
     /// traversal must charge all visits to cyclic files to the same budget.
     frames: ScopeFrameBudget,
+    /// Set only on the diagnostic stream's forward sweep. Prefix and
+    /// provenance queries keep their own memos and need the full walk.
+    skip_redundant_child_prefixes: bool,
     /// Value is `(scope, compute_depth)`. Only **depth-truncation-free** scopes
     /// (empty `depth_exceeded`) are stored, and `compute_depth` records the
     /// `current_depth` they were resolved at. A child's EOF scope is otherwise
@@ -1799,7 +1802,7 @@ impl ScopeFrameBudget {
     }
 
     fn allow_frame(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
-        if !graph.cyclic_files().contains(uri) {
+        if !graph.scope_cyclic_files().contains(uri) {
             return true;
         }
         let count = self.0.fetch_add(1, Ordering::Relaxed);
@@ -1841,7 +1844,7 @@ impl ForwardChildMemo {
 
     /// An exhausted cyclic walk must still follow unrelated acyclic edges.
     fn blocked(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
-        self.truncated() && graph.cyclic_files().contains(uri)
+        self.truncated() && graph.scope_cyclic_files().contains(uri)
     }
 
     /// Construct a memo seeded with the WI2b persistent-cache context (issue
@@ -2144,11 +2147,21 @@ fn bump_forward_child_compute_count() {
 #[inline(always)]
 fn bump_forward_child_compute_count() {}
 
+/// At EOF only definitions from this timeline can reach a forward caller.
+/// Function frames are inactive and the forward merge drops inherited names.
+fn definitions_only(events: &[ScopeEvent]) -> bool {
+    events
+        .iter()
+        .all(|e| matches!(e, ScopeEvent::Def { .. } | ScopeEvent::FunctionScope { .. }))
+}
+
 /// In a mixed graph the child's backward walk can revisit even an acyclic
 /// parent at another call site. The position guard consults the whole map,
 /// so hashing only cyclic ancestors can lose packages from that parent.
-/// Keep the acyclic graph fast path. Cyclic children and direct revisits in
-/// a mixed graph still bypass the memo.
+/// Use the full dependency graph here, even when only a selective import
+/// closes the cycle. Cyclic children and direct revisits bypass the memo.
+/// For a fully acyclic graph we retain main's existing fast path, including
+/// its known gap where a shared child can lose a parent's package load.
 fn forward_child_cycle_fingerprint(
     graph: &super::dependency::DependencyGraph,
     child_uri: &Url,
@@ -9501,6 +9514,12 @@ where
                         .extend(origins.iter().cloned());
                 }
             }
+            // A nested binding-only leaf (e.g. config.R sourced by every
+            // step) would otherwise walk all its parents once per step.
+            // Only skip on real forward calls, never on a backward visit.
+            None if inherited_attached_packages_authoritative
+                && forward_child_memo.borrow().skip_redundant_child_prefixes
+                && definitions_only(&artifacts.timeline) => {}
             None => {
                 let prefix = parent_prefix_at(
                     uri,
@@ -10777,7 +10796,6 @@ where
     queried_uri: &'a Url,
     artifacts: Arc<ScopeArtifacts>,
     r6_methods: Option<r6::ResolvedScopes>,
-    skip_redundant_child_prefixes: bool,
     source_edges: std::cell::OnceCell<SourceEdges<'a>>,
     /// Authoritative root identity for R6 creator/package lookup; symbols keep
     /// their display URI for navigation through open aliases.
@@ -11187,7 +11205,6 @@ where
         Some(Self {
             queried_uri,
             artifacts,
-            skip_redundant_child_prefixes: false,
             source_edges: Default::default(),
             r6_methods: None,
             r6_creator_uri: package_query_uri.unwrap_or(queried_uri),
@@ -11233,7 +11250,9 @@ where
     /// remaining inherited bindings. A single leading ordinary source also
     /// preserves this property. Full provenance queries still need the chain.
     pub(crate) fn skip_redundant_child_prefixes(&mut self) {
-        self.skip_redundant_child_prefixes = true;
+        self.forward_child_memo
+            .get_mut()
+            .skip_redundant_child_prefixes = true;
     }
 
     /// Construct the ordered attachment projection used by recursive scope
@@ -11304,7 +11323,6 @@ where
         Some(Self {
             queried_uri,
             artifacts,
-            skip_redundant_child_prefixes: false,
             source_edges: Default::default(),
             // This stream computes attachment activation, not lexical bindings.
             r6_methods: Some(r6::ResolvedScopes::default()),
@@ -13058,10 +13076,10 @@ where
                     }
                     events => events,
                 };
-                self.skip_redundant_child_prefixes
-                    && events.iter().all(|e| {
-                        matches!(e, ScopeEvent::Def { .. } | ScopeEvent::FunctionScope { .. })
-                    })
+                self.forward_child_memo
+                    .borrow()
+                    .skip_redundant_child_prefixes
+                    && definitions_only(events)
             }) {
                 return Arc::default();
             }
@@ -27164,10 +27182,13 @@ sapply(libs, library, character.only = TRUE)
         for (uri, code) in files {
             let tree = parse_r(code);
             artifacts.insert(uri.clone(), Arc::new(compute_artifacts(uri, &tree, code)));
-            let meta = std::sync::Arc::new(crate::cross_file::extract_metadata_with_tree(
-                code,
-                Some(&tree),
-            ));
+            let mut meta = crate::cross_file::extract_metadata_with_tree(code, Some(&tree));
+            crate::cross_file::enrich_selective_import_resolutions(
+                &mut meta,
+                uri,
+                Some(workspace_root),
+            );
+            let meta = Arc::new(meta);
             graph.update_file(uri, &meta, Some(workspace_root), |_| None);
             metas.insert(uri.clone(), meta);
         }
@@ -27703,27 +27724,111 @@ sapply(libs, library, character.only = TRUE)
         );
     }
 
-    #[test]
-    fn memo_equiv_acyclic_parents_in_mixed_graph() {
+    fn assert_shared_package_equivalence(cycle: &str) {
         // Via a, shared's backward walk stops at the already visited a.
         // Via b, it can enter a at the function-local call and inherit the
         // package loaded by helper. Both paths have identical cyclic visits.
-        let root = Url::parse("file:///project/").unwrap();
+        // The selective import resolves its module on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(dir.path()).unwrap();
         let files = [
             (
                 root.join("main.R").unwrap(),
-                "source(\"a.R\")\nsource(\"b.R\")\nsource(\"cycle.R\")\n",
+                "source(\"a.R\")\nsource(\"b.R\")\nsource(\"cycle.R\")\nns(1:3, df=2)\n",
             ),
             (
                 root.join("a.R").unwrap(),
                 "source(\"shared.R\")\nf <- function() {\n  source(\"helper.R\", local = TRUE)\n  source(\"shared.R\", local = TRUE)\n}\n",
             ),
             (root.join("b.R").unwrap(), "source(\"shared.R\")\n"),
-            (root.join("cycle.R").unwrap(), "source(\"cycle.R\")\n"),
+            (root.join("cycle.R").unwrap(), cycle),
             (root.join("helper.R").unwrap(), "library(splines)\n"),
             (root.join("shared.R").unwrap(), "shared_value <- 2\n"),
         ];
+        std::fs::write(dir.path().join("main.R"), files[0].1).unwrap();
         assert_memo_equivalence(&root, &files);
+    }
+
+    #[test]
+    fn memo_equiv_acyclic_parents_in_mixed_graph() {
+        assert_shared_package_equivalence("source(\"cycle.R\")\n");
+    }
+
+    #[test]
+    fn memo_equiv_selective_import_closes_only_cycle() {
+        assert_shared_package_equivalence("external_reader <- function() {box::use(./main)}\n");
+    }
+
+    #[test]
+    fn shared_config_in_mixed_graph_has_linear_artifact_lookups() {
+        // Count work in the diagnostics stream instead of timing the CLI.
+        // Each step sources the same leaf beside an unrelated guarded cycle.
+        const STEPS: usize = 320;
+        let root = Url::parse("file:///project/").unwrap();
+        let main = root.join("main.R").unwrap();
+        let mut code = String::from("source(\"utils.R\")\n");
+        let mut files = vec![
+            (
+                root.join("utils.R").unwrap(),
+                "UTILS_LOADED <- TRUE\nif (!exists(\"h1\")) source(\"h1.R\")\n".to_owned(),
+            ),
+            (
+                root.join("h1.R").unwrap(),
+                "if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh1 <- function() 1\n"
+                    .to_owned(),
+            ),
+            (root.join("config.R").unwrap(), "cfg <- 1\n".to_owned()),
+        ];
+        for i in 1..=STEPS {
+            code.push_str(&format!("source(\"s{i}.R\")\n"));
+            let previous = if i == 1 {
+                String::new()
+            } else {
+                format!("out_{} + ", i - 1)
+            };
+            files.push((
+                root.join(&format!("s{i}.R")).unwrap(),
+                format!("source(\"config.R\")\nout_{i} <- {previous}cfg + h1()\n"),
+            ));
+        }
+        code.push_str(&format!("print(out_{STEPS})\n"));
+        files.push((main.clone(), code));
+        let borrowed: Vec<_> = files.iter().map(|(u, c)| (u.clone(), c.as_str())).collect();
+        let (artifacts, metas, graph) = build_cache_scenario(&root, &borrowed);
+        let lookups = std::cell::Cell::new(0);
+        let get_artifacts = |u: &Url| {
+            lookups.set(lookups.get() + 1);
+            artifacts.get(u).cloned()
+        };
+        let get_metadata = |u: &Url| metas.get(u).cloned();
+        let prefix_cache = std::cell::RefCell::new(ParentPrefixCache::new());
+        let base_exports = HashSet::new();
+        let mut stream = ScopeStream::new(
+            &main,
+            &get_artifacts,
+            &get_metadata,
+            &graph,
+            Some(&root),
+            64,
+            &base_exports,
+            true,
+            crate::cross_file::config::BackwardDependencyMode::Auto,
+            &|| false,
+            &prefix_cache,
+            None,
+            None,
+        )
+        .unwrap();
+        stream.skip_redundant_child_prefixes();
+        stream.advance_to(u32::MAX, u32::MAX);
+        assert!(
+            stream.is_visible("cfg") && stream.is_visible("h1") && stream.is_visible("out_320")
+        );
+        assert!(
+            lookups.get() < 32 * STEPS,
+            "{} artifact lookups for {STEPS} steps",
+            lookups.get()
+        );
     }
 
     #[test]

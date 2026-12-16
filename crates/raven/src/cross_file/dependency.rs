@@ -909,6 +909,13 @@ type CycleCache = RwLock<lru::LruCache<Url, (u64, Option<CycleDetection>)>>;
 type SubgraphCache =
     RwLock<lru::LruCache<(Url, usize, usize), (u64, std::sync::Arc<NeighborhoodSubgraph>)>>;
 
+/// The memo considers every dependency edge. The frame budget considers
+/// only edges that lend scope. Reuse the full set when the two agree.
+struct CyclicFiles {
+    all: HashSet<Url>,
+    lending: Option<HashSet<Url>>,
+}
+
 /// Dependency graph tracking source relationships between files.
 ///
 /// # Raw URI identity
@@ -965,9 +972,9 @@ pub struct DependencyGraph {
     /// Resolution happens on detached subgraphs. Share this counter with
     /// the owning graph so both CLI and editor can report partial results.
     scope_frame_truncations: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Files in cyclic strongly connected components of the scope-lending graph.
+    /// Files in cyclic strongly connected components.
     /// Cleared by `bump_edge_revision`, initialized once even for concurrent readers.
-    cyclic_files: OnceLock<HashSet<Url>>,
+    cyclic_files: OnceLock<Box<CyclicFiles>>,
     /// Each file's latest edge plan, kept only when tracing is on (`raven
     /// graph`, and every graph under `cfg(test)`). The language server never
     /// traces. Clones and extracted subgraphs start with an empty trace.
@@ -2380,72 +2387,91 @@ impl DependencyGraph {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Whether scope can recurse through a cycle, including self-sources.
-    /// Dependency diagnostics use [`Self::detect_cycle`] on the full graph.
+    /// Whether any dependency cycle exists, including self-sources and
+    /// cycles closed by selective imports or report documents.
     pub fn contains_cycle(&self) -> bool {
         !self.cyclic_files().is_empty()
     }
 
-    /// Only cycles of scope-lending edges spend the scope frame budget.
-    /// Selective imports and report documents can close dependency cycles
-    /// without causing a recursive scope walk. Iterative
-    /// Kosaraju traversal keeps long chains off the call stack and costs
-    /// O(V + E) once per edge revision. Build the transpose from the same
-    /// filtered edges. Files without outgoing edges cannot be in a cycle.
+    /// The forward memo and standalone cache use the full dependency graph.
     pub(crate) fn cyclic_files(&self) -> &HashSet<Url> {
-        self.cyclic_files.get_or_init(|| {
-            let mut seen = HashSet::new();
-            let mut order = Vec::new();
-            let mut reverse: HashMap<&Url, Vec<&Url>> = HashMap::new();
-            let mut cyclic = HashSet::new();
-            let mut stack = Vec::new();
-            for root in self.forward.keys() {
-                if !seen.insert(root) {
-                    continue;
-                }
-                stack.push((root, self.forward[root].iter()));
-                while let Some((node, edges)) = stack.last_mut() {
-                    let Some(edge) = edges.next() else {
-                        order.push(*node);
-                        stack.pop();
-                        continue;
-                    };
-                    if !edge.lends_scope() {
-                        continue;
-                    }
-                    let child = &edge.to;
-                    let Some(children) = self.forward.get(child) else {
-                        continue;
-                    };
-                    if child == *node {
-                        cyclic.insert(child.clone());
-                    }
-                    reverse.entry(child).or_default().push(*node);
-                    if seen.insert(child) {
-                        stack.push((child, children.iter()));
-                    }
-                }
-            }
+        &self.cycle_membership().all
+    }
 
-            // Each reverse walk in decreasing finish order is one SCC.
-            let mut pending = Vec::new();
-            for root in order.into_iter().rev() {
-                if !seen.remove(root) {
+    /// Only scope-lending cycles can spend the recursive frame budget.
+    pub(crate) fn scope_cyclic_files(&self) -> &HashSet<Url> {
+        let cycles = self.cycle_membership();
+        cycles.lending.as_ref().unwrap_or(&cycles.all)
+    }
+
+    fn cycle_membership(&self) -> &CyclicFiles {
+        self.cyclic_files.get_or_init(|| {
+            let all = self.find_cyclic_files(|_| true);
+            // Removing edges cannot create cycles. Only an edge out of a
+            // cyclic file can break one, so most graphs need a single pass.
+            let lending = all
+                .iter()
+                .any(|uri| self.forward[uri].iter().any(|edge| !edge.lends_scope()))
+                .then(|| self.find_cyclic_files(DependencyEdge::lends_scope));
+            Box::new(CyclicFiles { all, lending })
+        })
+    }
+
+    /// Iterative Kosaraju traversal keeps long chains off the call stack and
+    /// costs O(V + E) per pass. Build the transpose from the same filtered
+    /// edges. Files without outgoing edges cannot be in a cycle.
+    fn find_cyclic_files(&self, include: impl Fn(&DependencyEdge) -> bool) -> HashSet<Url> {
+        let mut seen = HashSet::new();
+        let mut order = Vec::new();
+        let mut reverse: HashMap<&Url, Vec<&Url>> = HashMap::new();
+        let mut cyclic = HashSet::new();
+        let mut stack = Vec::new();
+        for root in self.forward.keys() {
+            if !seen.insert(root) {
+                continue;
+            }
+            stack.push((root, self.forward[root].iter()));
+            while let Some((node, edges)) = stack.last_mut() {
+                let Some(edge) = edges.next() else {
+                    order.push(*node);
+                    stack.pop();
+                    continue;
+                };
+                if !include(edge) {
                     continue;
                 }
-                pending.push(root);
-                while let Some(node) = pending.pop() {
-                    for &parent in reverse.get(node).into_iter().flatten() {
-                        if seen.remove(parent) {
-                            cyclic.insert(root.clone());
-                            cyclic.insert(parent.clone());
-                            pending.push(parent);
-                        }
+                let child = &edge.to;
+                let Some(children) = self.forward.get(child) else {
+                    continue;
+                };
+                if child == *node {
+                    cyclic.insert(child.clone());
+                }
+                reverse.entry(child).or_default().push(*node);
+                if seen.insert(child) {
+                    stack.push((child, children.iter()));
+                }
+            }
+        }
+
+        // Each reverse walk in decreasing finish order is one SCC.
+        let mut pending = Vec::new();
+        for root in order.into_iter().rev() {
+            if !seen.remove(root) {
+                continue;
+            }
+            pending.push(root);
+            while let Some(node) = pending.pop() {
+                for &parent in reverse.get(node).into_iter().flatten() {
+                    if seen.remove(parent) {
+                        cyclic.insert(root.clone());
+                        cyclic.insert(parent.clone());
+                        pending.push(parent);
                     }
                 }
             }
-            cyclic
-        })
+        }
+        cyclic
     }
 
     /// Return the `(neighborhood, subgraph)` pair for `uri`, sharing the
