@@ -1375,7 +1375,7 @@ fn redact_url(url: &str) -> Cow<'_, str> {
 
 /// A comma in a rejected argument can separate mirrors or be part of a password.
 fn redact_argument(arg: &str) -> Cow<'_, str> {
-    if arg.contains("://") && arg.contains(',') {
+    if arg.contains(',') && (arg.contains("://") || arg.contains('@')) {
         Cow::Borrowed("[URLs omitted]")
     } else {
         redact_url(arg)
