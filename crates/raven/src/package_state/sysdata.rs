@@ -11,7 +11,6 @@
 //! - `makeActiveBinding("x", fn, <namespace-env>)` inside the hook
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
 
@@ -19,12 +18,7 @@ use tree_sitter::{Node, Parser};
 /// `save(..., file="...sysdata.rda")` calls. Returns the set of symbol names
 /// that would be written to `R/sysdata.rda`.
 pub fn scan_sysdata_generating_scripts(workspace_root: &Path) -> BTreeSet<String> {
-    let mut symbols = BTreeSet::new();
-    let data_raw = workspace_root.join("data-raw");
-    if data_raw.is_dir() {
-        scan_dir_recursive(&data_raw, &mut symbols);
-    }
-    symbols
+    scan_sysdata_generating_scripts_with_exclusions(workspace_root, &Default::default())
 }
 
 /// Like [`scan_sysdata_generating_scripts`], but skips files and prunable
@@ -33,67 +27,41 @@ pub fn scan_sysdata_generating_scripts_with_exclusions(
     workspace_root: &Path,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
 ) -> BTreeSet<String> {
+    try_scan_sysdata_generating_scripts(workspace_root, exclusions).unwrap_or_default()
+}
+
+/// Let watcher rescans distinguish a failed start check from an empty data-raw/.
+pub(super) fn try_scan_sysdata_generating_scripts(
+    workspace_root: &Path,
+    exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+) -> std::io::Result<BTreeSet<String>> {
     let mut symbols = BTreeSet::new();
     let data_raw = workspace_root.join("data-raw");
-    if data_raw.is_dir()
-        && !exclusions.can_prune_directory(&data_raw)
-        && !exclusions.is_gitignored(&data_raw, true)
+    if !data_raw.is_dir()
+        || exclusions.can_prune_directory(&data_raw)
+        || exclusions.is_gitignored(&data_raw, true)
     {
-        scan_dir_recursive_with_exclusions(&data_raw, exclusions, &mut symbols);
+        return Ok(symbols);
     }
-    symbols
-}
-
-fn scan_dir_recursive(dir: &Path, symbols: &mut BTreeSet<String>) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let ft = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
+    for entry in crate::workspace_walk::try_walk(workspace_root, &data_raw, false, |entry| {
+        !entry.file_type().is_dir()
+            || (!exclusions.can_prune_directory(entry.path())
+                && !exclusions.is_gitignored(entry.path(), true))
+    })?
+    .flatten()
+    {
+        let ft = entry.file_type();
         let path = entry.path();
-        if ft.is_dir() && !ft.is_symlink() {
-            scan_dir_recursive(&path, symbols);
-        } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
+        if (ft.is_file() || (ft.is_symlink() && path.is_file()))
+            && !exclusions.is_excluded_path(path)
+            && !exclusions.is_gitignored(path, false)
             && matches!(path.extension().and_then(|e| e.to_str()), Some("R" | "r"))
-            && let Ok(content) = crate::bounded_read::read_regular_to_string(&path)
+            && let Ok(content) = crate::bounded_read::read_regular_to_string(path)
         {
-            extract_sysdata_names_from_source(&content, symbols);
+            extract_sysdata_names_from_source(&content, &mut symbols);
         }
     }
-}
-
-fn scan_dir_recursive_with_exclusions(
-    dir: &Path,
-    exclusions: &crate::config_file::CompiledWorkspaceExclusions,
-    symbols: &mut BTreeSet<String>,
-) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let ft = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-        let path = entry.path();
-        if ft.is_dir() && !ft.is_symlink() {
-            if !exclusions.can_prune_directory(&path) && !exclusions.is_gitignored(&path, true) {
-                scan_dir_recursive_with_exclusions(&path, exclusions, symbols);
-            }
-        } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
-            && !exclusions.is_excluded_path(&path)
-            && !exclusions.is_gitignored(&path, false)
-            && matches!(path.extension().and_then(|e| e.to_str()), Some("R" | "r"))
-            && let Ok(content) = crate::bounded_read::read_regular_to_string(&path)
-        {
-            extract_sysdata_names_from_source(&content, symbols);
-        }
-    }
+    Ok(symbols)
 }
 
 /// Extract sysdata symbol names from a single R source file's content.

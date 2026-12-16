@@ -1,0 +1,261 @@
+//! Directory checks shared by workspace discovery and package/source scans.
+
+use std::path::{Path, PathBuf};
+use walkdir::{DirEntry, WalkDir};
+
+/// A filesystem root on another drive or share may
+/// have no relationship to the workspace, so check its parent separately.
+fn allows_directory(workspace: &Path, target: &Path) -> bool {
+    target.parent().is_some() && !workspace.starts_with(target)
+}
+
+/// Some volumes allow directory reads but cannot canonicalize paths.
+/// `absolute` alone can leave `..` components on Unix.
+fn normalized_absolute(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    crate::cross_file::path_resolve::normalize_path_public(&absolute)
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+}
+
+/// Only a canonical workspace can be compared with a resolved link target.
+/// The lexical fallback still lets us scan ordinary directories.
+pub(crate) enum ScanRoot {
+    Canonical(PathBuf),
+    Lexical(PathBuf),
+}
+
+impl ScanRoot {
+    fn resolve(dir: &Path, canonical: std::io::Result<PathBuf>) -> std::io::Result<Self> {
+        canonical
+            .map(Self::Canonical)
+            .or_else(|_| normalized_absolute(dir).map(Self::Lexical))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Canonical(path) | Self::Lexical(path) => path,
+        }
+    }
+
+    pub(crate) fn allows_child(&self, entry: &std::fs::DirEntry, target: &Path) -> bool {
+        match self {
+            Self::Canonical(root) => allows_directory(root, target),
+            // DirEntry::file_type does not follow links.
+            Self::Lexical(_) => entry.file_type().is_ok_and(|kind| kind.is_dir()),
+        }
+    }
+
+    fn allows_link(&self, link: &Path) -> std::io::Result<bool> {
+        match self {
+            Self::Canonical(root) => Ok(allows_directory(root, &link.canonicalize()?)),
+            Self::Lexical(_) => Ok(false),
+        }
+    }
+}
+
+pub(crate) fn scan_root(dir: &Path) -> std::io::Result<ScanRoot> {
+    ScanRoot::resolve(dir, dir.canonicalize())
+}
+
+/// A walk may start at the workspace itself, even at a filesystem root.
+/// Otherwise reject roots and strict ancestors, including `tar_source("..")`.
+/// WalkDir follows its starting link even with `follow_links(false)`. Check
+/// intermediate links under the workspace too (e.g. `tests/testthat`).
+fn checked_workspace(
+    workspace: &Path,
+    dir: &Path,
+    canonicalize: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> std::io::Result<Option<ScanRoot>> {
+    let root = ScanRoot::resolve(workspace, canonicalize(workspace))?;
+    // Use like spellings for this comparison only. Keep the canonical root for links.
+    let allows_start = |base: &Path, start: &Path| start == base || allows_directory(base, start);
+    let allowed = match (&root, canonicalize(dir)) {
+        (ScanRoot::Canonical(base), Ok(start)) => allows_start(base, &start),
+        (ScanRoot::Lexical(base), _) => allows_start(base, &normalized_absolute(dir)?),
+        (ScanRoot::Canonical(_), Err(_)) => {
+            allows_start(&normalized_absolute(workspace)?, &normalized_absolute(dir)?)
+        }
+    };
+    if !allowed {
+        return Ok(None);
+    }
+    for path in dir
+        .ancestors()
+        .take_while(|p| *p != workspace && (p.starts_with(workspace) || *p == dir))
+    {
+        if path.is_symlink() && !root.allows_link(path)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(root))
+}
+
+pub(crate) fn walk(
+    workspace: &Path,
+    dir: &Path,
+    follow_links: bool,
+    keep: impl FnMut(&DirEntry) -> bool,
+) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
+    try_walk(workspace, dir, follow_links, keep)
+        .into_iter()
+        .flatten()
+}
+
+/// A deliberately pruned start yields an empty walk. A failed start check
+/// must leave the package watcher's previously recorded inputs intact.
+pub(crate) fn try_walk(
+    workspace: &Path,
+    dir: &Path,
+    follow_links: bool,
+    keep: impl FnMut(&DirEntry) -> bool,
+) -> std::io::Result<impl Iterator<Item = walkdir::Result<DirEntry>>> {
+    Ok(checked_workspace(workspace, dir, Path::canonicalize)?
+        .map(|root| walk_from(root, dir, follow_links, keep))
+        .into_iter()
+        .flatten())
+}
+
+fn walk_from(
+    root: ScanRoot,
+    dir: &Path,
+    follow_links: bool,
+    mut keep: impl FnMut(&DirEntry) -> bool,
+) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
+    WalkDir::new(dir)
+        .follow_links(follow_links)
+        .into_iter()
+        .filter_entry(move |entry| {
+            keep(entry)
+                && (!follow_links
+                    || entry.depth() == 0
+                    || !entry.file_type().is_dir()
+                    || !entry.path_is_symlink()
+                    || root.allows_link(entry.path()).unwrap_or(false))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_bound_rejects_filesystem_root_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().ancestors().last().unwrap();
+        // Ask for only the starting entry, even on regression.
+        assert!(walk(temp.path(), root, true, |_| true).next().is_none());
+    }
+
+    #[test]
+    fn scan_bound_allows_workspace_at_filesystem_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().ancestors().last().unwrap();
+        assert!(
+            checked_workspace(root, root, Path::canonicalize)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!allows_directory(root, root));
+    }
+
+    #[test]
+    fn scan_bound_falls_back_to_normalized_absolute_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        // Missing paths force canonicalization to fail without volume-specific setup.
+        let workspace = temp.path().join("missing");
+        let child = workspace.join("scripts");
+        assert_eq!(
+            checked_workspace(&workspace, &child, Path::canonicalize)
+                .unwrap()
+                .unwrap()
+                .path(),
+            workspace
+        );
+        assert!(
+            checked_workspace(&workspace, &child.join("../.."), Path::canonicalize)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            walk(temp.path(), &child, false, |_| true).next(),
+            Some(Err(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    fn canonicalize_except(unresolved: &Path) -> impl Fn(&Path) -> std::io::Result<PathBuf> + Copy {
+        move |path| {
+            if path == unresolved {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                path.canonicalize()
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_skips_directory_links_without_canonical_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let start = workspace.join("scripts");
+        let external = temp.path().join("external");
+        std::fs::create_dir_all(start.join("local")).unwrap();
+        std::fs::create_dir_all(external.join("nested")).unwrap();
+        std::os::unix::fs::symlink(&external, start.join("link")).unwrap();
+        let resolve = canonicalize_except(&workspace);
+        let root = checked_workspace(&workspace, &start, resolve)
+            .unwrap()
+            .unwrap();
+        for entry in std::fs::read_dir(&start).unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(
+                root.allows_child(&entry, &entry.path().canonicalize().unwrap()),
+                entry.file_name() == "local"
+            );
+        }
+        let entries: Vec<_> = walk_from(root, &start, true, |_| true)
+            .map(|entry| entry.unwrap().into_path())
+            .collect();
+        assert!(entries.contains(&start.join("local")));
+        assert!(!entries.contains(&start.join("link")));
+        assert!(
+            checked_workspace(&workspace, &start.join("link/nested"), resolve)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_keeps_canonical_workspace_when_start_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(".", &alias).unwrap();
+        let start = alias.join("scripts");
+        std::fs::create_dir(&start).unwrap();
+        let root = checked_workspace(&alias, &start, canonicalize_except(&start))
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(root, ScanRoot::Canonical(path) if path == temp.path().canonicalize().unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_compares_canonical_paths_across_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project/ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink("project", &alias).unwrap();
+        let root = alias.join("ws");
+        assert!(walk(&root, &workspace, true, |_| true).next().is_some());
+        assert!(
+            walk(&root, workspace.parent().unwrap(), true, |_| true)
+                .next()
+                .is_none()
+        );
+    }
+}

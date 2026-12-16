@@ -13743,9 +13743,9 @@ struct ProcessedFile {
 }
 
 /// Recursively collect file paths under `dir` whose leaf matches `accept`
-/// (serial walk, fast). Symlinked directories ARE followed, with canonical-path
-/// cycle detection to terminate on loops and avoid double-counting; hidden
-/// directories and the non-source directories in [`should_skip_directory`]
+/// (serial walk, fast). Follow directory links except those to the scan root,
+/// its ancestors or filesystem roots. Canonical paths prevent cycles and
+/// double-counting. Hidden directories and those in [`should_skip_directory`]
 /// (`.git`, `.claude`, `node_modules`, `renv`, `target`, …) are pruned.
 /// Results are unsorted; callers that need deterministic order sort afterwards.
 ///
@@ -13870,16 +13870,21 @@ fn collect_files_matching_impl(
     discovery: bool,
     errors: &mut WalkErrors,
 ) {
-    let mut visited = HashSet::new();
-    // Seed with the canonical root so a symlink pointing back at the root (or
-    // any already-visited directory) is detected as a cycle and skipped.
-    if let Ok(canonical) = fs::canonicalize(dir) {
-        visited.insert(canonical);
-    }
+    let root = match crate::workspace_walk::scan_root(dir) {
+        Ok(root) => root,
+        Err(error) => {
+            errors.found.push((dir.to_owned(), error));
+            return;
+        }
+    };
+    let mut directories = WalkDirectories {
+        visited: HashSet::from([root.path().to_owned()]),
+        root,
+    };
     collect_files_matching_inner(
         dir,
         out,
-        &mut visited,
+        &mut directories,
         accept,
         exclusions,
         discovery,
@@ -13887,10 +13892,15 @@ fn collect_files_matching_impl(
     );
 }
 
+struct WalkDirectories {
+    root: crate::workspace_walk::ScanRoot,
+    visited: HashSet<PathBuf>,
+}
+
 fn collect_files_matching_inner(
     dir: &Path,
     out: &mut Vec<PathBuf>,
-    visited: &mut HashSet<PathBuf>,
+    directories: &mut WalkDirectories,
     accept: fn(&Path) -> bool,
     exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
     discovery: bool,
@@ -13982,6 +13992,9 @@ fn collect_files_matching_inner(
                     continue;
                 }
             };
+            if !directories.root.allows_child(&entry, &canonical) {
+                continue;
+            }
             // A symlink whose own name isn't skip-listed but whose TARGET is a
             // vendored directory (e.g. `deps -> node_modules`) must be pruned
             // too, or it pulls the whole vendored tree back into the scan. Only
@@ -14000,12 +14013,18 @@ fn collect_files_matching_inner(
                 );
                 continue;
             }
-            if !visited.insert(canonical) {
+            if !directories.visited.insert(canonical) {
                 log::trace!("Skipping symlink cycle: {}", path.display());
                 continue;
             }
             collect_files_matching_inner(
-                &path, out, visited, accept, exclusions, discovery, errors,
+                &path,
+                out,
+                directories,
+                accept,
+                exclusions,
+                discovery,
+                errors,
             );
         } else if not_special
             && accept(&path)
@@ -14309,7 +14328,8 @@ pub(crate) fn scan_workspace_reporting(
 ) -> (WorkspaceScanResult, WorkspaceScanReport) {
     use rayon::prelude::*;
 
-    // Get workspace root for path resolution
+    // Path resolution keeps its first-folder fallback. Recursive source walks
+    // use the caller's containing folder from the compiled exclusions.
     let workspace_root = folders.first().cloned();
 
     // Phase 1: Collect file paths (serial directory walk — fast, I/O-bound)
@@ -16731,6 +16751,45 @@ tarchetypes::tar_render(nested, "nested.Rmd")
         let dependencies = state.cross_file_graph.get_dependencies(&parent);
         assert_eq!(dependencies.len(), 1);
         assert_eq!(dependencies[0].to, child);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_tar_source_uses_containing_workspace_folder() {
+        let first = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        fs::create_dir(&root).unwrap();
+        fs::write(temp.path().join("outside.R"), "outside <- 1").unwrap();
+        std::os::unix::fs::symlink("..", root.join("up")).unwrap();
+        let parent = root.join("_targets.R");
+        fs::write(&parent, r#"targets::tar_source("up")"#).unwrap();
+        let folders = [
+            Url::from_directory_path(first.path()).unwrap(),
+            Url::from_directory_path(&root).unwrap(),
+        ];
+        let parent = Url::from_file_path(parent).unwrap();
+        let entries = scan_workspace(&folders, 20);
+        assert!(entries[&parent].metadata.sources.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_skips_ancestor_but_keeps_external_mount() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        fs::create_dir(&root).unwrap();
+        fs::write(temp.path().join("outside.R"), "").unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        fs::write(shared.path().join("helper.R"), "").unwrap();
+        symlink("..", root.join("up")).unwrap();
+        symlink(shared.path(), root.join("shared")).unwrap();
+
+        let mut files = Vec::new();
+        collect_files_matching(&root, &mut files, is_stat_model_extension);
+        assert_eq!(files, [root.join("shared/helper.R")]);
     }
 
     #[cfg(unix)]

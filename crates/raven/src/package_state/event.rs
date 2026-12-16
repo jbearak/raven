@@ -452,16 +452,8 @@ fn translate_watched(
     // dual-concern fold as data/ above).
     let data_raw_dir = root.join("data-raw");
     if path.starts_with(&data_raw_dir) && path != data_raw_dir {
-        inputs.sysdata_names =
-            super::sysdata::scan_sysdata_generating_scripts_with_exclusions(root, exclusions);
-        return fold_prelude_rescan(
-            inputs,
-            root,
-            &path,
-            &canonical_path,
-            Some(PackageInputDelta::SysdataNamesChanged),
-            exclusions,
-        );
+        let delta = refresh_sysdata(inputs, root, exclusions);
+        return fold_prelude_rescan(inputs, root, &path, &canonical_path, delta, exclusions);
     }
 
     // A `.Rprofile` OR a testthat preamble may `source()` a helper that lives
@@ -478,6 +470,16 @@ fn translate_watched(
     }
 
     translate_watched_directory(inputs, root, &path, deleted, exclusions)
+}
+
+fn refresh_sysdata(
+    inputs: &mut PackageInputs,
+    root: &Path,
+    exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+) -> Option<PackageInputDelta> {
+    inputs.sysdata_names =
+        super::sysdata::try_scan_sysdata_generating_scripts(root, exclusions).ok()?;
+    Some(PackageInputDelta::SysdataNamesChanged)
 }
 
 fn translate_watched_directory(
@@ -504,9 +506,7 @@ fn translate_watched_directory(
     // data-raw/ directory: rescan sysdata generating scripts.
     let data_raw_dir = root.join("data-raw");
     if path == data_raw_dir || path.starts_with(&data_raw_dir) {
-        inputs.sysdata_names =
-            super::sysdata::scan_sysdata_generating_scripts_with_exclusions(root, exclusions);
-        return Some(PackageInputDelta::SysdataNamesChanged);
+        return refresh_sysdata(inputs, root, exclusions);
     }
 
     let mut deltas = Vec::new();
@@ -520,8 +520,6 @@ fn translate_watched_directory(
 
     let complete_scan = if deleted {
         true
-    } else if exclusions.is_empty() && !exclusions.respect_gitignore() {
-        collect_r_file_inputs_from_dir(inputs, root, path, &mut seen, &mut deltas)
     } else {
         collect_r_file_inputs_from_dir_with_exclusions(
             inputs,
@@ -582,64 +580,6 @@ fn is_tracked_package_dir(path: &Path, root: &Path) -> bool {
         || path.starts_with(&data_raw_dir)
 }
 
-fn collect_r_file_inputs_from_dir(
-    inputs: &mut PackageInputs,
-    root: &Path,
-    dir: &Path,
-    seen: &mut BTreeSet<std::path::PathBuf>,
-    deltas: &mut Vec<PackageInputDelta>,
-) -> bool {
-    let mut complete_scan = true;
-    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter() {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                complete_scan = false;
-                log::trace!(
-                    "Package R directory scan skipped entry in {}: {}",
-                    dir.display(),
-                    err
-                );
-                continue;
-            }
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.into_path();
-        let Some(kind) = is_r_source_path(&path, root) else {
-            continue;
-        };
-        // BOM-aware decode, matching the bulk scan; an undecodable file is
-        // skipped (and marks the scan incomplete so prior inputs are preserved).
-        let text = match crate::state::read_source(&path) {
-            Ok(text) => text,
-            Err(err) => {
-                complete_scan = false;
-                log::trace!(
-                    "Package R directory scan could not read {}: {}",
-                    path.display(),
-                    err
-                );
-                continue;
-            }
-        };
-        let text: Arc<str> = text.into();
-        let digest = ContentDigest::of(&text);
-        seen.insert(path.clone());
-        inputs.r_files.insert(
-            path.clone(),
-            RFileInput {
-                kind,
-                text,
-                content_digest: digest,
-            },
-        );
-        deltas.push(PackageInputDelta::RFileChanged { path, kind });
-    }
-    complete_scan
-}
-
 fn collect_r_file_inputs_from_dir_with_exclusions(
     inputs: &mut PackageInputs,
     root: &Path,
@@ -652,16 +592,15 @@ fn collect_r_file_inputs_from_dir_with_exclusions(
         return true;
     }
 
+    let Ok(entries) = crate::workspace_walk::try_walk(root, dir, false, |entry| {
+        !entry.file_type().is_dir()
+            || (!exclusions.can_prune_directory(entry.path())
+                && !exclusions.is_gitignored(entry.path(), true))
+    }) else {
+        return false;
+    };
     let mut complete_scan = true;
-    for entry in walkdir::WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            !entry.file_type().is_dir()
-                || (!exclusions.can_prune_directory(entry.path())
-                    && !exclusions.is_gitignored(entry.path(), true))
-        })
-    {
+    for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -919,6 +858,42 @@ mod tests {
             },
         );
         assert!(inputs.r_files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_skips_package_directory_link_to_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(temp.path().join("outside.R"), "outside <- 1").unwrap();
+        std::os::unix::fs::symlink("..", root.join("R")).unwrap();
+        let mut inputs = PackageInputs::default();
+        inputs.workspace_root = Some(root.clone());
+        translate(
+            &mut inputs,
+            HandlerEvent::WatchedFileChanged {
+                uri: tower_lsp::lsp_types::Url::from_file_path(root.join("R")).unwrap(),
+                on_disk_text: None,
+                deleted: false,
+            },
+        );
+        assert!(inputs.r_files.is_empty());
+    }
+
+    #[test]
+    fn watched_directory_unresolvable_start_is_incomplete() {
+        // An empty path fails both canonicalize and absolute.
+        let mut inputs = root_inputs();
+        let root = inputs.workspace_root.clone().unwrap();
+        assert!(!collect_r_file_inputs_from_dir_with_exclusions(
+            &mut inputs,
+            &root,
+            Path::new(""),
+            &Default::default(),
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+        ));
     }
 
     #[test]

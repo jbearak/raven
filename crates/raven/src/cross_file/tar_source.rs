@@ -457,7 +457,7 @@ pub fn expand_tar_source_requests_with_exclusions(
         ..TarSourceExpansion::default()
     };
     for request in &metadata.tar_source_requests {
-        let expansion = expand_request(request, &context);
+        let expansion = expand_request(request, &context, exclusions);
         result.watch_paths.extend(expansion.watch_paths);
         for (ordinal, path) in expansion
             .files
@@ -843,7 +843,11 @@ pub(crate) fn tar_source_lexical_watch_paths(
     paths
 }
 
-fn expand_request(request: &TarSourceRequest, context: &PathContext) -> RequestExpansion {
+fn expand_request(
+    request: &TarSourceRequest,
+    context: &PathContext,
+    exclusions: &CompiledWorkspaceExclusions,
+) -> RequestExpansion {
     let mut expansion = RequestExpansion::default();
     let mut seen = HashSet::new();
     for raw in &request.files {
@@ -862,12 +866,16 @@ fn expand_request(request: &TarSourceRequest, context: &PathContext) -> RequestE
         if path.is_file() {
             push_r_file(&mut expansion.files, &mut seen, path);
         } else if path.is_dir() {
-            let entries = walkdir::WalkDir::new(&path)
-                .follow_links(true)
-                .into_iter()
-                .filter_entry(|entry| {
-                    entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
-                });
+            // The path-resolution fallback can be the first folder in a
+            // multi-root workspace. Guard the walk against the caller's own root.
+            let workspace = exclusions
+                .containing_root(&context.file_path)
+                .or(context.workspace_root.as_deref())
+                .or_else(|| context.file_path.parent())
+                .unwrap_or(&path);
+            let entries = crate::workspace_walk::walk(workspace, &path, true, |entry| {
+                entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+            });
             let mut directory_files = Vec::new();
             for entry in entries {
                 let entry = match entry {
@@ -1724,6 +1732,33 @@ mod tests {
         let lower = root.join(OsString::from_vec(b"a\x80.R".to_vec()));
         let higher = root.join(OsString::from_vec(b"a\xff.R".to_vec()));
         assert!(relative_full_path_key(root, &lower) < relative_full_path_key(root, &higher));
+    }
+
+    #[test]
+    fn scan_bound_tar_source_rejects_parent_but_allows_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        touch(&temp.path().join("outside.R"), "outside <- 1\n");
+        touch(&root.join("local.R"), "local <- 1\n");
+        let parent = root.join("_targets.R");
+        let local = finalize(&root, &parent, r#"targets::tar_source(".")"#);
+        assert_eq!(relative_sources(&root, &local), ["local.R"]);
+        let up = finalize(&root, &parent, r#"targets::tar_source("..")"#);
+        assert!(up.sources.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_skips_tar_source_links_to_workspace_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        touch(&temp.path().join("outside.R"), "outside <- 1\n");
+        touch(&root.join("scripts/local.R"), "local <- 1\n");
+        std::os::unix::fs::symlink("../..", root.join("scripts/up")).unwrap();
+        let code = r#"targets::tar_source(c("scripts", "scripts/up"))"#;
+        let metadata = finalize(&root, &root.join("_targets.R"), code);
+        assert_eq!(metadata.sources.len(), 1);
+        assert!(metadata.sources[0].path.ends_with("local.R"));
     }
 
     #[cfg(unix)]

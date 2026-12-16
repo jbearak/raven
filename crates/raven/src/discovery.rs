@@ -327,7 +327,9 @@ impl GitignoreSnapshot {
         };
         let mut ignore_files = IgnoreFileCache::new();
         for path in roots {
-            let canonical_root = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let Ok(scan_root) = crate::workspace_walk::scan_root(path) else {
+                continue;
+            };
             let boundary = path
                 .ancestors()
                 .find(|ancestor| ancestor.join(".git").exists())
@@ -343,7 +345,7 @@ impl GitignoreSnapshot {
                     context = context.child(directory);
                 }
                 let canonical = if *directory == path {
-                    Some(canonical_root.clone())
+                    Some(scan_root.path().to_owned())
                 } else {
                     directory.canonicalize().ok()
                 };
@@ -363,7 +365,7 @@ impl GitignoreSnapshot {
             }
             let mut root = Root {
                 path: path.clone(),
-                canonical: canonical_root,
+                canonical: scan_root.path().to_owned(),
                 contexts: HashMap::new(),
                 matchers: HashMap::new(),
                 aliases: HashMap::new(),
@@ -394,6 +396,9 @@ impl GitignoreSnapshot {
                         let Ok(canonical) = child.canonicalize() else {
                             continue;
                         };
+                        if !scan_root.allows_child(&entry, &canonical) {
+                            continue;
+                        }
                         root.aliases.insert(child.clone(), canonical.clone());
                         // Record physical-parent spelling too: an alternate
                         // outer alias may reach this symlink in a second hop.
@@ -715,6 +720,32 @@ mod tests {
         let snapshot = GitignoreSnapshot::build(&[temp.path().into(), inner.clone()]);
         assert!(snapshot.is_ignored(&temp.path().join("a.R"), false));
         assert!(!snapshot.is_ignored(&inner.join("a.R"), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_skips_filesystem_root_before_enumeration() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("root");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        // Stop a regression at the first child instead of walking the host.
+        let snapshot = GitignoreSnapshot::build_with_pruning(&[temp.path().into()], |path| {
+            assert_eq!(path, link, "descended through root symlink");
+            false
+        });
+        assert_eq!(snapshot.roots[0].contexts.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bound_does_not_load_ancestor_ignore_rules_through_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        fs::create_dir(&root).unwrap();
+        write(temp.path(), ".gitignore", "outside.R\n");
+        std::os::unix::fs::symlink("..", root.join("up")).unwrap();
+        let snapshot = GitignoreSnapshot::build(std::slice::from_ref(&root));
+        assert!(!snapshot.is_ignored(&root.join("up/outside.R"), false));
     }
 
     #[cfg(unix)]

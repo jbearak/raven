@@ -1353,8 +1353,19 @@ reads much of it without being asked: R sources during the workspace scan,
 `.raven/packages.json`, `R/sysdata.rda`, package libraries kept inside the
 project. A committed symlink to `/dev/zero` makes a plain `fs::read` run until
 memory is gone, and a FIFO named `evil.R` makes the `open` block forever (both
-reproduced against `raven check` before the fix). Two rules cover this:
+reproduced against `raven check` before the fix).
 
+- **Check recursive scans with `crate::workspace_walk`.** Compare canonical paths
+  before descending, including when reading nested `.gitignore` files. Skip
+  directory links to the containing workspace folder, its ancestors, or any
+  filesystem root. Unrelated external mounts remain available. Check the starting
+  directory too, even without a symlink. For example, a top-level
+  `targets::tar_source(".")` may scan the workspace, but `tar_source("..")`
+  must skip its parent. A workspace can itself be a filesystem root. If a
+  volume doesn't support canonicalization, compare lexically normalized absolute
+  paths for the start check. If those are unavailable too, the package watcher
+  keeps existing inputs. Follow directory links only when both the workspace
+  and the link target resolve to canonical paths.
 - **Reads go through `crate::bounded_read`.** `read_regular_file` /
   `read_regular_to_string` (and `open_regular_file` + `read_capped` where the
   caller needs the handle) refuse anything that isn't a regular file after

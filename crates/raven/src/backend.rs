@@ -3758,16 +3758,13 @@ fn collect_package_r_file_inputs_from_disk_with_exclusions(
         if !base.is_dir() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(base)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|entry| {
-                !entry.file_type().is_dir()
-                    || (!exclusions.can_prune_directory(entry.path())
-                        && !exclusions.is_gitignored(entry.path(), true))
-            })
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_type().is_file())
+        for entry in crate::workspace_walk::walk(root, &base, false, |entry| {
+            !entry.file_type().is_dir()
+                || (!exclusions.can_prune_directory(entry.path())
+                    && !exclusions.is_gitignored(entry.path(), true))
+        })
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_file())
         {
             let path = entry.into_path();
             if exclusions.is_excluded_path(&path) || exclusions.is_gitignored(&path, false) {
@@ -7399,6 +7396,7 @@ enum PackageSeedDiskIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PackageSeedDiskProjection {
+    workspace: std::path::PathBuf,
     recursive_roots: Vec<std::path::PathBuf>,
     exact_paths: Vec<std::path::PathBuf>,
     ignored_open_paths: std::collections::BTreeSet<std::path::PathBuf>,
@@ -7409,6 +7407,7 @@ struct PackageSeedDiskProjection {
 impl PackageSeedDiskProjection {
     fn is_current(&self) -> bool {
         capture_package_seed_disk_projection(
+            &self.workspace,
             self.recursive_roots.clone(),
             self.exact_paths.clone(),
             self.ignored_open_paths.clone(),
@@ -7622,6 +7621,7 @@ impl PrecomputedPackageSeed {
                     });
                 }
                 let stable_projection = capture_package_seed_disk_projection(
+                    &compute_root,
                     disk_projection.recursive_roots.clone(),
                     disk_projection.exact_paths.clone(),
                     disk_projection.ignored_open_paths.clone(),
@@ -9038,6 +9038,7 @@ fn capture_source_following_scans(
 }
 
 fn capture_package_seed_disk_projection(
+    workspace: &std::path::Path,
     mut recursive_roots: Vec<std::path::PathBuf>,
     mut exact_paths: Vec<std::path::PathBuf>,
     ignored_open_paths: std::collections::BTreeSet<std::path::PathBuf>,
@@ -9053,20 +9054,17 @@ fn capture_package_seed_disk_projection(
         paths.insert(root.clone());
         if root.is_dir() {
             paths.extend(
-                walkdir::WalkDir::new(root)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_entry(|entry| {
-                        if entry.file_type().is_dir() {
-                            !exclusions.can_prune_directory(entry.path())
-                                && !exclusions.is_gitignored(entry.path(), true)
-                        } else {
-                            !exclusions.is_excluded_path(entry.path())
-                                && !exclusions.is_gitignored(entry.path(), false)
-                        }
-                    })
-                    .filter_map(|entry| entry.ok())
-                    .map(walkdir::DirEntry::into_path),
+                crate::workspace_walk::walk(workspace, root, false, |entry| {
+                    if entry.file_type().is_dir() {
+                        !exclusions.can_prune_directory(entry.path())
+                            && !exclusions.is_gitignored(entry.path(), true)
+                    } else {
+                        !exclusions.is_excluded_path(entry.path())
+                            && !exclusions.is_gitignored(entry.path(), false)
+                    }
+                })
+                .filter_map(|entry| entry.ok())
+                .map(walkdir::DirEntry::into_path),
             );
         }
     }
@@ -9079,6 +9077,7 @@ fn capture_package_seed_disk_projection(
         })
         .collect();
     PackageSeedDiskProjection {
+        workspace: workspace.to_owned(),
         recursive_roots,
         exact_paths,
         ignored_open_paths,
@@ -9137,6 +9136,7 @@ fn capture_package_seed_projection_for_install(
         }
     }
     capture_package_seed_disk_projection(
+        root,
         recursive_roots,
         exact_paths,
         ignored_open_paths,

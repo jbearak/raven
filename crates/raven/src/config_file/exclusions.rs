@@ -225,38 +225,42 @@ impl CompiledWorkspaceExclusions {
         })
     }
 
-    /// Return `path` relative to the nearest configured workspace root.
-    ///
-    /// The serial workspace walk hands this matcher paths produced by joining
-    /// entries onto the stored workspace root, so root and input already share
-    /// spelling and the raw `strip_prefix` result is authoritative. The
-    /// canonicalized fallback exists only for watched/incremental paths
-    /// (`event.rs` `translate_watched`, backend on-demand indexing) whose URIs
-    /// may arrive under a symlinked or differently-spelled root. It affects
-    /// matcher input normalization only; index and graph keys remain
-    /// uncanonicalized.
-    fn relative_path<'a>(&'a self, path: &'a Path) -> Option<Cow<'a, Path>> {
-        if let Some(rel) = self
+    /// The nearest configured folder, keeping its original spelling even if
+    /// the caller reached it through a different alias.
+    pub(crate) fn containing_root(&self, path: &Path) -> Option<&Path> {
+        self.root_and_relative_path(path).map(|(root, _)| root)
+    }
+
+    fn relative_path<'a>(&self, path: &'a Path) -> Option<Cow<'a, Path>> {
+        self.root_and_relative_path(path).map(|(_, rel)| rel)
+    }
+
+    /// Prefer the lexical match from the workspace walk. Watched paths and
+    /// source callers may use a different spelling, so try canonical paths
+    /// only when no lexical root matches. Index and graph keys stay unchanged.
+    fn root_and_relative_path<'a>(&self, path: &'a Path) -> Option<(&Path, Cow<'a, Path>)> {
+        if let Some(root) = self
             .roots
             .iter()
-            .filter_map(|root| path.strip_prefix(root).ok())
-            .min_by_key(|rel| rel.components().count())
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
         {
-            return Some(Cow::Borrowed(rel));
+            return Some((root, Cow::Borrowed(path.strip_prefix(root).ok()?)));
         }
 
+        if self.roots.is_empty() {
+            return None;
+        }
         let canonical_path = canonicalize_existing_or_parent(path)?;
         self.roots
             .iter()
             .filter_map(|root| {
                 let canonical_root = root.canonicalize().ok()?;
-                canonical_path
-                    .strip_prefix(&canonical_root)
-                    .ok()
-                    .map(Path::to_path_buf)
+                let rel = canonical_path.strip_prefix(&canonical_root).ok()?;
+                Some((root.as_path(), rel.to_path_buf()))
             })
-            .min_by_key(|rel| rel.components().count())
-            .map(Cow::Owned)
+            .min_by_key(|(_, rel)| rel.components().count())
+            .map(|(root, rel)| (root, Cow::Owned(rel)))
     }
 }
 
@@ -486,9 +490,11 @@ mod tests {
         let missing = real_root.join("generated/missing.R");
         let cfg = compile_workspace_exclusions(
             &json!({ "workspace": { "exclude": ["generated/**"] } }),
-            vec![link_root],
+            vec![link_root.clone()],
         );
 
+        assert_eq!(cfg.containing_root(&excluded), Some(link_root.as_path()));
+        assert_eq!(cfg.containing_root(&missing), Some(link_root.as_path()));
         assert!(cfg.is_excluded_path(&excluded));
         assert!(cfg.is_excluded_path(&missing));
     }
