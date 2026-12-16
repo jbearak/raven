@@ -20,7 +20,7 @@
 
 use std::collections::BTreeSet;
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Tree};
 
 /// Marker srcfile name for probe and scaffolding lines.
 pub const PROBE_FILE: &str = "<raven-probe>";
@@ -232,9 +232,7 @@ pub fn r_code_of<'a>(path: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
 /// or its parse outgrows its work budget: such text would only parse slowly
 /// into syntax errors.
 pub fn parse(text: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser.set_language(&tree_sitter_r::LANGUAGE.into()).ok()?;
-    crate::parser_pool::parse_within_budget(&mut parser, text, None).ok()
+    crate::parser_pool::parse_within_budget(text, None).ok()
 }
 
 fn node_text<'a>(n: Node, text: &'a str) -> &'a str {
