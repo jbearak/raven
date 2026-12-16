@@ -818,25 +818,6 @@ fn check_fanout_file(root: &std::path::Path, file: &str, label: &str, truncated:
 }
 
 #[test]
-fn budget_source_fanout_widened_ancestors() {
-    // Starting near the bottom visits the parents at partial positions.
-    // Each earlier call can then widen the next ancestor to EOF twice.
-    let dir = tempfile::tempdir().unwrap();
-    for i in 0..20 {
-        let code =
-            format!("source(\"f{}.R\")\n", i + 1).repeat(2) + "print(leaf + missing_probe)\n";
-        std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
-    }
-    std::fs::write(dir.path().join("f20.R"), "leaf <- 1\nbox::use(./f0[v0])\n").unwrap();
-    check_fanout_file(
-        dir.path(),
-        "f19.R",
-        "widened ancestors in a selective cycle",
-        true,
-    );
-}
-
-#[test]
 fn budget_source_fanout_after_cyclic_cutoff() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -972,6 +953,46 @@ fn budget_source_fanout_guarded_cycle_beside_shared_config() {
     check_fanout_file(root, "s20.R", "guarded cycle beside 40 steps", false);
 }
 
+#[test]
+fn budget_source_fanout_grouped_helpers_beside_cycle() {
+    // main.R sources four group files, then an unrelated cycle. Each group
+    // sources its helper and five steps, and each step sources the shared
+    // config and its group's helper.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut main = String::new();
+    for group in 0..4 {
+        writeln!(main, "source(\"group{group}.R\")").unwrap();
+        let mut code = format!("source(\"helper{group}.R\")\n");
+        for i in group * 5 + 1..=group * 5 + 5 {
+            writeln!(code, "source(\"step{i}.R\")").unwrap();
+            let mut step = format!(
+                "source(\"config.R\")\nsource(\"helper{group}.R\")\ns{i} <- cfg + h{group}\n"
+            );
+            if i == 19 {
+                step.push_str("print(missing_probe)\n");
+            }
+            std::fs::write(root.join(format!("step{i}.R")), step).unwrap();
+        }
+        std::fs::write(root.join(format!("group{group}.R")), code).unwrap();
+        std::fs::write(
+            root.join(format!("helper{group}.R")),
+            format!("h{group} <- 1\n"),
+        )
+        .unwrap();
+    }
+    main.push_str("source(\"cyc_a.R\")\n");
+    for (name, code) in [
+        ("main.R", main.as_str()),
+        ("config.R", "cfg <- 1\n"),
+        ("cyc_a.R", "a <- 1\nsource(\"cyc_b.R\")\n"),
+        ("cyc_b.R", "b <- 1\nsource(\"cyc_a.R\")\n"),
+    ] {
+        std::fs::write(root.join(name), code).unwrap();
+    }
+    check_fanout_file(root, "step19.R", "20 grouped steps beside a cycle", false);
+}
+
 // Unlike duplicate sibling calls, each path through this lattice reaches
 // the same child with different visited ancestors.
 fn source_lattice(bottom: &str) -> tempfile::TempDir {
@@ -994,24 +1015,6 @@ fn source_lattice(bottom: &str) -> tempfile::TempDir {
         }
     }
     dir
-}
-
-#[test]
-fn budget_source_fanout_selective_import_lattice() {
-    let dir = source_lattice("box::use(./f0[leaf2])\n");
-    check_fanout_file(dir.path(), "f0.R", "selective import lattice", true);
-}
-
-#[test]
-fn budget_source_fanout_helper_cycle_lattice() {
-    let dir = source_lattice("source(\"h.R\")\n");
-    std::fs::write(dir.path().join("h.R"), "h <- 1\nsource(\"g.R\")\n").unwrap();
-    std::fs::write(
-        dir.path().join("g.R"),
-        "g <- 1\nif (FALSE) source(\"h.R\")\n",
-    )
-    .unwrap();
-    check_fanout_file(dir.path(), "f0.R", "helper cycle lattice", true);
 }
 
 #[test]

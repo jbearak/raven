@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tower_lsp::lsp_types::Url;
@@ -1758,7 +1758,7 @@ fn merge_child_source_attachments(
 pub(crate) struct ForwardChildMemo {
     /// Scope values cannot be shared between all phases, but a cyclic
     /// traversal must charge all visits to cyclic files to the same budget.
-    frames: Arc<ScopeFrameBudget>,
+    frames: ScopeFrameBudget,
     /// Set only on the diagnostic stream's forward sweep. Prefix and
     /// provenance queries keep their own memos and need the full walk.
     skip_redundant_child_prefixes: bool,
@@ -1798,15 +1798,10 @@ pub(crate) struct ForwardChildMemo {
 
 /// Cyclic paths depend on the full visited map, including the position
 /// of every ancestor. Memoizing by URI and position alone changes scope.
-/// Count recursive frames in scope-lending cycles and repeated EOF
-/// expansions elsewhere in a cyclic graph. Acyclic graphs and the root
-/// file's own events are exempt.
+/// Count expanded recursive frames (including wider revisits) across both
+/// directions only for files in a source cycle. Acyclic files in the
+/// same neighborhood and the root file's own events are exempt.
 pub(crate) const CYCLIC_SCOPE_FRAME_LIMIT: usize = 8192;
-
-/// Repeats whose charge waits until they open a frame. A repeat that never
-/// does still costs a visited-map hash and a guard check per edge, so a
-/// node with many shared helpers would multiply them along a lattice.
-const DEFERRED_REPEAT_LIMIT: usize = 8 * CYCLIC_SCOPE_FRAME_LIMIT;
 
 /// Shared by the CLI footer and editor warning.
 pub(crate) fn cyclic_scope_budget_note() -> String {
@@ -1818,37 +1813,14 @@ pub(crate) fn cyclic_scope_budget_note() -> String {
 /// One counter for a file's diagnostic pass, even when a point query runs
 /// during a stream. The snapshot can move between threads. The graph's
 /// workspace-wide truncation count is for notices only.
-#[derive(Debug, Default)]
-struct ScopeFrameBudget {
-    attempts: AtomicUsize,
-    expanded_children: parking_lot::Mutex<HashSet<Url>>,
-    deferred_repeats: AtomicUsize,
-    /// The innermost open frame is a repeat whose charge waits until it
-    /// opens a nested frame. Every frame it opens settles that charge
-    /// first, so only the innermost frame can be pending.
-    pending: AtomicBool,
-}
-
-/// Admits one recursive frame. Dropping it ends a frame whose charge was
-/// deferred and never settled.
-#[must_use]
-struct BudgetedFrame {
-    deferred: Option<Arc<ScopeFrameBudget>>,
-}
-
-impl Drop for BudgetedFrame {
-    fn drop(&mut self) {
-        if let Some(budget) = &self.deferred {
-            budget.pending.store(false, Ordering::Relaxed);
-        }
-    }
-}
+#[derive(Clone, Debug, Default)]
+struct ScopeFrameBudget(Arc<AtomicUsize>);
 
 impl ScopeFrameBudget {
     /// Count every refused descent, including fast skips after exhaustion.
-    /// A child is incomplete only if this count changes during its walk.
+    /// A result is incomplete only if this count changes while computing it.
     fn rejected(&self) -> usize {
-        self.attempts
+        self.0
             .load(Ordering::Relaxed)
             .saturating_sub(CYCLIC_SCOPE_FRAME_LIMIT)
     }
@@ -1857,73 +1829,11 @@ impl ScopeFrameBudget {
         self.rejected() != 0
     }
 
-    /// In a cyclic graph, different paths through an otherwise acyclic
-    /// lattice can miss the visited-position memo exponentially often.
-    /// Admit one EOF expansion per child outside scope-lending cycles even
-    /// after exhaustion so a later independent source chain still runs.
-    /// Charge repeats after memo hits and position guards have returned.
-    ///
-    /// A repeat pays only when it opens a frame of its own. Sibling steps
-    /// that source one shared config reach each other in parent walks with
-    /// different visited maps, so they miss the memo. Every child and
-    /// parent of such a step is already on the path, so it opens nothing.
-    /// Only frames that open frames can multiply along a lattice, and each
-    /// of those is still charged. Once the budget is spent, or after
-    /// [`DEFERRED_REPEAT_LIMIT`] deferrals, repeats pay on entry.
-    fn allow_expansion(
-        self: &Arc<Self>,
-        graph: &super::dependency::DependencyGraph,
-        uri: &Url,
-        position: (u32, u32),
-        is_revisit: bool,
-    ) -> Option<BudgetedFrame> {
-        const ADMIT: Option<BudgetedFrame> = Some(BudgetedFrame { deferred: None });
-        if !graph.contains_cycle() {
-            return ADMIT;
+    fn allow_frame(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
+        if !graph.scope_cyclic_files().contains(uri) {
+            return true;
         }
-        // The enclosing frame does real work after all. If that charge
-        // spends the budget, the rules below refuse this frame as usual.
-        if self.pending.swap(false, Ordering::Relaxed) {
-            self.charge(graph);
-        }
-        let cyclic = graph.scope_cyclic_files();
-        if cyclic.contains(uri) {
-            return self
-                .charge(graph)
-                .then_some(BudgetedFrame { deferred: None });
-        }
-        if position != (u32::MAX, u32::MAX) {
-            return ADMIT;
-        }
-        // Widening an ancestor skips its parent walk. If all forward
-        // children are already charged, don't double-charge the step
-        // into a shared cyclic hub. Other widenings can themselves
-        // branch exponentially along a duplicated source chain.
-        if is_revisit
-            && graph
-                .iter_dependencies(uri)
-                .all(|edge| cyclic.contains(&edge.to))
-        {
-            return ADMIT;
-        }
-        if self.expanded_children.lock().insert(uri.clone()) {
-            return ADMIT;
-        }
-        if self.truncated()
-            || self.deferred_repeats.fetch_add(1, Ordering::Relaxed) >= DEFERRED_REPEAT_LIMIT
-        {
-            return self
-                .charge(graph)
-                .then_some(BudgetedFrame { deferred: None });
-        }
-        self.pending.store(true, Ordering::Relaxed);
-        Some(BudgetedFrame {
-            deferred: Some(self.clone()),
-        })
-    }
-
-    fn charge(&self, graph: &super::dependency::DependencyGraph) -> bool {
-        let count = self.attempts.fetch_add(1, Ordering::Relaxed);
+        let count = self.0.fetch_add(1, Ordering::Relaxed);
         if count == CYCLIC_SCOPE_FRAME_LIMIT {
             graph.record_scope_frame_truncation();
         }
@@ -1951,7 +1861,7 @@ impl ForwardChildMemo {
         uri: &Url,
         site: (u32, u32),
     ) {
-        if depth == 0 || !graph.scope_cyclic_files().contains(uri) || self.frames.charge(graph) {
+        if depth == 0 || self.frames.allow_frame(graph, uri) {
             cutoffs.push((uri.clone(), site.0, site.1));
         }
     }
@@ -1963,7 +1873,7 @@ impl ForwardChildMemo {
     /// An exhausted cyclic walk must still follow unrelated acyclic edges.
     fn blocked(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
         // Count the skip so no enclosing child can cache a partial scope.
-        self.truncated() && graph.scope_cyclic_files().contains(uri) && !self.frames.charge(graph)
+        self.truncated() && !self.frames.allow_frame(graph, uri)
     }
 
     /// Construct a memo seeded with the WI2b persistent-cache context (issue
@@ -2278,9 +2188,10 @@ fn definitions_only(events: &[ScopeEvent]) -> bool {
 /// parent at another call site. The position guard consults the whole map,
 /// so hashing only cyclic ancestors can lose packages from that parent.
 /// Use the full dependency graph here, even when only a selective import
-/// closes the cycle. Outside scope-lending cycles, identical visits must
-/// be reusable or a duplicated source at each level can expand exponentially.
-/// Direct revisits still go through the position guard.
+/// closes the cycle. Only children in scope-lending cycles spend the frame
+/// budget. Outside those cycles, identical visits must be reusable or a
+/// duplicated source at each level can expand exponentially. Direct revisits
+/// still go through the position guard.
 /// For a fully acyclic graph we retain main's existing fast path, including
 /// its known gap where a shared child can lose a parent's package load.
 fn forward_child_cycle_fingerprint(
@@ -7803,7 +7714,7 @@ pub struct ParentPrefixCache {
     entries: HashMap<(Url, bool), Arc<ParentPrefix>>,
     /// Point queries and streams already share this cache. Only a diagnostic
     /// pass also shares a budget. Interactive queries keep independent limits.
-    diagnostic_budget: Option<Arc<ScopeFrameBudget>>,
+    diagnostic_budget: Option<ScopeFrameBudget>,
 }
 
 impl ParentPrefixCache {
@@ -7812,12 +7723,12 @@ impl ParentPrefixCache {
     }
 
     pub(crate) fn start_diagnostic_pass(&mut self) {
-        self.diagnostic_budget = Some(Arc::default());
+        self.diagnostic_budget = Some(ScopeFrameBudget::default());
     }
 
     pub(crate) fn truncated(&self) -> bool {
         self.diagnostic_budget
-            .as_deref()
+            .as_ref()
             .is_some_and(ScopeFrameBudget::truncated)
     }
 
@@ -9526,20 +9437,9 @@ where
         false
     };
     // A visit rejected by the position guard does no recursive work.
-    let _frame = if current_depth > 0 {
-        let frame = forward_child_memo.borrow().frames.allow_expansion(
-            graph,
-            uri,
-            (line, column),
-            is_revisit,
-        );
-        let Some(frame) = frame else {
-            return ScopeAtPosition::default();
-        };
-        Some(frame)
-    } else {
-        None
-    };
+    if current_depth > 0 && !forward_child_memo.borrow().frames.allow_frame(graph, uri) {
+        return ScopeAtPosition::default();
+    }
     visited.insert(uri.clone(), (line, column));
     if !is_revisit {
         scope.chain.push(uri.clone());
@@ -11845,7 +11745,10 @@ where
                 members,
             } => {
                 let key = (*line, *column, *kind, false);
-                if !self.tar_batch_contributions.contains_key(&key) {
+                let contribution = if let Some(cached) = self.tar_batch_contributions.get(&key) {
+                    cached.clone()
+                } else {
+                    let rejected_before = self.forward_child_memo.borrow().frames.rejected();
                     let mut initial_scope =
                         Self::tar_batch_initial_scope(&self.prefix_top, &self.global_strict_frame);
                     if is_tar_source_batch(members) {
@@ -11857,9 +11760,14 @@ where
                     }
                     let contribution =
                         self.resolve_tar_batch(*line, *column, members, &initial_scope);
-                    self.tar_batch_contributions.insert(key, contribution);
-                }
-                let contribution = self.tar_batch_contributions[&key].clone();
+                    // Like `source_contribution`, keep a batch cut short
+                    // by the frame budget out of the cache.
+                    if self.forward_child_memo.borrow().frames.rejected() == rejected_before {
+                        self.tar_batch_contributions
+                            .insert(key, contribution.clone());
+                    }
+                    contribution
+                };
                 merge_tar_batch_into_frame(&mut self.global_strict_frame, contribution);
             }
             ScopeEvent::Declaration { symbol, .. } => {
@@ -12976,7 +12884,10 @@ where
                 members,
             } => {
                 let key = (*line, *column, *kind, true);
-                if !self.tar_batch_contributions.contains_key(&key) {
+                let contribution = if let Some(cached) = self.tar_batch_contributions.get(&key) {
+                    cached.clone()
+                } else {
+                    let rejected_before = self.forward_child_memo.borrow().frames.rejected();
                     let mut initial_scope =
                         Self::tar_batch_initial_scope(&self.prefix_in_function, frame);
                     if is_tar_source_batch(members) {
@@ -12988,9 +12899,14 @@ where
                     }
                     let contribution =
                         self.resolve_tar_batch(*line, *column, members, &initial_scope);
-                    self.tar_batch_contributions.insert(key, contribution);
-                }
-                let contribution = self.tar_batch_contributions[&key].clone();
+                    // Like `source_contribution`, keep a batch cut short
+                    // by the frame budget out of the cache.
+                    if self.forward_child_memo.borrow().frames.rejected() == rejected_before {
+                        self.tar_batch_contributions
+                            .insert(key, contribution.clone());
+                    }
+                    contribution
+                };
                 merge_tar_batch_into_frame(frame, contribution);
             }
             ScopeEvent::Declaration { symbol, .. } => match frame.symbols.get_mut(&symbol.name) {
@@ -13147,6 +13063,9 @@ where
         if self.forward_child_memo.borrow().blocked(self.graph, &child) {
             return Arc::default();
         }
+        // A contribution cut short by the frame budget stays out of both
+        // caches. Completed ones are shared even after exhaustion.
+        let rejected_before = self.forward_child_memo.borrow().frames.rejected();
         let contribution = if self.resolution_depth + 1 >= self.max_depth {
             // A first-hop cutoff belongs to this site, not to the child.
             Arc::new(ChildSourceContribution {
@@ -13161,11 +13080,15 @@ where
             } else {
                 let contribution =
                     Arc::new(self.resolve_source_contribution(key.0.clone(), source, attached));
-                self.child_contributions.insert(key, contribution.clone());
+                if self.forward_child_memo.borrow().frames.rejected() == rejected_before {
+                    self.child_contributions.insert(key, contribution.clone());
+                }
                 contribution
             }
         };
-        self.source_contributions.insert(site, contribution.clone());
+        if self.forward_child_memo.borrow().frames.rejected() == rejected_before {
+            self.source_contributions.insert(site, contribution.clone());
+        }
         contribution
     }
 
@@ -27973,41 +27896,86 @@ sapply(libs, library, character.only = TRUE)
     }
 
     #[test]
-    fn repeat_expansions_pay_when_they_open_a_frame() {
-        let root = Url::parse("file:///project/").unwrap();
-        let (_, _, graph) = build_cache_scenario(
-            &root,
-            &[
-                (root.join("a.R").unwrap(), "source(\"b.R\")\n"),
-                (root.join("b.R").unwrap(), "source(\"a.R\")\n"),
-                (root.join("leaf.R").unwrap(), "leaf <- 1\n"),
-                (root.join("other.R").unwrap(), "other <- 1\n"),
-            ],
-        );
-        let leaf = root.join("leaf.R").unwrap();
-        let other = root.join("other.R").unwrap();
-        let eof = (u32::MAX, u32::MAX);
-        let budget = Arc::new(ScopeFrameBudget::default());
-        let attempts = || budget.attempts.load(Ordering::Relaxed);
-        let enter = |uri: &Url| budget.allow_expansion(&graph, uri, eof, false).unwrap();
-        // The first expansion and repeats that open nothing are free.
-        drop(enter(&other));
-        for _ in 0..=DEFERRED_REPEAT_LIMIT / 2 {
-            drop(enter(&leaf));
+    fn stream_contributions_cut_short_by_budget_stay_out_of_caches() {
+        // Both the ordinary source and the tar_source() batch walk into a
+        // cycle after the budget's last step, so each result is partial.
+        let temp = tempfile::tempdir().unwrap();
+        let root_path = temp.path();
+        let files = [
+            (
+                "main.R",
+                "source(\"child.R\")\ntargets::tar_source(\"member.R\")\n",
+            ),
+            ("child.R", "source(\"cyc_a.R\")\nchild <- 1\n"),
+            ("member.R", "source(\"cyc_a.R\")\nmember <- 1\n"),
+            ("cyc_a.R", "source(\"cyc_b.R\")\n"),
+            ("cyc_b.R", "source(\"cyc_a.R\")\n"),
+        ];
+        let root = Url::from_directory_path(root_path).unwrap();
+        let mut arts = HashMap::new();
+        let mut metas = HashMap::new();
+        let mut graph = crate::cross_file::dependency::DependencyGraph::new();
+        for (name, code) in files {
+            std::fs::write(root_path.join(name), code).unwrap();
         }
-        assert_eq!(attempts(), 0);
-        // A repeat pays once it opens a frame, however many it opens.
-        {
-            let _outer = enter(&leaf);
-            drop(enter(&other));
-            drop(enter(&other));
+        for (name, code) in files {
+            let uri = root.join(name).unwrap();
+            let mut meta = crate::cross_file::extract_metadata(code);
+            crate::cross_file::tar_source::finalize_tar_source_requests(
+                &mut meta,
+                &uri,
+                Some(&root),
+            );
+            arts.insert(
+                uri.clone(),
+                Arc::new(compute_artifacts_with_metadata(
+                    &uri,
+                    &parse_r(code),
+                    code,
+                    Some(&meta),
+                )),
+            );
+            graph.update_file(&uri, &meta, Some(&root), |_| None);
+            metas.insert(uri, Arc::new(meta));
         }
-        assert_eq!(attempts(), 1);
-        // Past the deferral limit, repeats pay on entry.
-        for _ in 0..DEFERRED_REPEAT_LIMIT / 2 {
-            drop(enter(&leaf));
+        let main = root.join("main.R").unwrap();
+        let cycle = root.join("cyc_a.R").unwrap();
+        let prefix_cache = std::cell::RefCell::new(ParentPrefixCache::new());
+        prefix_cache.borrow_mut().start_diagnostic_pass();
+        let memo = ForwardChildMemo::with_standalone_ctx(None, &prefix_cache.borrow());
+        for _ in 0..CYCLIC_SCOPE_FRAME_LIMIT {
+            memo.borrow()
+                .record_depth_cutoff(&graph, 1, &mut Vec::new(), &cycle, (0, 0));
         }
-        assert!(attempts() > 1);
+        assert!(!prefix_cache.borrow().truncated());
+        let get_artifacts = |u: &Url| arts.get(u).cloned();
+        let get_metadata = |u: &Url| metas.get(u).cloned();
+        let base_exports = HashSet::new();
+        let mut stream = ScopeStream::new(
+            &main,
+            &get_artifacts,
+            &get_metadata,
+            &graph,
+            Some(&root),
+            64,
+            &base_exports,
+            true,
+            crate::cross_file::config::BackwardDependencyMode::Auto,
+            &|| false,
+            &prefix_cache,
+            None,
+            None,
+        )
+        .unwrap();
+        stream.advance_to(u32::MAX, u32::MAX);
+        assert!(stream.is_visible("child"));
+        assert!(stream.is_visible("member"));
+        assert!(prefix_cache.borrow().truncated());
+        // The late frame replays the batch through its own cache slot.
+        stream.ensure_global_late_frame();
+        assert!(stream.source_contributions.is_empty());
+        assert!(stream.child_contributions.is_empty());
+        assert!(stream.tar_batch_contributions.is_empty());
     }
 
     #[test]

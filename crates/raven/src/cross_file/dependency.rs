@@ -2398,7 +2398,7 @@ impl DependencyGraph {
         &self.cycle_membership().all
     }
 
-    /// Files charged on every expansion, including backward parent walks.
+    /// Only scope-lending cycles can spend the recursive frame budget.
     pub(crate) fn scope_cyclic_files(&self) -> &HashSet<Url> {
         let cycles = self.cycle_membership();
         cycles.lending.as_ref().unwrap_or(&cycles.all)
