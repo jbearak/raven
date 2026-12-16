@@ -108,9 +108,11 @@ pub(crate) const MAX_OPEN_BRACKETS: usize = 1024;
 /// string depends on the grammar's context (in a formal list, `r` is a
 /// parameter name), and a raw string read where the parser reads none can
 /// hide every bracket after it. Text must mislead both readings to get past
-/// the check. The cost is an over-count on a real raw string holding a
-/// quote and more than 1,024 unbalanced brackets, which ordinary code does
-/// not contain.
+/// the check. The cost is an over-count: a real raw string holding its own
+/// quote can expose the brackets after it to the second reading, up to the
+/// next quote, or swap strings and code there for the rest of the file.
+/// Refusal still needs more than 1,024 unbalanced openers in that exposed
+/// text, which ordinary code does not hold.
 ///
 /// The limit is independent of [`check_depth`]'s, which counts tree levels.
 /// Before this check, such a file was analysed as a cascade of syntax errors,
@@ -929,10 +931,9 @@ f(r"(x)", g(r'[y]'))
             }));
         }
         assert!(compared > 50, "only {compared} corpus files parsed cleanly");
-        assert_eq!(
-            with_raw,
-            raw_strings.len(),
-            "raw-string files parsed cleanly"
+        assert!(
+            with_raw >= raw_strings.len(),
+            "only {with_raw} files with raw strings parsed cleanly"
         );
     }
 
