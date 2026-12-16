@@ -740,7 +740,11 @@ This applies only to targets execution. It doesn't reach an ordinary `source()` 
 
 ### `targets::tar_source()` scripts
 
-Raven expands static `targets::tar_source()` calls and adds their `.R`/`.r` scripts to the same dependency and scope model as `source()`. Raven stops searching and skips the entire batch if a call selects more than 1,000 distinct script paths before project exclusions or visits more than 10,000 entries while searching directories. The search limit applies across all directories in the call. It counts starting directories, hidden entries, non-R files, and repeated visits through symlinks. `raven graph` reports which limit the call exceeded.
+Raven expands static `targets::tar_source()` calls and adds their `.R`/`.r` scripts to the same dependency and scope model as `source()`. Raven skips the entire batch if a call selects more than 1,000 distinct script paths before project exclusions.
+
+All `tar_source()` calls in one file share a search limit of 10,000 directory entries. Starting directories, hidden entries, non-R files and repeated visits through symlinks count. Raven estimates the cost of directories it reads but skips by counting file name comparisons while sorting them. If a call exceeds the search limit, Raven skips that whole batch and all later `tar_source()` calls in the file.
+
+In `raven check` and the editor, you may see undefined-variable warnings for helpers from a skipped batch. Run `raven graph` to see which limit Raven reached. Point `tar_source()` directly at the directory containing your scripts so Raven can skip unrelated files.
 
 The scripts run as one ordered batch. Each one sees `_targets.R` as it was before the call, plus the definitions, removals, and package attachments from earlier scripts. A later script replaces an earlier binding of the same name, and no script sees a later one.
 
@@ -763,6 +767,8 @@ Only calls Raven can determine statically take part. Dynamic `files =` expressio
 <summary>Live updates in the editor</summary>
 
 Creating, deleting, or renaming a script in a `tar_source()` path updates the batch and the affected diagnostics without editing `_targets.R`. Missing paths, case-corrected paths, and symlink targets stay watched when the editor's workspace watcher covers them. Paths outside that coverage, including external symlink targets, refresh on the next workspace refresh or reopen and on every `raven check` run. A missing literal path can become active after a workspace change, but a missing path outside the workspace can't be watched reliably.
+
+Adding or removing ordinary files, such as data files, can push a search over the limit or bring it back under. These changes may not trigger a refresh. The editor shows the new result only when Raven next expands the calls, for example when you reopen `_targets.R`.
 
 </details>
 
