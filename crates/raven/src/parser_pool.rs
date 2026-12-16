@@ -136,7 +136,7 @@ pub(crate) fn parse_within_budget(
 /// Bytes [`REALLOCATED`] may grow by while parsing `len` bytes of R: 4 MiB,
 /// plus 4,096 per byte of text.
 ///
-/// Ordinary R counts under 0.6 bytes per byte of text in files above 2 KB,
+/// Ordinary R counts at most 1.1 bytes per byte of text in files above 2 KB,
 /// and at most 14 with an unclosed bracket or quote typed in: every R file in
 /// the repository's corpora and in the sources of mgcv, data.table, survival,
 /// Matrix, ggplot2, dplyr, shiny, and other CRAN packages, and the largest of
