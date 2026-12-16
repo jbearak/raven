@@ -503,17 +503,16 @@ For R Markdown or Quarto documents whose extension doesn't identify them as chun
 
 ### Traversal budgets in large workspaces
 
-Raven follows the `source()` graph under two budgets that bound the cost of very dense graphs:
+Two settings limit how much of the `source()` graph Raven explores.
 
 - **`raven.crossFile.maxTransitiveDependentsVisited`** (default `50000`): the most files Raven visits while building one file's neighborhood.
 - **`raven.crossFile.maxChainDepth`** (default `64`): the deepest chain Raven follows.
 
-The defaults are sized so realistic workspaces never reach them, since a neighborhood can't be larger than the workspace. If a large, dense workspace does exhaust a budget, Raven stops following some `source()` links, and the symbols those files define can show up as **false `undefined-variable` warnings**. When that happens:
+A cycle can send Raven through the same files in many different orders. When a graph contains a cycle, Raven also limits each scope query to 8,192 recursive steps, including repeat visits. This limit is fixed. Raven still checks definitions in the file you opened.
 
-- The editor shows a throttled warning naming the setting to raise.
-- `raven check` prints a one-line note: with the diagnostics on stdout for the default `text` output, or on stderr for `json` and `sarif` (see [Output streams](cli.md#output-streams)). This keeps budget-induced warnings distinguishable from real undefined variables in CI.
+If Raven stops following links, some definitions may be missing from scope and you may see **false `undefined-variable` warnings**. The editor warns you when Raven reaches the file count or cyclic scope limit. `raven check` includes a note with the diagnostics on stdout for `text` output, or on stderr for `json` and `sarif` (see [Output streams](cli.md#output-streams)).
 
-Raise the relevant setting in `raven.toml` to analyze more of the graph. See [Configuration](configuration.md).
+For a file count or depth limit, raise the relevant setting in `raven.toml` (see [Configuration](configuration.md)). For the cyclic scope limit, break the cycle. For example, move definitions that two scripts share into a third script that both can source.
 
 ### Implicit testthat/testit working directory
 

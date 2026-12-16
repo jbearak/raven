@@ -733,7 +733,7 @@ struct DependencyInterfaceEdgeIdentity {
 /// Complete edge projection whose changes invalidate revision-gated caches.
 ///
 /// This structurally contains [`DependencyInterfaceEdgeIdentity`] and adds only
-/// lending policy. Comparing revision-identity sets must therefore detect every
+/// lending policy. Comparing ordered revision identities must therefore detect every
 /// dependency-interface change as well as lending-only changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct EdgeRevisionIdentity {
@@ -962,6 +962,9 @@ pub struct DependencyGraph {
     visited_budget_truncations: std::sync::atomic::AtomicU64,
     /// Counter of traversals truncated by max-depth limits.
     depth_truncations: std::sync::atomic::AtomicU64,
+    /// Resolution happens on detached subgraphs. Share this counter with
+    /// the owning graph so both CLI and editor can report partial results.
+    scope_frame_truncations: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Memoized "does this graph contain any source cycle" answer, tagged with
     /// the `edge_revision` it was computed at. Consumed by the forward-child
     /// scope memo (issue #472), which must disable itself on cyclic graphs
@@ -1005,6 +1008,7 @@ impl Default for DependencyGraph {
             subgraph_cache_hits: std::sync::atomic::AtomicU64::new(0),
             visited_budget_truncations: std::sync::atomic::AtomicU64::new(0),
             depth_truncations: std::sync::atomic::AtomicU64::new(0),
+            scope_frame_truncations: Default::default(),
             any_cycle_cache: std::sync::RwLock::new(None),
             trace: traces_by_default(),
         }
@@ -1205,58 +1209,47 @@ impl DependencyGraph {
     fn apply_file_edges(&mut self, uri: &Url, edges: Vec<DependencyEdge>) -> UpdateResult {
         let mut result = UpdateResult::default();
 
-        // Snapshot both purpose-specific edge projections. Dependency-interface
-        // identity drives dependent revalidation; revision identity additionally
-        // includes lending policy for cache invalidation. Both include call-site
-        // and source semantics, so metadata-only changes still invalidate the
-        // appropriate consumers when the target URI set is unchanged.
-        let old_forward_interface: HashSet<DependencyInterfaceEdgeIdentity> = self
-            .forward
-            .get(uri)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .map(DependencyEdge::dependency_interface_identity)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let old_forward_revision: HashSet<EdgeRevisionIdentity> = self
-            .forward
-            .get(uri)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .map(DependencyEdge::revision_identity)
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Snapshot backward edges (incoming `is_backward_directive` edges)
-        // before removal: a `# raven: sourced-by` directive change rewires the
-        // backward map for `uri` and the forward map for each parent, but
-        // leaves `forward[uri]` (this file's outgoing edges) untouched.
-        // The same interface/revision projections apply here.
-        let old_backward_interface: HashSet<DependencyInterfaceEdgeIdentity> = self
-            .backward
-            .get(uri)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter(|e| e.is_backward_directive)
-                    .map(DependencyEdge::dependency_interface_identity)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let old_backward_revision: HashSet<EdgeRevisionIdentity> = self
-            .backward
-            .get(uri)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter(|e| e.is_backward_directive)
-                    .map(DependencyEdge::revision_identity)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Same-site source selection and first-parent precedence both observe
+        // adjacency order. Compare both lists, including other files' edges
+        // interleaved with this one's. Lending affects only cache validity.
+        let adjacency = |graph: &Self| {
+            graph
+                .iter_dependencies(uri)
+                .chain(graph.iter_dependents(uri))
+                .map(DependencyEdge::revision_identity)
+                .collect::<Vec<_>>()
+        };
+        let old = adjacency(self);
+
+        // Replacing this file's edges appends them to each peer's list.
+        // Even when our own lists stay identical this changes a peer's
+        // order if any other owner's edge followed one of ours there.
+        let owned = |e: &DependencyEdge| {
+            if e.is_backward_directive {
+                &e.to == uri
+            } else {
+                &e.from == uri
+            }
+        };
+        let mut seen = HashSet::new();
+        let reordered_peer = self
+            .iter_dependencies(uri)
+            .filter(|e| !e.is_backward_directive && seen.insert(&e.to))
+            .any(|e| {
+                self.iter_dependents(&e.to)
+                    .skip_while(|e| !owned(e))
+                    .any(|e| !owned(e))
+            });
+        seen.clear();
+        let reordered_peer = reordered_peer
+            || self
+                .iter_dependents(uri)
+                .filter(|e| e.is_backward_directive && seen.insert(&e.from))
+                .any(|e| {
+                    self.iter_dependencies(&e.from)
+                        .skip_while(|e| !owned(e))
+                        .any(|e| !owned(e))
+                });
 
         // Remove existing edges where this file is the parent
         // BUT: only remove edges that were created by THIS file's forward sources/directives
@@ -1273,60 +1266,13 @@ impl DependencyGraph {
             self.add_edge(edge);
         }
 
-        // Detect whether forward OR backward edges changed for this file.
-        // Backward changes (added/removed `# raven: sourced-by`) don't touch
-        // `forward[uri]`, but they DO change the dependency graph that
-        // `collect_neighborhood` and `detect_cycle` traverse — so the caches
-        // keyed on `edge_revision` must be invalidated for those too. We
-        // compare dependency-interface identities (not just URIs), so a
-        // metadata-only change (e.g. moved call site) also requests dependent
-        // revalidation and refreshes diagnostic positioning.
-        let new_forward_interface: HashSet<DependencyInterfaceEdgeIdentity> = self
-            .forward
-            .get(uri)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .map(DependencyEdge::dependency_interface_identity)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let new_forward_revision: HashSet<EdgeRevisionIdentity> = self
-            .forward
-            .get(uri)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .map(DependencyEdge::revision_identity)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let new_backward_interface: HashSet<DependencyInterfaceEdgeIdentity> = self
-            .backward
-            .get(uri)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter(|e| e.is_backward_directive)
-                    .map(DependencyEdge::dependency_interface_identity)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let new_backward_revision: HashSet<EdgeRevisionIdentity> = self
-            .backward
-            .get(uri)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter(|e| e.is_backward_directive)
-                    .map(DependencyEdge::revision_identity)
-                    .collect()
-            })
-            .unwrap_or_default();
-        result.edges_changed = old_forward_interface != new_forward_interface
-            || old_backward_interface != new_backward_interface;
-        let revision_identity_changed = old_forward_revision != new_forward_revision
-            || old_backward_revision != new_backward_revision;
+        let new = adjacency(self);
+        result.edges_changed = reordered_peer
+            || old
+                .iter()
+                .map(|e| &e.interface)
+                .ne(new.iter().map(|e| &e.interface));
+        let revision_identity_changed = reordered_peer || old != new;
         debug_assert!(
             !result.edges_changed || revision_identity_changed,
             "revision identity must contain dependency-interface identity"
@@ -1398,6 +1344,7 @@ impl DependencyGraph {
         Self {
             forward,
             backward,
+            scope_frame_truncations: self.scope_frame_truncations.clone(),
             ..Self::default()
         }
     }
@@ -1514,6 +1461,16 @@ impl DependencyGraph {
             );
         }
         closure
+    }
+
+    pub(crate) fn record_scope_frame_truncation(&self) {
+        self.scope_frame_truncations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn scope_frame_truncations(&self) -> u64 {
+        self.scope_frame_truncations
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn record_visited_budget_truncation(&self) {
@@ -2392,7 +2349,23 @@ impl DependencyGraph {
         let mut path = Vec::new();
         let computed = self.detect_cycle_recursive(uri, uri, &mut visited, &mut path);
 
+        // On a simple ring every root must follow the same path rotated.
+        // Seed the other entries from the successful DFS once. A branch
+        // can change which closing edge DFS finds, so leave it to its own
+        // query. Avoid evicting the whole LRU for an oversized ring.
+        let ring = computed.is_some()
+            && path.len() <= CYCLE_CACHE_CAPACITY
+            && path.iter().all(|edge| self.forward[&edge.from].len() == 1);
         if let Ok(mut guard) = self.cycle_cache.write() {
+            if ring {
+                for pair in path.windows(2) {
+                    let detection = CycleDetection {
+                        outgoing_edge: pair[1].clone(),
+                        closing_edge: pair[0].clone(),
+                    };
+                    guard.push(pair[1].from.clone(), (revision, Some(detection)));
+                }
+            }
             // `push` promotes/evicts under exclusive access.
             guard.push(uri.clone(), (revision, computed.clone()));
         }
@@ -3768,6 +3741,42 @@ mod tests {
     }
 
     #[test]
+    fn reordered_same_site_directives_refresh_other_roots() {
+        let mut graph = DependencyGraph::new();
+        let a = url("a.R");
+        let h = url("h.R");
+        graph.update_file(&h, &make_meta_with_source("a.R", 0), None, |_| None);
+        let directives = |first, second| {
+            crate::cross_file::extract_metadata(&format!(
+                "# raven: source {first}.R line=3\n# raven: source {second}.R line=3\n"
+            ))
+        };
+        graph.update_file(&a, &directives("b", "c"), None, |_| None);
+        let old = graph.cached_neighborhood_subgraph(&a, 10, 100);
+        assert_eq!(old.subgraph.get_dependencies(&a)[0].to, url("b.R"));
+        graph.update_file(&a, &directives("c", "b"), None, |_| None);
+        let fresh = graph.cached_neighborhood_subgraph(&h, 10, 100);
+        assert_eq!(graph.get_dependencies(&a)[0].to, url("c.R"));
+        assert_eq!(fresh.subgraph.get_dependencies(&a)[0].to, url("c.R"));
+    }
+
+    #[test]
+    fn reinserting_backward_directive_refreshes_parent_order() {
+        let mut graph = DependencyGraph::new();
+        let parent = url("parent.R");
+        let meta = crate::cross_file::extract_metadata("# raven: sourced-by parent.R line=1\n");
+        for child in ["b.R", "c.R"] {
+            graph.update_file(&url(child), &meta, None, |_| None);
+        }
+        let old = graph.cached_neighborhood_subgraph(&parent, 10, 100);
+        assert_eq!(old.subgraph.get_dependencies(&parent)[0].to, url("b.R"));
+        graph.update_file(&url("b.R"), &meta, None, |_| None);
+        let fresh = graph.cached_neighborhood_subgraph(&parent, 10, 100);
+        assert_eq!(graph.get_dependencies(&parent)[0].to, url("c.R"));
+        assert_eq!(fresh.subgraph.get_dependencies(&parent)[0].to, url("c.R"));
+    }
+
+    #[test]
     fn identical_neighborhoods_share_storage_but_distinct_windows_do_not() {
         let mut graph = DependencyGraph::new();
         let a = url("a.R");
@@ -3909,7 +3918,9 @@ mod tests {
         assert_eq!(detection.closing_edge.call_site_line, Some(2));
 
         // Cycle should also be detected from b
+        let hits = graph.cycle_cache_hits();
         let cycle_b = graph.detect_cycle(&b);
+        assert_eq!(graph.cycle_cache_hits(), hits + 1, "reuse the ring walk");
         assert!(cycle_b.is_some());
         let detection_b = cycle_b.unwrap();
         // outgoing_edge: b -> a (the edge FROM the queried file)

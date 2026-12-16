@@ -2068,11 +2068,14 @@ impl OpenTarSourceRefreshReceipt {
 struct TraversalTruncationDelta {
     visited_budget: u64,
     depth: u64,
+    scope_frames: u64,
 }
 
 impl TraversalTruncationDelta {
     fn total(&self) -> u64 {
-        self.visited_budget.saturating_add(self.depth)
+        self.visited_budget
+            .saturating_add(self.depth)
+            .saturating_add(self.scope_frames)
     }
 }
 
@@ -2081,6 +2084,8 @@ struct TraversalTruncationState {
     visited_budget_baseline: AtomicU64,
     depth_baseline: AtomicU64,
     visited_budget_notified: AtomicBool,
+    scope_frames_baseline: AtomicU64,
+    scope_frames_notified: AtomicBool,
 }
 
 impl TraversalTruncationState {
@@ -2088,6 +2093,7 @@ impl TraversalTruncationState {
         &self,
         visited_budget_total: u64,
         depth_total: u64,
+        scope_frames_total: u64,
     ) -> TraversalTruncationDelta {
         let visited_budget_previous = self
             .visited_budget_baseline
@@ -2097,6 +2103,10 @@ impl TraversalTruncationState {
         TraversalTruncationDelta {
             visited_budget: visited_budget_total.saturating_sub(visited_budget_previous),
             depth: depth_total.saturating_sub(depth_previous),
+            scope_frames: scope_frames_total.saturating_sub(
+                self.scope_frames_baseline
+                    .swap(scope_frames_total, Ordering::AcqRel),
+            ),
         }
     }
 
@@ -2106,6 +2116,7 @@ impl TraversalTruncationState {
 
     fn reset_notice_throttle(&self) {
         self.visited_budget_notified.store(false, Ordering::Release);
+        self.scope_frames_notified.store(false, Ordering::Release);
     }
 }
 
@@ -17184,17 +17195,19 @@ async fn check_and_warn_traversal_truncation(
     client: &Client,
     traversal_truncation: &TraversalTruncationState,
 ) {
-    let (visited_budget_total, depth_total, max_visited, max_chain_depth) = {
+    let (visited_budget_total, depth_total, scope_frames_total, max_visited, max_chain_depth) = {
         let state = state_arc.read().await;
         (
             state.cross_file_graph.visited_budget_truncations(),
             state.cross_file_graph.depth_truncations(),
+            state.cross_file_graph.scope_frame_truncations(),
             state.cross_file_config.max_transitive_dependents_visited,
             state.cross_file_config.max_chain_depth,
         )
     };
 
-    let delta = traversal_truncation.consume_delta(visited_budget_total, depth_total);
+    let delta =
+        traversal_truncation.consume_delta(visited_budget_total, depth_total, scope_frames_total);
     if delta.total() == 0 {
         return;
     }
@@ -17215,6 +17228,17 @@ async fn check_and_warn_traversal_truncation(
                 )
                 .await;
         }
+    }
+
+    if delta.scope_frames > 0
+        && !traversal_truncation
+            .scope_frames_notified
+            .swap(true, Ordering::AcqRel)
+    {
+        client.show_message(MessageType::WARNING, format!(
+            "Raven reached the limit of {} recursive steps per scope query in a source() cycle. Some diagnostics may be incomplete. Break the cycle to restore complete analysis.",
+            crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT,
+        )).await;
     }
 
     if delta.depth > 0 {
@@ -17486,10 +17510,6 @@ async fn run_debounced_diagnostics(
 
     let (snapshot, coherence_generation) = snapshot_data;
 
-    if let Some(traversal_truncation) = traversal_truncation.as_deref() {
-        check_and_warn_traversal_truncation(&state_arc, &client, traversal_truncation).await;
-    }
-
     // Compute diagnostics WITHOUT holding any lock. A disabled model language
     // deliberately carries no snapshot and reaches the publish tail with an
     // empty result so a live config change can clear earlier findings cheaply.
@@ -17505,6 +17525,12 @@ async fn run_debounced_diagnostics(
         }
         None => Vec::new(),
     };
+
+    // Snapshot construction charges the neighborhood limits. The scope
+    // frame limit can only fire during the unlocked walk above.
+    if let Some(traversal_truncation) = traversal_truncation.as_deref() {
+        check_and_warn_traversal_truncation(&state_arc, &client, traversal_truncation).await;
+    }
 
     if cancel.is_cancelled() {
         log::trace!(
@@ -26094,18 +26120,58 @@ impl ScopeProbeSnapshot {
         &self,
     ) -> impl Iterator<Item = (&Url, std::collections::HashSet<String>)> {
         use crate::cross_file::scope;
-        let has_loads = self.artifacts_map.values().any(|artifacts| {
-            artifacts
-                .timeline
+        let mut producers: Vec<_> = self
+            .artifacts_map
+            .iter()
+            .filter(|(_, artifacts)| {
+                artifacts
+                    .timeline
+                    .iter()
+                    .any(|event| matches!(event, scope::ScopeEvent::PackageLoad { .. }))
+            })
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        producers.extend(
+            self.metadata_map
                 .iter()
-                .any(|event| matches!(event, scope::ScopeEvent::PackageLoad { .. }))
-        }) || self
-            .metadata_map
-            .values()
-            .any(|meta| !meta.targets_pipeline_packages.is_empty());
+                .filter(|(_, meta)| !meta.targets_pipeline_packages.is_empty())
+                .map(|(uri, _)| uri.clone()),
+        );
+        // A probe can cover disconnected open documents. Flood from loads
+        // in both directions once, within the already bounded snapshot.
+        // Keep the exact resolver for components with contextual batches,
+        // missing graph sites or one-way edges: their lexical fallback or
+        // omitted reverse link may reach a producer outside this walk.
+        if !producers.is_empty() {
+            use crate::cross_file::dependency::{ordinary_source_edge_at, source_edges_by_site};
+            for (uri, artifacts) in &self.artifacts_map {
+                let sites = std::cell::OnceCell::new();
+                if artifacts.timeline.iter().any(|event| match event {
+                    scope::ScopeEvent::SourceBatch { .. } => true,
+                    scope::ScopeEvent::Source {
+                        line,
+                        column,
+                        source,
+                        ..
+                    } => ordinary_source_edge_at(
+                        sites.get_or_init(|| source_edges_by_site(&self.graph, uri)),
+                        *line,
+                        *column,
+                        source,
+                    )
+                    .is_none_or(|edge| edge.non_lending),
+                    _ => false,
+                }) {
+                    producers.push(uri.clone());
+                }
+            }
+        }
+        let with_loads = self
+            .graph
+            .collect_neighborhood_multi(producers, usize::MAX, usize::MAX);
         self.docs.iter().map(move |(uri, line)| {
             let query_uri = self.package_query_uris.get(uri);
-            if !has_loads {
+            if !with_loads.contains(uri) {
                 let mut packages = std::collections::HashSet::new();
                 if self.max_chain_depth > 0 && self.artifacts_map.contains_key(uri) {
                     scope::seed_contributed_packages(
@@ -33184,13 +33250,15 @@ mod tests {
         fn delta_detects_new_truncations_and_advances_baselines() {
             let state = TraversalTruncationState::default();
 
-            let delta = state.consume_delta(3, 2);
+            let delta = state.consume_delta(3, 2, 1);
 
+            assert_eq!(delta.scope_frames, 1);
             assert_eq!(delta.visited_budget, 3);
             assert_eq!(delta.depth, 2);
-            assert_eq!(state.consume_delta(3, 2).total(), 0);
+            assert_eq!(state.consume_delta(3, 2, 1).total(), 0);
 
-            let delta = state.consume_delta(5, 4);
+            let delta = state.consume_delta(5, 4, 3);
+            assert_eq!(delta.scope_frames, 2);
             assert_eq!(delta.visited_budget, 2);
             assert_eq!(delta.depth, 2);
         }
@@ -35785,6 +35853,34 @@ mod refresh_packages_tests {
             scope.inherited_packages,
             scope.loaded_packages
         );
+    }
+
+    #[test]
+    fn package_probe_skips_disconnected_cycle_with_other_open_loads() {
+        use crate::cross_file::scope::FORWARD_CHILD_COMPUTE_COUNT;
+        let mut state = crate::state::WorldState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| Url::from_file_path(dir.path().join(name)).unwrap();
+        for (name, text) in [
+            ("a.R", "source('b.R')"),
+            ("b.R", "source('a.R')"),
+            ("other.R", "library(stats)"),
+        ] {
+            let uri = file(name);
+            state.open_document(uri.clone(), text, Some(1));
+            state.cross_file_graph.update_file(
+                &uri,
+                &crate::cross_file::extract_metadata(text),
+                None,
+                |_| None,
+            );
+        }
+        let probe = state.build_package_scope_snapshot(&[(file("a.R"), 0), (file("other.R"), 0)]);
+        let before = FORWARD_CHILD_COMPUTE_COUNT.get();
+        let packages: std::collections::HashMap<_, _> = probe.packages_by_document().collect();
+        assert!(packages[&file("other.R")].contains("stats"));
+        assert!(packages[&file("a.R")].is_empty());
+        assert_eq!(FORWARD_CHILD_COMPUTE_COUNT.get(), before);
     }
 
     #[test]

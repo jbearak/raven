@@ -1853,7 +1853,7 @@ mod indentation_advice_policy_tests {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceEffects {
     Empty,
-    Definitions,
+    Bindings,
     General,
 }
 
@@ -1881,7 +1881,14 @@ impl DiagnosticsSnapshot {
                 for event in &artifacts.timeline {
                     match event {
                         scope::ScopeEvent::Source { .. } => {}
-                        scope::ScopeEvent::Def { .. } => effects = SourceEffects::Definitions,
+                        // These events change lexical bindings only. They do
+                        // not make an unrelated leaf's inherited packages or
+                        // named search path observable in its caller.
+                        scope::ScopeEvent::Def { .. }
+                        | scope::ScopeEvent::FunctionScope { .. }
+                        | scope::ScopeEvent::Declaration { .. }
+                        | scope::ScopeEvent::Removal { .. }
+                        | scope::ScopeEvent::DataLoad { .. } => effects = SourceEffects::Bindings,
                         _ => return SourceEffects::General,
                     }
                 }
@@ -2375,7 +2382,7 @@ impl DiagnosticsSnapshot {
             self.package_query_uri.as_ref(),
         );
         if let Some(stream) = &mut stream
-            && self.source_effects() == SourceEffects::Definitions
+            && self.source_effects() == SourceEffects::Bindings
         {
             stream.skip_definition_only_leaf_prefixes();
         }
@@ -9213,20 +9220,6 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     collect_identifier_usages_utf16(node, text, &line_starts, &mut usages);
     usages.sort_by_key(|(_, l, c, _)| (*l, *c));
 
-    // Defaults are forced later, so source-order attribution must follow the
-    // binding that survives in the caller's full EOF scope, not merely notice
-    // that the name is absent at the default's source position. This one
-    // rm-aware provenance query covers later same-file redefinitions/removals,
-    // competing sources, and repeated calls to the same target.
-    let default_eof_symbols = if usages
-        .iter()
-        .any(|(_, _, _, node)| containing_default_parameter(*node).is_some())
-    {
-        snapshot.get_scope(uri, u32::MAX, u32::MAX, cancel).symbols
-    } else {
-        HashMap::new()
-    };
-
     // Pre-compute the names of test-attached packages (testthat under
     // `tests/testthat/`) for this URI so the per-usage loop below can
     // suppress "used before available" misattributions for testthat
@@ -9238,10 +9231,23 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     // symbol set, so we need the explicit guard.
     let test_attached_packages_for_uri: Vec<String> = test_attached_packages_for_uri(snapshot, uri);
 
-    // Index only names used here and exported by the target. Keep the
-    // original metadata order for provider selection, even for directives
-    // whose line= overrides place their effects out of order.
-    let used_names: HashSet<&str> = usages.iter().map(|(name, ..)| name.as_str()).collect();
+    // Ordinary uses can only be attributed to a later call. A default
+    // before a source also needs earlier calls to identify a binding
+    // that survived a re-source. Keep providers in metadata order even
+    // when line= puts their effects out of order.
+    let last_source = source_calls
+        .iter()
+        .map(|s| (s.line, s.column))
+        .max()
+        .unwrap();
+    let mut first_use = HashMap::new();
+    let mut defaults = HashSet::new();
+    for (name, line, col, node) in &usages {
+        first_use.entry(name.as_str()).or_insert((*line, *col));
+        if (*line, *col) < last_source && containing_default_parameter(*node).is_some() {
+            defaults.insert(name.as_str());
+        }
+    }
     let mut providers = HashMap::<&str, Vec<usize>>::new();
     for (i, source) in source_calls.iter().enumerate() {
         if source.inherits_symbols()
@@ -9250,7 +9256,11 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
                 .and_then(|u| live_exports_cache.get(u))
         {
             for name in exports {
-                if used_names.contains(name.as_str()) {
+                if first_use
+                    .get(name.as_str())
+                    .is_some_and(|&site| site < (source.line, source.column))
+                    || defaults.contains(name.as_str())
+                {
                     providers.entry(name).or_default().push(i);
                 }
             }
@@ -9260,9 +9270,21 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         return;
     }
 
+    // Defaults are forced later, so source-order attribution must follow the
+    // binding that survives in the caller's full EOF scope, not merely notice
+    // that the name is absent at the default's source position. This one
+    // rm-aware provenance query covers later same-file redefinitions/removals,
+    // competing sources, and repeated calls to the same target.
+    let default_eof_symbols = if !defaults.is_empty() {
+        snapshot.get_scope(uri, u32::MAX, u32::MAX, cancel).symbols
+    } else {
+        HashMap::new()
+    };
+
     // Interleave pre-call provenance queries with usage visibility in a
     // single forward sweep. A point query per call replays all earlier
     // sources and retaining its scope copies every visible binding (#978).
+    #[derive(Clone, Copy)]
     enum Lookup {
         Before(usize),
         Usage(usize),
@@ -9282,31 +9304,46 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     lookups.sort_unstable_by_key(|&(key, ..)| key);
     let mut before = HashMap::new();
     let mut visible = vec![false; usages.len()];
+    // A stream seeds its root at EOF. In a cycle the original point
+    // query allowed a wider-position revisit through a child, so only a
+    // point query can determine the pre-call origin. Keep one site at a time.
+    let cyclic = snapshot.cross_file_graph.contains_cycle();
     snapshot.with_scope_stream(uri, cancel, |mut stream| {
-        for (key, name, lookup) in lookups {
-            if cancel.is_cancelled() {
-                return;
-            }
-            let symbol = if let Some(stream) = stream.as_mut() {
-                stream.advance_to(key.0, key.1);
-                if let Lookup::Usage(i) = lookup {
-                    visible[i] = stream.is_visible(name);
-                    continue;
+        for group in lookups.chunk_by(|a, b| a.0 == b.0) {
+            let mut point = None;
+            for &(key, name, lookup) in group {
+                if cancel.is_cancelled() {
+                    return;
                 }
-                stream.symbol_for(name)
-            } else {
-                full_pass_scope(scopes, key, || {
-                    snapshot.get_scope(uri, key.0, key.1, cancel)
-                })
-                .symbols
-                .get(name)
-                .cloned()
-            };
-            match lookup {
-                Lookup::Usage(i) => visible[i] = symbol.is_some(),
-                Lookup::Before(i) => {
-                    if let Some(symbol) = symbol {
-                        before.insert((i, name), symbol.source_uri);
+                match lookup {
+                    Lookup::Usage(i) => {
+                        visible[i] = if let Some(stream) = stream.as_mut() {
+                            stream.advance_to(key.0, key.1);
+                            stream.is_visible(name)
+                        } else {
+                            full_pass_scope(scopes, key, || {
+                                snapshot.get_scope(uri, key.0, key.1, cancel)
+                            })
+                            .symbols
+                            .contains_key(name)
+                        };
+                    }
+                    Lookup::Before(i) => {
+                        let origin = if let Some(stream) = stream.as_mut().filter(|_| !cyclic) {
+                            stream.advance_to(key.0, key.1);
+                            stream.symbol_for(name).map(|s| s.source_uri)
+                        } else {
+                            point
+                                .get_or_insert_with(|| {
+                                    snapshot.get_scope(uri, key.0, key.1, cancel)
+                                })
+                                .symbols
+                                .get(name)
+                                .map(|s| s.source_uri.clone())
+                        };
+                        if let Some(origin) = origin {
+                            before.insert((i, name), origin);
+                        }
                     }
                 }
             }
@@ -68305,6 +68342,40 @@ mod pass_scope_retention_tests {
     fn sorted(mut messages: Vec<String>) -> Vec<String> {
         messages.sort();
         messages
+    }
+
+    #[test]
+    fn cycle_revisit_preserves_pre_call_default_provenance() {
+        let (state, uri) = state_with(&[
+            (
+                "a.R",
+                "f <- function(y = xyz123) y\nsource(\"b.R\")\nsource(\"c.R\")\n",
+            ),
+            ("b.R", "source(\"a.R\")\n"),
+            ("c.R", "xyz123 <- 1\n"),
+        ]);
+        let (messages, counts) = run(&state, &uri);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].starts_with("Circular dependency:"));
+        assert!(counts.full <= 1);
+    }
+
+    #[test]
+    fn mixed_definition_leaves_do_not_retain_sibling_prefixes() {
+        let (state, uri) = state_with(&[
+            ("a.R", "source('b.R')\nsource('c.R')\nsource('d.R')\nf(x)\n"),
+            ("b.R", "f <- function(y) y\n"),
+            ("c.R", "x <- 1\n"),
+            ("d.R", "z <- 1\nrm(z)\n"),
+        ]);
+        let snapshot = super::DiagnosticsSnapshot::build(&state, &uri).unwrap();
+        snapshot.with_scope_stream(&uri, &DiagCancelToken::never(), |stream| {
+            let stream = stream.unwrap();
+            let initial = snapshot.parent_prefix_cache.borrow().len();
+            stream.advance_to(2, 0);
+            assert!(stream.is_visible("f") && stream.is_visible("x"));
+            assert_eq!(snapshot.parent_prefix_cache.borrow().len(), initial);
+        });
     }
 
     #[test]

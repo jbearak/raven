@@ -709,6 +709,50 @@ fn budget_source_fanout_1000_children() {
 }
 
 #[test]
+fn budget_source_fanout_mixed_children() {
+    let mut code: String = (1..=1200)
+        .map(|i| format!("source(\"f{i}.R\")\n"))
+        .collect();
+    code.push_str("x1() + x1200\n");
+    let mut files = vec![code, "x1 <- function() 1\n".into()];
+    files.extend((2..=1200).map(|i| format!("x{i} <- 1\n")));
+    let messages = check_source_fanout("function and value leaves", files);
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+fn check_mutual_bindings(n: usize) {
+    let files = (0..n)
+        .map(|i| {
+            let mut code = format!("v{i} <- {i}\n");
+            for j in 0..n {
+                if i != j {
+                    writeln!(code, "source(\"f{j}.R\")").unwrap();
+                }
+            }
+            writeln!(code, "w{i} <- v{i}").unwrap();
+            code
+        })
+        .collect();
+    let messages = on_analysis_stack(|| check_source_fanout("mutual sources with bindings", files));
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("Circular dependency:"))
+    );
+    assert!(!messages.iter().any(|m| m.contains("v0 is not defined")));
+}
+
+#[test]
+fn budget_source_fanout_10_mutual_bindings() {
+    check_mutual_bindings(10);
+}
+
+#[test]
+fn budget_source_fanout_50_mutual_bindings() {
+    check_mutual_bindings(50);
+}
+
+#[test]
 fn budget_source_fanout_50_mutual() {
     let files = (0..50)
         .map(|i| {

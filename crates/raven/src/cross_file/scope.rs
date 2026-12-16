@@ -1738,6 +1738,9 @@ fn merge_child_source_attachments(
 /// does not encode.
 #[derive(Debug, Default)]
 pub(crate) struct ForwardChildMemo {
+    /// Scope values cannot be shared between all phases, but a cyclic
+    /// traversal must charge every recursive call to the same query.
+    frames: std::rc::Rc<std::cell::Cell<usize>>,
     /// Value is `(scope, compute_depth)`. Only **depth-truncation-free** scopes
     /// (empty `depth_exceeded`) are stored, and `compute_depth` records the
     /// `current_depth` they were resolved at. A child's EOF scope is otherwise
@@ -1778,7 +1781,57 @@ pub(crate) struct ForwardChildMemo {
     standalone_closures: HashMap<Url, (u64, std::sync::Arc<Vec<Url>>)>,
 }
 
+/// Cyclic paths depend on the full visited map, including the position
+/// of every ancestor. Memoizing by URI and position alone changes scope.
+/// Count attempted recursive frames (including revisits) across both
+/// directions. Acyclic walks and the root file's own events are exempt.
+pub(crate) const CYCLIC_SCOPE_FRAME_LIMIT: usize = 8192;
+
 impl ForwardChildMemo {
+    /// A separate cache for a different resolution context in this query.
+    fn isolated(owner: &std::cell::RefCell<Self>) -> std::cell::RefCell<Self> {
+        std::cell::RefCell::new(Self {
+            frames: owner.borrow().frames.clone(),
+            ..Self::default()
+        })
+    }
+
+    fn allow_frame(&self, graph: &super::dependency::DependencyGraph) -> bool {
+        let count = self.frames.get();
+        if count < CYCLIC_SCOPE_FRAME_LIMIT {
+            self.frames.set(count + 1);
+            return true;
+        }
+        if count == CYCLIC_SCOPE_FRAME_LIMIT {
+            if !graph.contains_cycle() {
+                return true;
+            }
+            graph.record_scope_frame_truncation();
+            self.frames.set(count + 1);
+        }
+        false
+    }
+
+    /// A rejected descent still allocates a depth diagnostic. A dense
+    /// cycle can generate a whole fan-out of those at every terminal
+    /// frame. Charge the attempt too, preserving all first-hop diagnostics.
+    fn record_depth_cutoff(
+        &self,
+        graph: &super::dependency::DependencyGraph,
+        depth: usize,
+        cutoffs: &mut Vec<(Url, u32, u32)>,
+        uri: &Url,
+        site: (u32, u32),
+    ) {
+        if depth == 0 || self.allow_frame(graph) {
+            cutoffs.push((uri.clone(), site.0, site.1));
+        }
+    }
+
+    fn truncated(&self) -> bool {
+        self.frames.get() > CYCLIC_SCOPE_FRAME_LIMIT
+    }
+
     /// Construct a memo seeded with the WI2b persistent-cache context (issue
     /// #483). `None` leaves the standalone cache disabled (every entry point
     /// except the diagnostics path passes `None`).
@@ -2082,7 +2135,7 @@ fn forward_child_memo_disabled() -> bool {
 // flaky wall-clock timing.
 #[cfg(test)]
 thread_local! {
-    static FORWARD_CHILD_COMPUTE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static FORWARD_CHILD_COMPUTE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -7848,9 +7901,11 @@ where
                 SourceBindingMerge::Ordinary,
             );
             let arc = Arc::new(computed);
-            prefix_cache
-                .entries
-                .insert((uri.clone(), inside), arc.clone());
+            if !forward_child_memo.borrow().truncated() {
+                prefix_cache
+                    .entries
+                    .insert((uri.clone(), inside), arc.clone());
+            }
             arc
         };
 
@@ -8209,6 +8264,9 @@ where
     });
 
     for edge in parent_edges {
+        if forward_child_memo.borrow().truncated() {
+            break;
+        }
         // Get call site position for filtering
         let call_site_line = edge.call_site_line.unwrap_or(u32::MAX);
         let call_site_col = edge.call_site_column.unwrap_or(u32::MAX);
@@ -8236,9 +8294,13 @@ where
 
         // Check if we would exceed max depth
         if current_depth + 1 >= max_depth {
-            prefix
-                .depth_exceeded
-                .push((uri.clone(), call_site_line, call_site_col));
+            forward_child_memo.borrow().record_depth_cutoff(
+                graph,
+                current_depth,
+                &mut prefix.depth_exceeded,
+                uri,
+                (call_site_line, call_site_col),
+            );
             continue;
         }
 
@@ -8380,6 +8442,7 @@ where
                 None,
                 // Backward parent walk: selective imports never lend upward.
                 None,
+                forward_child_memo,
                 merge_policy,
             );
             for name in std::mem::take(&mut parent_scope.named_search_path.projected_names) {
@@ -8736,6 +8799,7 @@ fn resolve_tar_batch_contribution<F, G>(
     is_cancelled: &dyn Fn() -> bool,
     data_alias_provider: Option<&DataAliasProvider<'_>>,
     selective_import_provider: Option<&SelectiveImportProvider<'_>>,
+    forward_child_memo: &std::cell::RefCell<ForwardChildMemo>,
     merge_policy: SourceBindingMerge<'_>,
 ) -> ChildSourceContribution
 where
@@ -8769,7 +8833,7 @@ where
     let mut rolling_origins = initial_scope.package_origins.clone();
 
     for source in members {
-        if is_cancelled() {
+        if is_cancelled() || forward_child_memo.borrow().truncated() {
             break;
         }
         let ordinal = source.tar_source_ordinal;
@@ -8791,9 +8855,13 @@ where
             continue;
         };
         if current_depth + 1 >= max_depth {
-            contribution
-                .depth_exceeded
-                .push((parent_uri.clone(), source.line, source.column));
+            forward_child_memo.borrow().record_depth_cutoff(
+                graph,
+                current_depth,
+                &mut contribution.depth_exceeded,
+                parent_uri,
+                (source.line, source.column),
+            );
             continue;
         }
 
@@ -8835,7 +8903,7 @@ where
         // A fresh memo has no standalone-cache context. Passing
         // `isolate_forward_source_visits = false` below also keeps every
         // ordinary descendant off ForwardChildMemo for this batch execution.
-        let member_forward_memo = std::cell::RefCell::new(ForwardChildMemo::default());
+        let member_forward_memo = ForwardChildMemo::isolated(forward_child_memo);
         let empty_packages = HashSet::new();
         let member_scope = scope_at_position_with_graph_recursive(
             &child_uri,
@@ -9076,6 +9144,10 @@ where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
     G: Fn(&Url) -> Option<std::sync::Arc<super::types::CrossFileMetadata>>,
 {
+    if current_depth > 0 && !forward_child_memo.borrow().allow_frame(graph) {
+        return ScopeAtPosition::default();
+    }
+
     // Issue #483 (WI2b): persistent cross-snapshot cache for a `# raven:
     // standalone` callee's isolated EOF scope. The hook fires only for an EOF
     // resolution of a standalone file at depth >= 1 with canonical inputs (no
@@ -9503,6 +9575,7 @@ where
             current_depth,
             forward_visited_base.as_ref().unwrap_or(visited),
             &top_level_attachment_seed,
+            forward_child_memo,
         ) {
             probe.advance_to(line, column);
             let projected_scopes = probe.active_conditional_shiny_scopes.clone();
@@ -9591,6 +9664,13 @@ where
         }
     };
     for event in &artifacts.timeline {
+        if matches!(
+            event,
+            ScopeEvent::Source { .. } | ScopeEvent::SourceBatch { .. }
+        ) && forward_child_memo.borrow().truncated()
+        {
+            continue;
+        }
         let (event_owner, visibility) = query.evaluate(event);
         if visibility == EventVisibility::Hidden {
             // A `source(local = TRUE)` inside a top-level `local()` block is
@@ -9614,9 +9694,13 @@ where
             {
                 // Same depth budget as an ordinary forward child.
                 if current_depth + 1 >= max_depth {
-                    scope
-                        .depth_exceeded
-                        .push((uri.clone(), *src_line, *src_col));
+                    forward_child_memo.borrow().record_depth_cutoff(
+                        graph,
+                        current_depth,
+                        &mut scope.depth_exceeded,
+                        uri,
+                        (*src_line, *src_col),
+                    );
                 } else {
                     merge_global_effects_into_point_scope(
                         &mut scope,
@@ -9664,9 +9748,13 @@ where
                     if let Some(child_artifacts) = child_uri.as_ref().and_then(get_artifacts) {
                         // Same depth budget as an ordinary forward child.
                         if current_depth + 1 >= max_depth {
-                            scope
-                                .depth_exceeded
-                                .push((uri.clone(), *src_line, *src_col));
+                            forward_child_memo.borrow().record_depth_cutoff(
+                                graph,
+                                current_depth,
+                                &mut scope.depth_exceeded,
+                                uri,
+                                (*src_line, *src_col),
+                            );
                         } else {
                             merge_global_effects_into_point_scope(
                                 &mut scope,
@@ -9686,9 +9774,13 @@ where
                 if let Some(child_uri) = child_uri {
                     // Check if we would exceed max depth
                     if current_depth + 1 >= max_depth {
-                        scope
-                            .depth_exceeded
-                            .push((uri.clone(), *src_line, *src_col));
+                        forward_child_memo.borrow().record_depth_cutoff(
+                            graph,
+                            current_depth,
+                            &mut scope.depth_exceeded,
+                            uri,
+                            (*src_line, *src_col),
+                        );
                         continue;
                     }
 
@@ -10133,9 +10225,13 @@ where
                 ..
             } => {
                 if current_depth + 1 >= max_depth {
-                    scope
-                        .depth_exceeded
-                        .push((uri.clone(), *batch_line, *batch_column));
+                    forward_child_memo.borrow().record_depth_cutoff(
+                        graph,
+                        current_depth,
+                        &mut scope.depth_exceeded,
+                        uri,
+                        (*batch_line, *batch_column),
+                    );
                     continue;
                 }
                 let visited_base = forward_visited_base.as_ref().unwrap_or(visited);
@@ -10170,6 +10266,7 @@ where
                     is_cancelled,
                     data_alias_provider,
                     selective_import_provider,
+                    forward_child_memo,
                     merge_policy,
                 );
                 scope
@@ -10493,6 +10590,32 @@ pub(crate) struct ChildSourceContribution {
     pub depth_exceeded: Vec<(Url, u32, u32)>,
 }
 
+/// Ordinary sources are first-wins in both strict and late frames.
+/// Re-sourcing after rm() still reinstalls the removed binding.
+fn merge_source_into_frame(frame: &mut ScopeFrame, contribution: &ChildSourceContribution) {
+    frame
+        .named_search_path
+        .merge_from(&contribution.named_search_path);
+    for (name, symbol) in &contribution.symbols {
+        frame.removed_names.remove(name);
+        frame
+            .symbols
+            .entry(name.clone())
+            .or_insert_with(|| symbol.clone());
+    }
+    frame.packages.extend(contribution.packages.iter().cloned());
+    frame
+        .attached_packages
+        .extend(contribution.attached_packages.iter().cloned());
+    for (pkg, origins) in &contribution.package_origins {
+        frame
+            .package_origins
+            .entry(pkg.clone())
+            .or_default()
+            .extend(origins.iter().cloned());
+    }
+}
+
 fn merge_tar_batch_into_frame(frame: &mut ScopeFrame, contribution: ChildSourceContribution) {
     frame
         .named_search_path
@@ -10623,7 +10746,11 @@ where
     /// One-shot child-source resolution cache, keyed by source-call effect
     /// position. The same call site may be applied to both the strict and
     /// late frames; computing once and reusing is the whole point.
-    source_contributions: HashMap<(u32, u32, bool, u64), ChildSourceContribution>,
+    source_contributions: HashMap<(u32, u32, bool, u64), Arc<ChildSourceContribution>>,
+    /// Within one stream the parent context, depth and ancestor path are
+    /// fixed. Equal children with the same chdir, package barrier and
+    /// attachments share their payload, but keep distinct provenance sites.
+    child_contributions: HashMap<(Url, bool, bool, u64), Arc<ChildSourceContribution>>,
     /// Ordered `targets::tar_source()` batch contributions. Kept separate
     /// from ordinary source contributions because the two event kinds have
     /// different merge semantics.
@@ -10881,7 +11008,9 @@ where
         let prefix_forward_child_memo =
             if graph.prefix_memo_share_safe(queried_uri, max_depth, PREFIX_MEMO_SHARE_PROBE_BUDGET)
             {
-                Some(ForwardChildMemo::with_standalone_ctx(standalone_ctx))
+                let memo = ForwardChildMemo::isolated(&forward_child_memo);
+                memo.borrow_mut().standalone_ctx = standalone_ctx;
+                Some(memo)
             } else {
                 None
             };
@@ -10900,6 +11029,7 @@ where
             backward_dep_mode,
             is_cancelled,
             prefix_cache,
+            &forward_child_memo,
             prefix_forward_child_memo.as_ref(),
         );
         let prefix_in_function = if hoist_globals {
@@ -10916,6 +11046,7 @@ where
                 backward_dep_mode,
                 is_cancelled,
                 prefix_cache,
+                &forward_child_memo,
                 // SLOT ISOLATION (issue #479): the `query_inside_function = true`
                 // (hoisted, inside-a-function) prefix slot gets its OWN fresh
                 // memo — NEVER the shared one — because `local`/`sys.source`
@@ -10993,6 +11124,7 @@ where
             active_conditional_shiny_scopes: HashSet::new(),
             evaluated_conditional_shiny_scopes: HashSet::new(),
             source_contributions: HashMap::new(),
+            child_contributions: HashMap::new(),
             tar_batch_contributions: HashMap::new(),
             targets_pipeline_packages,
             get_artifacts,
@@ -11016,10 +11148,10 @@ where
         })
     }
 
-    /// For diagnostics reading only symbols and packages in a neighborhood
-    /// containing only definitions and ordinary source events. A leaf's Defs
-    /// overwrite inherited names and the forward merge discards every other
-    /// inherited binding. Computing each leaf's prefix would replay and retain
+    /// For diagnostics when no inherited package or search-path effects
+    /// can flow back through a leaf. At EOF function frames are inactive.
+    /// Leaf definitions overwrite inherited names and the forward merge
+    /// discards all remaining inherited bindings. Computing each leaf's prefix would replay and retain
     /// the entire sequence of earlier siblings. Full provenance queries still
     /// need those chains, so this is opt-in only.
     pub(crate) fn skip_definition_only_leaf_prefixes(&mut self) {
@@ -11047,6 +11179,7 @@ where
         resolution_depth: usize,
         visited: &HashMap<Url, (u32, u32)>,
         attached_packages: &HashSet<String>,
+        forward_child_memo: &std::cell::RefCell<ForwardChildMemo>,
     ) -> Option<Self> {
         let artifacts = get_artifacts(queried_uri)?;
         let mut resolution_visited = visited.clone();
@@ -11110,6 +11243,7 @@ where
             active_conditional_shiny_scopes: HashSet::new(),
             evaluated_conditional_shiny_scopes: HashSet::new(),
             source_contributions: HashMap::new(),
+            child_contributions: HashMap::new(),
             tar_batch_contributions: HashMap::new(),
             targets_pipeline_packages,
             get_artifacts,
@@ -11130,7 +11264,7 @@ where
             // Attachment projection is a backward-parent-style path; selective
             // imports never lend across attach() projections.
             selective_import_provider: None,
-            forward_child_memo: std::cell::RefCell::new(ForwardChildMemo::default()),
+            forward_child_memo: ForwardChildMemo::isolated(forward_child_memo),
             prefix_forward_child_memo: None,
         })
     }
@@ -11431,25 +11565,8 @@ where
                 // Resolve once per call site, reuse on every application
                 // with the same inherited attachment environment.
                 let attached_for_child = self.attached_packages_for_ordinary_source();
-                let key = (
-                    *src_line,
-                    *src_col,
-                    source.is_directive,
-                    package_set_fingerprint(&attached_for_child),
-                );
-                if !self.source_contributions.contains_key(&key) {
-                    let contrib = self.resolve_source_contribution(
-                        *src_line,
-                        *src_col,
-                        source,
-                        &attached_for_child,
-                    );
-                    self.source_contributions.insert(key, contrib);
-                }
-                // Pull the contribution out behind a clone-of-Arc style
-                // borrow: we clone the small-ish struct so the merge can
-                // borrow `self` mutably for `pick_frame_mut`.
-                let contrib = self.source_contributions[&key].clone();
+                let contrib =
+                    self.source_contribution(*src_line, *src_col, source, &attached_for_child);
                 let surviving = if reaches_global
                     && function_scope.is_some()
                     && self.resolution_depth + 1 < self.max_depth
@@ -11464,39 +11581,12 @@ where
                     Vec::new()
                 };
                 if let Some(frame) = self.pick_frame_mut(function_scope) {
-                    frame
-                        .named_search_path
-                        .merge_from(&contrib.named_search_path);
-                    // First-source-wins: mirror the recursive resolver's
-                    // `scope.symbols.entry(name).or_insert(symbol)` at
-                    // scope.rs:3632. When two `source()` calls bring the
-                    // same name, downstream consumers (hover,
-                    // find-references) must see the *first* source's
-                    // ScopedSymbol, not the most-recent-merge's. The
-                    // `removed_names` clear still happens unconditionally
-                    // — a prior `rm()` is invalidated by either source.
-                    // (Local Defs in the same frame override sources via
-                    // their own Def event, which always overwrites.)
-                    for (name, symbol) in contrib.symbols {
-                        frame.removed_names.remove(&name);
-                        frame.symbols.entry(name).or_insert(symbol);
-                    }
+                    merge_source_into_frame(frame, &contrib);
                     // In a block, the child's own bindings outlive its global
                     // removals, which its contribution applied.
                     for (name, symbol) in surviving {
                         frame.removed_names.remove(&name);
                         frame.symbols.entry(name).or_insert(symbol);
-                    }
-                    for pkg in contrib.packages {
-                        frame.packages.insert(pkg);
-                    }
-                    frame.attached_packages.extend(contrib.attached_packages);
-                    for (pkg, origins) in contrib.package_origins {
-                        frame
-                            .package_origins
-                            .entry(pkg)
-                            .or_default()
-                            .extend(origins);
                     }
                 }
             }
@@ -11743,6 +11833,7 @@ where
             self.is_cancelled,
             self.data_alias_provider,
             self.selective_import_provider,
+            &self.forward_child_memo,
             SourceBindingMerge::Ordinary,
         );
         if self.resolution_depth + 1 >= self.max_depth && contribution.depth_exceeded.is_empty() {
@@ -12352,7 +12443,7 @@ where
             true,
             self.backward_dep_mode,
             self.is_cancelled,
-            &std::cell::RefCell::new(ForwardChildMemo::default()),
+            &ForwardChildMemo::isolated(&self.forward_child_memo),
             merge_policy,
         ));
         let metadata = get_metadata(uri);
@@ -12391,10 +12482,14 @@ where
             self.selective_import_provider,
             false,
             None,
-            &std::cell::RefCell::new(ForwardChildMemo::default()),
+            &ForwardChildMemo::isolated(&self.forward_child_memo),
             merge_policy,
         );
-        if unavailable.get() || !scope.depth_exceeded.is_empty() || (self.is_cancelled)() {
+        if unavailable.get()
+            || self.forward_child_memo.borrow().truncated()
+            || !scope.depth_exceeded.is_empty()
+            || (self.is_cancelled)()
+        {
             r6::CreatorScope::Incomplete
         } else {
             // Parent EOF effects and a child replay do not establish a unique
@@ -12622,42 +12717,9 @@ where
                 let mut attached_for_child = frame.attached_packages.clone();
                 attached_for_child
                     .extend(self.prefix_in_function.attached_packages.iter().cloned());
-                let key = (
-                    *src_line,
-                    *src_col,
-                    source.is_directive,
-                    package_set_fingerprint(&attached_for_child),
-                );
-                if !self.source_contributions.contains_key(&key) {
-                    let contrib = self.resolve_source_contribution(
-                        *src_line,
-                        *src_col,
-                        source,
-                        &attached_for_child,
-                    );
-                    self.source_contributions.insert(key, contrib);
-                }
-                let contrib = self.source_contributions[&key].clone();
-                frame
-                    .named_search_path
-                    .merge_from(&contrib.named_search_path);
-                // First-source-wins: see the matching note in
-                // `apply_event_to_strict`'s Source branch.
-                for (name, symbol) in contrib.symbols {
-                    frame.removed_names.remove(&name);
-                    frame.symbols.entry(name).or_insert(symbol);
-                }
-                for pkg in contrib.packages {
-                    frame.packages.insert(pkg);
-                }
-                frame.attached_packages.extend(contrib.attached_packages);
-                for (pkg, origins) in contrib.package_origins {
-                    frame
-                        .package_origins
-                        .entry(pkg)
-                        .or_default()
-                        .extend(origins);
-                }
+                let contrib =
+                    self.source_contribution(*src_line, *src_col, source, &attached_for_child);
+                merge_source_into_frame(frame, &contrib);
             }
             ScopeEvent::SourceBatch {
                 line,
@@ -12819,26 +12881,54 @@ where
         )
     }
 
+    fn source_contribution(
+        &mut self,
+        line: u32,
+        column: u32,
+        source: &ForwardSource,
+        attached: &HashSet<String>,
+    ) -> Arc<ChildSourceContribution> {
+        if self.forward_child_memo.borrow().truncated() {
+            return Arc::default();
+        }
+        let packages = package_set_fingerprint(attached);
+        let site = (line, column, source.is_directive, packages);
+        if let Some(contribution) = self.source_contributions.get(&site) {
+            return contribution.clone();
+        }
+        let Some(child) = self.forward_child_uri(line, column, source) else {
+            return self.source_contributions.entry(site).or_default().clone();
+        };
+        let contribution = if self.resolution_depth + 1 >= self.max_depth {
+            // A first-hop cutoff belongs to this site, not to the child.
+            Arc::new(ChildSourceContribution {
+                depth_exceeded: vec![(self.queried_uri.clone(), line, column)],
+                ..Default::default()
+            })
+        } else {
+            let barrier = source.locality == super::types::SourceLocality::NonInheriting;
+            let key = (child, source.chdir, barrier, packages);
+            if let Some(existing) = self.child_contributions.get(&key) {
+                existing.clone()
+            } else {
+                let contribution =
+                    Arc::new(self.resolve_source_contribution(key.0.clone(), source, attached));
+                self.child_contributions.insert(key, contribution.clone());
+                contribution
+            }
+        };
+        self.source_contributions.insert(site, contribution.clone());
+        contribution
+    }
+
     fn resolve_source_contribution(
         &self,
-        src_line: u32,
-        src_col: u32,
+        child_uri: Url,
         source: &ForwardSource,
         attached_packages_for_source: &HashSet<String>,
     ) -> ChildSourceContribution {
         let mut contrib = ChildSourceContribution::default();
-
-        let Some(child_uri) = self.forward_child_uri(src_line, src_col, source) else {
-            return contrib;
-        };
-
         let child_depth = self.resolution_depth + 1;
-        if child_depth >= self.max_depth {
-            contrib
-                .depth_exceeded
-                .push((self.queried_uri.clone(), src_line, src_col));
-            return contrib;
-        }
 
         // Issue #483 part 2: a `# raven: standalone` callee is resolved with
         // caller-independent inputs (no `data()` provider, its OWN PathContext).
@@ -12881,10 +12971,9 @@ where
         let child_prefix = (self.resolution_depth == 0).then(|| {
             if (self.get_artifacts)(&child_uri).is_none_or(|child| {
                 self.skip_leaf_prefixes
-                    && child
-                        .timeline
-                        .iter()
-                        .all(|e| matches!(e, ScopeEvent::Def { .. }))
+                    && child.timeline.iter().all(|e| {
+                        matches!(e, ScopeEvent::Def { .. } | ScopeEvent::FunctionScope { .. })
+                    })
             }) {
                 return Arc::default();
             }
@@ -12901,6 +12990,7 @@ where
                 self.backward_dep_mode,
                 self.is_cancelled,
                 self.prefix_cache,
+                &self.forward_child_memo,
                 self.prefix_forward_child_memo.as_ref(),
             )
         });
@@ -13189,6 +13279,7 @@ fn compute_or_get_cached_prefix<F, G>(
     backward_dep_mode: super::config::BackwardDependencyMode,
     is_cancelled: &dyn Fn() -> bool,
     prefix_cache: &std::cell::RefCell<ParentPrefixCache>,
+    owner: &std::cell::RefCell<ForwardChildMemo>,
     shared_prefix_forward_child_memo: Option<&std::cell::RefCell<ForwardChildMemo>>,
 ) -> Arc<ParentPrefix>
 where
@@ -13223,7 +13314,7 @@ where
     let prefix_forward_child_memo = match shared_prefix_forward_child_memo {
         Some(memo) => memo,
         None => {
-            ephemeral_prefix_memo = std::cell::RefCell::new(ForwardChildMemo::default());
+            ephemeral_prefix_memo = ForwardChildMemo::isolated(owner);
             &ephemeral_prefix_memo
         }
     };
@@ -13258,6 +13349,9 @@ where
         SourceBindingMerge::Ordinary,
     );
     let arc = Arc::new(computed);
+    if owner.borrow().truncated() {
+        return arc;
+    }
     let mut cache = prefix_cache.borrow_mut();
     cache
         .entries
@@ -28588,6 +28682,50 @@ y <- filter(df)"#;
                 helper_meta,
                 graph,
             )
+        }
+
+        #[test]
+        fn repeated_source_shares_contribution_but_keeps_both_sites() {
+            // Match the helper's library(utils) so the two calls start
+            // with the same attachment context.
+            let (root, main, helper, a, b, am, bm, graph) =
+                build_two_file_fixture("library(utils)\nsource('helper.R')\nsource('helper.R')\n");
+            let artifacts = |u: &Url| Some(if u == &main { a.clone() } else { b.clone() });
+            let meta = |u: &Url| Some(if u == &main { am.clone() } else { bm.clone() });
+            let base = HashSet::new();
+            let cache = std::cell::RefCell::new(ParentPrefixCache::new());
+            let mut stream = ScopeStream::new(
+                &main,
+                &artifacts,
+                &meta,
+                &graph,
+                Some(&root),
+                10,
+                &base,
+                true,
+                crate::cross_file::config::BackwardDependencyMode::Auto,
+                &|| false,
+                &cache,
+                None,
+                None,
+            )
+            .unwrap();
+            stream.advance_to(3, 0);
+            assert_eq!(
+                stream
+                    .snapshot()
+                    .chain
+                    .iter()
+                    .filter(|u| **u == helper)
+                    .count(),
+                2
+            );
+            let storage: HashSet<_> = stream
+                .source_contributions
+                .values()
+                .map(|c| std::ptr::from_ref(&c.symbols))
+                .collect();
+            assert_eq!(storage.len(), 1);
         }
 
         proptest! {

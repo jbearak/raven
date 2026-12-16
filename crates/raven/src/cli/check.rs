@@ -1768,19 +1768,14 @@ fn footer_stream(format: OutputFormat) -> FooterStream {
 /// Build the cross-file traversal-budget note for `raven check`, or `None` if
 /// no traversal was truncated (issue #473).
 ///
-/// Two independent budgets can truncate cross-file analysis: the visited-node
-/// budget (`maxTransitiveDependentsVisited`), recorded by the neighborhood walk
-/// on the full graph; and the chain-depth limit (`maxChainDepth`) on the
-/// bidirectional neighborhood walk (resolver-level depth exceedances also
-/// surface per-site as `depth_exceeded` diagnostics). Either truncation can drop
-/// `source()` edges, so dropped symbols may appear as false-positive
-/// `undefined-variable` warnings. The note tells the user which budget to raise
-/// so a budget-induced drop is distinguishable from a genuine undefined variable
-/// in CI.
+/// The neighborhood's visited and depth limits apply to graph discovery.
+/// The cyclic frame limit applies to subsequent scope queries on snapshots.
+/// Any of these can drop bindings and produce spurious undefined names.
 fn format_traversal_budget_note(state: &crate::state::WorldState) -> Option<String> {
     let visited_trunc = state.cross_file_graph.visited_budget_truncations();
     let depth_trunc = state.cross_file_graph.depth_truncations();
-    if visited_trunc == 0 && depth_trunc == 0 {
+    let frame_trunc = state.cross_file_graph.scope_frame_truncations();
+    if visited_trunc == 0 && depth_trunc == 0 && frame_trunc == 0 {
         return None;
     }
     let mut lines = Vec::new();
@@ -1803,7 +1798,13 @@ fn format_traversal_budget_note(state: &crate::state::WorldState) -> Option<Stri
              dependency chains."
         ));
     }
-    // Blank line between the two sub-notes so they read as distinct paragraphs
+    if frame_trunc > 0 {
+        lines.push(format!(
+            "cyclic source() resolution reached the limit of {} recursive steps per scope query. Some bindings may be missing and undefined-variable warnings may be false positives. Break the source() cycle to restore complete analysis.",
+            crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT
+        ));
+    }
+    // Blank line between the sub-notes so they read as distinct paragraphs
     // in the footer (which carries no header and no per-note prefix).
     Some(lines.join("\n\n"))
 }
@@ -2567,6 +2568,17 @@ mod tests {
     fn traversal_budget_note_none_when_no_truncation() {
         let state = crate::state::WorldState::new();
         assert!(super::format_traversal_budget_note(&state).is_none());
+    }
+
+    #[test]
+    fn traversal_budget_note_reports_cyclic_scope_truncation_from_snapshot() {
+        let state = crate::state::WorldState::new();
+        let snapshot = state.cross_file_graph.extract_subgraph(&Default::default());
+        snapshot.record_scope_frame_truncation();
+        let note = super::format_traversal_budget_note(&state).unwrap();
+        assert!(note.contains("cyclic source()"));
+        assert!(note.contains(&crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT.to_string()));
+        assert!(!note.contains("maxChainDepth"));
     }
 
     #[test]
