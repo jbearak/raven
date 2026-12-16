@@ -1880,6 +1880,77 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn linked_tar_sources(script: &str, links: &[(&str, &str)]) -> Vec<String> {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join(script), "");
+        for &(link, target) in links {
+            let link = root.join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        let metadata = finalize(
+            root,
+            &root.join("_targets.R"),
+            r#"targets::tar_source("R")"#,
+        );
+        relative_sources(root, &metadata)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_keeps_links_to_shared_directory_outside_search_root() {
+        assert_eq!(
+            linked_tar_sources(
+                "common/x.R",
+                &[
+                    ("R/p/common", "../../common"),
+                    ("R/q/common", "../../common")
+                ],
+            ),
+            ["R/p/common/x.R", "R/q/common/x.R"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_keeps_both_aliases_and_plain_sibling() {
+        assert_eq!(
+            linked_tar_sources(
+                "R/shared/u.R",
+                &[("R/a/s", "../shared"), ("R/b/s", "../shared")]
+            ),
+            ["R/a/s/u.R", "R/b/s/u.R", "R/shared/u.R"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_keeps_nested_link_and_direct_paths() {
+        assert_eq!(
+            linked_tar_sources("R/c/x.R", &[("R/a/l", "../b"), ("R/b/m", "../c")]),
+            ["R/a/l/m/x.R", "R/b/m/x.R", "R/c/x.R"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_chooses_first_nested_alias_per_outer_link() {
+        assert_eq!(
+            linked_tar_sources(
+                "common/x.R",
+                &[
+                    ("shared/z", "../common"),
+                    ("shared/a", "../common"),
+                    ("R/p", "../shared"),
+                    ("R/q", "../shared"),
+                ],
+            ),
+            ["R/p/a/x.R", "R/q/a/x.R"]
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn tar_source_applies_exclusions_to_each_spelling() {
         let temp = tempfile::tempdir().unwrap();

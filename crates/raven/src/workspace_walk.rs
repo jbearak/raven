@@ -216,8 +216,8 @@ pub(crate) fn try_walk(
 }
 
 /// WalkDir detects loops only along the current path. Visit each directory
-/// through links at most once to bound cross-linked siblings, but always keep
-/// its plain spelling for path-based source membership and exclusions.
+/// at most once per outermost link to bound cross-linked siblings while keeping
+/// plain paths and independent aliases for source membership and exclusions.
 fn walk_from(
     root: ScanRoot,
     dir: &Path,
@@ -226,8 +226,12 @@ fn walk_from(
 ) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
     let mut visited = HashSet::new();
     let mut link_depth = None;
-    WalkDir::new(dir)
-        .follow_links(follow_links)
+    let mut walk = WalkDir::new(dir);
+    // When nested paths converge, choose the same spelling on every walk.
+    if follow_links {
+        walk = walk.sort_by_file_name();
+    }
+    walk.follow_links(follow_links)
         .into_iter()
         .filter_entry(move |entry| {
             if !keep(entry) {
@@ -240,6 +244,7 @@ fn walk_from(
             // start, which itself may have a noncanonical spelling.
             if link_depth.is_some_and(|depth| entry.depth() <= depth) {
                 link_depth = None;
+                visited.clear();
             }
             if entry.path_is_symlink() {
                 link_depth.get_or_insert(entry.depth());
@@ -259,11 +264,11 @@ fn walk_from(
             }
             match id {
                 Some(id) => visited.insert(DirectoryKey::Id(id)),
-                // Keep ordinary directories readable without canonicalization.
+                // Without either key we cannot bound revisits under a link.
                 None => entry
                     .path()
                     .canonicalize()
-                    .map_or(true, |path| visited.insert(DirectoryKey::Canonical(path))),
+                    .is_ok_and(|path| visited.insert(DirectoryKey::Canonical(path))),
             }
         })
 }
@@ -280,13 +285,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn follow_links_bounds_mesh_visits_and_keeps_plain_paths() {
+    fn follow_links_skips_unidentifiable_directory_under_link() {
         let temp = tempfile::tempdir().unwrap();
         let scripts = temp.path().join("R");
-        for i in 1..=5 {
+        std::fs::create_dir(&scripts).unwrap();
+        std::fs::create_dir_all(temp.path().join("shared/child")).unwrap();
+        std::os::unix::fs::symlink("../shared", scripts.join("link")).unwrap();
+
+        let entries: Vec<_> = walk(temp.path(), &scripts, true, |entry| {
+            // Make both the identity and canonical path unavailable after readdir.
+            if entry.file_name() == "child" {
+                std::fs::remove_dir(entry.path()).unwrap();
+            }
+            true
+        })
+        .map(|entry| entry.unwrap().into_path())
+        .collect();
+        assert_eq!(entries, [scripts.clone(), scripts.join("link")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_links_bounds_mesh_visits_and_keeps_plain_paths() {
+        const N: usize = 5;
+        let temp = tempfile::tempdir().unwrap();
+        let scripts = temp.path().join("R");
+        for i in 1..=N {
             let dir = scripts.join(format!("d{i}"));
             std::fs::create_dir_all(&dir).unwrap();
-            for j in 1..=5 {
+            for j in 1..=N {
                 if i != j {
                     std::os::unix::fs::symlink(format!("../d{j}"), dir.join(format!("l{j}")))
                         .unwrap();
@@ -309,9 +336,11 @@ mod tests {
                 Err(error) => assert!(error.loop_ancestor().is_some(), "{error}"),
             }
         }
-        assert_eq!(visits.len(), 6);
-        assert!(visits.values().all(|&count| count <= 2), "{visits:?}");
-        assert_eq!(plain.len(), 5);
+        assert_eq!(visits.len(), N + 1);
+        // One plain visit plus at most one per outermost link.
+        let bound = 1 + N * (N - 1);
+        assert!(visits.values().all(|&count| count <= bound), "{visits:?}");
+        assert_eq!(plain.len(), N);
     }
 
     #[test]

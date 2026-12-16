@@ -1373,8 +1373,10 @@ reproduced against `raven check` before the fix).
   before descending, including when reading nested `.gitignore` files. Skip
   directory links to the containing workspace folder, its ancestors, or any
   filesystem root. Keep plain paths even if a symlink reaches them first.
-  Among paths through symlinks, visit each directory once per walk, using
-  its identity or, if unavailable, its canonical path. Check every directory's
+  Start a fresh visited set for each outermost directory symlink below the
+  search root. Within that subtree, visit each directory once in depth-first
+  file name order, using its identity or, if unavailable, its canonical path.
+  Skip directories in that subtree when neither is available. Check every directory's
   identity because bind mounts and the macOS `/System/Volumes/Data` mount appear as
   ordinary directories. Treat that mount as an alias for `/`. Ignore zero
   inode numbers or file indexes, which some filesystems report for every entry.
