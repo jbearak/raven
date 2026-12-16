@@ -745,6 +745,48 @@ fn check_mutual_bindings(n: usize) {
 }
 
 #[test]
+fn budget_source_fanout_selective_cycle() {
+    // The import closes a dependency cycle without lending scope. Every
+    // level used to resolve both copies of the entire remaining subtree.
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        let next = i + 1;
+        let code = format!("source(\"f{next}.R\")\n").repeat(2) + "print(leaf)\n";
+        std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("f20.R"),
+        "leaf <- 1\nreader <- function() {box::use(./f0)}\n",
+    )
+    .unwrap();
+
+    // With a cutoff, the leaf is out of reach. Repeated calls at the
+    // same depth must still share work without hiding that diagnostic.
+    for (depth, missing) in [(64, false), (20, true)] {
+        std::fs::write(
+            dir.path().join("raven.toml"),
+            format!("[packages]\nenabled = false\n[crossFile]\nmaxChainDepth = {depth}\n"),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_raven"))
+            .current_dir(dir.path())
+            .args(["check", "--no-color", "f0.R"])
+            .output()
+            .unwrap();
+        assert_within_budget(
+            &format!("duplicate sources in a selective cycle at depth {depth}"),
+            start.elapsed(),
+            750,
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Circular dependency:"), "{stdout}");
+        assert_eq!(stdout.contains("leaf is not defined"), missing, "{stdout}");
+        assert!(!stdout.contains("cyclic source()"), "{stdout}");
+    }
+}
+
+#[test]
 fn budget_source_fanout_10_mutual_bindings() {
     check_mutual_bindings(10);
 }
