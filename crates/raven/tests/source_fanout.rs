@@ -144,8 +144,8 @@ fn late_cutoff_withholds_earlier_undefined_findings_only() {
     assert!(!stdout.contains("[undefined-variable]"), "{stdout}");
 }
 
-fn conditional_loader_cycle() -> tempfile::TempDir {
-    let dir = mutual_sources(6);
+fn mutual_sources_with_empty_library(count: usize) -> tempfile::TempDir {
+    let dir = mutual_sources(count);
     let root = dir.path();
     // Give Raven a known, empty library even on machines without R.
     std::fs::create_dir(root.join("lib")).unwrap();
@@ -158,6 +158,12 @@ fn conditional_loader_cycle() -> tempfile::TempDir {
         ),
     )
     .unwrap();
+    dir
+}
+
+fn conditional_loader_cycle() -> tempfile::TempDir {
+    let dir = mutual_sources_with_empty_library(6);
+    let root = dir.path();
     std::fs::write(root.join("g.R"), "source(\"g.R\")\nlibrary(shiny)\n").unwrap();
     std::fs::write(
         root.join("main.R"),
@@ -189,26 +195,37 @@ fn truncated_loader_cannot_report_a_missing_package() {
 #[test]
 fn truncated_loader_cannot_affect_another_files_metadata_warning() {
     let dir = conditional_loader_cycle();
-    std::fs::write(dir.path().join("other.R"), "unknown_b\n").unwrap();
-    let stdout = check_files(dir.path(), &["main.R", "other.R"]);
+    std::fs::write(
+        dir.path().join("other.R"),
+        "library(zzzzControlPackage)\nunknown_b\n",
+    )
+    .unwrap();
+    let stdout = check_files(dir.path(), &["--report-uninstalled", "main.R", "other.R"]);
     assert!(stdout.contains("unknown_b is not defined"), "{stdout}");
     assert!(stdout.contains("cyclic source()"), "{stdout}");
+    let (_, warning) = stdout
+        .split_once("couldn't load exported symbols for ")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(warning.contains("zzzzControlPackage"), "{stdout}");
     assert!(!stdout.contains("zzzzNonexistentPackage"), "{stdout}");
 }
 
 #[test]
 fn conditional_package_probes_share_one_file_budget() {
-    let dir = mutual_sources(5);
+    let dir = mutual_sources_with_empty_library(5);
     std::fs::write(dir.path().join("other.R"), "unknown_b\n").unwrap();
     let check_loads = |n| {
         let code = "library(pacman)\nsource(\"f0.R\")\n".to_owned()
             + &"p_load(zzzzFirstPackage)\n".repeat(n)
             + "p_load(zzzzLastPackage)\n";
         std::fs::write(dir.path().join("main.R"), code).unwrap();
-        check_files(dir.path(), &["main.R", "other.R"])
+        check_files(dir.path(), &["--report-uninstalled", "main.R", "other.R"])
     };
     let short = check_loads(1);
-    assert!(short.contains("zzzzLastPackage"), "{short}");
+    assert!(
+        short.contains("'zzzzLastPackage' [package-not-installed]"),
+        "{short}"
+    );
     assert!(!short.contains("cyclic source()"), "{short}");
     let long = check_loads(30);
     assert!(long.contains("cyclic source()"), "{long}");

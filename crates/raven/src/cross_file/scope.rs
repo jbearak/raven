@@ -1725,8 +1725,8 @@ fn merge_child_source_attachments(
 /// resolved gets re-resolved when reached again as a forward source — a ~7%
 /// regression on `raven check` of dense, hub-heavy workspaces. A forward
 /// `source()` always resolves its child at EOF `(MAX, MAX)`. Cache acyclic
-/// children per context and package set, distinguishing any cyclic ancestors
-/// by their visited positions. Cyclic children and revisits in a cyclic
+/// children per context and package set, distinguishing visited positions
+/// when the graph contains a cycle. Cyclic children and revisits in a cyclic
 /// neighborhood still use the resolver's path-sensitive position guard.
 ///
 /// Lifetime discipline mirrors [`ParentPrefixCache`]: one instance per
@@ -2031,7 +2031,7 @@ where
 /// changes a forward child's EOF scope, so a hit is byte-for-byte identical to
 /// a fresh resolution:
 /// - `child_uri`
-/// - `cycle_fp`: visited positions in cyclic components (see
+/// - `cycle_fp`: visited positions when the graph contains a cycle (see
 ///   [`forward_child_cycle_fingerprint`]).
 /// - `path_fp`: hash of the child's effective [`crate::cross_file::path_resolve::PathContext`] (file_path,
 ///   working_directory, inherited_working_directory, workspace_root), which
@@ -2144,11 +2144,11 @@ fn bump_forward_child_compute_count() {
 #[inline(always)]
 fn bump_forward_child_compute_count() {}
 
-/// An acyclic child shared by both sides of a cycle can inherit a different
-/// prefix depending on which side has already been visited. Separate those
-/// contexts without distinguishing unrelated acyclic paths. Return `None`
-/// for a cyclic child or a revisit in a mixed graph: the recursive position
-/// guard can return an empty or partial scope, which must never be reused.
+/// In a mixed graph the child's backward walk can revisit even an acyclic
+/// parent at another call site. The position guard consults the whole map,
+/// so hashing only cyclic ancestors can lose packages from that parent.
+/// Keep the acyclic graph fast path. Cyclic children and direct revisits in
+/// a mixed graph still bypass the memo.
 fn forward_child_cycle_fingerprint(
     graph: &super::dependency::DependencyGraph,
     child_uri: &Url,
@@ -2161,10 +2161,7 @@ fn forward_child_cycle_fingerprint(
     if cyclic.contains(child_uri) || visited.contains_key(child_uri) {
         return None;
     }
-    let mut positions: Vec<_> = visited
-        .iter()
-        .filter(|(u, _)| cyclic.contains(*u))
-        .collect();
+    let mut positions: Vec<_> = visited.iter().collect();
     positions.sort_unstable();
     let mut hash = DefaultHasher::new();
     positions.hash(&mut hash);
@@ -27704,6 +27701,29 @@ sapply(libs, library, character.only = TRUE)
              not serve the backward walk's provider-less x.r scope. got: {:?}",
             scope.symbols.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn memo_equiv_acyclic_parents_in_mixed_graph() {
+        // Via a, shared's backward walk stops at the already visited a.
+        // Via b, it can enter a at the function-local call and inherit the
+        // package loaded by helper. Both paths have identical cyclic visits.
+        let root = Url::parse("file:///project/").unwrap();
+        let files = [
+            (
+                root.join("main.R").unwrap(),
+                "source(\"a.R\")\nsource(\"b.R\")\nsource(\"cycle.R\")\n",
+            ),
+            (
+                root.join("a.R").unwrap(),
+                "source(\"shared.R\")\nf <- function() {\n  source(\"helper.R\", local = TRUE)\n  source(\"shared.R\", local = TRUE)\n}\n",
+            ),
+            (root.join("b.R").unwrap(), "source(\"shared.R\")\n"),
+            (root.join("cycle.R").unwrap(), "source(\"cycle.R\")\n"),
+            (root.join("helper.R").unwrap(), "library(splines)\n"),
+            (root.join("shared.R").unwrap(), "shared_value <- 2\n"),
+        ];
+        assert_memo_equivalence(&root, &files);
     }
 
     #[test]
