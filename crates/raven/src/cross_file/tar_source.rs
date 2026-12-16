@@ -921,6 +921,8 @@ fn expand_request(
                 directory: path,
                 limit: member_limit,
             });
+            expansion.watch_paths.sort();
+            expansion.watch_paths.dedup();
             return expansion;
         }
         // Keep argument order and approximate LC_COLLATE=C within each directory.
