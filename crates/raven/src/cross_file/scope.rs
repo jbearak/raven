@@ -17487,7 +17487,13 @@ source("child.R", local = TRUE)
             stream.snapshot()
         };
 
-        resolve(true, Some(ctx.clone()));
+        // Guard the premise: the shortened walk must actually drop `other`,
+        // otherwise this test could no longer catch a missing key field.
+        let short = resolve(true, Some(ctx.clone()));
+        assert!(
+            !short.chain.contains(&other),
+            "shortened walk should skip the leaf's other parent"
+        );
         resolve(true, Some(ctx));
         assert_eq!(
             cache.hits(),
