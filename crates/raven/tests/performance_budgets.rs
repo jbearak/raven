@@ -719,7 +719,7 @@ fn budget_source_fanout_mixed_children() {
     assert!(messages.is_empty(), "{messages:?}");
 }
 
-/// A walk that spends the whole cyclic work budget stops after 1.1 to 1.5
+/// A walk that spends the whole cyclic work budget stops after 1.1 to 1.8
 /// seconds in a release build by design, so these runs get more room.
 const EXHAUSTING_BUDGET_MS: u64 = 2000;
 
@@ -1067,6 +1067,29 @@ fn budget_source_fanout_guarded_helpers_with_library_12_steps_16_helpers() {
     check_guarded_helpers(12, 16, "library(stats)\n");
 }
 
+/// Code inside helper bodies that the walk never enters must not spend the
+/// cyclic budget as if each line were walked.
+#[test]
+fn budget_source_fanout_guarded_helpers_with_long_bodies() {
+    let helpers = 10;
+    let dir = guarded_helper_steps(12, helpers, "library(stats)\n");
+    for h in 1..=helpers {
+        let mut code =
+            format!("if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh{h} <- function() {{\n");
+        for j in 0..1000 {
+            writeln!(code, "  a{j} <- {j}").unwrap();
+        }
+        writeln!(code, "  {h}\n}}").unwrap();
+        std::fs::write(dir.path().join(format!("h{h}.R")), code).unwrap();
+    }
+    check_fanout_file(
+        dir.path(),
+        "s6.R",
+        "guarded helpers with long bodies",
+        false,
+    );
+}
+
 #[test]
 fn budget_source_fanout_ring_of_long_files() {
     // Each visit to a 300-line file costs more than a visit to a short one,
@@ -1083,6 +1106,28 @@ fn budget_source_fanout_ring_of_long_files() {
         std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
     }
     check_fanout_file(dir.path(), "f0.R", "ring of 20 files of 300 lines", true);
+}
+
+#[test]
+fn budget_source_fanout_ring_of_long_function_bodies() {
+    // A visit skips the body of a function it doesn't enter, but still
+    // classifies each event there, so that work counts toward the budget too.
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        let mut code = format!("source(\"f{}.R\")\n", (i + 1) % 20).repeat(2);
+        writeln!(code, "x{i} <- 1\nf <- function() {{").unwrap();
+        for j in 0..5000 {
+            writeln!(code, "  a{j} <- {j}").unwrap();
+        }
+        code.push_str("  1\n}\nprint(missing_probe)\n");
+        std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
+    }
+    check_fanout_file(
+        dir.path(),
+        "f0.R",
+        "ring of 20 files with 5,000-line function bodies",
+        true,
+    );
 }
 
 // Unlike duplicate sibling calls, each path through this lattice reaches

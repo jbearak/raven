@@ -1805,29 +1805,45 @@ pub(crate) struct ForwardChildMemo {
 /// The limit is in work units, not frames, because a frame's cost grows with
 /// its file: see [`cyclic_frame_cost`]. A refused descent, a depth cutoff and
 /// a skip after exhaustion cost one unit each. On rings and mutually
-/// sourcing files a unit takes about 0.2 µs in a release build, so rings
-/// stop after about 1.1 to 1.4 seconds whatever their file sizes, and two
-/// dozen mutually sourcing files after about 1.8. Uncharged work elsewhere
-/// in the pass adds to that.
+/// sourcing files a unit takes about 0.2 µs in a release build, so dense
+/// cycles stop after about 1.1 to 1.8 seconds whatever their file sizes.
+/// Uncharged work elsewhere in the pass adds to that.
 /// The limit sits above the work of every generated cyclic file that took
 /// under a second to check without a limit (at most about 4.8 million
 /// units). Steps through a `utils.R` whose helpers guard a `source()` of it
 /// back still fit at sixteen steps of twenty-four helpers.
 pub(crate) const CYCLIC_SCOPE_WORK_LIMIT: usize = 5_500_000;
 
-/// Units one expanded frame of a cyclic file costs. Each timeline event
-/// costs one unit and each `source()` call four more, since the walk tries
-/// to descend into its target. Four units cover the frame itself. Rings of
-/// 300-line files, dense rings of small files and mutually sourcing files
-/// all exhaust [`CYCLIC_SCOPE_WORK_LIMIT`] in about the same time with
-/// these weights.
-fn cyclic_frame_cost(artifacts: &ScopeArtifacts) -> usize {
-    let sources = artifacts
-        .timeline
-        .iter()
-        .filter(|event| matches!(event, ScopeEvent::Source { .. }))
-        .count();
-    4 + artifacts.timeline.len() + 4 * sources
+/// Units one expanded frame of a cyclic file costs when queried at `at`.
+/// Each event the frame acts on costs one unit: top-level events, and events
+/// in a function whose body contains `at`. Each `source()` call costs four
+/// more, since the walk tries to descend into its target. Four units cover
+/// the frame itself.
+///
+/// The frame still classifies each event in a function body it doesn't
+/// enter. That takes about a sixteenth of a unit's time, so such an event
+/// costs a sixteenth of a unit. A full unit put the budget note on a project
+/// whose guarded helpers had long bodies, which the unlimited walk checked
+/// in 0.2 seconds. Nothing at all let a ring of files with 5,000-line bodies
+/// run for 14 seconds. With these weights, rings of 300-line files, dense
+/// rings of small files, mutually sourcing files and rings of long function
+/// bodies all exhaust [`CYCLIC_SCOPE_WORK_LIMIT`] in about the same time.
+fn cyclic_frame_cost(artifacts: &ScopeArtifacts, at: Position) -> usize {
+    let (mut acted_on, mut skipped, mut sources) = (0, 0, 0);
+    for event in &artifacts.timeline {
+        if EventContext::new(event)
+            .owner
+            .is_none_or(|scope| scope.contains(at))
+        {
+            acted_on += 1;
+        } else {
+            skipped += 1;
+        }
+        if matches!(event, ScopeEvent::Source { .. }) {
+            sources += 1;
+        }
+    }
+    4 + acted_on + skipped / 16 + 4 * sources
 }
 
 /// Shared by the CLI footer and editor warning.
@@ -9485,7 +9501,9 @@ where
             .borrow()
             .frames
             .allow_frame_costing(graph, uri, || {
-                get_artifacts(uri).map_or(1, |artifacts| cyclic_frame_cost(&artifacts))
+                get_artifacts(uri).map_or(1, |artifacts| {
+                    cyclic_frame_cost(&artifacts, Position::new(line, column))
+                })
             })
     {
         return ScopeAtPosition::default();
