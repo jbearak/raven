@@ -205,22 +205,47 @@ mod tests {
         let flat = "x <- f(a, b[1])\n".repeat(2000);
         let deep_among_shallow = format!("{flat}{}{flat}", chain(300));
         let nested_calls = format!("{}x{}\n", "f(".repeat(200), ")".repeat(200));
-        for code in [chain(300), flat.clone(), deep_among_shallow, nested_calls] {
-            let tree = with_parser(|parser| parser.parse(&code, None)).unwrap();
-            let depth = full_depth(&tree);
+        let malformed = format!("{flat}x <- ]] {}x{}\n", "f(".repeat(200), ")".repeat(150));
+        let parse = |code: &str| with_parser(|parser| parser.parse(code, None)).unwrap();
+        let mut trees = vec![
+            ("chain", parse(&chain(300))),
+            ("flat", parse(&flat)),
+            ("deep among shallow", parse(&deep_among_shallow)),
+            ("nested calls", parse(&nested_calls)),
+            ("malformed", parse(&malformed)),
+        ];
+        assert!(trees[4].1.root_node().has_error());
+
+        // An incremental reparse that deepens the chain, as on-type
+        // indentation reparses an edited tree.
+        let mut old_tree = parse(&deep_among_shallow);
+        let at = tree_sitter::Point::new(2000, 0);
+        old_tree.edit(&tree_sitter::InputEdit {
+            start_byte: flat.len(),
+            old_end_byte: flat.len(),
+            new_end_byte: flat.len() + 4,
+            start_position: at,
+            old_end_position: at,
+            new_end_position: tree_sitter::Point::new(2000, 4),
+        });
+        let edited = format!("{flat}1 + {}{flat}", chain(300));
+        let reparsed = with_parser(|parser| parser.parse(&edited, Some(&old_tree))).unwrap();
+        assert_eq!(full_depth(&reparsed), full_depth(&parse(&edited)));
+        trees.push(("incremental", reparsed));
+
+        for (shape, tree) in &trees {
+            let depth = full_depth(tree);
             for limit in [0, 1, 2, depth / 2, depth - 1, depth, depth + 1, 10_000] {
                 assert_eq!(
-                    walk_depth(&tree, limit).over_limit,
+                    walk_depth(tree, limit).over_limit,
                     (depth > limit).then_some(depth),
-                    "limit {limit}, depth {depth}, code starting {:?}",
-                    &code[..20]
+                    "{shape}: limit {limit}, depth {depth}"
                 );
             }
         }
 
         // A shallow file costs one visit per statement plus the root.
-        let tree = with_parser(|parser| parser.parse(&flat, None)).unwrap();
-        assert_eq!(walk_depth(&tree, 100).visited, 2001);
+        assert_eq!(walk_depth(&trees[1].1, 100).visited, 2001);
     }
 
     /// Every node of `tree`, in preorder, without recursion.
