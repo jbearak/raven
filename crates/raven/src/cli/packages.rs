@@ -91,14 +91,14 @@ pub fn parse_update_args(mut argv: impl Iterator<Item = String>) -> Result<Updat
                 dest_dir = Some(PathBuf::from(argv.next().ok_or("--dest-dir needs a path")?))
             }
             "--help" => return Err("HELP".into()),
-            s if s.starts_with('-') => return Err(format!("unknown flag: {}", redact_url(s))),
+            s if s.starts_with('-') => return Err(format!("unknown flag: {}", redact_argument(s))),
             s if date.is_some() => {
-                return Err(format!("unexpected extra argument: {}", redact_url(s)));
+                return Err(format!("unexpected extra argument: {}", redact_argument(s)));
             }
             s if !is_yyyy_mm_dd(s) => {
                 return Err(format!(
                     "expected a release date as YYYY-MM-DD, got: {}",
-                    redact_url(s)
+                    redact_argument(s)
                 ));
             }
             s => date = Some(s.to_string()),
@@ -313,7 +313,7 @@ pub fn parse_fetch_args(mut argv: impl Iterator<Item = String>) -> Result<FetchA
             s if s.starts_with("--base-urls=") => {
                 return Err("use --base-urls followed by a space and the URL list".into());
             }
-            s => return Err(format!("unknown flag: {}", redact_url(s))),
+            s => return Err(format!("unknown flag: {}", redact_argument(s))),
         }
     }
     Ok(FetchArgs {
@@ -1373,6 +1373,15 @@ fn redact_url(url: &str) -> Cow<'_, str> {
     }
 }
 
+/// A comma in a rejected argument can separate mirrors or be part of a password.
+fn redact_argument(arg: &str) -> Cow<'_, str> {
+    if arg.contains("://") && arg.contains(',') {
+        Cow::Borrowed("[URLs omitted]")
+    } else {
+        redact_url(arg)
+    }
+}
+
 /// Keep the URL on one quoted curl config line, even for malformed input.
 fn curl_url_config(url: &str) -> String {
     let escaped = url
@@ -1594,13 +1603,17 @@ async fn fetch_packages_wave(
     results
 }
 
-/// Curl can echo raw or decoded credentials alongside useful HTTP errors.
+/// Include the trailing `@` so a username like `401` cannot mask the HTTP status.
 fn curl_failure_message(url: &str, status: &str, stderr: &str) -> String {
     let stderr = match url_userinfo(url) {
         Some(range) if !range.is_empty() => {
-            let raw = &url[range];
+            let raw = &url[range.start..=range.end];
             let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
-            Cow::Owned(stderr.replace(raw, "***").replace(decoded.as_ref(), "***"))
+            Cow::Owned(
+                stderr
+                    .replace(raw, "***@")
+                    .replace(decoded.as_ref(), "***@"),
+            )
         }
         _ => Cow::Borrowed(stderr),
     };
@@ -2698,28 +2711,36 @@ mod tests {
     #[test]
     fn update_parse_errors_redact_mirror_credentials() {
         let url = "https://alice:S3CRET@mirror/x";
+        let list = format!("{url},https://bob:TOKEN@other/y");
         for args in [
             vec![format!("--base-url={url}")],
             vec![url.to_string()],
             vec!["2026-06-02".to_string(), url.to_string()],
+            vec![format!("--base-url={list}")],
+            vec![list.clone()],
+            vec!["2026-06-02".to_string(), list],
         ] {
             let err = super::parse_update_args(args.into_iter()).unwrap_err();
             assert!(
                 !err.contains("alice") && !err.contains("S3CRET"),
                 "got {err}"
             );
+            assert!(!err.contains("bob") && !err.contains("TOKEN"), "got {err}");
         }
     }
 
     #[test]
     fn fetch_parse_errors_redact_mirror_credentials() {
-        let arg = "--base-urls=https://alice:S3CRET@mirror/x,https://bob:TOKEN@other/y";
-        let err = super::parse_fetch_args([arg.to_string()].into_iter()).unwrap_err();
-        assert!(
-            !err.contains("alice") && !err.contains("S3CRET"),
-            "got {err}"
-        );
-        assert!(!err.contains("bob") && !err.contains("TOKEN"), "got {err}");
+        let list = "https://alice:S3CRET@mirror/x,https://bob:TOKEN@other/y";
+        for prefix in ["--base-urls=", "--base-url=", ""] {
+            let arg = format!("{prefix}{list}");
+            let err = super::parse_fetch_args([arg].into_iter()).unwrap_err();
+            assert!(
+                !err.contains("alice") && !err.contains("S3CRET"),
+                "got {err}"
+            );
+            assert!(!err.contains("bob") && !err.contains("TOKEN"), "got {err}");
+        }
     }
 
     #[test]
@@ -2748,12 +2769,26 @@ mod tests {
         let err = super::curl_failure_message(
             "https://a%40b:p%3Ass@mirror/x",
             "exit status: 7",
-            "failed for a%40b:p%3Ass and a@b:p:ss",
+            "failed for a%40b:p%3Ass@mirror and a@b:p:ss@mirror",
         );
         assert_eq!(
             err,
-            "curl failed to download https://***@mirror/x with status exit status: 7: failed for *** and ***"
+            "curl failed to download https://***@mirror/x with status exit status: 7: failed for ***@mirror and ***@mirror"
         );
+    }
+
+    #[test]
+    fn curl_failure_preserves_words_with_short_username() {
+        let stderr = "curl: (22) The requested URL returned error: 401";
+        let err = super::curl_failure_message("https://u@mirror/x", "exit status: 22", stderr);
+        assert!(err.ends_with(stderr), "got {err}");
+    }
+
+    #[test]
+    fn curl_failure_preserves_status_with_numeric_username() {
+        let stderr = "curl: (22) The requested URL returned error: 401";
+        let err = super::curl_failure_message("https://401@mirror/x", "exit status: 22", stderr);
+        assert!(err.ends_with(stderr), "got {err}");
     }
 
     #[test]
