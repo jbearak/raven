@@ -1541,7 +1541,8 @@ fn reported_packages_to_warm(
 
 /// Graph-aware conditional package targets active at their call sites in one
 /// indexed file. Unlike the permissive warm set, this is suitable for
-/// user-facing missing-metadata reporting.
+/// user-facing missing-metadata reporting. All probes for the file share
+/// one budget. Only completed queries can establish an attachment.
 fn active_conditional_packages_for_uri(state: &crate::state::WorldState, uri: &Url) -> Vec<String> {
     let metadata = state
         .documents
@@ -1574,6 +1575,7 @@ fn active_conditional_packages_for_uri(state: &crate::state::WorldState, uri: &U
     let mut active = Vec::new();
     let mut attachment_cache = std::collections::HashMap::new();
     let mut prefix_cache = crate::cross_file::scope::ParentPrefixCache::new();
+    prefix_cache.start_diagnostic_pass();
     let package_contribution = state.package_state.scope_contribution();
     let base_exports = if state.package_library_ready {
         state.package_library.base_exports().as_ref()
@@ -1605,6 +1607,9 @@ fn active_conditional_packages_for_uri(state: &crate::state::WorldState, uri: &U
             )
             .attached_packages
         });
+        if prefix_cache.truncated() {
+            break;
+        }
         if attached_packages.contains(required)
             && crate::r_subprocess::is_valid_package_name(&call.package)
         {

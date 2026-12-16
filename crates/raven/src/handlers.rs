@@ -2637,7 +2637,7 @@ fn diagnostics_from_snapshot_counting(
     // (line, kebab-code) pairs that were actually suppressed across both tracks.
     let mut suppressed_pairs: Vec<(u32, String)> = Vec::new();
 
-    // Fast collectors (no scope resolution needed)
+    // Early collectors. Conditional package loaders can already query scope.
     diagnostics.extend(r_syntax_diagnostics(tree.root_node(), &snapshot.text));
     collect_invalid_assignment_targets(
         tree.root_node(),
@@ -2854,15 +2854,19 @@ fn diagnostics_from_snapshot_counting(
         return None;
     }
 
+    // A late cutoff invalidates earlier findings too, including source-order
+    // and target reads. Keep suppression accounting in sync with this list.
+    const SCOPE_DEPENDENT_CODES: [&str; 3] = [
+        crate::diagnostic_code::UNDEFINED_VARIABLE,
+        crate::diagnostic_code::PACKAGE_NOT_INSTALLED,
+        crate::diagnostic_code::PACKAGE_OUTSIDE_ACTIVE_LIBRARY,
+    ];
     let truncated = snapshot.scope_truncated();
     if truncated {
-        // A late cutoff invalidates this file's entire undefined-variable
-        // check, including earlier source-order and target-read findings.
         diagnostics.retain(|d| {
-            !crate::diagnostic_code::diagnostic_has_code(
-                &d.code,
-                crate::diagnostic_code::UNDEFINED_VARIABLE,
-            )
+            !SCOPE_DEPENDENT_CODES
+                .iter()
+                .any(|code| crate::diagnostic_code::diagnostic_has_code(&d.code, code))
         });
     }
     *scope_counts = PassScopeCounts::of(&scopes);
@@ -2923,9 +2927,9 @@ fn diagnostics_from_snapshot_counting(
             .iter()
             .filter(|d| {
                 !truncated
-                    || !d
-                        .what
-                        .covers(Some(crate::diagnostic_code::UNDEFINED_VARIABLE))
+                    || !SCOPE_DEPENDENT_CODES
+                        .iter()
+                        .any(|code| d.what.covers(Some(code)))
             });
         collect_unused_suppression_diagnostics(
             checkable,
@@ -8914,7 +8918,9 @@ fn collect_missing_package_diagnostics_from_snapshot(
 type LibraryActivationCache = HashMap<(Url, u32, u32, String), bool>;
 
 /// Whether a conditional loader's prerequisite is present in resolved scope
-/// immediately before its effect position.
+/// immediately before its effect position. A truncated query cannot establish
+/// activation, even if the partial scope contains the prerequisite. Leave
+/// that result out of the cache.
 ///
 /// `None` is used only by focused legacy unit tests that do not retain their
 /// query URI; unconditional calls remain active and conditional calls fail
@@ -8932,12 +8938,18 @@ fn library_call_activation_satisfied(
     let Some(uri) = uri else {
         return false;
     };
+    if snapshot.scope_truncated() {
+        return false;
+    }
     let key = (uri.clone(), call.line, call.column, required.to_string());
     if let Some(active) = cache.get(&key) {
         return *active;
     }
     let (line, column) = crate::cross_file::source_detect::position_before_library_call(call);
     let scope = snapshot.get_scope(uri, line, column, cancel);
+    if snapshot.scope_truncated() {
+        return false;
+    }
     let active = scope.attached_packages.contains(required);
     cache.insert(key, active);
     active
@@ -68466,6 +68478,52 @@ mod pass_scope_retention_tests {
                 depth == 1
             );
         }
+    }
+
+    #[test]
+    fn late_cutoff_withholds_both_kinds_of_missing_package() {
+        let check = |repeats| {
+            let (mut state, uri) = state_with(&[
+                (
+                    "main.R",
+                    "library(plotpkg)\nlibrary(missingpkg)\nsource('a.R')\nunknown\n",
+                ),
+                ("a.R", &"source('b.R')\n".repeat(repeats)),
+                ("b.R", &"source('c.R')\n".repeat(repeats)),
+                ("c.R", &"source('d.R')\n".repeat(repeats)),
+                ("d.R", "source('a.R')\n"),
+            ]);
+            state
+                .workspace_folders
+                .push(Url::parse("file:///workspace/").unwrap());
+            state.package_library_ready = true;
+            let mut library = crate::package_library::PackageLibrary::new_empty();
+            library.set_lib_paths(vec!["/nonexistent-active-library".into()]);
+            library.set_renv_outside_active_packages_for_test(
+                "/workspace".into(),
+                HashSet::from(["plotpkg".to_string()]),
+            );
+            state.package_library = std::sync::Arc::new(library);
+            let messages = run(&state, &uri).0;
+            assert_eq!(
+                state.cross_file_graph.scope_frame_truncations() > 0,
+                repeats > 1
+            );
+            messages
+        };
+        let complete = check(1);
+        assert!(
+            complete
+                .iter()
+                .any(|m| m.contains("outside this active renv")),
+            "{complete:?}"
+        );
+        assert!(
+            complete.iter().any(|m| m.contains("No installed package")),
+            "{complete:?}"
+        );
+        let truncated = check(21);
+        assert!(truncated.is_empty(), "{truncated:?}");
     }
 
     /// One undefined name per line, each assigned to a new variable: the

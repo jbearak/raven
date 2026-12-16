@@ -704,6 +704,64 @@ fn stdio_client_cannot_override_untrusted_startup() {
     );
 }
 
+#[test]
+fn truncated_scope_does_not_flag_package_expectations_as_unused() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    for i in 0..7 {
+        let sources: String = (0..7)
+            .filter(|&j| i != j)
+            .map(|j| format!("source(\"h{j}.R\")\n"))
+            .collect();
+        std::fs::write(root.join(format!("h{i}.R")), sources).unwrap();
+    }
+    std::fs::write(root.join("p.R"), "library(pacman)\nsource(\"p2.R\")\n").unwrap();
+    std::fs::write(root.join("p2.R"), "source(\"p.R\")\n").unwrap();
+    let source = "source(\"h0.R\")\n".repeat(5)
+        + "source(\"p.R\")\n\
+           p_load(zzznotinstalled) # raven: expect[package-not-installed]\n\
+           1 # raven: expect[package-outside-active-library]\n\
+           scan_marker <- 1 # raven: expect[assign-to-string-literal]\n";
+    std::fs::write(root.join("B.R"), &source).unwrap();
+    let uri = url::Url::from_file_path(root.join("B.R")).unwrap();
+    let mut server = Server::start(
+        &root,
+        Command::new(env!("CARGO_BIN_EXE_raven")).arg("--stdio"),
+        Value::Null,
+    );
+    // Wait for the closed file to be indexed before opening it. Otherwise
+    // the first diagnostics can be computed against a partial source graph.
+    let deadline = Instant::now() + Server::TIMEOUT;
+    while !server
+        .request("workspace/symbol", json!({"query": "scan_marker"}))
+        .contains("scan_marker")
+    {
+        assert!(Instant::now() < deadline, "workspace was not indexed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "r", "version": 1, "text": source}}),
+    );
+    // The unrelated expectation must still be checked when package
+    // diagnostics are skipped.
+    let unused = server.wait_for("package suppression diagnostics", |message| {
+        if member(message, "method") != Some(r#""textDocument/publishDiagnostics""#) {
+            return None;
+        }
+        let params: Value = serde_json::from_str(member(message, "params")?).unwrap();
+        let lines: Vec<_> = params["diagnostics"]
+            .as_array()?
+            .iter()
+            .filter(|d| d["code"] == "unused-suppression")
+            .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+            .collect();
+        (params["uri"] == uri.as_str() && lines.contains(&8)).then_some(lines)
+    });
+    assert_eq!(unused, [8]);
+    server.shutdown();
+}
+
 /// Open `name` in the server, wait for the diagnostics `expected` describes,
 /// and exercise the requests an editor sends for a visible file. `probe` is
 /// text on line 0 to aim the position-based requests at, and `ancestors` the
