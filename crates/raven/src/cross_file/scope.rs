@@ -12630,6 +12630,8 @@ where
         }
         let uncertain_names = std::cell::RefCell::new(HashSet::new());
         let merge_policy = SourceBindingMerge::ExecutionOrder(&uncertain_names);
+        // Only this creator's refusals make it incomplete, not earlier ones.
+        let rejected_before = self.forward_child_memo.borrow().frames.rejected();
         let mut prefix_visited = HashMap::from([(uri.clone(), (u32::MAX, u32::MAX))]);
         let prefix = Arc::new(parent_prefix_at(
             uri,
@@ -12688,7 +12690,7 @@ where
             merge_policy,
         );
         if unavailable.get()
-            || self.forward_child_memo.borrow().truncated()
+            || self.forward_child_memo.borrow().frames.rejected() != rejected_before
             || !scope.depth_exceeded.is_empty()
             || (self.is_cancelled)()
         {
@@ -28131,6 +28133,55 @@ sapply(libs, library, character.only = TRUE)
         stream.advance_to(u32::MAX, u32::MAX);
         assert!(prefix_cache.borrow().truncated());
         assert!(!stream.is_visible("a0"));
+    }
+
+    #[test]
+    fn creator_scope_ignores_refusals_spent_before_it() {
+        // The budget ran out on an unrelated cycle earlier in the pass. The
+        // creator walk refuses nothing, so the superclass stays resolved.
+        let root = Url::parse("file:///project/").unwrap();
+        let main = root.join("main.R").unwrap();
+        let cycle = root.join("cyc_a.R").unwrap();
+        let code = "B <- R6::R6Class(portable=FALSE, public=list(inh=1))\n\
+                    C <- R6::R6Class(portable=FALSE, inherit=B, public=list(run=function() inh + 0))\n";
+        let (arts, metas, graph) = build_cache_scenario(
+            &root,
+            &[
+                (main.clone(), code),
+                (cycle.clone(), "source(\"cyc_b.R\")\n"),
+                (root.join("cyc_b.R").unwrap(), "source(\"cyc_a.R\")\n"),
+            ],
+        );
+        let prefix_cache = std::cell::RefCell::new(ParentPrefixCache::new());
+        prefix_cache.borrow_mut().start_diagnostic_pass();
+        let memo = ForwardChildMemo::with_standalone_ctx(None, &prefix_cache.borrow());
+        for _ in 0..=CYCLIC_SCOPE_WORK_LIMIT {
+            memo.borrow()
+                .record_depth_cutoff(&graph, 1, &mut Vec::new(), &cycle, (0, 0));
+        }
+        assert!(prefix_cache.borrow().truncated());
+        let get_artifacts = |u: &Url| arts.get(u).cloned();
+        let get_metadata = |u: &Url| metas.get(u).cloned();
+        let base_exports = HashSet::new();
+        let mut stream = ScopeStream::new(
+            &main,
+            &get_artifacts,
+            &get_metadata,
+            &graph,
+            Some(&root),
+            64,
+            &base_exports,
+            true,
+            crate::cross_file::config::BackwardDependencyMode::Auto,
+            &|| false,
+            &prefix_cache,
+            None,
+            None,
+        )
+        .unwrap();
+        let column = code.lines().nth(1).unwrap().find("inh + 0").unwrap() as u32;
+        stream.advance_to(1, column);
+        assert!(stream.is_visible("inh"));
     }
 
     #[test]
