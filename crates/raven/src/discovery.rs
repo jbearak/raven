@@ -379,7 +379,10 @@ impl GitignoreSnapshot {
                 {
                     for entry in entries.flatten() {
                         let child = entry.path();
-                        if !child.is_dir()
+                        let Ok(metadata) = child.metadata() else {
+                            continue;
+                        };
+                        if !metadata.is_dir()
                             || prune(&child)
                             || (!package_scan_directory(path, &child)
                                 && child
@@ -396,7 +399,7 @@ impl GitignoreSnapshot {
                         let Ok(canonical) = child.canonicalize() else {
                             continue;
                         };
-                        if !scan_root.allows_child(&entry, &canonical) {
+                        if !scan_root.allows_child(&entry, &canonical, &metadata) {
                             continue;
                         }
                         root.aliases.insert(child.clone(), canonical.clone());
