@@ -130,9 +130,23 @@ pub(crate) fn check_brackets(text: &str) -> Result<(), NestingError> {
 ///   (`r"(...)"`, `R'[...]'`, `r"--{...}--"`), backtick names, `%op%`
 ///   operators, and comments are skipped. Like the parser, an unterminated
 ///   string or name runs to the end of the text. A raw string with no
-///   terminator is read as `r` followed by an ordinary string. After that,
-///   raw strings are no longer recognized, which keeps the scan linear.
+///   terminator is read as `r` followed by an ordinary string, and, as in the
+///   scanner, a later `r"` is still tried as a raw string (see
+///   [`RawStrings`]).
 fn bracket_depth(text: &str) -> usize {
+    bracket_scan(text).deepest
+}
+
+/// What [`bracket_scan`] found, and how many bytes its raw-string searches
+/// read to find it.
+struct BracketScan {
+    deepest: usize,
+    #[cfg_attr(not(test), expect(dead_code, reason = "tests check the bound"))]
+    raw_searched: usize,
+}
+
+/// [`bracket_depth`]'s pass.
+fn bracket_scan(text: &str) -> BracketScan {
     const PAREN: u8 = b'(';
     const BRACE: u8 = b'{';
     const BRACKET: u8 = b'[';
@@ -140,7 +154,7 @@ fn bracket_depth(text: &str) -> usize {
     let bytes = text.as_bytes();
     let mut open: Vec<u8> = Vec::new();
     let mut deepest = 0;
-    let mut raw_strings = true;
+    let mut raw_strings = RawStrings::default();
     // Whether the previous byte can end an identifier or number, so an `r`
     // here does not start a token.
     let mut after_word = false;
@@ -194,22 +208,23 @@ fn bracket_depth(text: &str) -> usize {
                 after_word = false;
                 continue;
             }
-            b'r' | b'R' if raw_strings && !after_word => match raw_string_end(bytes, i) {
-                Some(Some(end)) => {
+            b'r' | b'R' if !after_word => {
+                if let Some(end) = raw_strings.end(bytes, i) {
                     i = end;
                     after_word = false;
                     continue;
                 }
-                Some(None) => raw_strings = false,
-                None => {}
-            },
+            }
             _ => {}
         }
         deepest = deepest.max(open.len());
         after_word = word;
         i += 1;
     }
-    deepest
+    BracketScan {
+        deepest,
+        raw_searched: raw_strings.searched,
+    }
 }
 
 /// The index of the first `needle` at or after `from`, or `bytes.len()`.
@@ -235,37 +250,67 @@ fn quoted_end(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-/// For a raw string opening at `start` (on its `r` or `R`), the index just
-/// past it, or `Some(None)` when it is never closed. `None` when no raw
-/// string opens there.
-fn raw_string_end(bytes: &[u8], start: usize) -> Option<Option<usize>> {
-    let quote = *bytes.get(start + 1).filter(|&&q| q == b'"' || q == b'\'')?;
-    let dashes = bytes[start + 2..]
-        .iter()
-        .take_while(|&&byte| byte == b'-')
-        .count();
-    let body = start + 2 + dashes + 1;
-    let closer = match bytes.get(body - 1)? {
-        b'(' => b')',
-        b'[' => b']',
-        b'{' => b'}',
-        _ => return None,
-    };
-    let mut i = body;
-    while i < bytes.len() {
-        i = memchr_from(bytes, i, closer);
-        let after = i + 1;
-        if after + dashes < bytes.len()
-            && bytes[after..after + dashes]
-                .iter()
-                .all(|&byte| byte == b'-')
-            && bytes[after + dashes] == quote
-        {
-            return Some(Some(after + dashes + 1));
+/// Raw strings for [`bracket_scan`], tried at every `r` or `R` that can start
+/// a token, as tree-sitter-r's scanner tries them.
+///
+/// A raw string's terminator is fixed by its quote, its bracket, and its
+/// count of dashes. When a search for one terminator from some position finds
+/// none before the end of the text, a search from any later position finds
+/// none either, so each such key is searched for to the end at most once and
+/// later openers with it fail at once. Every opener spends its dashes plus
+/// four bytes, so `n` bytes of text hold `O(sqrt(n))` distinct keys, and
+/// failed searches cost `O(n sqrt(n))` at worst. A search that succeeds reads
+/// only the raw string, which the scan then skips. In practice a file has a
+/// handful of keys and the scan is linear.
+#[derive(Default)]
+struct RawStrings {
+    /// `(quote, closing bracket, dashes)` of terminators not found.
+    unclosed: std::collections::HashSet<(u8, u8, usize)>,
+    /// Bytes read by terminator searches.
+    searched: usize,
+}
+
+impl RawStrings {
+    /// For a raw string opening at `start` (on its `r` or `R`), the index
+    /// just past it. `None` when no raw string opens there or it is never
+    /// closed; the parser then reads `r` and, after it, an ordinary string.
+    fn end(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
+        let quote = *bytes.get(start + 1).filter(|&&q| q == b'"' || q == b'\'')?;
+        let dashes = bytes[start + 2..]
+            .iter()
+            .take_while(|&&byte| byte == b'-')
+            .count();
+        let body = start + 2 + dashes + 1;
+        let closer = match bytes.get(body - 1)? {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            _ => return None,
+        };
+        let key = (quote, closer, dashes);
+        if self.unclosed.contains(&key) {
+            return None;
         }
-        i = after;
+        let mut i = body;
+        while i < bytes.len() {
+            i = memchr_from(bytes, i, closer);
+            let after = i + 1;
+            if after + dashes < bytes.len()
+                && bytes[after..after + dashes]
+                    .iter()
+                    .all(|&byte| byte == b'-')
+                && bytes[after + dashes] == quote
+            {
+                let end = after + dashes + 1;
+                self.searched += end - body;
+                return Some(end);
+            }
+            i = after;
+        }
+        self.searched += bytes.len().saturating_sub(body);
+        self.unclosed.insert(key);
+        None
     }
-    Some(None)
 }
 
 /// What [`walk_depth`] found, and how many nodes it visited to find it.
@@ -509,14 +554,69 @@ mod tests {
     }
 
     /// An unterminated raw string is read like the parser reads it, `r`
-    /// followed by an ordinary string, and raw strings are not looked for
-    /// again: each unterminated one would otherwise rescan the rest of the
-    /// text.
+    /// followed by an ordinary string. Its terminator is searched for once:
+    /// each later opener of the same kind would otherwise rescan the rest of
+    /// the text.
     #[test]
     fn bracket_depth_after_an_unterminated_raw_string() {
         assert_eq!(bracket_depth(r#"r"( " ((("#), 3);
         let many = r#"r"(" "#.repeat(20_000);
-        assert_eq!(bracket_depth(&many), 0);
+        let scan = bracket_scan(&many);
+        assert_eq!(scan.deepest, 0);
+        assert!(scan.raw_searched <= many.len(), "{}", scan.raw_searched);
+    }
+
+    /// Unterminated raw strings with many dash counts, each count repeated,
+    /// cost one search to the end per count, not one per opener. A raw string
+    /// of another kind after them is still read.
+    #[test]
+    fn unterminated_raw_strings_cost_one_search_per_terminator() {
+        const COUNTS: usize = 40;
+        let block: String = (0..COUNTS)
+            .map(|dashes| format!("r\"{}( \"\n", "-".repeat(dashes)))
+            .collect();
+        let text = format!("{}r\"-[ ((( ]-\" (((", block.repeat(50));
+        let scan = bracket_scan(&text);
+        assert_eq!(scan.deepest, 3);
+        assert!(
+            scan.raw_searched <= COUNTS * text.len(),
+            "searched {} bytes of {}",
+            scan.raw_searched,
+            text.len()
+        );
+    }
+
+    /// The scanner tries a raw string at every `r"`, so an unterminated one
+    /// does not stop a later one from being read. Read as an ordinary string,
+    /// `r"[" ]"` would leave a quote open to the end of the text and hide every
+    /// bracket after it.
+    #[test]
+    fn a_raw_string_after_an_unterminated_one_is_still_read() {
+        let prefix = "bad <- r\"( \"\ngood <- r\"[\" ]\"\n";
+        let code = format!("{prefix}x <- f(f(1))\n");
+        let tree = with_parser(|parser| parser.parse(&code, None)).unwrap();
+        assert!(!tree.root_node().has_error(), "{code}");
+        assert!(
+            all_nodes(&tree)
+                .iter()
+                .any(|node| node.utf8_text(code.as_bytes()) == Ok(r#"r"[" ]""#)),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        assert_eq!(bracket_depth(&code), parsed_bracket_depth(&tree));
+        assert_eq!(bracket_depth(&code), 2);
+
+        let calls = format!(
+            "{prefix}x <- {}1{}\n",
+            "f(".repeat(16_000),
+            ")".repeat(16_000)
+        );
+        let refused = NestingError::Brackets {
+            depth: 16_000,
+            limit: MAX_OPEN_BRACKETS,
+        };
+        assert_eq!(check_brackets(&calls), Err(refused));
+        assert_eq!(parse_r(&calls).unwrap_err(), refused);
     }
 
     /// The depth of `tree` from a walk of every node.

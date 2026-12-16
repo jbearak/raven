@@ -280,7 +280,21 @@ const NESTED_CALLS_MESSAGE: &str =
 /// behind it.
 #[test]
 fn calls_nested_past_the_parsers_capacity_are_refused_quickly() {
-    let source = nested_calls(16_000);
+    assert_nested_calls_refused_quickly(nested_calls(16_000));
+}
+
+/// The pre-scan once stopped looking for raw strings after an unterminated
+/// one, so it read `r"[" ]"` as `r` and an ordinary string whose last quote
+/// hid the nested calls, and the file reached the slow parse.
+#[test]
+fn calls_nested_after_an_unterminated_raw_string_are_refused_quickly() {
+    let prefix = "bad <- r\"( \"\ngood <- r\"[\" ]\"\n";
+    assert_nested_calls_refused_quickly(format!("{prefix}{}", nested_calls(16_000)));
+}
+
+/// `raven check` and the language server refuse `source`, nested 16,000
+/// brackets deep, within [`NESTED_CALLS_BUDGET`].
+fn assert_nested_calls_refused_quickly(source: String) {
     let ws = workspace(&[("calls.R", source.clone())]);
 
     let started = Instant::now();
