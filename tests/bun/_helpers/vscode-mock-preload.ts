@@ -83,6 +83,7 @@ mock.module('vscode', () => ({
     extensions: { getExtension: () => undefined, onDidChange: () => ({ dispose: () => {} }) },
     ExtensionKind: { UI: 1, Workspace: 2 },
     ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
+    FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
     CancellationError: class extends Error {},
     CancellationTokenSource: class {},
     Disposable: class {},

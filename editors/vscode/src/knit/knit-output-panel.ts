@@ -496,7 +496,7 @@ export class KnitOutputPanel {
         KnitOutputPanel.wireAndRegister(
             context,
             panel,
-            { sourceUri, outputPath: htmlPath, output, knitRootDir: persistedKnitRootDir },
+            { sourceUri, outputPath: htmlPath, output, knitRootDir: persistedKnitRootDir, restoring: true },
             rootDir,
         );
     }
@@ -517,6 +517,7 @@ export class KnitOutputPanel {
             outputPath: string;
             output: vscode.OutputChannel;
             knitRootDir?: string;
+            restoring?: boolean;
         },
         rootDir: string,
     ): KnitOutputPanel {
@@ -651,11 +652,7 @@ export class KnitOutputPanel {
         });
         instance.perPanelDisposables.push(onTheme, onConfig);
 
-        instance.updateContent({
-            sourceUri: args.sourceUri,
-            outputPath: args.outputPath,
-            knitRootDir: args.knitRootDir,
-        });
+        instance.updateContent(args);
         return instance;
     }
 
@@ -730,6 +727,7 @@ export class KnitOutputPanel {
         sourceUri: vscode.Uri;
         outputPath: string;
         knitRootDir?: string;
+        restoring?: boolean;
     }): void {
         this.sourceUri = args.sourceUri;
         this.outputPath = args.outputPath;
@@ -801,6 +799,7 @@ export class KnitOutputPanel {
         const workspaceRoot = vscode.workspace.getWorkspaceFolder(this.sourceUri)?.uri.fsPath
             ?? sourceDir;
         htmlContent = inlineLocalImagesAsDataUrls(htmlContent, docDir, this.output, {
+            restoring: args.restoring,
             markSvgPlots: true,
             resolveBases: [rootBase],
             additionalRoots: [workspaceRoot],

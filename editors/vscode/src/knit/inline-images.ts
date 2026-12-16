@@ -72,6 +72,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { escapeHtml } from './code-highlighter';
 
+const MAX_RESTORED_WORKSPACE_IMAGE_BYTES = 64 * 1024 * 1024;
+
 /**
  * The minimum surface a logging sink needs to receive an inlining
  * failure message. Production code passes a `vscode.OutputChannel`;
@@ -82,6 +84,8 @@ export interface InlineImagesOutputSink {
 }
 
 export interface InlineImagesOptions {
+    /** Automatic panel restore re-reads workspace images without a knit command. */
+    restoring?: boolean;
     /**
      * Mark local `figure/*.svg` images so the Knit Preview shell can
      * replace them with sanitized inline SVG nodes inside the sandboxed
@@ -128,11 +132,12 @@ export function inlineLocalImagesAsDataUrls(
     // out here. Every `resolveBases` entry is also an allowed root — a
     // base you resolve against but can't read from would be useless, and
     // requiring callers to repeat it in `additionalRoots` is a trap.
+    const [previewRoot] = canonicalizeRoots([docDir]);
     const canonicalRoots = canonicalizeRoots([
-        docDir,
         ...(options.additionalRoots ?? []),
         ...(options.resolveBases ?? []),
     ]);
+    if (previewRoot) canonicalRoots.unshift(previewRoot);
     // Quote-aware `<img>` matcher: the attribute run is a sequence of
     // double-quoted strings, single-quoted strings, or non-quote /
     // non-`>` characters, so a literal `>` inside an attribute value
@@ -297,7 +302,26 @@ export function inlineLocalImagesAsDataUrls(
 
         let bytes: Buffer;
         try {
-            bytes = fs.readFileSync(realResolved);
+            // Open without waiting for a FIFO writer, then check and read
+            // the same descriptor even if the path changes underneath us.
+            const fd = fs.openSync(realResolved, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+            try {
+                const stat = fs.fstatSync(fd);
+                if (!stat.isFile()) {
+                    output?.appendLine(`[panel] skipping non-file image ${realResolved}`);
+                    return match;
+                }
+                // Keep large plots from the private preview directory. Only
+                // automatic reads outside that directory need the size limit.
+                const inPreview = previewRoot && realResolved.startsWith(previewRoot + path.sep);
+                if (options.restoring && !inPreview && stat.size > MAX_RESTORED_WORKSPACE_IMAGE_BYTES) {
+                    output?.appendLine(`[panel] image exceeds 64 MiB on restore: ${realResolved}. Press Knit again to load it.`);
+                    return match;
+                }
+                bytes = fs.readFileSync(fd);
+            } finally {
+                fs.closeSync(fd);
+            }
         } catch (err) {
             output?.appendLine(
                 `[panel] could not inline image ${realResolved}: ${

@@ -58,7 +58,13 @@ suite('KnitOutputPanel.restore (serializer rebuild)', () => {
             const oldDir = path.join(oldParent, path.basename(current.previewDir));
             fs.mkdirSync(oldDir, { recursive: true });
             const oldHtml = path.join(oldDir, path.basename(current.htmlPath));
-            fs.writeFileSync(oldHtml, '<html><body>RESTORED-MARKER-7Q</body></html>', 'utf-8');
+            const large = path.join(tmp, 'large.png');
+            fs.writeFileSync(large, '');
+            fs.truncateSync(large, 64 * 1024 * 1024 + 1);
+            const small = Buffer.from('small');
+            fs.writeFileSync(path.join(tmp, 'small.png'), small);
+            fs.writeFileSync(oldHtml, '<html><body>RESTORED-MARKER-7Q' +
+                '<img src="large.png"><img src="small.png"></body></html>', 'utf-8');
 
             await KnitOutputPanel.restore(
                 {} as vscode.ExtensionContext,
@@ -76,6 +82,14 @@ suite('KnitOutputPanel.restore (serializer rebuild)', () => {
             assert.ok(
                 panel.webview.html.includes('RESTORED-MARKER-7Q'),
                 'rebuilt panel renders the adopted content',
+            );
+            assert.ok(
+                panel.webview.html.includes('src=&quot;large.png&quot;'),
+                'restore leaves oversized workspace images uninlined',
+            );
+            assert.ok(
+                panel.webview.html.includes(`data:image/png;base64,${small.toString('base64')}`),
+                'restore resolves and inlines smaller images from the same directory',
             );
             // localResourceRoots re-applied to the adopted dir.
             const roots = panel.webview.options.localResourceRoots!;

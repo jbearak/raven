@@ -349,7 +349,7 @@ See [Package database](package-database.md), [`raven packages freeze`](cli.md#ra
 
 If the function is loaded at runtime by a workspace-root `.Rprofile` or a bootstrap `source()`, see [.Rprofile startup files](rprofile.md) and [Ordinary scripts in package workspaces](#ordinary-scripts-in-package-workspaces). Raven reads `.Rprofile` automatically, and a `# raven: source` directive covers other setups.
 
-**Package mode doesn't turn on.** Check that `DESCRIPTION` is at the workspace root (the first workspace folder) and has a `Package:` field. You can also force it with `"raven.packages.packageMode": "enabled"`.
+**Package mode doesn't turn on.** Check that `DESCRIPTION` is at the workspace root (the first workspace folder) and has a `Package:` field. To show the Build commands automatically, VS Code needs `DESCRIPTION` to be a regular file of at most 1 MiB. A symlink to such a file works too. You can also force package mode with `"raven.packages.packageMode": "enabled"`.
 
 <a id="configuration"></a>
 ## Settings
