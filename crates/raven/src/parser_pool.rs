@@ -174,9 +174,14 @@ fn bracket_depth(text: &str) -> usize {
                 continue;
             }
             b'%' => {
-                // `%op%` ends on the same line; a lone `%` is just skipped.
-                let end = memchr_from(bytes, i + 1, b'%');
-                if !bytes[i + 1..end].contains(&b'\n') && end < bytes.len() {
+                // As in the grammar, `%op%` holds no `%`, `\`, or newline.
+                // A `%` that opens none is skipped alone, and the bytes
+                // after it are scanned as code.
+                let stop = bytes[i + 1..]
+                    .iter()
+                    .position(|&byte| matches!(byte, b'%' | b'\\' | b'\n'))
+                    .map(|offset| i + 1 + offset);
+                if let Some(end) = stop.filter(|&end| bytes[end] == b'%') {
                     i = end + 1;
                     after_word = false;
                     continue;
@@ -479,8 +484,9 @@ mod tests {
         }
         // Not strings or operators.
         for (code, depth) in [
-            // `%` with no closing `%` on its line.
+            // `%` with no closing `%` on its line, or a `\` before it.
             ("a % (\n%", 1),
+            (r"a %\ ( % b", 1),
             // `r` inside an identifier does not open a raw string.
             (r#"bar"(""#, 0),
             (r#"bar"x" ("#, 1),

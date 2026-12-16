@@ -284,11 +284,14 @@ fn calls_nested_past_the_parsers_capacity_are_refused_quickly() {
     let ws = workspace(&[("calls.R", source.clone())]);
 
     let started = Instant::now();
+    // A file, not a pipe: unread output past the pipe buffer would block the
+    // child and look like a slow check.
+    let out = tempfile::NamedTempFile::new().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_raven"))
         .args(["check", "--format", "json", "."])
         .current_dir(ws.path())
         .env_remove("RUST_MIN_STACK")
-        .stdout(Stdio::piped())
+        .stdout(out.reopen().unwrap())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
@@ -304,14 +307,7 @@ fn calls_nested_past_the_parsers_capacity_are_refused_quickly() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(status.code(), Some(1));
-    let mut stdout = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut stdout)
-        .unwrap();
-    let diagnostics: Value = serde_json::from_slice(&stdout).unwrap();
+    let diagnostics: Value = serde_json::from_slice(&std::fs::read(out.path()).unwrap()).unwrap();
     assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
     let diagnostic = &diagnostics[0]["diagnostic"];
     assert_eq!(diagnostic["code"], "nesting-limit");
