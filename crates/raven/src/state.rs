@@ -13957,12 +13957,8 @@ fn collect_files_matching_inner(
         // entry whose type can't be read stays a candidate, as before: its
         // read then fails and is reported (`read_source` refuses special
         // files on its own).
-        let mut not_special = true;
-        let is_dir = match fs::metadata(&path) {
-            Ok(metadata) => {
-                not_special = metadata.is_file() || metadata.is_dir();
-                metadata.is_dir()
-            }
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => Some(metadata),
             Err(error) => {
                 if errors.entry_types
                     && error.kind() == std::io::ErrorKind::PermissionDenied
@@ -13976,10 +13972,10 @@ fn collect_files_matching_inner(
                         errors.found.push((dir.to_path_buf(), error));
                     }
                 }
-                false
+                None
             }
         };
-        if is_dir {
+        if let Some(metadata) = metadata.as_ref().filter(|m| m.is_dir()) {
             if skip_listed() {
                 log::trace!("Skipping directory: {}", path.display());
                 continue;
@@ -13996,7 +13992,7 @@ fn collect_files_matching_inner(
                     continue;
                 }
             };
-            if !directories.root.allows_child(&entry, &canonical) {
+            if !directories.root.allows_child(&entry, &canonical, metadata) {
                 continue;
             }
             // A symlink whose own name isn't skip-listed but whose TARGET is a
@@ -14030,7 +14026,7 @@ fn collect_files_matching_inner(
                 discovery,
                 errors,
             );
-        } else if not_special
+        } else if metadata.is_none_or(|m| m.is_file())
             && accept(&path)
             && !exclusions.is_some_and(|exclusions| exclusions.is_excluded_path(&path))
             && !(discovery

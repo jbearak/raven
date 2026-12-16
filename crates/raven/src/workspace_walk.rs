@@ -3,35 +3,52 @@
 use std::path::{Path, PathBuf};
 use walkdir::{DirEntry, WalkDir};
 
+#[cfg(target_os = "macos")]
+const DATA_ROOT: &str = "/System/Volumes/Data";
+
+/// macOS can preserve the Data spelling of either absolute path.
+#[cfg(target_os = "macos")]
+fn volume_relative(path: &Path) -> &Path {
+    path.strip_prefix(DATA_ROOT)
+        .or_else(|_| path.strip_prefix("/"))
+        .unwrap_or(path)
+}
+
 /// A filesystem root on another drive or share may
 /// have no relationship to the workspace, so check its parent separately.
 fn allows_directory(workspace: &Path, target: &Path) -> bool {
-    // macOS preserves the Data spelling of firmlinks, and the Data volume
-    // itself has a different inode from /. Compare both spellings.
-    #[cfg(target_os = "macos")]
-    if let Ok(relative) = target.strip_prefix("/System/Volumes/Data")
-        && workspace.starts_with(Path::new("/").join(relative))
-    {
+    if target.parent().is_none() {
         return false;
     }
-    target.parent().is_some() && !workspace.starts_with(target)
+    #[cfg(target_os = "macos")]
+    let (workspace, target) = (volume_relative(workspace), volume_relative(target));
+    !workspace.starts_with(target)
 }
 
 type DirectoryId = (u64, u64);
 
+fn directory_id_from_parts(device: u64, index: u64) -> Option<DirectoryId> {
+    // Some network and virtual filesystems return zero for every directory.
+    (index != 0).then_some((device, index))
+}
+
 #[cfg(unix)]
 fn directory_id(path: &Path) -> Option<DirectoryId> {
+    metadata_id(&path.metadata().ok()?)
+}
+
+#[cfg(unix)]
+fn metadata_id(metadata: &std::fs::Metadata) -> Option<DirectoryId> {
     use std::os::unix::fs::MetadataExt;
 
-    let metadata = path.metadata().ok()?;
-    Some((metadata.dev(), metadata.ino()))
+    directory_id_from_parts(metadata.dev(), metadata.ino())
 }
 
 #[cfg(windows)]
 fn directory_id(path: &Path) -> Option<DirectoryId> {
     let handle = winapi_util::Handle::from_path_any(path).ok()?;
     let info = winapi_util::file::information(&handle).ok()?;
-    Some((info.volume_serial_number(), info.file_index()))
+    directory_id_from_parts(info.volume_serial_number(), info.file_index())
 }
 
 /// Some volumes allow directory reads but cannot canonicalize paths.
@@ -57,9 +74,16 @@ pub(crate) enum ScanRoot {
 impl ScanRoot {
     fn resolve(dir: &Path, canonical: std::io::Result<PathBuf>) -> std::io::Result<Self> {
         canonical
-            .map(|path| Self::Canonical {
-                ancestor_ids: path.ancestors().filter_map(directory_id).collect(),
-                path,
+            .map(|path| {
+                let ancestors = path.ancestors();
+                // The Data mount has a different inode from /, and a walk
+                // through a link to /System/Volumes hides its path prefix.
+                #[cfg(target_os = "macos")]
+                let ancestors = ancestors.chain([Path::new(DATA_ROOT)]);
+                Self::Canonical {
+                    ancestor_ids: ancestors.filter_map(directory_id).collect(),
+                    path,
+                }
             })
             .or_else(|_| normalized_absolute(dir).map(Self::Lexical))
     }
@@ -70,18 +94,29 @@ impl ScanRoot {
         }
     }
 
-    fn aliases_ancestor(&self, target: &Path) -> bool {
+    fn aliases_ancestor(&self, id: Option<DirectoryId>) -> bool {
         matches!(self, Self::Canonical { ancestor_ids, .. }
-            if directory_id(target).is_some_and(|id| ancestor_ids.contains(&id)))
+            if id.is_some_and(|id| ancestor_ids.contains(&id)))
     }
 
-    fn allows_target(&self, target: &Path) -> bool {
-        allows_directory(self.path(), target) && !self.aliases_ancestor(target)
+    fn allows_target(&self, target: &Path, id: Option<DirectoryId>) -> bool {
+        allows_directory(self.path(), target) && !self.aliases_ancestor(id)
     }
 
-    pub(crate) fn allows_child(&self, entry: &std::fs::DirEntry, target: &Path) -> bool {
+    pub(crate) fn allows_child(
+        &self,
+        entry: &std::fs::DirEntry,
+        target: &Path,
+        _metadata: &std::fs::Metadata,
+    ) -> bool {
         match self {
-            Self::Canonical { .. } => self.allows_target(target),
+            Self::Canonical { .. } => {
+                #[cfg(unix)]
+                let id = metadata_id(_metadata);
+                #[cfg(windows)]
+                let id = directory_id(target);
+                self.allows_target(target, id)
+            }
             // DirEntry::file_type does not follow links.
             Self::Lexical(_) => entry.file_type().is_ok_and(|kind| kind.is_dir()),
         }
@@ -89,7 +124,10 @@ impl ScanRoot {
 
     fn allows_link(&self, link: &Path) -> std::io::Result<bool> {
         match self {
-            Self::Canonical { .. } => Ok(self.allows_target(&link.canonicalize()?)),
+            Self::Canonical { .. } => {
+                let target = link.canonicalize()?;
+                Ok(self.allows_target(&target, directory_id(&target)))
+            }
             Self::Lexical(_) => Ok(false),
         }
     }
@@ -113,7 +151,8 @@ fn checked_workspace(
     // Metadata may still be available when canonicalization fails. Use the
     // original directory for identity even if the path comparison is lexical.
     let allows_start = |base: &Path, start: &Path| {
-        start == base || (allows_directory(base, start) && !root.aliases_ancestor(dir))
+        start == base
+            || (allows_directory(base, start) && !root.aliases_ancestor(directory_id(dir)))
     };
     let allowed = match (&root, canonicalize(dir)) {
         (ScanRoot::Canonical { path, .. }, Ok(start)) => allows_start(path, &start),
@@ -171,18 +210,79 @@ fn walk_from(
         .follow_links(follow_links)
         .into_iter()
         .filter_entry(move |entry| {
-            keep(entry)
-                && (!follow_links
-                    || entry.depth() == 0
-                    || !entry.file_type().is_dir()
-                    || !entry.path_is_symlink()
-                    || root.allows_link(entry.path()).unwrap_or(false))
+            if !keep(entry) {
+                return false;
+            }
+            if !follow_links || entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
+            }
+            if entry.path_is_symlink() {
+                root.allows_link(entry.path()).unwrap_or(false)
+            } else {
+                // Bind mounts and the macOS Data mount look like plain directories.
+                !root.aliases_ancestor(directory_id(entry.path()))
+            }
         })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_directory_index_is_unavailable() {
+        assert_eq!(directory_id_from_parts(7, 0), None);
+        assert_eq!(directory_id_from_parts(0, 42), Some((0, 42)));
+    }
+
+    #[test]
+    fn follow_links_prunes_plain_directory_with_ancestor_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let alias = temp.path().join("mount");
+        let sibling = temp.path().join("local");
+        std::fs::create_dir_all(alias.join("nested")).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        // Model a bind mount without requiring mount privileges.
+        let root = ScanRoot::Canonical {
+            path: temp.path().to_owned(),
+            ancestor_ids: vec![directory_id(&alias).unwrap()],
+        };
+        let paths: Vec<_> = walk_from(root, temp.path(), true, |_| true)
+            .map(|entry| entry.unwrap().into_path())
+            .collect();
+        assert_eq!(paths, [temp.path(), &sibling]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn follow_links_prunes_data_mount_below_volumes() {
+        let volumes = Path::new("/System/Volumes");
+        if !volumes.join("Data").is_dir() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("sys");
+        std::os::unix::fs::symlink(volumes, &link).unwrap();
+        for start in [link.as_path(), volumes] {
+            // Stop at the mount itself even if pruning regresses.
+            let mut entries = walk(temp.path(), start, true, |entry| {
+                entry.depth() == 0 || entry.file_name() == "Data"
+            });
+            assert_eq!(entries.next().unwrap().unwrap().path(), start);
+            assert!(entries.next().is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_bound_normalizes_data_workspace_and_target() {
+        let workspace = Path::new("/System/Volumes/Data/Users/me/project");
+        assert!(allows_directory(
+            workspace,
+            Path::new("/System/Volumes/Data/System")
+        ));
+        assert!(!allows_directory(workspace, Path::new("/Users/me")));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -203,11 +303,11 @@ mod tests {
             .unwrap();
         // Preserve the alternate spelling as a bind mount would. A real
         // canonicalize would remove the symlink used to simulate it.
-        assert!(
-            !scan_root(&workspace)
-                .unwrap()
-                .allows_child(&entry, &ancestor)
-        );
+        assert!(!scan_root(&workspace).unwrap().allows_child(
+            &entry,
+            &ancestor,
+            &entry.path().metadata().unwrap()
+        ));
         for start in [ancestor.clone(), ancestor.join("ws")] {
             assert!(
                 checked_workspace(&workspace, &start, |path| Ok(path.to_owned()))
@@ -335,7 +435,11 @@ mod tests {
         for entry in std::fs::read_dir(&start).unwrap() {
             let entry = entry.unwrap();
             assert_eq!(
-                root.allows_child(&entry, &entry.path().canonicalize().unwrap()),
+                root.allows_child(
+                    &entry,
+                    &entry.path().canonicalize().unwrap(),
+                    &entry.path().metadata().unwrap()
+                ),
                 entry.file_name() == "local"
             );
         }
