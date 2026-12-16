@@ -870,6 +870,108 @@ fn budget_source_fanout_after_cyclic_cutoff() {
     );
 }
 
+// Every step sources one shared config, and an unrelated cycle sits beside
+// them. Parent walks reach each step with a different visited map, so
+// none of these repeats hit the memo, but main still finishes quickly.
+fn shared_config_steps(
+    steps: usize,
+    probe_step: usize,
+    setup: &str,
+    files: &[(String, String)],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut run_all = String::new();
+    for i in 1..=steps {
+        writeln!(run_all, "source(\"step{i}.R\")").unwrap();
+        let mut code = format!("source(\"setup.R\")\ns{i} <- cfg\n");
+        if i == probe_step {
+            code.push_str("print(missing_probe)\n");
+        }
+        std::fs::write(root.join(format!("step{i}.R")), code).unwrap();
+    }
+    run_all.push_str("source(\"cyc_a.R\")\n");
+    std::fs::write(root.join("run_all.R"), run_all).unwrap();
+    std::fs::write(root.join("setup.R"), format!("cfg <- 1\n{setup}")).unwrap();
+    std::fs::write(root.join("cyc_a.R"), "a <- 1\nsource(\"cyc_b.R\")\n").unwrap();
+    std::fs::write(root.join("cyc_b.R"), "b <- 1\nsource(\"cyc_a.R\")\n").unwrap();
+    for (name, code) in files {
+        std::fs::write(root.join(name), code).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn budget_source_fanout_shared_config_beside_cycle() {
+    let dir = shared_config_steps(100, 98, "", &[]);
+    check_fanout_file(
+        dir.path(),
+        "step98.R",
+        "100 steps sharing a config beside a cycle",
+        false,
+    );
+}
+
+#[test]
+fn budget_source_fanout_shared_helpers_beside_cycle() {
+    let mut setup = String::new();
+    let mut helpers = Vec::new();
+    for chain in 0..20 {
+        writeln!(setup, "source(\"c{chain}_0.R\")").unwrap();
+        for link in 0..5 {
+            let mut code = format!("v{chain}_{link} <- 1\n");
+            if link < 4 {
+                writeln!(code, "source(\"c{chain}_{}.R\")", link + 1).unwrap();
+            }
+            helpers.push((format!("c{chain}_{link}.R"), code));
+        }
+    }
+    let dir = shared_config_steps(40, 30, &setup, &helpers);
+    check_fanout_file(
+        dir.path(),
+        "step30.R",
+        "40 steps sharing 100 helpers beside a cycle",
+        false,
+    );
+}
+
+#[test]
+fn budget_source_fanout_guarded_cycle_beside_shared_config() {
+    // The guarded cycle lends scope, so its own frames are charged.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut main = String::from("source(\"utils.R\")\n");
+    for i in 1..=40 {
+        writeln!(main, "source(\"s{i}.R\")").unwrap();
+        let previous = if i == 1 {
+            String::new()
+        } else {
+            format!("out_{} + ", i - 1)
+        };
+        let mut code = format!("source(\"config.R\")\nout_{i} <- {previous}cfg + h1()\n");
+        if i == 20 {
+            code.push_str("print(missing_probe)\n");
+        }
+        std::fs::write(root.join(format!("s{i}.R")), code).unwrap();
+    }
+    main.push_str("print(out_40)\n");
+    for (name, code) in [
+        ("main.R", main.as_str()),
+        (
+            "utils.R",
+            "UTILS_LOADED <- TRUE\nif (!exists(\"h1\")) source(\"h1.R\")\n",
+        ),
+        (
+            "h1.R",
+            "if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh1 <- function() 1\n",
+        ),
+        ("config.R", "cfg <- 1\n"),
+    ] {
+        std::fs::write(root.join(name), code).unwrap();
+    }
+    check_fanout_file(root, "s20.R", "guarded cycle beside 40 steps", false);
+}
+
 // Unlike duplicate sibling calls, each path through this lattice reaches
 // the same child with different visited ancestors.
 fn source_lattice(bottom: &str) -> tempfile::TempDir {

@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tower_lsp::lsp_types::Url;
@@ -1803,6 +1803,11 @@ pub(crate) struct ForwardChildMemo {
 /// file's own events are exempt.
 pub(crate) const CYCLIC_SCOPE_FRAME_LIMIT: usize = 8192;
 
+/// Repeats whose charge waits until they open a frame. A repeat that never
+/// does still costs a visited-map hash and a guard check per edge, so a
+/// node with many shared helpers would multiply them along a lattice.
+const DEFERRED_REPEAT_LIMIT: usize = 8 * CYCLIC_SCOPE_FRAME_LIMIT;
+
 /// Shared by the CLI footer and editor warning.
 pub(crate) fn cyclic_scope_budget_note() -> String {
     format!(
@@ -1817,6 +1822,26 @@ pub(crate) fn cyclic_scope_budget_note() -> String {
 struct ScopeFrameBudget {
     attempts: AtomicUsize,
     expanded_children: parking_lot::Mutex<HashSet<Url>>,
+    deferred_repeats: AtomicUsize,
+    /// The innermost open frame is a repeat whose charge waits until it
+    /// opens a nested frame. Every frame it opens settles that charge
+    /// first, so only the innermost frame can be pending.
+    pending: AtomicBool,
+}
+
+/// Admits one recursive frame. Dropping it ends a frame whose charge was
+/// deferred and never settled.
+#[must_use]
+struct BudgetedFrame {
+    deferred: Option<Arc<ScopeFrameBudget>>,
+}
+
+impl Drop for BudgetedFrame {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.deferred {
+            budget.pending.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 impl ScopeFrameBudget {
@@ -1837,37 +1862,64 @@ impl ScopeFrameBudget {
     /// Admit one EOF expansion per child outside scope-lending cycles even
     /// after exhaustion so a later independent source chain still runs.
     /// Charge repeats after memo hits and position guards have returned.
+    ///
+    /// A repeat pays only when it opens a frame of its own. Sibling steps
+    /// that source one shared config reach each other in parent walks with
+    /// different visited maps, so they miss the memo. Every child and
+    /// parent of such a step is already on the path, so it opens nothing.
+    /// Only frames that open frames can multiply along a lattice, and each
+    /// of those is still charged. Once the budget is spent, or after
+    /// [`DEFERRED_REPEAT_LIMIT`] deferrals, repeats pay on entry.
     fn allow_expansion(
-        &self,
+        self: &Arc<Self>,
         graph: &super::dependency::DependencyGraph,
         uri: &Url,
         position: (u32, u32),
         is_revisit: bool,
-    ) -> bool {
+    ) -> Option<BudgetedFrame> {
+        const ADMIT: Option<BudgetedFrame> = Some(BudgetedFrame { deferred: None });
         if !graph.contains_cycle() {
-            return true;
+            return ADMIT;
+        }
+        // The enclosing frame does real work after all. If that charge
+        // spends the budget, the rules below refuse this frame as usual.
+        if self.pending.swap(false, Ordering::Relaxed) {
+            self.charge(graph);
         }
         let cyclic = graph.scope_cyclic_files();
-        if !cyclic.contains(uri) {
-            if position != (u32::MAX, u32::MAX) {
-                return true;
-            }
-            // Widening an ancestor skips its parent walk. If all forward
-            // children are already charged, don't double-charge the step
-            // into a shared cyclic hub. Other widenings can themselves
-            // branch exponentially along a duplicated source chain.
-            if is_revisit
-                && graph
-                    .iter_dependencies(uri)
-                    .all(|edge| cyclic.contains(&edge.to))
-            {
-                return true;
-            }
-            if self.expanded_children.lock().insert(uri.clone()) {
-                return true;
-            }
+        if cyclic.contains(uri) {
+            return self
+                .charge(graph)
+                .then_some(BudgetedFrame { deferred: None });
         }
-        self.charge(graph)
+        if position != (u32::MAX, u32::MAX) {
+            return ADMIT;
+        }
+        // Widening an ancestor skips its parent walk. If all forward
+        // children are already charged, don't double-charge the step
+        // into a shared cyclic hub. Other widenings can themselves
+        // branch exponentially along a duplicated source chain.
+        if is_revisit
+            && graph
+                .iter_dependencies(uri)
+                .all(|edge| cyclic.contains(&edge.to))
+        {
+            return ADMIT;
+        }
+        if self.expanded_children.lock().insert(uri.clone()) {
+            return ADMIT;
+        }
+        if self.truncated()
+            || self.deferred_repeats.fetch_add(1, Ordering::Relaxed) >= DEFERRED_REPEAT_LIMIT
+        {
+            return self
+                .charge(graph)
+                .then_some(BudgetedFrame { deferred: None });
+        }
+        self.pending.store(true, Ordering::Relaxed);
+        Some(BudgetedFrame {
+            deferred: Some(self.clone()),
+        })
     }
 
     fn charge(&self, graph: &super::dependency::DependencyGraph) -> bool {
@@ -9474,16 +9526,20 @@ where
         false
     };
     // A visit rejected by the position guard does no recursive work.
-    if current_depth > 0
-        && !forward_child_memo.borrow().frames.allow_expansion(
+    let _frame = if current_depth > 0 {
+        let frame = forward_child_memo.borrow().frames.allow_expansion(
             graph,
             uri,
             (line, column),
             is_revisit,
-        )
-    {
-        return ScopeAtPosition::default();
-    }
+        );
+        let Some(frame) = frame else {
+            return ScopeAtPosition::default();
+        };
+        Some(frame)
+    } else {
+        None
+    };
     visited.insert(uri.clone(), (line, column));
     if !is_revisit {
         scope.chain.push(uri.clone());
@@ -13157,6 +13213,9 @@ where
             return contrib;
         }
 
+        // A prefix cut short by the frame budget makes the child's scope
+        // incomplete even when the child's own walk is not refused.
+        let rejected_before_prefix = self.forward_child_memo.borrow().frames.rejected();
         // Look up (or compute) the child's prefix at (uri, false). Child
         // queries always run at (MAX, MAX) which is full-EOF, so the
         // `query_inside_function` bit is always false for child URIs.
@@ -13228,11 +13287,14 @@ where
             data_alias_provider_fp(child_provider),
             selective_import_provider_fp(child_selective_provider),
         );
+        let prefix_complete =
+            self.forward_child_memo.borrow().frames.rejected() == rejected_before_prefix;
         let child_scope = resolve_forward_child_memoized(
             &self.forward_child_memo,
             None,
             &child_uri,
-            forward_child_cycle_fingerprint(self.graph, &child_uri, &visited),
+            forward_child_cycle_fingerprint(self.graph, &child_uri, &visited)
+                .filter(|_| prefix_complete),
             path_fp,
             provider_fp,
             false,
@@ -27908,6 +27970,95 @@ sapply(libs, library, character.only = TRUE)
             // Once for child, plus once for leaf when depth permits.
             assert_eq!(FORWARD_CHILD_COMPUTE_COUNT.get(), computes);
         }
+    }
+
+    #[test]
+    fn repeat_expansions_pay_when_they_open_a_frame() {
+        let root = Url::parse("file:///project/").unwrap();
+        let (_, _, graph) = build_cache_scenario(
+            &root,
+            &[
+                (root.join("a.R").unwrap(), "source(\"b.R\")\n"),
+                (root.join("b.R").unwrap(), "source(\"a.R\")\n"),
+                (root.join("leaf.R").unwrap(), "leaf <- 1\n"),
+                (root.join("other.R").unwrap(), "other <- 1\n"),
+            ],
+        );
+        let leaf = root.join("leaf.R").unwrap();
+        let other = root.join("other.R").unwrap();
+        let eof = (u32::MAX, u32::MAX);
+        let budget = Arc::new(ScopeFrameBudget::default());
+        let attempts = || budget.attempts.load(Ordering::Relaxed);
+        let enter = |uri: &Url| budget.allow_expansion(&graph, uri, eof, false).unwrap();
+        // The first expansion and repeats that open nothing are free.
+        drop(enter(&other));
+        for _ in 0..=DEFERRED_REPEAT_LIMIT / 2 {
+            drop(enter(&leaf));
+        }
+        assert_eq!(attempts(), 0);
+        // A repeat pays once it opens a frame, however many it opens.
+        {
+            let _outer = enter(&leaf);
+            drop(enter(&other));
+            drop(enter(&other));
+        }
+        assert_eq!(attempts(), 1);
+        // Past the deferral limit, repeats pay on entry.
+        for _ in 0..DEFERRED_REPEAT_LIMIT / 2 {
+            drop(enter(&leaf));
+        }
+        assert!(attempts() > 1);
+    }
+
+    #[test]
+    fn stream_child_after_truncated_prefix_stays_out_of_memo() {
+        // The child's own walk is free, but its prefix lost the cyclic
+        // parent to the spent budget, so its scope is incomplete.
+        let root = Url::parse("file:///project/").unwrap();
+        let main = root.join("main.R").unwrap();
+        let cycle = root.join("cycle.R").unwrap();
+        let (arts, metas, graph) = build_cache_scenario(
+            &root,
+            &[
+                (main.clone(), "source(\"child.R\")\nsource(\"child.R\")\n"),
+                (cycle.clone(), "source(\"other.R\")\nsource(\"child.R\")\n"),
+                (root.join("other.R").unwrap(), "source(\"cycle.R\")\n"),
+                (root.join("child.R").unwrap(), "child <- 1\n"),
+            ],
+        );
+        let prefix_cache = std::cell::RefCell::new(ParentPrefixCache::new());
+        prefix_cache.borrow_mut().start_diagnostic_pass();
+        let memo = ForwardChildMemo::with_standalone_ctx(None, &prefix_cache.borrow());
+        for _ in 0..CYCLIC_SCOPE_FRAME_LIMIT {
+            memo.borrow()
+                .record_depth_cutoff(&graph, 1, &mut Vec::new(), &cycle, (0, 0));
+        }
+        assert!(!prefix_cache.borrow().truncated());
+        let get_artifacts = |u: &Url| arts.get(u).cloned();
+        let get_metadata = |u: &Url| metas.get(u).cloned();
+        let base_exports = HashSet::new();
+        let mut stream = ScopeStream::new(
+            &main,
+            &get_artifacts,
+            &get_metadata,
+            &graph,
+            Some(&root),
+            64,
+            &base_exports,
+            true,
+            crate::cross_file::config::BackwardDependencyMode::Auto,
+            &|| false,
+            &prefix_cache,
+            None,
+            None,
+        )
+        .unwrap();
+        stream.advance_to(u32::MAX, u32::MAX);
+        assert!(stream.is_visible("child"));
+        assert!(prefix_cache.borrow().truncated());
+        let child = root.join("child.R").unwrap();
+        let memo = stream.forward_child_memo.borrow();
+        assert!(!memo.entries.keys().any(|key| key.child_uri == child));
     }
 
     #[test]
