@@ -58,36 +58,57 @@ pub(crate) fn parse_r_with_old_tree(
 
 /// Reject the tree before even the first package or metadata walk. Count
 /// edges from the root, including anonymous tokens and recovery nodes.
-/// Small trees cannot exceed the limit. For larger ones track depth on each
-/// move: `TreeCursor::depth()` scans the cursor stack, which would make this
-/// walk quadratic on precisely the chains it must handle.
 pub(crate) fn check_depth(tree: Tree) -> Result<Tree, NestingError> {
     let limit = crate::analysis_stack::nesting_limit();
-    if tree.root_node().descendant_count() > limit {
-        let mut cursor = tree.walk();
-        let mut depth = 0;
-        let mut max_depth = 0;
-        'walk: loop {
-            if cursor.goto_first_child() {
-                depth += 1;
-                max_depth = max_depth.max(depth);
-                continue;
-            }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    break 'walk;
-                }
-                depth -= 1;
-            }
+    match walk_depth(&tree, limit).over_limit {
+        Some(depth) => Err(NestingError { depth, limit }),
+        None => Ok(tree),
+    }
+}
+
+/// What [`walk_depth`] found, and how many nodes it visited to find it.
+struct DepthWalk {
+    /// The tree's depth, exact, when it exceeds the limit.
+    over_limit: Option<usize>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "tests check the pruning"))]
+    visited: usize,
+}
+
+/// Find whether `tree` is deeper than `limit`, without descending into any
+/// subtree that cannot be. Every parse and every on-type indentation reparse
+/// runs this, so it must not cost a visit per node. A subtree of `n` nodes
+/// reaches at most `n - 1` levels below its root, and tree-sitter stores each
+/// node's `descendant_count`, so a typical file costs one visit per top-level
+/// statement. Only subtrees that fit are skipped, so when the tree exceeds the
+/// limit, the deepest path is walked and the reported depth is exact.
+///
+/// Depth is tracked on each move: `TreeCursor::depth()` scans the cursor
+/// stack, which would make this walk quadratic on precisely the chains it
+/// must handle.
+fn walk_depth(tree: &Tree, limit: usize) -> DepthWalk {
+    let mut cursor = tree.walk();
+    let mut depth = 0;
+    let mut max_depth = 0;
+    let mut visited = 0;
+    'walk: loop {
+        visited += 1;
+        let deepest_possible = depth + cursor.node().descendant_count() - 1;
+        if deepest_possible > limit && cursor.goto_first_child() {
+            depth += 1;
+            max_depth = max_depth.max(depth);
+            continue;
         }
-        if max_depth > limit {
-            return Err(NestingError {
-                depth: max_depth,
-                limit,
-            });
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+            depth -= 1;
         }
     }
-    Ok(tree)
+    DepthWalk {
+        over_limit: (max_depth > limit).then_some(max_depth),
+        visited,
+    }
 }
 
 /// Collect non-extra (non-comment) children of a tree-sitter node.
@@ -156,6 +177,50 @@ mod tests {
                 limit
             }
         );
+    }
+
+    /// The depth of `tree` from a walk of every node.
+    fn full_depth(tree: &tree_sitter::Tree) -> usize {
+        let mut cursor = tree.walk();
+        let mut depth = 0;
+        let mut max_depth = 0;
+        loop {
+            if cursor.goto_first_child() {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return max_depth;
+                }
+                depth -= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn pruned_depth_walk_matches_a_full_walk() {
+        let chain = |terms: usize| format!("{}1\n", "1 + ".repeat(terms));
+        let flat = "x <- f(a, b[1])\n".repeat(2000);
+        let deep_among_shallow = format!("{flat}{}{flat}", chain(300));
+        let nested_calls = format!("{}x{}\n", "f(".repeat(200), ")".repeat(200));
+        for code in [chain(300), flat.clone(), deep_among_shallow, nested_calls] {
+            let tree = with_parser(|parser| parser.parse(&code, None)).unwrap();
+            let depth = full_depth(&tree);
+            for limit in [0, 1, 2, depth / 2, depth - 1, depth, depth + 1, 10_000] {
+                assert_eq!(
+                    walk_depth(&tree, limit).over_limit,
+                    (depth > limit).then_some(depth),
+                    "limit {limit}, depth {depth}, code starting {:?}",
+                    &code[..20]
+                );
+            }
+        }
+
+        // A shallow file costs one visit per statement plus the root.
+        let tree = with_parser(|parser| parser.parse(&flat, None)).unwrap();
+        assert_eq!(walk_depth(&tree, 100).visited, 2001);
     }
 
     /// Every node of `tree`, in preorder, without recursion.
