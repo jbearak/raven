@@ -225,6 +225,9 @@ pub(crate) fn try_walk(
 /// sorts a directory *before* yielding it. For accepted directories we charge
 /// the children as they arrive. For pruned directories they never arrive, so
 /// charge the sort comparisons instead (at least n - 1 for n readable entries).
+/// The comparison count depends on the order `read_dir` returns entries, so a
+/// tree right at the limit can pass on one filesystem and fail on another; the
+/// editor and the CLI on one machine always agree.
 /// The sorter must be Send + Sync + 'static even though the walk is synchronous.
 pub(crate) fn try_walk_counted(
     workspace: &Path,
