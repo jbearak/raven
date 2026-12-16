@@ -301,9 +301,29 @@ fn calls_nested_after_a_formal_named_r_are_refused_quickly() {
     assert_nested_calls_refused_quickly(format!("{prefix}{}# ]\"\n", nested_calls(16_000)));
 }
 
+/// After a syntax error, tree-sitter-r can skip `)` without popping its `(`,
+/// so each `f(if)` leaves one bracket open in the parser while the text nests
+/// one deep, which the pre-scan accepts. Error recovery past the parser's
+/// 1,024 brackets is quadratic: `raven check` on 16,000 repetitions, which
+/// parses the file several times, took 44 seconds in a release build. The
+/// parse's work budget stops each parse.
+#[test]
+fn parse_past_its_work_budget_is_stopped_quickly() {
+    assert_refused_quickly(
+        "f(if)".repeat(16_000),
+        "File is too costly to parse (parse work over the limit for a file of 80000 bytes)",
+    );
+}
+
 /// `raven check` and the language server refuse `source`, nested 16,000
 /// brackets deep, within [`NESTED_CALLS_BUDGET`].
 fn assert_nested_calls_refused_quickly(source: String) {
+    assert_refused_quickly(source, NESTED_CALLS_MESSAGE);
+}
+
+/// `raven check` and the language server refuse `source` with `message`
+/// within [`NESTED_CALLS_BUDGET`].
+fn assert_refused_quickly(source: String, message: &str) {
     let ws = workspace(&[("calls.R", source.clone())]);
 
     let started = Instant::now();
@@ -334,7 +354,7 @@ fn assert_nested_calls_refused_quickly(source: String) {
     assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
     let diagnostic = &diagnostics[0]["diagnostic"];
     assert_eq!(diagnostic["code"], "nesting-limit");
-    assert_eq!(diagnostic["message"], NESTED_CALLS_MESSAGE);
+    assert_eq!(diagnostic["message"], message);
 
     let mut server = Server::start(
         ws.path(),
@@ -348,7 +368,7 @@ fn assert_nested_calls_refused_quickly(source: String) {
         json!({"textDocument": {"uri": uri, "languageId": "r", "version": 1, "text": source}}),
     );
     let published = server.diagnostics(&uri, |messages| !messages.is_empty());
-    assert_eq!(published, [NESTED_CALLS_MESSAGE]);
+    assert_eq!(published, [message]);
     assert!(
         opened.elapsed() < NESTED_CALLS_BUDGET,
         "diagnostics took {:?}",

@@ -4,7 +4,6 @@
 //! is idle. The validator and completer call into R, always through `shim.c`.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -278,32 +277,20 @@ fn st_comment() -> Style {
     Style::new().italic()
 }
 
-struct RHighlighter {
-    parser: RefCell<tree_sitter::Parser>,
-}
-
-// SAFETY: reedline requires `Send` but only ever calls the highlighter from
-// the thread that runs `read_line` (the R thread).
-unsafe impl Send for RHighlighter {}
+struct RHighlighter;
 
 impl RHighlighter {
     fn new() -> Self {
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_r::LANGUAGE.into())
-            .expect("tree-sitter-r language");
-        Self {
-            parser: RefCell::new(parser),
-        }
+        Self
     }
 
     fn spans(&self, line: &str) -> Vec<(usize, usize, Style)> {
-        // Brackets nested past what tree-sitter-r can parse would take
-        // seconds per keystroke to parse into syntax errors; leave them plain.
-        if crate::parser_pool::check_brackets(line).is_err() {
-            return Vec::new();
-        }
-        let Some(tree) = self.parser.borrow_mut().parse(line, None) else {
+        // Text the parser cannot finish quickly (brackets nested past what
+        // tree-sitter-r can parse, or a parse past its work budget) would
+        // take seconds per keystroke to parse into syntax errors; leave it
+        // plain.
+        let parsed = crate::parser_pool::parse_within_budget(line, None);
+        let Ok(tree) = parsed else {
             return Vec::new();
         };
         let mut spans = Vec::new();
@@ -456,7 +443,8 @@ struct RCompleter {
     fun: Sexp,
 }
 
-// SAFETY: only used from the R thread inside read_line (see RHighlighter).
+// SAFETY: reedline requires `Send` but only ever calls the completer from
+// the thread that runs `read_line` (the R thread).
 unsafe impl Send for RCompleter {}
 
 impl Completer for RCompleter {

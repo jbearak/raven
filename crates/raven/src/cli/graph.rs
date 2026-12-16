@@ -879,9 +879,9 @@ fn dropped_rows(traced: &TracedGraph<'_>, root: &Path) -> Vec<DroppedRow> {
     rows
 }
 
-/// The file's row, and the depth error when analysis rejected the file as
-/// nested too deeply. Such a file is indexed with no tree, so none of its
-/// call sites reach the graph.
+/// The file's row, and the error when analysis rejected the file as nested
+/// too deeply or too costly to parse. Such a file is indexed with no tree, so
+/// none of its call sites reach the graph.
 fn file_row(
     state: &crate::state::WorldState,
     uri: &Url,
@@ -945,7 +945,8 @@ fn file_row(
 
 /// `complete` and the warnings. `complete` means the scan listed every
 /// directory it walked, every file it discovered has a stored plan, and no
-/// file was rejected as nested too deeply (`too_deep`, one entry per file).
+/// file was rejected as nested too deeply or too costly to parse
+/// (`too_deep`, one entry per file).
 fn completeness(
     prepared: &PreparedWorkspace,
     traced: &TracedGraph<'_>,
@@ -1015,7 +1016,7 @@ fn completeness(
     }
     if !too_deep.is_empty() {
         warnings.push(format!(
-            "{} file(s) are nested too deeply to analyze, so their links are missing: {}",
+            "{} file(s) are nested too deeply or too costly to parse, so their links are missing: {}",
             too_deep.len(),
             list(too_deep)
         ));
@@ -1537,7 +1538,7 @@ mod tests {
         assert_eq!(
             report.warnings,
             [format!(
-                "1 file(s) are nested too deeply to analyze, so their links are missing: deep.R (depth {}, limit {limit})",
+                "1 file(s) are nested too deeply or too costly to parse, so their links are missing: deep.R (depth {}, limit {limit})",
                 limit + 1
             )]
         );
