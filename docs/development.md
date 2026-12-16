@@ -1372,8 +1372,15 @@ reproduced against `raven check` before the fix).
 - **Check recursive scans with `crate::workspace_walk`.** Compare canonical paths
   before descending, including when reading nested `.gitignore` files. Skip
   directory links to the containing workspace folder, its ancestors, or any
-  filesystem root. Walks that follow links check every directory's identity
-  because bind mounts and the macOS `/System/Volumes/Data` mount appear as
+  filesystem root. Outside directory symlinks, keep plain paths even if a
+  symlink reaches them first. Start a fresh visited set for each outermost
+  directory symlink below the search root. Within that subtree, accept each
+  directory once in depth-first file name order, using its identity or, if
+  unavailable, its canonical path; a plain path there can lose to an earlier
+  alias. The bound counts accepted directories; WalkDir may still read a
+  directory's entries before rejecting a duplicate.
+  Skip directories in that subtree when neither is available. Check every directory's
+  identity because bind mounts and the macOS `/System/Volumes/Data` mount appear as
   ordinary directories. Treat that mount as an alias for `/`. Ignore zero
   inode numbers or file indexes, which some filesystems report for every entry.
   Unrelated external mounts remain available. Check the starting

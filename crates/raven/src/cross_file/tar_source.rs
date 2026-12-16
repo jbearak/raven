@@ -1836,6 +1836,144 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn tar_source_keeps_real_and_symlinked_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join("R/shared/util.R"), "");
+        touch(&root.join("R/analysis/run.R"), "");
+        std::os::unix::fs::symlink("../shared", root.join("R/analysis/shared")).unwrap();
+
+        let metadata = finalize(
+            root,
+            &root.join("_targets.R"),
+            r#"targets::tar_source("R")"#,
+        );
+        assert_eq!(
+            relative_sources(root, &metadata),
+            [
+                "R/analysis/run.R",
+                "R/analysis/shared/util.R",
+                "R/shared/util.R"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_keeps_both_paths_for_mutually_linked_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join("R/a/a.R"), "");
+        touch(&root.join("R/b/b.R"), "");
+        std::os::unix::fs::symlink("../b", root.join("R/a/s")).unwrap();
+        std::os::unix::fs::symlink("../a", root.join("R/b/t")).unwrap();
+
+        let metadata = finalize(
+            root,
+            &root.join("_targets.R"),
+            r#"targets::tar_source("R")"#,
+        );
+        assert_eq!(
+            relative_sources(root, &metadata),
+            ["R/a/a.R", "R/a/s/b.R", "R/b/b.R", "R/b/t/a.R"]
+        );
+    }
+
+    #[cfg(unix)]
+    fn linked_tar_sources(script: &str, links: &[(&str, &str)]) -> Vec<String> {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join(script), "");
+        for &(link, target) in links {
+            let link = root.join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        let metadata = finalize(
+            root,
+            &root.join("_targets.R"),
+            r#"targets::tar_source("R")"#,
+        );
+        relative_sources(root, &metadata)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_keeps_links_to_shared_directory_outside_search_root() {
+        assert_eq!(
+            linked_tar_sources(
+                "common/x.R",
+                &[
+                    ("R/p/common", "../../common"),
+                    ("R/q/common", "../../common")
+                ],
+            ),
+            ["R/p/common/x.R", "R/q/common/x.R"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_keeps_both_aliases_and_plain_sibling() {
+        assert_eq!(
+            linked_tar_sources(
+                "R/shared/u.R",
+                &[("R/a/s", "../shared"), ("R/b/s", "../shared")]
+            ),
+            ["R/a/s/u.R", "R/b/s/u.R", "R/shared/u.R"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_keeps_nested_link_and_direct_paths() {
+        assert_eq!(
+            linked_tar_sources("R/c/x.R", &[("R/a/l", "../b"), ("R/b/m", "../c")]),
+            ["R/a/l/m/x.R", "R/b/m/x.R", "R/c/x.R"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_chooses_first_nested_alias_per_outer_link() {
+        assert_eq!(
+            linked_tar_sources(
+                "common/x.R",
+                &[
+                    ("shared/z", "../common"),
+                    ("shared/a", "../common"),
+                    ("R/p", "../shared"),
+                    ("R/q", "../shared"),
+                ],
+            ),
+            ["R/p/a/x.R", "R/q/a/x.R"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_source_applies_exclusions_to_each_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join("R/z/x.R"), "");
+        touch(&root.join("R/z/y.R"), "");
+        std::os::unix::fs::symlink("z", root.join("R/a")).unwrap();
+        let exclusions = crate::config_file::compile_workspace_exclusions(
+            &serde_json::json!({ "workspace": { "exclude": ["R/a/x.R", "R/z/y.R"] } }),
+            vec![root.to_path_buf()],
+        );
+        let mut metadata = crate::cross_file::extract_metadata(r#"targets::tar_source("R")"#);
+        finalize_tar_source_requests_with_exclusions(
+            &mut metadata,
+            &Url::from_file_path(root.join("_targets.R")).unwrap(),
+            Some(&Url::from_directory_path(root).unwrap()),
+            &exclusions,
+        );
+        assert_eq!(relative_sources(root, &metadata), ["R/a/y.R", "R/z/x.R"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlinked_files_directories_and_broken_targets_remain_watchable() {
         use std::os::unix::fs::symlink;
 
