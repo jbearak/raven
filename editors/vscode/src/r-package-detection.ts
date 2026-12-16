@@ -10,7 +10,8 @@ import * as vscode from 'vscode';
  *   - `raven.packages.packageMode = "enabled"`  → always on
  *   - `raven.packages.packageMode = "disabled"` → always off
  *   - `raven.packages.packageMode = "auto"`     → on iff the first workspace
- *     folder contains a DESCRIPTION file whose `Package:` field is non-empty
+ *     folder contains a regular DESCRIPTION file of at most 1 MiB
+ *     whose `Package:` field is non-empty
  *
  * The context key is refreshed on activation, when the setting changes, and
  * whenever DESCRIPTION is created/edited/deleted at the workspace root.
@@ -19,6 +20,7 @@ import * as vscode from 'vscode';
 export const IS_R_PACKAGE_CONTEXT = 'raven.isRPackage';
 
 const PACKAGE_FIELD_RE = /^Package:\s*(\S.*?)\s*$/m;
+const MAX_DESCRIPTION_BYTES = 1024 * 1024;
 
 export async function detect_r_package(): Promise<boolean> {
     const mode = vscode.workspace
@@ -31,6 +33,11 @@ export async function detect_r_package(): Promise<boolean> {
     if (!folder) return false;
     const description_uri = vscode.Uri.joinPath(folder.uri, 'DESCRIPTION');
     try {
+        // Activation and watcher events run even in Restricted Mode. A link
+        // to a regular file has both bits set, but a device or FIFO can
+        // report size zero and never finish reading.
+        const stat = await vscode.workspace.fs.stat(description_uri);
+        if (!(stat.type & vscode.FileType.File) || stat.size > MAX_DESCRIPTION_BYTES) return false;
         const bytes = await vscode.workspace.fs.readFile(description_uri);
         const text = Buffer.from(bytes).toString('utf8');
         return PACKAGE_FIELD_RE.test(text);

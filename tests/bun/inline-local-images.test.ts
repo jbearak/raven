@@ -56,6 +56,24 @@ const SYMLINKS_SUPPORTED = (() => {
 })();
 
 describe('inlineLocalImagesAsDataUrls', () => {
+    test('automatic restore skips oversized workspace images but keeps generated plots', () => {
+        withTempDir((dir) => {
+            const preview = path.join(dir, 'preview');
+            fs.mkdirSync(preview);
+            const large = Buffer.alloc(1024 * 1024 + 1);
+            fs.writeFileSync(path.join(dir, 'large.png'), large);
+            fs.writeFileSync(path.join(dir, 'small.png'), TINY_PNG);
+            fs.writeFileSync(path.join(preview, 'plot.png'), large);
+            const render = (name: string, restoring: boolean) => inlineLocalImagesAsDataUrls(
+                `<img src="${name}">`, preview, undefined, { resolveBases: [dir], restoring },
+            );
+            expect(render('large.png', true).includes('data:')).toBe(false);
+            expect(render('small.png', true)).toContain('data:image/png');
+            expect(render('plot.png', true)).toContain('data:image/png');
+            expect(render('large.png', false)).toContain('data:image/png');
+        });
+    });
+
     test('replaces a relative <img src> with a data: URL', () => {
         withTempDir((dir) => {
             const figDir = path.join(dir, 'figure');
