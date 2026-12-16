@@ -20,9 +20,14 @@ fn allows_directory(workspace: &Path, target: &Path) -> bool {
     if target.parent().is_none() {
         return false;
     }
+    if workspace.starts_with(target) {
+        return false;
+    }
     #[cfg(target_os = "macos")]
-    let (workspace, target) = (volume_relative(workspace), volume_relative(target));
-    !workspace.starts_with(target)
+    if volume_relative(workspace).starts_with(volume_relative(target)) {
+        return false;
+    }
+    true
 }
 
 type DirectoryId = (u64, u64);
@@ -213,7 +218,7 @@ fn walk_from(
             if !keep(entry) {
                 return false;
             }
-            if !follow_links || entry.depth() == 0 || !entry.file_type().is_dir() {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
                 return true;
             }
             if entry.path_is_symlink() {
@@ -282,6 +287,9 @@ mod tests {
             Path::new("/System/Volumes/Data/System")
         ));
         assert!(!allows_directory(workspace, Path::new("/Users/me")));
+        // The literal spelling of an ancestor still counts after normalizing.
+        assert!(!allows_directory(workspace, Path::new("/System/Volumes")));
+        assert!(!allows_directory(workspace, Path::new("/System")));
     }
 
     #[cfg(unix)]
