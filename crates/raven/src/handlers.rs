@@ -68522,7 +68522,7 @@ mod pass_scope_retention_tests {
             complete.iter().any(|m| m.contains("No installed package")),
             "{complete:?}"
         );
-        let truncated = check(60);
+        let truncated = check(120);
         assert!(truncated.is_empty(), "{truncated:?}");
     }
 

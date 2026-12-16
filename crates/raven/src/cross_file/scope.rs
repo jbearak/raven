@@ -1804,12 +1804,16 @@ pub(crate) struct ForwardChildMemo {
 ///
 /// The limit is in work units, not frames, because a frame's cost grows with
 /// its file: see [`cyclic_frame_cost`]. A refused descent, a depth cutoff and
-/// a skip after exhaustion cost one unit each. A unit is about 0.2 µs in a
-/// release build, so the densest cycles stop after about a third of a
-/// second whatever their file sizes. Steps through a `utils.R` whose helpers
-/// guard a `source()` of it back still fit at twelve steps of sixteen
-/// helpers, and at eight steps of sixteen 50-line helpers.
-pub(crate) const CYCLIC_SCOPE_WORK_LIMIT: usize = 1_500_000;
+/// a skip after exhaustion cost one unit each. On rings and mutually
+/// sourcing files a unit takes about 0.2 µs in a release build, so rings
+/// stop after about 1.1 to 1.4 seconds whatever their file sizes, and two
+/// dozen mutually sourcing files after about 1.8. Uncharged work elsewhere
+/// in the pass adds to that.
+/// The limit sits above the work of every generated cyclic file that took
+/// under a second to check without a limit (at most about 4.8 million
+/// units). Steps through a `utils.R` whose helpers guard a `source()` of it
+/// back still fit at sixteen steps of twenty-four helpers.
+pub(crate) const CYCLIC_SCOPE_WORK_LIMIT: usize = 5_500_000;
 
 /// Units one expanded frame of a cyclic file costs. Each timeline event
 /// costs one unit and each `source()` call four more, since the walk tries

@@ -634,7 +634,7 @@ fn budget_scope_resolution_50_file_workspace_auto() {
 // Source fan-out (issue #978). Measure one open document, as on didOpen.
 // Cancel a runaway walk so a regression in the cyclic case can't exhaust
 // the test runner before it gets to the time assertion.
-fn check_source_fanout(label: &str, files: Vec<String>) -> Vec<String> {
+fn check_source_fanout(label: &str, budget_ms: u64, files: Vec<String>) -> Vec<String> {
     let workspace = tempfile::tempdir().unwrap();
     let root = Url::from_directory_path(workspace.path().canonicalize().unwrap()).unwrap();
     let mut state = WorldState::new();
@@ -651,7 +651,6 @@ fn check_source_fanout(label: &str, files: Vec<String>) -> Vec<String> {
         );
     }
     let uri = root.join("f0.R").unwrap();
-    let budget_ms = 750;
     let deadline = Duration::from_millis(budget_ms).mul_f64(ci_factor());
     let token = tokio_util::sync::CancellationToken::new();
     let cancel = DiagCancelToken::from_token(token.clone());
@@ -680,7 +679,7 @@ fn budget_source_fanout_1500_missing() {
         .map(|i| format!("source(\"nope{i}.R\")\n"))
         .collect();
     code.push_str("unknown_after_sources\n");
-    let messages = check_source_fanout("1500 missing sources", vec![code]);
+    let messages = check_source_fanout("1500 missing sources", 750, vec![code]);
     assert!(
         messages
             .iter()
@@ -697,7 +696,7 @@ fn budget_source_fanout_1000_children() {
     code.push_str("x1 + x1000\n");
     let mut files = vec![code];
     files.extend((1..=1000).map(|i| format!("x{i} <- 1\n")));
-    let messages = check_source_fanout("1000 sourced children", files);
+    let messages = check_source_fanout("1000 sourced children", 750, files);
     assert!(messages.iter().any(|m| m.contains("sourced on line 1001")));
     assert_eq!(
         messages
@@ -716,9 +715,13 @@ fn budget_source_fanout_mixed_children() {
     code.push_str("x1() + x1200\n");
     let mut files = vec![code, "x1 <- function() 1\n".into()];
     files.extend((2..=1200).map(|i| format!("x{i} <- 1\n")));
-    let messages = check_source_fanout("function and value leaves", files);
+    let messages = check_source_fanout("function and value leaves", 750, files);
     assert!(messages.is_empty(), "{messages:?}");
 }
+
+/// A walk that spends the whole cyclic work budget stops after 1.1 to 1.5
+/// seconds in a release build by design, so these runs get more room.
+const EXHAUSTING_BUDGET_MS: u64 = 2000;
 
 fn check_mutual_bindings(n: usize) {
     let files = (0..n)
@@ -734,7 +737,9 @@ fn check_mutual_bindings(n: usize) {
             code
         })
         .collect();
-    let messages = on_analysis_stack(|| check_source_fanout("mutual sources with bindings", files));
+    let messages = on_analysis_stack(|| {
+        check_source_fanout("mutual sources with bindings", EXHAUSTING_BUDGET_MS, files)
+    });
     assert!(
         messages
             .iter()
@@ -805,7 +810,12 @@ fn check_fanout_file(root: &std::path::Path, file: &str, label: &str, truncated:
         .args(["check", "--no-color", file])
         .output()
         .unwrap();
-    assert_within_budget(label, start.elapsed(), 1500);
+    let budget_ms = if truncated {
+        EXHAUSTING_BUDGET_MS
+    } else {
+        1500
+    };
+    assert_within_budget(label, start.elapsed(), budget_ms);
     assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.contains("cyclic source()"), truncated, "{stdout}");
@@ -823,9 +833,9 @@ fn budget_source_fanout_after_cyclic_cutoff() {
     let root = dir.path();
     // The first branch exhausts the budget. The independent second branch
     // doubles at each level if completed results stop entering the memo.
-    for i in 0..7 {
+    for i in 0..8 {
         let mut code = String::new();
-        for j in 0..7 {
+        for j in 0..8 {
             if i != j {
                 writeln!(code, "source(\"m{j}.R\")").unwrap();
             }
@@ -1125,7 +1135,8 @@ fn budget_source_fanout_50_mutual() {
                 .collect()
         })
         .collect();
-    let messages = on_analysis_stack(|| check_source_fanout("50 mutually sourcing files", files));
+    let messages =
+        on_analysis_stack(|| check_source_fanout("50 mutually sourcing files", 750, files));
     assert!(
         messages
             .iter()

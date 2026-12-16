@@ -162,7 +162,7 @@ fn mutual_sources_with_empty_library(count: usize) -> tempfile::TempDir {
 }
 
 fn conditional_loader_cycle() -> tempfile::TempDir {
-    let dir = mutual_sources_with_empty_library(6);
+    let dir = mutual_sources_with_empty_library(7);
     let root = dir.path();
     std::fs::write(root.join("g.R"), "source(\"g.R\")\nlibrary(shiny)\n").unwrap();
     std::fs::write(
@@ -227,7 +227,7 @@ fn conditional_package_probes_share_one_file_budget() {
         "{short}"
     );
     assert!(!short.contains("cyclic source()"), "{short}");
-    let long = check_loads(30);
+    let long = check_loads(60);
     assert!(long.contains("cyclic source()"), "{long}");
     assert!(long.contains("zzzzFirstPackage"), "{long}");
     assert!(!long.contains("zzzzLastPackage"), "{long}");
@@ -274,7 +274,7 @@ fn truncated_cycle_cannot_hide_a_leaf_and_blame_the_caller() {
         // the budget, which this graph's short files alone don't.
         let mut code = format!("{code}\n");
         if name.starts_with('f') {
-            for i in 0..150 {
+            for i in 0..600 {
                 writeln!(code, "pad_{name}_{i} <- {i}").unwrap();
             }
         }
