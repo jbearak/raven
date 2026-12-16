@@ -298,12 +298,13 @@ impl RHighlighter {
     }
 
     fn spans(&self, line: &str) -> Vec<(usize, usize, Style)> {
-        // Brackets nested past what tree-sitter-r can parse would take
-        // seconds per keystroke to parse into syntax errors; leave them plain.
-        if crate::parser_pool::check_brackets(line).is_err() {
-            return Vec::new();
-        }
-        let Some(tree) = self.parser.borrow_mut().parse(line, None) else {
+        // Text the parser cannot finish quickly (brackets nested past what
+        // tree-sitter-r can parse, or a parse past its work budget) would
+        // take seconds per keystroke to parse into syntax errors; leave it
+        // plain.
+        let parsed =
+            crate::parser_pool::parse_within_budget(&mut self.parser.borrow_mut(), line, None);
+        let Ok(tree) = parsed else {
             return Vec::new();
         };
         let mut spans = Vec::new();

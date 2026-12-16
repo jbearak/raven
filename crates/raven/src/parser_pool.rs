@@ -4,8 +4,10 @@
 // Thread-local parser pool for efficient parser reuse
 //
 
-use std::cell::RefCell;
-use tree_sitter::{Parser, Tree};
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::ops::ControlFlow;
+use tree_sitter::{ParseOptions, ParseState, Parser, Tree};
 
 thread_local! {
     static PARSER: RefCell<Parser> = RefCell::new({
@@ -36,6 +38,9 @@ pub(crate) enum NestingError {
     /// Brackets nest deeper than tree-sitter-r can parse, so the text was
     /// never parsed; see [`check_brackets`].
     Brackets { depth: usize, limit: usize },
+    /// Parsing the `bytes` bytes of text took more work than its budget
+    /// allows, so the parse was stopped; see [`parse_within_budget`].
+    Work { bytes: usize },
 }
 
 impl NestingError {
@@ -47,17 +52,20 @@ impl NestingError {
             Self::Brackets { depth, limit } => {
                 format!("brackets nested {depth} deep, limit {limit}")
             }
+            Self::Work { bytes } => {
+                format!("parse work over the limit for a file of {bytes} bytes")
+            }
         }
     }
 }
 
 impl std::fmt::Display for NestingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "File is nested too deeply to analyze ({})",
-            self.detail()
-        )
+        let problem = match self {
+            Self::Tree { .. } | Self::Brackets { .. } => "nested too deeply to analyze",
+            Self::Work { .. } => "too costly to parse",
+        };
+        write!(f, "File is {problem} ({})", self.detail())
     }
 }
 
@@ -70,10 +78,146 @@ pub(crate) fn parse_r_with_old_tree(
     text: &str,
     old_tree: Option<&Tree>,
 ) -> Result<Tree, NestingError> {
-    check_brackets(text)?;
-    let tree = with_parser(|parser| parser.parse(text, old_tree))
-        .expect("the R parser has a language and no timeout");
+    let tree = with_parser(|parser| parse_within_budget(parser, text, old_tree))?;
     check_depth(tree)
+}
+
+/// Parse R `text` with `parser`, which must have tree-sitter-r's language,
+/// refusing what the parser cannot finish in bounded time: brackets nested
+/// past [`MAX_OPEN_BRACKETS`] ([`check_brackets`]), and any parse that
+/// outgrows [`work_budget`].
+///
+/// After a syntax error, tree-sitter-r can skip a closer without popping its
+/// opener, so text whose every line nests one bracket deep can still fill the
+/// parser's bracket stack, which the pre-scan cannot see. Error recovery past
+/// that is quadratic: `f(if)` repeated 16,000 times took 7 seconds to parse
+/// in a release build, and `raven check`, which parses a file several times,
+/// 44. Each step of that recovery copies the children of an ever larger error
+/// node into a new one, and counts as a single operation, so tree-sitter's
+/// operation count, which its progress callback reports in steps of 100,
+/// grows only linearly. The bytes those copies reallocate grow with the real
+/// cost. The budget is on those bytes, counted by the allocator
+/// [`install_allocation_counter`] installs, so the cutoff does not depend on
+/// the machine or its load.
+pub(crate) fn parse_within_budget(
+    parser: &mut Parser,
+    text: &str,
+    old_tree: Option<&Tree>,
+) -> Result<Tree, NestingError> {
+    check_brackets(text)?;
+    install_allocation_counter();
+    let budget = work_budget(text.len());
+    let start = reallocated();
+    let mut over_budget = |_: &ParseState| {
+        if reallocated().wrapping_sub(start) > budget {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let bytes = text.as_bytes();
+    let tree = parser.parse_with_options(
+        &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
+        old_tree,
+        Some(ParseOptions::new().progress_callback(&mut over_budget)),
+    );
+    tree.ok_or_else(|| {
+        // A stopped parse stays pending in the parser, and the next call
+        // would resume it instead of parsing its own text.
+        parser.reset();
+        NestingError::Work { bytes: text.len() }
+    })
+}
+
+/// Bytes [`REALLOCATED`] may grow by while parsing `len` bytes of R: 4 MiB,
+/// plus 4,096 per byte of text.
+///
+/// Ordinary R counts well under one byte per byte of text: every R file in
+/// the repository's corpora and in the sources of mgcv, data.table, survival,
+/// Matrix, ggplot2, dplyr, shiny, and other CRAN packages, the largest of
+/// them with an unclosed bracket or quote typed in, at most 14, and a call
+/// with 400,000 arguments none. The most measured is 157, for 200,000 lines
+/// of `x <- )`, a syntax error on every line. Quadratic recovery passes 4,096
+/// bytes per byte early: the parse of `f(if)` repeated 16,000 times is
+/// stopped after about 0.2 seconds, and of `x <- f(})` on 16,000 lines after
+/// about 0.5, where they took 7 and 2 seconds to finish.
+/// `ordinary_code_parses_identically_far_inside_the_work_budget` holds the
+/// corpus and the dense shapes to an eighth of this.
+fn work_budget(len: usize) -> u64 {
+    const BASE: u64 = 4 << 20;
+    const PER_BYTE: u64 = 4096;
+    BASE.saturating_add(PER_BYTE.saturating_mul(len as u64))
+}
+
+thread_local! {
+    /// Bytes tree-sitter has reallocated on this thread, in blocks of at
+    /// least [`COUNTED_FROM`] bytes, through the `realloc`
+    /// [`install_allocation_counter`] installs. Only differences are read,
+    /// so it never needs resetting. Const-initialized and without a
+    /// destructor, so the allocator can read it at any point in a thread's
+    /// life.
+    static REALLOCATED: Cell<u64> = const { Cell::new(0) };
+}
+
+fn reallocated() -> u64 {
+    REALLOCATED.with(Cell::get)
+}
+
+/// The smallest reallocation [`REALLOCATED`] counts.
+///
+/// tree-sitter builds a node's child list by growing an array, then grows it
+/// once more to hold the node itself, all with `realloc`. Runaway recovery
+/// shows as ever larger such arrays. Ordinary nodes have a few children each,
+/// since tree-sitter balances long repetitions into trees, so their arrays are
+/// small. Counting only large ones leaves ordinary R near zero and spares
+/// nearly every reallocation the thread-local update.
+const COUNTED_FROM: usize = 256;
+
+/// tree-sitter's `realloc`, counting into [`REALLOCATED`].
+///
+/// Only `realloc` is replaced: wrapping `malloc` as well cost on-type
+/// indentation 1% of its time, an extra call on each of the 55,000
+/// allocations one reparse of a 10,000-line file makes, and counted nothing
+/// the budget needs.
+unsafe extern "C" fn counting_realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
+    unsafe extern "C" {
+        fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
+    }
+    if size >= COUNTED_FROM {
+        REALLOCATED.with(|total| total.set(total.get().wrapping_add(size as u64)));
+    }
+    // SAFETY: tree-sitter passes a block from the C runtime's allocator,
+    // which `realloc` may resize.
+    let resized = unsafe { realloc(ptr, size) };
+    // tree-sitter's default `realloc` aborts when the C runtime's fails, and
+    // the parser relies on that.
+    if resized.is_null() && size > 0 {
+        std::process::abort();
+    }
+    resized
+}
+
+/// Route tree-sitter's reallocations through the counter that
+/// `parse_within_budget` reads. The wrapper calls the C runtime's `realloc`,
+/// which tree-sitter's default calls too, and every other allocator function
+/// stays the default, so blocks allocated before the switch are resized and
+/// freed correctly after it.
+///
+/// tree-sitter keeps the allocator in process-wide function pointers that
+/// every thread reads without synchronization, so `main` calls this before
+/// it starts any thread. Every budgeted parse calls it too, for tests and
+/// benches; after the first call it is one atomic load.
+pub fn install_allocation_counter() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        // SAFETY: the defaults stay for `malloc`, `calloc`, and `free`, and
+        // the new `realloc` resizes blocks with the C runtime's `realloc`, as
+        // the default does, so every block, from before or after, is resized
+        // and freed by the heap it came from.
+        unsafe {
+            tree_sitter::set_allocator(None, None, Some(counting_realloc), None);
+        }
+    });
 }
 
 /// Reject the tree before even the first package or metadata walk. Count
@@ -528,6 +672,108 @@ mod tests {
             "[",
         );
         assert!(parse_r(&quoted).is_ok());
+    }
+
+    /// After a syntax error, tree-sitter-r can skip `)` without popping its
+    /// `(`, so `f(if)` repeated fills the scanner's bracket stack while every
+    /// line nests one bracket deep. The pre-scan cannot see that, and error
+    /// recovery past it is quadratic: 16,000 repetitions took 7 seconds to
+    /// parse in a release build. The parse is stopped by its work budget
+    /// instead.
+    #[test]
+    fn parse_past_its_work_budget_is_stopped() {
+        let text = "f(if)".repeat(4000);
+        assert!(check_brackets(&text).is_ok());
+        let error = parse_r(&text).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "File is too costly to parse (parse work over the limit for a file of 20000 bytes)"
+        );
+
+        // An incremental reparse, as on-type indentation runs, is held to
+        // the same budget.
+        let mut old_tree = parse_r("x <- 1\n").unwrap();
+        old_tree.edit(&tree_sitter::InputEdit {
+            start_byte: 7,
+            old_end_byte: 7,
+            new_end_byte: 7 + text.len(),
+            start_position: tree_sitter::Point::new(1, 0),
+            old_end_position: tree_sitter::Point::new(1, 0),
+            new_end_position: tree_sitter::Point::new(1, text.len()),
+        });
+        let edited = format!("x <- 1\n{text}");
+        assert_eq!(
+            parse_r_with_old_tree(&edited, Some(&old_tree)).unwrap_err(),
+            NestingError::Work {
+                bytes: edited.len()
+            }
+        );
+    }
+
+    /// tree-sitter keeps a stopped parse pending and resumes it on the next
+    /// call, whatever text that call passes. The thread's parser must parse
+    /// the next file from scratch.
+    #[test]
+    fn a_stopped_parse_does_not_leak_into_the_next() {
+        let slow = "f(if)".repeat(4000);
+        let ordinary = "f <- function(x) {\n  g(x, y = 1)[[2]]\n}\n";
+        let fresh = || {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_r::LANGUAGE.into())
+                .unwrap();
+            parser.parse(ordinary, None).unwrap().root_node().to_sexp()
+        };
+        assert!(parse_r(&slow).is_err());
+        assert_eq!(parse_r(ordinary).unwrap().root_node().to_sexp(), fresh());
+    }
+
+    /// The budget changes no ordinary parse: every corpus file, a large
+    /// generated script, and the densest shapes measured parse to the tree an
+    /// unbudgeted parser builds, allocating under an eighth of the budget.
+    #[test]
+    fn ordinary_code_parses_identically_far_inside_the_work_budget() {
+        let function = |i: usize| {
+            format!(
+                "f{i} <- function(x, y = {i}) {{\n  z <- x + y * {i}\n  if (z > 10) {{\n    \
+                 out <- paste0(\"v\", z, collapse = \",\")\n  }} else {{\n    \
+                 out <- lapply(seq_len(z), function(k) k^2)\n  }}\n  \
+                 df <- data.frame(a = 1:3, b = c(\"x\", \"y\"))[df$a > 1, ]\n  out\n}}\n\
+                 res{i} <- f{i}(1) |> unlist()\n\n"
+            )
+        };
+        let script: String = (0..2000).map(function).collect();
+        let generated = [
+            // 24,000 lines, and the same with every line inside an unclosed
+            // call.
+            script.clone(),
+            format!("x <- c(\n{script}"),
+            // The densest valid code measured: one token per byte.
+            format!("x <- c({})\n", vec!["1"; 100_000].join(",")),
+            // The densest error recovery measured: one per line.
+            "x <- )\n".repeat(20_000),
+        ];
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_r::LANGUAGE.into())
+            .unwrap();
+        let mut checked = 0;
+        for code in corpus().into_iter().chain(generated) {
+            let head: String = code.chars().take(80).collect();
+            let before = reallocated();
+            let tree = with_parser(|budgeted| parse_within_budget(budgeted, &code, None));
+            let used = reallocated() - before;
+            let tree = tree.unwrap_or_else(|error| panic!("{error}: {head}"));
+            assert!(
+                used <= work_budget(code.len()) / 8,
+                "{used} bytes allocated for {} bytes of text: {head}",
+                code.len(),
+            );
+            let plain = parser.parse(&code, None).unwrap();
+            assert_eq!(tree.root_node().to_sexp(), plain.root_node().to_sexp());
+            checked += 1;
+        }
+        assert!(checked > 50, "only {checked} files checked");
     }
 
     /// Read with the BOM as a word byte, the first `r"(` would not open a raw

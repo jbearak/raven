@@ -89,6 +89,8 @@ fn trust_from_env() -> WorkspaceTrust {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Before any thread starts: tree-sitter's allocator is process-wide.
+    raven::parser_pool::install_allocation_counter();
     let mut trust = trust_from_env();
     // Accept the global flag on either side of a subcommand. The console
     // passes everything after --args verbatim to the user's R program.
