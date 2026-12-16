@@ -870,6 +870,8 @@ There are two modes:
 - **Plain `raven packages fetch`** computes the used set without R (a scan of your sources, plus `DESCRIPTION` `Depends`/`Imports`, valid package names in `renv.lock`, and transitive `Depends` from r-universe), skips base and recommended packages (known offline from the embedded base set), and fetches the rest from r-universe.
 - **`raven packages fetch --missing-only`** is an optimization. When R is present with a populated library, it skips packages that are already installed, since those resolve from your local R library in the same CI run. When R is absent or `.libPaths()` is empty, nothing is skipped and it fetches everything. Passing `--missing-only` without R is **never an error**.
 
+If a [cyclic source graph](cross-file.md#traversal-budgets-in-large-workspaces) prevents Raven from confirming that `pacman` is attached at a bare `p_load()` call, that call alone won't trigger a fetch, a missing-package warning, or a `--fail-on-missing` failure. `raven packages freeze --used` still includes those packages if they're installed.
+
 <a id="options-2"></a>
 
 #### Fetch options

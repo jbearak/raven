@@ -20306,9 +20306,7 @@ impl LanguageServer for Backend {
                         state.build_package_scope_snapshot(&[(revalidation_uri.clone(), last_line)])
                     }; // read lock released
 
-                    for (_, packages) in probe.packages_by_document() {
-                        all_packages.extend(packages);
-                    }
+                    all_packages.extend(probe.packages_to_warm());
                 }
 
                 if all_packages.is_empty() {
@@ -23499,9 +23497,7 @@ impl Backend {
         };
 
         let mut packages = direct_packages;
-        for (_, in_scope) in probe.packages_by_document() {
-            packages.extend(in_scope);
-        }
+        packages.extend(probe.packages_to_warm());
         packages.retain(|package| {
             is_valid_package_name(package) && !crate::package_library::is_load_all_sentinel(package)
         });
@@ -25737,9 +25733,7 @@ async fn prefetch_packages_for_open_documents_into(
             .flatten()
             .cloned(),
     );
-    for (_, packages) in probe.packages_by_document() {
-        all_pkgs.extend(packages);
-    }
+    all_pkgs.extend(probe.packages_to_warm());
 
     // `is_valid_package_name` already rejects the underscore-prefixed load_all()
     // sentinel; the explicit guard is defense-in-depth.
@@ -26122,14 +26116,30 @@ pub(crate) struct ScopeProbeSnapshot {
 }
 
 impl ScopeProbeSnapshot {
-    /// Packages visible at each document's final line, computed after
+    /// One incomplete probe is enough to warm every possible load in the
+    /// snapshot. Scan the inventory at most once, even for many open files.
+    fn packages_to_warm(&self) -> impl Iterator<Item = String> {
+        let mut fallback = Some(self.metadata_map.values());
+        self.packages_by_document()
+            .flat_map(move |(_, mut packages, truncated)| {
+                if truncated && let Some(metadata) = fallback.take() {
+                    for meta in metadata {
+                        packages.extend(meta.referenced_packages().map(str::to_owned));
+                    }
+                }
+                packages
+            })
+    }
+
+    /// Packages visible at each document's final line and whether the probe
+    /// exhausted its cyclic scope budget. Computed after
     /// releasing the state lock. Only timeline loads and targets worker
     /// declarations can pass packages along source edges. In their absence
     /// there is no need to enumerate paths through a cycle to recover the
     /// queried file's own package-mode and preamble contributions (#978).
     fn packages_by_document(
         &self,
-    ) -> impl Iterator<Item = (&Url, std::collections::HashSet<String>)> {
+    ) -> impl Iterator<Item = (&Url, std::collections::HashSet<String>, bool)> {
         use crate::cross_file::scope;
         let mut producers: Vec<_> = self
             .artifacts_map
@@ -26191,9 +26201,11 @@ impl ScopeProbeSnapshot {
                         &mut packages,
                     );
                 }
-                return (uri, packages);
+                return (uri, packages, false);
             }
-            let scope = scope::scope_at_position_with_graph_with_package_query_uri(
+            let mut cache = scope::ParentPrefixCache::new();
+            cache.start_diagnostic_pass();
+            let scope = scope::scope_at_position_with_graph_cached_with_package_query_uri(
                 uri,
                 *line,
                 u32::MAX,
@@ -26206,6 +26218,7 @@ impl ScopeProbeSnapshot {
                 false,
                 self.backward_dependencies,
                 &|| false,
+                &mut cache,
                 Some(&self.scope_contribution),
                 None,
                 None,
@@ -26213,7 +26226,7 @@ impl ScopeProbeSnapshot {
             );
             let mut packages = scope.inherited_packages;
             packages.extend(scope.loaded_packages);
-            (uri, packages)
+            (uri, packages, cache.truncated())
         })
     }
 }
@@ -26787,7 +26800,7 @@ async fn run_libpath_consumer(
 
                 let affected_uris: Vec<Url> = probe
                     .packages_by_document()
-                    .filter_map(|(uri, packages)| {
+                    .filter_map(|(uri, packages, truncated)| {
                         // The document store also covers function-local
                         // library() calls the final-line probe misses.
                         let scope_hit = packages.iter().any(|p| trigger_set.contains(p));
@@ -26796,7 +26809,7 @@ async fn run_libpath_consumer(
                             .get(uri)
                             .map(|pkgs| pkgs.iter().any(|p| trigger_set.contains(p)))
                             .unwrap_or(false);
-                        if scope_hit || doc_hit {
+                        if truncated || scope_hit || doc_hit {
                             Some(uri.clone())
                         } else {
                             None
@@ -35798,7 +35811,7 @@ mod refresh_packages_tests {
             "closed parent must be included in snapshot metadata_map"
         );
 
-        let (_, packages) = snapshot.packages_by_document().next().unwrap();
+        let (_, packages, _) = snapshot.packages_by_document().next().unwrap();
         assert!(packages.contains("dplyr"));
 
         // Verify scope resolution using the snapshot discovers inherited packages.
@@ -35877,6 +35890,35 @@ mod refresh_packages_tests {
     }
 
     #[test]
+    fn truncated_package_probe_keeps_loads_beyond_the_cycle() {
+        let mut state = crate::state::WorldState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| Url::from_file_path(dir.path().join(name)).unwrap();
+        let mut add = |name: &str, text: &str| {
+            let uri = file(name);
+            state.open_document(uri.clone(), text, Some(1));
+            state.cross_file_graph.update_file(
+                &uri,
+                &crate::cross_file::extract_metadata(text),
+                None,
+                |_| None,
+            );
+        };
+        for i in 0..6 {
+            let code: String = (0..6)
+                .filter(|&j| i != j)
+                .map(|j| format!("source('f{j}.R')\n"))
+                .collect();
+            add(&format!("f{i}.R"), &code);
+        }
+        add("g.R", "source('g.R')\nlibrary(shiny)");
+        add("main.R", &("source('f0.R')\n".repeat(3) + "source('g.R')"));
+        let probe = state.build_package_scope_snapshot(&[(file("main.R"), 3)]);
+        assert!(probe.packages_by_document().next().unwrap().2);
+        assert!(probe.packages_to_warm().any(|pkg| pkg == "shiny"));
+    }
+
+    #[test]
     fn package_probe_skips_disconnected_cycle_with_other_open_loads() {
         use crate::cross_file::scope::FORWARD_CHILD_COMPUTE_COUNT;
         let mut state = crate::state::WorldState::new();
@@ -35898,7 +35940,10 @@ mod refresh_packages_tests {
         }
         let probe = state.build_package_scope_snapshot(&[(file("a.R"), 0), (file("other.R"), 0)]);
         let before = FORWARD_CHILD_COMPUTE_COUNT.get();
-        let packages: std::collections::HashMap<_, _> = probe.packages_by_document().collect();
+        let packages: std::collections::HashMap<_, _> = probe
+            .packages_by_document()
+            .map(|(uri, packages, _)| (uri, packages))
+            .collect();
         assert!(packages[&file("other.R")].contains("stats"));
         assert!(packages[&file("a.R")].is_empty());
         assert_eq!(FORWARD_CHILD_COMPUTE_COUNT.get(), before);
@@ -35924,7 +35969,7 @@ mod refresh_packages_tests {
         probe.scope_contribution.rprofile_root = Some(dir.path().to_owned());
         probe.scope_contribution.rprofile_attached_packages =
             std::sync::Arc::new(std::collections::BTreeSet::from(["profile_pkg".to_owned()]));
-        let (uri, packages) = probe.packages_by_document().next().unwrap();
+        let (uri, packages, _) = probe.packages_by_document().next().unwrap();
         assert_eq!(uri, &a);
         assert_eq!(
             packages,
