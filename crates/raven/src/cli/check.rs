@@ -1768,9 +1768,9 @@ fn footer_stream(format: OutputFormat) -> FooterStream {
 /// Build the cross-file traversal-budget note for `raven check`, or `None` if
 /// no traversal was truncated (issue #473).
 ///
-/// The neighborhood's visited and depth limits apply to graph discovery.
-/// The cyclic frame limit applies to subsequent scope queries on snapshots.
-/// Any of these can drop bindings and produce spurious undefined names.
+/// The neighborhood's visited and depth limits can hide bindings during
+/// graph discovery. A later cyclic scope cutoff skips the affected file's
+/// undefined-variable and source-order checks.
 fn format_traversal_budget_note(state: &crate::state::WorldState) -> Option<String> {
     let visited_trunc = state.cross_file_graph.visited_budget_truncations();
     let depth_trunc = state.cross_file_graph.depth_truncations();
@@ -1799,10 +1799,7 @@ fn format_traversal_budget_note(state: &crate::state::WorldState) -> Option<Stri
         ));
     }
     if frame_trunc > 0 {
-        lines.push(format!(
-            "cyclic source() resolution reached the limit of {} recursive steps per file analysis. Some bindings may be missing and undefined-variable warnings may be false positives. Break the source() cycle to restore complete analysis.",
-            crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT
-        ));
+        lines.push(crate::cross_file::scope::cyclic_scope_budget_note());
     }
     // Blank line between the sub-notes so they read as distinct paragraphs
     // in the footer (which carries no header and no per-note prefix).
@@ -2577,6 +2574,7 @@ mod tests {
         snapshot.clone().record_scope_frame_truncation();
         let note = super::format_traversal_budget_note(&state).unwrap();
         assert!(note.contains("cyclic source()"));
+        assert!(note.contains("Some diagnostics were skipped"));
         assert!(note.contains("per file analysis"));
         assert!(note.contains(&crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT.to_string()));
         assert!(!note.contains("maxChainDepth"));

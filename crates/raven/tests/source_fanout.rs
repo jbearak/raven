@@ -1,4 +1,4 @@
-//! A small source cycle must not cut off unrelated parent prefixes (#978).
+//! Cyclic scope budgets and source-order diagnostics (#978).
 
 use std::fmt::Write;
 use std::process::Command;
@@ -28,13 +28,17 @@ fn check_steps(count: usize, prelude: &str, step_source: &str, term: &str, files
     check_cycle(dir.path(), 2, false);
 }
 
-fn check_cycle(root: &std::path::Path, expected: usize, truncated: bool) {
+fn check(root: &std::path::Path) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_raven"))
         .current_dir(root)
         .args(["check", ".", "--no-color"])
         .output()
         .unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn check_cycle(root: &std::path::Path, expected: usize, truncated: bool) {
+    let stdout = check(root);
     assert_eq!(
         stdout.matches("Circular dependency:").count(),
         expected,
@@ -79,11 +83,11 @@ fn cyclic_hub_shared_by_forty_steps() {
     );
 }
 
-fn mutual_sources() -> tempfile::TempDir {
+fn mutual_sources(count: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    for i in 0..10 {
+    for i in 0..count {
         let mut code = format!("v{i} <- {i}\n");
-        for j in 0..10 {
+        for j in 0..count {
             if i != j {
                 writeln!(code, "source(\"f{j}.R\")").unwrap();
             }
@@ -96,7 +100,7 @@ fn mutual_sources() -> tempfile::TempDir {
 
 #[test]
 fn depth_limited_cycle_with_only_local_uses_needs_no_budget_note() {
-    let dir = mutual_sources();
+    let dir = mutual_sources(10);
     std::fs::write(
         dir.path().join("raven.toml"),
         "[crossFile]\nmaxChainDepth = 4\n",
@@ -107,7 +111,7 @@ fn depth_limited_cycle_with_only_local_uses_needs_no_budget_note() {
 
 #[test]
 fn cyclic_cutoff_still_follows_later_acyclic_sources() {
-    let dir = mutual_sources();
+    let dir = mutual_sources(10);
     std::fs::write(
         dir.path().join("main.R"),
         "source(\"f0.R\")\nsource(\"end.R\")\nprint(after_cycle)\n",
@@ -116,4 +120,136 @@ fn cyclic_cutoff_still_follows_later_acyclic_sources() {
     std::fs::write(dir.path().join("end.R"), "source(\"tail.R\")\n").unwrap();
     std::fs::write(dir.path().join("tail.R"), "after_cycle <- 1\n").unwrap();
     check_cycle(dir.path(), 10, true);
+}
+
+#[test]
+fn late_cutoff_withholds_earlier_undefined_findings_only() {
+    let dir = mutual_sources(10);
+    // Target reads produce an undefined-variable finding before the scope walk.
+    std::fs::write(
+        dir.path().join("_targets.R"),
+        "source(\"f0.R\")\nprint(unresolved_name)\ntargets::tar_read(missing_target)\n\
+         list(targets::tar_target(known_target, 1))\nsource(\"absent.R\")\n",
+    )
+    .unwrap();
+    let stdout = check(dir.path());
+    assert!(stdout.contains("cyclic source()"), "{stdout}");
+    assert!(stdout.contains("[unresolved-source-path]"), "{stdout}");
+    assert!(!stdout.contains("[undefined-variable]"), "{stdout}");
+}
+
+#[test]
+fn truncated_cycle_cannot_hide_a_leaf_and_blame_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    // f2 is outside the cycle. Reaching lv0 in leaf0 requires crossing it.
+    for (name, code) in [
+        (
+            "f0",
+            "source(\"leaf0.R\")\nsource(\"f1.R\")\nsource(\"f1.R\")",
+        ),
+        (
+            "f1",
+            "source(\"f3.R\")\nsource(\"f9.R\")\nsource(\"f7.R\", local = TRUE)",
+        ),
+        (
+            "f2",
+            "source(\"leaf1.R\")\nsource(\"f4.R\")\nif (!exists(\"v2\")) source(\"f5.R\")\nprint(v3 + lv0)\nsource(\"leaf2.R\")\nsource(\"f0.R\")",
+        ),
+        ("f3", "source(\"f9.R\")\nsource(\"f5.R\")"),
+        ("f4", "source(\"f7.R\")\nsource(\"leaf0.R\")"),
+        (
+            "f5",
+            "source(\"leaf0.R\")\nsource(\"f6.R\")\nlibrary(tools)\nif (!exists(\"v3\")) source(\"f9.R\")\nif (!exists(\"v3\")) source(\"f0.R\")\nsource(\"f8.R\")",
+        ),
+        ("f6", "source(\"leaf2.R\")"),
+        (
+            "f7",
+            "source(\"leaf0.R\")\nsource(\"leaf1.R\")\nsource(\"f3.R\")",
+        ),
+        (
+            "f8",
+            "source(\"leaf1.R\")\nsource(\"f4.R\")\nsource(\"f3.R\")",
+        ),
+        ("f9", "source(\"leaf2.R\")"),
+        ("leaf0", "lv0 <- 0\nsource(\"leaf1.R\")"),
+        ("leaf1", "library(grid)\nsource(\"leaf2.R\")"),
+        ("leaf2", "library(splines)"),
+    ] {
+        std::fs::write(dir.path().join(format!("{name}.R")), format!("{code}\n")).unwrap();
+    }
+    check_cycle(dir.path(), 7, true);
+}
+
+#[test]
+fn truncated_helpers_do_not_blame_later_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.R"), "cfg <- list(n = 1)\n").unwrap();
+    let names = ["load", "clean", "model", "plot", "report", "utils"];
+    for (i, name) in names.iter().enumerate() {
+        let next = names[(i + 1) % names.len()];
+        let mut code =
+            format!("source(\"config.R\")\n{name}_data <- function(x) {next}_data(x) + {i}\n");
+        for other in names {
+            if other != *name {
+                writeln!(code, "source(\"{other}.R\")").unwrap();
+            }
+        }
+        std::fs::write(dir.path().join(format!("{name}.R")), code).unwrap();
+    }
+    check_cycle(dir.path(), 6, true);
+}
+
+#[test]
+fn selective_module_cycle_does_not_spend_scope_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
+    write("main.R", "source(\"a.R\")\nprint(final_val)\n");
+    write(
+        "a.R",
+        &("source(\"b.R\")\n".repeat(20) + "source(\"late.R\")\n"),
+    );
+    write("b.R", &"source(\"c.R\")\n".repeat(20));
+    write("c.R", &"source(\"d.R\")\n".repeat(20));
+    write("d.R", "external_reader <- function() {box::use(./a)}\n");
+    write("late.R", "source(\"d.R\")\nfinal_val <- 2\n");
+    // The dependency check still reports a cycle for each of the five files.
+    check_cycle(dir.path(), 5, false);
+}
+
+#[test]
+fn provenance_queries_share_one_file_budget() {
+    let dir = mutual_sources(5);
+    std::fs::write(dir.path().join("tail.R"), "future_export <- 2\n").unwrap();
+    let main = dir.path().join("main.R");
+    let mut code = String::from("source(\"f0.R\")\nprint(future_export)\nsource(\"tail.R\")\n");
+    std::fs::write(&main, &code).unwrap();
+    let single = check(dir.path());
+    assert!(single.contains("used before it's available"), "{single}");
+    assert!(!single.contains("cyclic source()"), "{single}");
+
+    // Each pre-call query fits on its own. Together they exhaust the budget.
+    code.push_str(&"source(\"tail.R\")\n".repeat(30));
+    code.push_str("another_missing # raven: expect[undefined-variable]\n");
+    std::fs::write(main, code).unwrap();
+    std::fs::write(dir.path().join("other.R"), "unrelated_missing\n").unwrap();
+    let stdout = check(dir.path());
+    assert!(stdout.contains("cyclic source()"), "{stdout}");
+    assert!(!stdout.contains("future_export"), "{stdout}");
+    assert!(!stdout.contains("[unused-suppression]"), "{stdout}");
+    assert!(
+        stdout.contains("unrelated_missing is not defined"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn same_line_local_use_needs_no_budget_note() {
+    let dir = mutual_sources(10);
+    let mut code = String::new();
+    for j in 1..10 {
+        writeln!(code, "source(\"f{j}.R\")").unwrap();
+    }
+    code.push_str("v0 <- 0; w0 <- v0\n");
+    std::fs::write(dir.path().join("f0.R"), code).unwrap();
+    check_cycle(dir.path(), 10, false);
 }

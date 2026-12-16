@@ -2257,6 +2257,10 @@ impl DiagnosticsSnapshot {
         self.rmd_declared_params && name == "params"
     }
 
+    fn scope_truncated(&self) -> bool {
+        self.parent_prefix_cache.borrow().truncated()
+    }
+
     /// Resolve cross-file scope from pre-collected snapshot data.
     ///
     /// Routes through `scope_at_position_with_graph_cached` so STEP 1 (the
@@ -2613,6 +2617,11 @@ fn diagnostics_from_snapshot_counting(
 
     let mut diagnostics = Vec::new();
 
+    snapshot
+        .parent_prefix_cache
+        .borrow_mut()
+        .start_diagnostic_pass();
+
     // F2 Step 3: the `unused-suppression` sweep. Active when any `expect`
     // directive is present (always reported) OR the project-wide
     // `reportUnusedSuppressions` setting is on (reports every ignore too). When
@@ -2817,7 +2826,9 @@ fn diagnostics_from_snapshot_counting(
     }
 
     // Undefined variable diagnostics
-    if let Some(severity) = snapshot.cross_file_config.undefined_variable_severity {
+    if !snapshot.scope_truncated()
+        && let Some(severity) = snapshot.cross_file_config.undefined_variable_severity
+    {
         collect_undefined_variables_from_snapshot(
             snapshot,
             uri,
@@ -2843,6 +2854,17 @@ fn diagnostics_from_snapshot_counting(
         return None;
     }
 
+    let truncated = snapshot.scope_truncated();
+    if truncated {
+        // A late cutoff invalidates this file's entire undefined-variable
+        // check, including earlier source-order and target-read findings.
+        diagnostics.retain(|d| {
+            !crate::diagnostic_code::diagnostic_has_code(
+                &d.code,
+                crate::diagnostic_code::UNDEFINED_VARIABLE,
+            )
+        });
+    }
     *scope_counts = PassScopeCounts::of(&scopes);
     log::trace!(
         "Diagnostics computed in {}ms (scope resolution: {}ms, {} scope cache entries, {} use entries)",
@@ -2894,8 +2916,19 @@ fn diagnostics_from_snapshot_counting(
             snapshot.cross_file_config.mixed_logical_severity,
             snapshot.cross_file_config.condition_assignment_severity,
         ));
+        // A skipped check cannot prove that its suppression was unused.
+        let checkable = snapshot
+            .directive_meta
+            .suppression_directives
+            .iter()
+            .filter(|d| {
+                !truncated
+                    || !d
+                        .what
+                        .covers(Some(crate::diagnostic_code::UNDEFINED_VARIABLE))
+            });
         collect_unused_suppression_diagnostics(
-            &snapshot.directive_meta.suppression_directives,
+            checkable,
             &suppressed_pairs,
             report_unused_all,
             &mut diagnostics,
@@ -8182,7 +8215,9 @@ fn collect_max_depth_diagnostics_from_snapshot(
         };
 
     let empty_base_exports = HashSet::new();
-    let scope_result = scope::scope_at_position_with_graph_with_package_query_uri(
+    // The EOF probe shares the file's budget but has distinct scope inputs.
+    let mut cache = snapshot.parent_prefix_cache.borrow().isolated();
+    let scope_result = scope::scope_at_position_with_graph_cached_with_package_query_uri(
         uri,
         u32::MAX,
         u32::MAX,
@@ -8195,6 +8230,7 @@ fn collect_max_depth_diagnostics_from_snapshot(
         false,
         snapshot.cross_file_config.backward_dependencies,
         &|| cancel.is_cancelled(),
+        &mut cache,
         Some(&snapshot.scope_contribution),
         // No `data()` alias expansion (issue #429): this pass only reads
         // `scope_result.depth_exceeded`, never `scope.symbols`.
@@ -9032,8 +9068,8 @@ fn collect_namespace_member_diagnostics_from_snapshot(
 /// `what` covers. An unused `Expect` is always reported; an unused `Ignore` is
 /// reported only when `report_all` (the `reportUnusedSuppressions` setting) is
 /// enabled. The hint is anchored at the directive's own line.
-fn collect_unused_suppression_diagnostics(
-    directives: &[crate::cross_file::types::SuppressionDirective],
+fn collect_unused_suppression_diagnostics<'a>(
+    directives: impl IntoIterator<Item = &'a crate::cross_file::types::SuppressionDirective>,
     suppressed: &[(u32, String)],
     report_all: bool,
     diagnostics: &mut Vec<Diagnostic>,
@@ -9312,7 +9348,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         for group in lookups.chunk_by(|a, b| a.0 == b.0) {
             let mut point = None;
             for &(key, name, lookup) in group {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || snapshot.scope_truncated() {
                     return;
                 }
                 match lookup {
@@ -9351,7 +9387,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     });
 
     for (idx, (name, usage_line, usage_col, usage_node)) in usages.iter().enumerate() {
-        if idx & 63 == 0 && cancel.is_cancelled() {
+        if idx & 63 == 0 && (cancel.is_cancelled() || snapshot.scope_truncated()) {
             return;
         }
 
@@ -10376,21 +10412,26 @@ fn first_direct_exports(snapshot: &DiagnosticsSnapshot, uri: &Url) -> HashMap<St
 /// On a cycle, avoid a potentially truncated walk when every use is
 /// already bound by an earlier top-level definition. Ordinary forward
 /// sources only fill missing names. Removals, local sources and other
-/// effects require the normal resolver. Compare the effect line, not the
-/// assignment anchor: an assignment does not bind its own RHS.
-fn uses_only_earlier_bindings(artifacts: &scope::ScopeArtifacts, used: &[(String, Node)]) -> bool {
+/// effects require the normal resolver. Compare UTF-16 effect positions so
+/// a definition covers later statements on its line but excludes its own RHS.
+fn uses_only_earlier_bindings(
+    artifacts: &scope::ScopeArtifacts,
+    used: &[(String, Node)],
+    lines: &scope::LineIndex<'_>,
+) -> bool {
     let mut bound = HashMap::new();
     for event in &artifacts.timeline {
         match event {
             scope::ScopeEvent::Def {
                 symbol,
                 visible_from_line,
+                visible_from_column,
                 function_scope: None,
                 ..
             } => {
                 bound
                     .entry(symbol.name.as_ref())
-                    .or_insert(*visible_from_line);
+                    .or_insert((*visible_from_line, *visible_from_column));
             }
             scope::ScopeEvent::Source { source, .. } if source.inherits_symbols() => {}
             _ => return false,
@@ -10399,7 +10440,7 @@ fn uses_only_earlier_bindings(artifacts: &scope::ScopeArtifacts, used: &[(String
     used.iter().all(|(name, node)| {
         bound
             .get(name.as_str())
-            .is_some_and(|&line| (line as usize) < node.start_position().row)
+            .is_some_and(|&effect| effect <= scope::node_start_position_utf16(*node, lines))
     })
 }
 
@@ -10502,36 +10543,19 @@ fn collect_undefined_variables_from_snapshot(
     // A file can consist entirely of source() calls. These names never
     // produce a finding here, so discard them before building either scope.
     used.retain(|(name, _)| !is_reserved_word(name) && !is_builtin(name));
-    if used.is_empty()
-        || (snapshot.cross_file_graph.cyclic_files().contains(uri)
-            && snapshot.source_effects() == SourceEffects::Bindings
-            && snapshot
-                .artifacts_map
-                .get(uri)
-                .is_some_and(|a| uses_only_earlier_bindings(a, &used)))
+    if used.is_empty() {
+        return;
+    }
+    let lines = scope::LineIndex::new(text);
+    if snapshot.cross_file_graph.cyclic_files().contains(uri)
+        && snapshot.source_effects() == SourceEffects::Bindings
+        && snapshot
+            .artifacts_map
+            .get(uri)
+            .is_some_and(|a| uses_only_earlier_bindings(a, &used, &lines))
     {
         return;
     }
-
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-
-    let get_line = |row: usize| -> &str {
-        if row >= line_starts.len() {
-            return "";
-        }
-        let start = line_starts[row];
-        let end = if row + 1 < line_starts.len() {
-            line_starts[row + 1].saturating_sub(1).min(text.len())
-        } else {
-            text.len()
-        };
-        if start > text.len() || end > text.len() || start > end {
-            return "";
-        }
-        &text[start..end]
-    };
 
     let package_loader_call_end_offsets = collect_package_loader_call_end_offsets(text);
     let random_seed_initializer_end_offsets =
@@ -10649,7 +10673,7 @@ fn collect_undefined_variables_from_snapshot(
         }
 
         for (idx, (name, usage_node)) in used.into_iter().enumerate() {
-            if idx & 63 == 0 && cancel.is_cancelled() {
+            if idx & 63 == 0 && (cancel.is_cancelled() || snapshot.scope_truncated()) {
                 return;
             }
 
@@ -10707,7 +10731,7 @@ fn collect_undefined_variables_from_snapshot(
 
             // Compute usage_col_utf16 once per iteration; subsequent checks
             // share it.
-            let usage_line_text = get_line(usage_node.start_position().row);
+            let usage_line_text = lines.get_line(usage_node.start_position().row);
             let usage_col_utf16 =
                 byte_offset_to_utf16_column(usage_line_text, usage_node.start_position().column);
 
@@ -10931,8 +10955,8 @@ fn collect_undefined_variables_from_snapshot(
                 }
             }
 
-            let start_line_text = get_line(usage_node.start_position().row);
-            let end_line_text = get_line(usage_node.end_position().row);
+            let start_line_text = lines.get_line(usage_node.start_position().row);
+            let end_line_text = lines.get_line(usage_node.end_position().row);
             let start_col =
                 byte_offset_to_utf16_column(start_line_text, usage_node.start_position().column);
             let end_col =

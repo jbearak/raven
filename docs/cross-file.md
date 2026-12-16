@@ -508,9 +508,9 @@ Two settings limit how much of the `source()` graph Raven explores.
 - **`raven.crossFile.maxTransitiveDependentsVisited`** (default `50000`): the most files Raven visits while building one file's neighborhood.
 - **`raven.crossFile.maxChainDepth`** (default `64`): the deepest chain Raven follows.
 
-A cycle can send Raven through the same files in many different orders. Raven allows 8,192 recursive steps per file analysis for files in a cycle, including repeat visits. Steps through files outside the cycle don't count toward this fixed limit. Raven still checks definitions in the file you opened.
+A cycle can send Raven through the same files in many different orders. Raven allows 8,192 recursive steps per file analysis for files in a cycle, including repeat visits. Steps through files outside the cycle don't count toward this fixed limit. If Raven exhausts the budget while checking a file, it skips both `undefined-variable` and “used before it's available” warnings for that file. You still see other diagnostics, including circular dependencies.
 
-If Raven stops following links, some definitions may be missing from scope and you may see **false `undefined-variable` warnings**. The editor warns you when Raven reaches the file count or cyclic scope limit. `raven check` includes a note with the diagnostics on stdout for `text` output, or on stderr for `json` and `sarif` (see [Output streams](cli.md#output-streams)).
+The file count and depth limits can hide definitions and cause **false `undefined-variable` warnings**. The editor warns you when Raven reaches the file count or cyclic scope limit. `raven check` includes a note with the diagnostics on stdout for `text` output, or on stderr for `json` and `sarif` (see [Output streams](cli.md#output-streams)).
 
 For a file count or depth limit, raise the relevant setting in `raven.toml` (see [Configuration](configuration.md)). For the cyclic scope limit, break the cycle. For example, move definitions that two scripts share into a third script that both can source.
 

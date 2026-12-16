@@ -965,7 +965,7 @@ pub struct DependencyGraph {
     /// Resolution happens on detached subgraphs. Share this counter with
     /// the owning graph so both CLI and editor can report partial results.
     scope_frame_truncations: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Files in cyclic strongly connected components of the forward graph.
+    /// Files in cyclic strongly connected components of the scope-lending graph.
     /// Cleared by `bump_edge_revision`, initialized once even for concurrent readers.
     cyclic_files: OnceLock<HashSet<Url>>,
     /// Each file's latest edge plan, kept only when tracing is on (`raven
@@ -2380,16 +2380,18 @@ impl DependencyGraph {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Whether this graph contains any `source()` cycle, including self-sources.
+    /// Whether scope can recurse through a cycle, including self-sources.
+    /// Dependency diagnostics use [`Self::detect_cycle`] on the full graph.
     pub fn contains_cycle(&self) -> bool {
         !self.cyclic_files().is_empty()
     }
 
-    /// Only members of a cycle spend the scope frame budget. Iterative
+    /// Only cycles of scope-lending edges spend the scope frame budget.
+    /// Selective imports and report documents can close dependency cycles
+    /// without causing a recursive scope walk. Iterative
     /// Kosaraju traversal keeps long chains off the call stack and costs
-    /// O(V + E) once per edge revision. Build the transpose from `forward`:
-    /// a trimmed graph's `backward` index omits non-lending edges. Files
-    /// without outgoing edges cannot be in a cycle.
+    /// O(V + E) once per edge revision. Build the transpose from the same
+    /// filtered edges. Files without outgoing edges cannot be in a cycle.
     pub(crate) fn cyclic_files(&self) -> &HashSet<Url> {
         self.cyclic_files.get_or_init(|| {
             let mut seen = HashSet::new();
@@ -2408,6 +2410,9 @@ impl DependencyGraph {
                         stack.pop();
                         continue;
                     };
+                    if !edge.lends_scope() {
+                        continue;
+                    }
                     let child = &edge.to;
                     let Some(children) = self.forward.get(child) else {
                         continue;

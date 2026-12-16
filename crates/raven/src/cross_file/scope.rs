@@ -8,6 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tower_lsp::lsp_types::Url;
@@ -1737,7 +1738,7 @@ fn merge_child_source_attachments(
 pub(crate) struct ForwardChildMemo {
     /// Scope values cannot be shared between all phases, but a cyclic
     /// traversal must charge all visits to cyclic files to the same budget.
-    frames: std::rc::Rc<std::cell::Cell<usize>>,
+    frames: ScopeFrameBudget,
     /// Value is `(scope, compute_depth)`. Only **depth-truncation-free** scopes
     /// (empty `depth_exceeded`) are stored, and `compute_depth` records the
     /// `current_depth` they were resolved at. A child's EOF scope is otherwise
@@ -1779,6 +1780,36 @@ pub(crate) struct ForwardChildMemo {
 /// same neighborhood and the root file's own events are exempt.
 pub(crate) const CYCLIC_SCOPE_FRAME_LIMIT: usize = 8192;
 
+/// Shared by the CLI footer and editor warning.
+pub(crate) fn cyclic_scope_budget_note() -> String {
+    format!(
+        "Some diagnostics were skipped because the cyclic source() graph was too large to resolve within the budget of {CYCLIC_SCOPE_FRAME_LIMIT} recursive steps per file analysis. Break the source() cycle to restore complete analysis."
+    )
+}
+
+/// One counter for a file's diagnostic pass, even when a point query runs
+/// during a stream. The snapshot can move between threads. The graph's
+/// workspace-wide truncation count is for notices only.
+#[derive(Clone, Debug, Default)]
+struct ScopeFrameBudget(Arc<AtomicUsize>);
+
+impl ScopeFrameBudget {
+    fn truncated(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > CYCLIC_SCOPE_FRAME_LIMIT
+    }
+
+    fn allow_frame(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
+        if !graph.cyclic_files().contains(uri) {
+            return true;
+        }
+        let count = self.0.fetch_add(1, Ordering::Relaxed);
+        if count == CYCLIC_SCOPE_FRAME_LIMIT {
+            graph.record_scope_frame_truncation();
+        }
+        count < CYCLIC_SCOPE_FRAME_LIMIT
+    }
+}
+
 impl ForwardChildMemo {
     /// A separate cache for a different resolution context in this query.
     fn isolated(owner: &std::cell::RefCell<Self>) -> std::cell::RefCell<Self> {
@@ -1786,22 +1817,6 @@ impl ForwardChildMemo {
             frames: owner.borrow().frames.clone(),
             ..Self::default()
         })
-    }
-
-    fn allow_frame(&self, graph: &super::dependency::DependencyGraph, uri: &Url) -> bool {
-        if !graph.cyclic_files().contains(uri) {
-            return true;
-        }
-        let count = self.frames.get();
-        if count < CYCLIC_SCOPE_FRAME_LIMIT {
-            self.frames.set(count + 1);
-            return true;
-        }
-        if count == CYCLIC_SCOPE_FRAME_LIMIT {
-            graph.record_scope_frame_truncation();
-            self.frames.set(count + 1);
-        }
-        false
     }
 
     /// A rejected descent still allocates a depth diagnostic. A dense
@@ -1815,13 +1830,13 @@ impl ForwardChildMemo {
         uri: &Url,
         site: (u32, u32),
     ) {
-        if depth == 0 || self.allow_frame(graph, uri) {
+        if depth == 0 || self.frames.allow_frame(graph, uri) {
             cutoffs.push((uri.clone(), site.0, site.1));
         }
     }
 
     fn truncated(&self) -> bool {
-        self.frames.get() > CYCLIC_SCOPE_FRAME_LIMIT
+        self.frames.truncated()
     }
 
     /// An exhausted cyclic walk must still follow unrelated acyclic edges.
@@ -1834,9 +1849,11 @@ impl ForwardChildMemo {
     /// except the diagnostics path passes `None`).
     fn with_standalone_ctx(
         ctx: Option<super::standalone_cache::StandaloneCacheCtx>,
+        prefix_cache: &ParentPrefixCache,
     ) -> std::cell::RefCell<Self> {
         std::cell::RefCell::new(Self {
             standalone_ctx: ctx,
+            frames: prefix_cache.diagnostic_budget.clone().unwrap_or_default(),
             ..Self::default()
         })
     }
@@ -6280,7 +6297,7 @@ fn node_end_position_utf16(node: Node, line_index: &LineIndex) -> (u32, u32) {
 /// Tree-sitter reports `start_position` with a byte column within the start row.
 /// This helper converts that byte column to a UTF-16 column suitable for
 /// ScopeEvent positions, which compare against UTF-16 query positions.
-fn node_start_position_utf16(node: Node, line_index: &LineIndex) -> (u32, u32) {
+pub(crate) fn node_start_position_utf16(node: Node, line_index: &LineIndex) -> (u32, u32) {
     let start = node.start_position();
     let line_text = line_index.get_line(start.row);
     let column = byte_offset_to_utf16_column(line_text, start.column);
@@ -7593,11 +7610,32 @@ where
 #[derive(Debug, Default)]
 pub struct ParentPrefixCache {
     entries: HashMap<(Url, bool), Arc<ParentPrefix>>,
+    /// Point queries and streams already share this cache. Only a diagnostic
+    /// pass also shares a budget. Interactive queries keep independent limits.
+    diagnostic_budget: Option<ScopeFrameBudget>,
 }
 
 impl ParentPrefixCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn start_diagnostic_pass(&mut self) {
+        self.diagnostic_budget = Some(ScopeFrameBudget::default());
+    }
+
+    pub(crate) fn truncated(&self) -> bool {
+        self.diagnostic_budget
+            .as_ref()
+            .is_some_and(ScopeFrameBudget::truncated)
+    }
+
+    /// A depth-only query has different inputs and cannot reuse the entries.
+    pub(crate) fn isolated(&self) -> Self {
+        Self {
+            diagnostic_budget: self.diagnostic_budget.clone(),
+            ..Self::default()
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -7854,7 +7892,7 @@ where
     // Per-query forward-child memo (issue #472), shared by the prefix
     // computation (STEP 1) and the recursive STEP 2 below. Seeded with the WI2b
     // standalone-cache context (issue #483) so the EOF hook can consult it.
-    let forward_child_memo = ForwardChildMemo::with_standalone_ctx(standalone_ctx);
+    let forward_child_memo = ForwardChildMemo::with_standalone_ctx(standalone_ctx, prefix_cache);
 
     // Cache lookup. On hit, we share the Arc with the caller. On miss, we
     // compute the prefix (mirroring STEP 1's visited[uri] = (line, col)
@@ -9297,7 +9335,7 @@ where
         false
     };
     // A visit rejected by the position guard does no recursive work.
-    if current_depth > 0 && !forward_child_memo.borrow().allow_frame(graph, uri) {
+    if current_depth > 0 && !forward_child_memo.borrow().frames.allow_frame(graph, uri) {
         return ScopeAtPosition::default();
     }
     visited.insert(uri.clone(), (line, column));
@@ -10987,7 +11025,8 @@ where
         // gated off, its own ephemeral memo) to avoid polluting this
         // actual-depth one (see its doc comment). Both memos are seeded with the
         // WI2b cache context (issue #483).
-        let forward_child_memo = ForwardChildMemo::with_standalone_ctx(standalone_ctx.clone());
+        let forward_child_memo =
+            ForwardChildMemo::with_standalone_ctx(standalone_ctx.clone(), &prefix_cache.borrow());
 
         // Shared prefix forward-child memo (issue #479). The gate
         // (`prefix_memo_share_safe`) proves only the no-possible-truncation half

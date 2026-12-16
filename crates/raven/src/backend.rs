@@ -17244,10 +17244,12 @@ async fn check_and_warn_traversal_truncation(
     }
 
     if show_scope_notice {
-        client.show_message(MessageType::WARNING, format!(
-            "Raven reached the limit of {} recursive steps per file analysis in a source() cycle. Some diagnostics may be incomplete. Break the cycle to restore complete analysis.",
-            crate::cross_file::scope::CYCLIC_SCOPE_FRAME_LIMIT,
-        )).await;
+        client
+            .show_message(
+                MessageType::WARNING,
+                crate::cross_file::scope::cyclic_scope_budget_note(),
+            )
+            .await;
     }
 
     if delta.depth > 0 {
