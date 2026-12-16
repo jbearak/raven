@@ -292,6 +292,15 @@ fn calls_nested_after_an_unterminated_raw_string_are_refused_quickly() {
     assert_nested_calls_refused_quickly(format!("{prefix}{}", nested_calls(16_000)));
 }
 
+/// In a formal list, `r` is a parameter name, so `r"[" ) 1` is no raw string
+/// to the parser, which sees the nested calls. Read only with raw strings,
+/// `r"[` ran to the final `]"` and hid them.
+#[test]
+fn calls_nested_after_a_formal_named_r_are_refused_quickly() {
+    let prefix = "bad <- r\"( \"\nfunction(r\"[\" ) 1\n";
+    assert_nested_calls_refused_quickly(format!("{prefix}{}# ]\"\n", nested_calls(16_000)));
+}
+
 /// `raven check` and the language server refuse `source`, nested 16,000
 /// brackets deep, within [`NESTED_CALLS_BUDGET`].
 fn assert_nested_calls_refused_quickly(source: String) {

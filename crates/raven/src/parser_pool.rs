@@ -103,13 +103,23 @@ pub(crate) const MAX_OPEN_BRACKETS: usize = 1024;
 /// reaches the parser. It is not valid R either, since R's own parser stops at
 /// 50 nested brackets.
 ///
+/// The text is read twice, once with raw strings ([`bracket_depth`]) and
+/// once without, and the deeper reading counts. Whether `r"` opens a raw
+/// string depends on the grammar's context (in a formal list, `r` is a
+/// parameter name), and a raw string read where the parser reads none can
+/// hide every bracket after it. Text must mislead both readings to get past
+/// the check. The cost is an over-count on a real raw string holding a
+/// quote and more than 1,024 unbalanced brackets, which ordinary code does
+/// not contain.
+///
 /// The limit is independent of [`check_depth`]'s, which counts tree levels.
 /// Before this check, such a file was analysed as a cascade of syntax errors,
 /// one for each opener past the limit.
 pub(crate) fn check_brackets(text: &str) -> Result<(), NestingError> {
     // An editor buffer can keep a leading BOM; the parser skips it, so a raw
     // string right after it must still be read as one.
-    let depth = bracket_depth(crate::utf16::strip_leading_bom_for_scan(text));
+    let text = crate::utf16::strip_leading_bom_for_scan(text);
+    let depth = bracket_depth(text).max(bracket_scan(text, Lexing::NoRawStrings).deepest);
     if depth > MAX_OPEN_BRACKETS {
         return Err(NestingError::Brackets {
             depth,
@@ -134,7 +144,18 @@ pub(crate) fn check_brackets(text: &str) -> Result<(), NestingError> {
 ///   scanner, a later `r"` is still tried as a raw string (see
 ///   [`RawStrings`]).
 fn bracket_depth(text: &str) -> usize {
-    bracket_scan(text).deepest
+    bracket_scan(text, Lexing::RawStrings).deepest
+}
+
+/// Whether [`bracket_scan`] reads raw strings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lexing {
+    /// At every `r` or `R` that can start a token, as tree-sitter-r's scanner
+    /// tries them.
+    RawStrings,
+    /// Never: `r"` is `r` followed by an ordinary string. The pass is then
+    /// linear.
+    NoRawStrings,
 }
 
 /// What [`bracket_scan`] found, and how many bytes its raw-string searches
@@ -145,8 +166,9 @@ struct BracketScan {
     raw_searched: usize,
 }
 
-/// [`bracket_depth`]'s pass.
-fn bracket_scan(text: &str) -> BracketScan {
+/// [`bracket_depth`]'s pass, or with [`Lexing::NoRawStrings`], the same
+/// pass reading no raw strings.
+fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
     const PAREN: u8 = b'(';
     const BRACE: u8 = b'{';
     const BRACKET: u8 = b'[';
@@ -208,7 +230,7 @@ fn bracket_scan(text: &str) -> BracketScan {
                 after_word = false;
                 continue;
             }
-            b'r' | b'R' if !after_word => {
+            b'r' | b'R' if !after_word && lexing == Lexing::RawStrings => {
                 if let Some(end) = raw_strings.end(bytes, i) {
                     i = end;
                     after_word = false;
@@ -477,10 +499,52 @@ mod tests {
         assert!(parse_r(&quoted).is_ok());
     }
 
+    /// Read with the BOM as a word byte, the first `r"(` would not open a raw
+    /// string, and `r"[ " ]"` would then hide the brackets' closing quote.
     #[test]
     fn bom_before_a_raw_string_is_not_a_word() {
-        let text = format!("\u{feff}r\"(\"{})\"", "(".repeat(1025));
+        let text = format!("\u{feff}r\"( \" r\"[ \" ]\" {} \" )\"", "(".repeat(1025));
         assert!(check_brackets(&text).is_ok());
+    }
+
+    /// The pre-scan reads the text twice, with raw strings and without, and
+    /// refuses it when either reading nests past the limit. Where the
+    /// parser's context makes `r` an identifier (a formal, say), `r"[` is no
+    /// raw string, so a raw-string reading alone would hide brackets the
+    /// parser sees.
+    #[test]
+    fn brackets_are_refused_when_either_reading_is_too_deep() {
+        let calls = format!("x <- {}1{}\n", "f(".repeat(1100), ")".repeat(1100));
+        let refused = |depth| {
+            Err(NestingError::Brackets {
+                depth,
+                limit: MAX_OPEN_BRACKETS,
+            })
+        };
+
+        // Without raw strings: `r` in a formal list, then an ordinary string.
+        let formal = format!("bad <- r\"( \"\nfunction(r\"[\" ) 1\n{calls}# ]\"\n");
+        assert_eq!(bracket_depth(&formal), 1);
+        assert_eq!(bracket_scan(&formal, Lexing::NoRawStrings).deepest, 1100);
+        assert_eq!(check_brackets(&formal), refused(1100));
+
+        // With raw strings: `r"[" ]"` is one, and the calls follow it.
+        let raw = format!("bad <- r\"( \"\ngood <- r\"[\" ]\"\n{calls}");
+        assert_eq!(bracket_depth(&raw), 1100);
+        assert_eq!(bracket_scan(&raw, Lexing::NoRawStrings).deepest, 0);
+        assert_eq!(check_brackets(&raw), refused(1100));
+
+        // Both readings shallow: accepted.
+        let shallow = "f(r\"(a b)\", g(r'[x]'))\n";
+        assert_eq!(bracket_depth(shallow), 2);
+        assert_eq!(bracket_scan(shallow, Lexing::NoRawStrings).deepest, 2);
+        assert!(check_brackets(shallow).is_ok());
+
+        // The cost: a raw string holding a quote and more than 1,024
+        // unbalanced brackets is refused, though the parser reads it.
+        let over = format!("x <- r\"(\"{})\"\n", "(".repeat(1025));
+        assert_eq!(bracket_depth(&over), 0);
+        assert_eq!(check_brackets(&over), refused(1025));
     }
 
     #[test]
@@ -561,7 +625,7 @@ mod tests {
     fn bracket_depth_after_an_unterminated_raw_string() {
         assert_eq!(bracket_depth(r#"r"( " ((("#), 3);
         let many = r#"r"(" "#.repeat(20_000);
-        let scan = bracket_scan(&many);
+        let scan = bracket_scan(&many, Lexing::RawStrings);
         assert_eq!(scan.deepest, 0);
         assert!(scan.raw_searched <= many.len(), "{}", scan.raw_searched);
     }
@@ -576,7 +640,7 @@ mod tests {
             .map(|dashes| format!("r\"{}( \"\n", "-".repeat(dashes)))
             .collect();
         let text = format!("{}r\"-[ ((( ]-\" (((", block.repeat(50));
-        let scan = bracket_scan(&text);
+        let scan = bracket_scan(&text, Lexing::RawStrings);
         assert_eq!(scan.deepest, 3);
         assert!(
             scan.raw_searched <= COUNTS * text.len(),
@@ -830,19 +894,46 @@ mod tests {
 
     /// The pre-scan agrees with the parser on real code: strings, comments,
     /// and operators it skips are the ones the parser does not read as
-    /// brackets.
+    /// brackets. The raw-string reading matches the parsed brackets, and
+    /// neither reading refuses any file. The corpus has no raw strings, so
+    /// typical ones are added here.
     #[test]
     fn bracket_depth_matches_the_parser_across_the_corpus() {
+        let raw_strings = [
+            r#"pattern <- r"(\d+\.\d*)"
+path <- R"(C:\Users\me\data (copy).csv)"
+"#,
+            r#"sql <- r"[SELECT "name", count(*) FROM t WHERE x IN ('a', 'b')]"
+glue::glue(r"{({ value })}")
+"#,
+            r#"msg <- r"-(she said "hi" (twice))-"
+html <- R'{<div class="a">)</div>}'
+f(r"(x)", g(r'[y]'))
+"#,
+        ];
         let mut compared = 0;
-        for code in corpus() {
+        let mut with_raw = 0;
+        for code in corpus().into_iter().chain(raw_strings.map(String::from)) {
+            assert!(check_brackets(&code).is_ok(), "{code}");
             let tree = with_parser(|parser| parser.parse(&code, None)).unwrap();
             if tree.root_node().has_error() {
                 continue;
             }
             assert_eq!(bracket_depth(&code), parsed_bracket_depth(&tree), "{code}");
             compared += 1;
+            with_raw += usize::from(all_nodes(&tree).iter().any(|node| {
+                node.kind() == "string"
+                    && node
+                        .utf8_text(code.as_bytes())
+                        .is_ok_and(|text| text.starts_with(['r', 'R']))
+            }));
         }
         assert!(compared > 50, "only {compared} corpus files parsed cleanly");
+        assert_eq!(
+            with_raw,
+            raw_strings.len(),
+            "raw-string files parsed cleanly"
+        );
     }
 
     #[test]
