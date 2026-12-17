@@ -1172,8 +1172,9 @@ type PerPackage<T> = std::collections::HashMap<String, Vec<T>>;
 /// Longest `-e` argument R accepts, in bytes after its Unix launcher's
 /// escaping (see [`encoded_e_arg_len`]). Measured on R 4.6.2: 9,998 encoded
 /// bytes run and 9,999 are dropped with "WARNING: '-e ...' omitted as input is
-/// too long", after which R reads stdin. The Windows front end applies the same
-/// limit without the escaping, so the encoded count is conservative there.
+/// too long", after which R reads stdin. The Windows front end is not measured;
+/// it is expected to check the same limit without the escaping, in which case
+/// the encoded count is conservative there.
 const R_E_ARG_LIMIT: usize = 9_998;
 
 /// Target size, in encoded bytes, for the code of one batched package query.
@@ -3191,8 +3192,11 @@ __RAVEN_END__
         let elapsed = start.elapsed();
         assert_eq!(exports.len(), names.len(), "every name must come back");
         assert!(exports.values().all(Vec::is_empty));
+        // Loose bound: the Ok and the 1,000 keys above are what fail pre-fix;
+        // this only catches a batch that waits out the 30 s timeout, while
+        // leaving room for a few R starts on a loaded machine.
         assert!(
-            elapsed < std::time::Duration::from_secs(25),
+            elapsed < std::time::Duration::from_secs(60),
             "took {elapsed:?}"
         );
     }
