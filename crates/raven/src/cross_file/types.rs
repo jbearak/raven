@@ -1117,16 +1117,18 @@ mod tests {
         assert_eq!(s, codes(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]));
     }
 
-    /// Two long code lists merge in linear time; a membership scan per code
-    /// made this quadratic.
+    /// Merging into a long code list keeps first occurrences. (Its time is
+    /// covered by the release budget tests, not asserted here.)
     #[test]
-    fn merge_of_long_code_lists_is_not_quadratic() {
+    fn merge_of_long_code_lists_keeps_first_occurrences() {
         let list: Vec<String> = (0..50_000).map(|i| format!("c{i}")).collect();
         let mut s = LineSuppression::Codes(list.clone());
-        let start = std::time::Instant::now();
-        s.merge(LineSuppression::Codes(list.clone()));
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
-        assert_eq!(s, LineSuppression::Codes(list));
+        let mut more: Vec<String> = (49_990..50_010).map(|i| format!("c{i}")).collect();
+        more.push("c50005".to_string());
+        s.merge(LineSuppression::Codes(more));
+        let mut expected = list;
+        expected.extend((50_000..50_010).map(|i| format!("c{i}")));
+        assert_eq!(s, LineSuppression::Codes(expected));
     }
 
     #[test]

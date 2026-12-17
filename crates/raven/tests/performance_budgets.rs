@@ -1580,6 +1580,8 @@ fn budget_lint_long_suppression_code_lists() {
 /// unused-suppression sweep), so the same quadratic expansion slowed it too.
 /// Each analyzer finding is also tested against every listed code; that test
 /// allocated per code, so 20,000 findings under a 3000-code marker took 20 s.
+/// Many `ignore-file` markers used to be merged one at a time, each merge
+/// hashing every code accumulated so far: quadratic in the marker count.
 #[test]
 fn budget_check_long_suppression_code_list() {
     let dir = tempfile::tempdir().unwrap();
@@ -1599,19 +1601,36 @@ fn budget_check_long_suppression_code_list() {
                 "x <- 1\n".repeat(10_000)
             ),
             1,
+            "missing_b",
         ),
         (
             "a block over a finding per line",
             format!("# raven: ignore-start[{codes}]\n{findings}# raven: ignore-end\n"),
             10_000,
+            "",
         ),
         (
             "a file marker over a finding per line",
             format!("# raven: ignore-file[{codes},undefined-variable]\n{findings}print(u0)\n"),
             0,
+            "",
+        ),
+        (
+            "many file markers",
+            // 20,000 markers of 9-20 distinct codes each: every merge takes
+            // the long-list path, and none lists `undefined-variable`.
+            (0..20_000)
+                .map(|i| {
+                    let codes: Vec<String> = (0..9 + i % 12).map(|k| format!("m{i}x{k}")).collect();
+                    format!("# raven: ignore-file[{}]\n", codes.join(","))
+                })
+                .collect::<String>()
+                + "print(missing_c)\n",
+            1,
+            "missing_c",
         ),
     ];
-    for (label, code, reported) in cases {
+    for (label, code, reported, missing) in cases {
         std::fs::write(dir.path().join("long.R"), code).unwrap();
         let start = Instant::now();
         let output = std::process::Command::new(raven_bin())
@@ -1624,14 +1643,29 @@ fn budget_check_long_suppression_code_list() {
             start.elapsed(),
             2500,
         );
+        // A crash prints nothing, which would pass a count of zero: check the
+        // exit status (1 when a warning is reported) and the summary line.
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(reported > 0)),
+            "{label}: {output:?}"
+        );
         let stdout = String::from_utf8(output.stdout).unwrap();
+        let summary = format!("{reported} issues (0 errors, {reported} warnings,");
+        assert!(
+            stdout
+                .lines()
+                .last()
+                .is_some_and(|l| l.starts_with(&summary)),
+            "{label}: {stdout}"
+        );
         let undefined: Vec<&str> = stdout
             .lines()
             .filter(|l| l.contains("is not defined"))
             .collect();
         assert_eq!(undefined.len(), reported, "{label}: {stdout}");
         if reported == 1 {
-            assert!(undefined[0].contains("missing_b"), "{stdout}");
+            assert!(undefined[0].contains(&format!("{missing} is")), "{stdout}");
         }
     }
 }

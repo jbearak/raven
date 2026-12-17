@@ -5,6 +5,7 @@
 //
 
 use regex::Regex;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use super::types::{
@@ -288,6 +289,36 @@ fn insert_line_suppression(
     map.entry(line)
         .and_modify(|existing| existing.merge(what.clone()))
         .or_insert(what);
+}
+
+/// Merge one `# raven: ignore-file` marker into the file-level suppression.
+///
+/// Same result as [`LineSuppression::merge`] (`All` absorbing, codes in
+/// first-occurrence order), but `seen` holds the codes already in `slot` and
+/// persists across markers, so each marker costs its own code count. Merging
+/// marker by marker through `LineSuppression::merge` re-scans or re-hashes
+/// every accumulated code per marker, which is quadratic for a file with many
+/// markers.
+fn merge_file_suppression(
+    slot: &mut Option<LineSuppression>,
+    seen: &mut HashSet<String>,
+    what: LineSuppression,
+) {
+    match (slot, what) {
+        (Some(LineSuppression::All), _) => {}
+        (slot, LineSuppression::All) => *slot = Some(LineSuppression::All),
+        (Some(LineSuppression::Codes(codes)), LineSuppression::Codes(more)) => {
+            for code in more {
+                if seen.insert(code.clone()) {
+                    codes.push(code);
+                }
+            }
+        }
+        (slot @ None, LineSuppression::Codes(more)) => {
+            seen.extend(more.iter().cloned());
+            *slot = Some(LineSuppression::Codes(more));
+        }
+    }
 }
 
 /// Extract path from capture groups (double-quoted, single-quoted, or unquoted)
@@ -763,6 +794,9 @@ where
     // Closed by `# raven: ignore-end`; an unterminated block extends to EOF
     // (mirrors the lint track's `# nolint start` behavior).
     let mut open_block: Option<(u32, LineSuppression, SuppressionFlavor)> = None;
+    // Codes already in `meta.ignored_file`, kept across `# raven: ignore-file`
+    // markers; see `merge_file_suppression`.
+    let mut ignored_file_codes: HashSet<String> = HashSet::new();
 
     for scanned in scan.directives {
         let line_num = scanned.line;
@@ -922,10 +956,11 @@ where
                         }
                     }
                     SuppressionKind::File => {
-                        match &mut meta.ignored_file {
-                            Some(existing) => existing.merge(what.clone()),
-                            None => meta.ignored_file = Some(what.clone()),
-                        }
+                        merge_file_suppression(
+                            &mut meta.ignored_file,
+                            &mut ignored_file_codes,
+                            what.clone(),
+                        );
                         meta.suppression_directives.push(SuppressionDirective {
                             directive_line: line_num,
                             target_start: 0,
@@ -1568,6 +1603,27 @@ mod tests {
         let text = "x <- \"\n# raven: source gone.R\n\"\n";
         assert!(crate::cross_file::extract_metadata(text).sources.is_empty());
         assert_eq!(parse_directives(text).sources.len(), 1);
+    }
+
+    /// Several `ignore-file` markers accumulate their codes in
+    /// first-occurrence order, as `LineSuppression::merge` would, and a
+    /// blanket marker absorbs them.
+    #[test]
+    fn file_markers_accumulate_codes_in_first_occurrence_order() {
+        let codes = |s: &[&str]| LineSuppression::Codes(s.iter().map(|c| c.to_string()).collect());
+        let text = "# raven: ignore-file[a, b]\n# raven: ignore-file[b, c, a, d]\n\
+                    # raven: ignore-file[c1,c2,c3,c4,c5,c6,c7,c8,d,c1,e]\n";
+        assert_eq!(
+            parse_directives(text).ignored_file,
+            Some(codes(&[
+                "a", "b", "c", "d", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "e"
+            ]))
+        );
+        let text = "# raven: ignore-file[a]\n# raven: ignore-file\n# raven: ignore-file[b]\n";
+        assert_eq!(
+            parse_directives(text).ignored_file,
+            Some(LineSuppression::All)
+        );
     }
 
     /// The scan reports every directive with the spelling as written, and

@@ -19939,11 +19939,25 @@ fn classify_comment_for_ignore(
         .get(comment.start_byte()..comment.end_byte())
         .unwrap_or("");
     let row = comment.start_position().row as u32;
-    let start_col = comment.start_position().column;
     // Was there any non-whitespace code on the same line before the `#`?
     // Use the underlying line text rather than the AST; cheaper and exact.
-    let line_text = text.lines().nth(row as usize).unwrap_or("");
-    let prefix = line_text.get(..start_col).unwrap_or("");
+    // The line is found from the comment's byte offset, not by counting lines
+    // from the top, which is quadratic in a file of many comments.
+    let bytes = text.as_bytes();
+    let start = comment.start_byte().min(bytes.len());
+    let line_start = bytes[..start]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    // As `str::lines`: a `\r` is dropped only before a `\n`.
+    let line_text = match bytes[start..].iter().position(|&b| b == b'\n') {
+        Some(i) => {
+            let line = text.get(line_start..start + i).unwrap_or("");
+            line.strip_suffix('\r').unwrap_or(line)
+        }
+        None => text.get(line_start..).unwrap_or(""),
+    };
+    let prefix = text.get(line_start..start).unwrap_or("");
     let standalone = prefix.trim().is_empty();
 
     let insert = |out: &mut std::collections::HashMap<u32, LineSuppression>,
