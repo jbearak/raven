@@ -27387,6 +27387,73 @@ pub(crate) fn accessor_member_insert_text(name: &str) -> String {
     }
 }
 
+/// Whether a scope symbol name is inserted at an identifier position as it is:
+/// a syntactic R name, or a `%op%` name (`%+%`, `%>%`), which R reads as one
+/// infix-operator token and which is used unquoted.
+fn scope_symbol_inserts_bare(name: &str) -> bool {
+    crate::r_names::is_syntactic_r_name(name)
+        || name.len() >= 2
+            && name.starts_with('%')
+            && name.ends_with('%')
+            && !name[1..name.len() - 1].contains('%')
+}
+
+/// Completion insert text for a scope symbol, or `None` when the symbol must
+/// not be offered.
+///
+/// Symbol names come from workspace files, so they are untrusted: the name of a
+/// backtick definition whose text spans lines around `system("x")`, or of
+/// `assign("x; system('y')", 1)`, inserted verbatim would put that code in the
+/// user's buffer. The rules:
+/// - A name with a control character (a newline, say) is dropped.
+/// - A bare-insertable name ([`scope_symbol_inserts_bare`]) is inserted as it
+///   is: `Some(None)`, so the label is the insert text.
+/// - Any other name is backtick-quoted (`` `zz b` ``) unless the cursor is
+///   already inside an opened backtick, where the bare name completes it.
+/// - A name that needs backticks but contains a backtick or a backslash is
+///   dropped. The scope keeps a backtick definition's raw inner text
+///   (`` `a\`b` `` stores ``a\`b``) but a string definition's decoded value
+///   (`assign("a`b", 1)` stores ``a`b``), so no single escaping is right for
+///   both, and neither spelling is worth guessing at.
+fn scope_symbol_insert_text(name: &str, in_open_backtick: bool) -> Option<Option<String>> {
+    if name.chars().any(char::is_control) {
+        return None;
+    }
+    if scope_symbol_inserts_bare(name) {
+        return Some(None);
+    }
+    if name.contains(['`', '\\']) {
+        return None;
+    }
+    Some((!in_open_backtick).then(|| format!("`{name}`")))
+}
+
+/// Whether the cursor sits inside a backtick-quoted name opened earlier on its
+/// line (`` `zz| `` or `` `zz|` ``). The scan skips string literals and stops
+/// at a comment, so a backtick inside `"..."` doesn't count.
+fn cursor_in_open_backtick(text: &str, position: Position) -> bool {
+    let Some(line) = text.lines().nth(position.line as usize) else {
+        return false;
+    };
+    let cursor_byte = utf16_column_to_byte_offset(line, position.character).min(line.len());
+    let mut open: Option<char> = None;
+    let mut escape = false;
+    for ch in line[..cursor_byte].chars() {
+        match open {
+            Some(_) if escape => escape = false,
+            Some('`') if ch == '`' => open = None,
+            Some('`') => {}
+            Some(_) if ch == '\\' => escape = true,
+            Some(quote) if ch == quote => open = None,
+            Some(_) => {}
+            None if matches!(ch, '"' | '\'' | '`') => open = Some(ch),
+            None if ch == '#' => return false,
+            None => {}
+        }
+    }
+    open == Some('`')
+}
+
 /// Render a container path for completion-item detail text, e.g.
 /// `alpha`, `alpha$beta`, `alpha@slot$beta`.
 fn render_qualified_path(path: &crate::qualified_resolve::QualifiedPath) -> String {
@@ -27454,12 +27521,16 @@ fn push_scoped_symbol_completion(
     request_uri: &Url,
     name: &str,
     symbol: &ScopedSymbol,
+    in_open_backtick: bool,
     items: &mut Vec<CompletionItem>,
     seen_names: &mut std::collections::HashSet<String>,
 ) {
     if seen_names.contains(name) {
         return;
     }
+    let Some(insert_text) = scope_symbol_insert_text(name, in_open_backtick) else {
+        return;
+    };
 
     // A selective package binding carries its exact exported/source member in
     // the pseudo-URI fragment. Emit that resolved local name directly: adding the
@@ -27475,6 +27546,7 @@ fn push_scoped_symbol_completion(
             label: name_string.clone(),
             kind: Some(CompletionItemKind::FUNCTION),
             detail: Some(format!("{{{package}}}")),
+            insert_text,
             sort_text: Some(format!("{}{}", SORT_PREFIX_PACKAGE, name_string)),
             data: Some(serde_json::json!({
                 "topic": exported.as_ref(),
@@ -27559,6 +27631,7 @@ fn push_scoped_symbol_completion(
         label: name_string.clone(),
         kind: Some(kind),
         detail,
+        insert_text,
         sort_text: Some(format!("{}{}", sort_prefix, name_string)),
         data,
         ..Default::default()
@@ -27676,6 +27749,7 @@ pub fn completion(
 
     let mut items = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
+    let in_open_backtick = cursor_in_open_backtick(&text, position);
 
     // Add R keywords (control flow and common functions)
     let keywords = [
@@ -27727,6 +27801,7 @@ pub fn completion(
             uri,
             name.as_ref(),
             symbol,
+            in_open_backtick,
             &mut items,
             &mut seen_names,
         );
@@ -27746,6 +27821,7 @@ pub fn completion(
                 uri,
                 name.as_ref(),
                 symbol,
+                in_open_backtick,
                 &mut items,
                 &mut seen_names,
             );
@@ -27861,6 +27937,7 @@ pub fn completion(
             uri,
             name.as_ref(),
             symbol,
+            in_open_backtick,
             &mut items,
             &mut seen_names,
         );
@@ -84863,5 +84940,105 @@ mod load_all_owner_display_tests {
             "completion must not carry the sentinel in data.package: {:?}",
             item.data
         );
+    }
+}
+
+#[cfg(test)]
+mod scope_symbol_completion_quoting_tests {
+    //! Scope symbol names come from workspace files, so completion must not
+    //! insert one as R code (L10-1).
+    use super::*;
+    use crate::state::{Document, WorldState};
+    use tower_lsp::lsp_types::{CompletionItem, CompletionResponse, Position, Url};
+
+    /// Completion items at the end of `code`.
+    fn items_at_end(code: &str) -> Vec<CompletionItem> {
+        let mut state = WorldState::new();
+        state.workspace_scan_complete = true;
+        let uri = Url::parse("file:///test.R").unwrap();
+        state
+            .documents
+            .insert(uri.clone(), Document::new(code, None));
+        let line = code.lines().count() as u32 - 1;
+        let column = code.lines().last().unwrap().encode_utf16().count() as u32;
+        match completion(&state, &uri, Position::new(line, column), None) {
+            Some(CompletionResponse::Array(items)) => items,
+            other => panic!("expected completion array, got {other:?}"),
+        }
+    }
+
+    /// The text VS Code inserts for `label`, which must be offered.
+    fn inserted<'a>(items: &'a [CompletionItem], label: &str) -> &'a str {
+        let item = items
+            .iter()
+            .find(|item| item.label == label)
+            .unwrap_or_else(|| panic!("no completion labelled {label:?}"));
+        assert!(item.text_edit.is_none());
+        item.insert_text.as_deref().unwrap_or(&item.label)
+    }
+
+    #[test]
+    fn non_syntactic_symbol_names_insert_backtick_quoted() {
+        let items = items_at_end("`zz3 b` <- 2\n`%+%` <- function(a, b) a\nzz_ok <- 1\nz");
+        assert_eq!(inserted(&items, "zz3 b"), "`zz3 b`");
+        assert_eq!(inserted(&items, "%+%"), "%+%");
+        assert_eq!(inserted(&items, "zz_ok"), "zz_ok");
+    }
+
+    #[test]
+    fn symbol_names_that_could_inject_code_are_not_offered() {
+        let code = concat!(
+            "`zz2\nsystem(\"echo p4\")\n` <- function() 1\n",
+            "`zz\\`; system(\"echo p3\"); \\`` <- 1\n",
+            "assign(\"q`; system('p5'); `r\", 1)\n",
+            "z",
+        );
+        let items = items_at_end(code);
+        let offenders: Vec<_> = items
+            .iter()
+            .filter(|item| item.label.contains("system"))
+            .collect();
+        assert!(offenders.is_empty(), "{offenders:?}");
+    }
+
+    #[test]
+    fn inside_an_opened_backtick_the_bare_name_is_inserted() {
+        let items = items_at_end("`zz3 b` <- 2\nx <- `zz");
+        assert_eq!(inserted(&items, "zz3 b"), "zz3 b");
+        // A backtick inside a string literal opens nothing.
+        let items = items_at_end("`zz3 b` <- 2\nx <- \"`\"; zz");
+        assert_eq!(inserted(&items, "zz3 b"), "`zz3 b`");
+    }
+
+    #[test]
+    fn open_backtick_detection() {
+        let at = |line: &str, column: u32| cursor_in_open_backtick(line, Position::new(0, column));
+        assert!(at("x <- `zz", 8));
+        // Before the closing backtick of `zz`.
+        assert!(at("x <- `zz`", 8));
+        assert!(!at("x <- `zz`", 9));
+        assert!(!at("x <- \"`\"; zz", 12));
+        assert!(!at("x <- '`'; zz", 12));
+        assert!(!at("x <- \"\\\"`\"; zz", 14));
+        assert!(!at("# `zz", 5));
+    }
+
+    #[test]
+    fn scope_symbol_insert_text_rules() {
+        assert_eq!(scope_symbol_insert_text("zz", false), Some(None));
+        assert_eq!(scope_symbol_insert_text("%in%", false), Some(None));
+        assert_eq!(
+            scope_symbol_insert_text("%x", false),
+            Some(Some("`%x`".to_string()))
+        );
+        assert_eq!(
+            scope_symbol_insert_text(".2way", false),
+            Some(Some("`.2way`".to_string()))
+        );
+        assert_eq!(scope_symbol_insert_text("zz b", true), Some(None));
+        assert_eq!(scope_symbol_insert_text("a`b", false), None);
+        assert_eq!(scope_symbol_insert_text("a\\b", false), None);
+        assert_eq!(scope_symbol_insert_text("a\nb", false), None);
+        assert_eq!(scope_symbol_insert_text("%a\n%", false), None);
     }
 }
