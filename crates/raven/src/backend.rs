@@ -58473,6 +58473,50 @@ infixContinuationStyle = "aligned"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watched_shiny_helper_deletion_refreshes_active_entry() {
+        use tower_lsp::lsp_types::FileChangeType;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("R")).unwrap();
+        let app_text = "entry_value <- kept_value + removed_value\n";
+        std::fs::write(tmp.path().join("app.R"), app_text).unwrap();
+        std::fs::write(tmp.path().join("R/kept.R"), "kept_value <- 1\n").unwrap();
+        let removed_path = tmp.path().join("R/removed.R");
+        std::fs::write(&removed_path, "removed_value <- 1\n").unwrap();
+        let kept_uri =
+            Url::from_file_path(tmp.path().join("R/kept.R").canonicalize().unwrap()).unwrap();
+        let removed_uri = Url::from_file_path(removed_path.canonicalize().unwrap()).unwrap();
+        let (svc, app_uri) =
+            open_in_settled_quiescent_workspace(&tmp, "app.R", "r", app_text).await;
+        let backend = svc.inner();
+        let shiny_members = |metadata: &crate::cross_file::CrossFileMetadata| {
+            metadata
+                .sources
+                .iter()
+                .filter(|source| {
+                    source.source_batch_kind
+                        == Some(crate::cross_file::types::SourceBatchKind::Shiny)
+                })
+                .filter_map(|source| source.resolved_uri.clone())
+                .collect::<Vec<_>>()
+        };
+        {
+            let state = backend.state.read().await;
+            let app = state.documents.get_record(&app_uri).unwrap().metadata();
+            assert_eq!(shiny_members(app), [kept_uri.clone(), removed_uri.clone()]);
+        }
+
+        std::fs::remove_file(&removed_path).unwrap();
+        spawn_watched_file_change(backend, removed_uri.clone(), FileChangeType::DELETED)
+            .await
+            .unwrap();
+
+        let state = backend.state.read().await;
+        let app = state.documents.get_record(&app_uri).unwrap().metadata();
+        assert_eq!(shiny_members(app), [kept_uri]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_legacy_global_open_materializes_server_host() {
         let tmp = TempDir::new().unwrap();
         std::fs::create_dir_all(tmp.path().join("R")).unwrap();
@@ -59130,9 +59174,10 @@ infixContinuationStyle = "aligned"
                 parent_map_size + usize::from(members_exist),
                 "round {round} leaked source-batch parent ownership"
             );
+            // Shiny watch roots are directories, never entries, so an indexed
+            // helper's roots are the application directories `app.R` owns.
             assert_eq!(
-                next_root_size,
-                root_map_size + usize::from(members_exist),
+                next_root_size, root_map_size,
                 "round {round} leaked source-batch watch-root ownership"
             );
             for (next, previous) in next_roots.iter().zip(&root_generations) {

@@ -1047,6 +1047,14 @@ disable-marker events. The shared component comparator also equates normal and
 extended-length Windows disk/UNC prefixes, so canonical symlink roots match
 ordinary file-URI events. Unrelated application-root descendants therefore stay
 in the ordinary watcher transaction.
+Discovery runs for every file in an `R/` directory, including during the
+workspace scan, so its cost per file must not grow with `R/`. Its watch roots are
+the lexical and canonical application directories and their `R/` directories,
+never the entries, which recursive overlap already covers. It keeps only the
+conventionally named entries of the application directory, reads `R/` only when
+`server.R` or `app.R` is selected, and stops reading `R/` once the batch fails
+closed (more than 256 helpers, or a disable marker). Before this, 4,000 files in
+`R/` took about 35 s and 8 GB to scan.
 
 `tar_option_set(packages = ...)` uses a distinct durable metadata channel,
 `CrossFileMetadata::targets_pipeline_packages`, rather than synthetic
