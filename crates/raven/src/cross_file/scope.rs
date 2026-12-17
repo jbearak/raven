@@ -1816,34 +1816,51 @@ pub(crate) const CYCLIC_SCOPE_WORK_LIMIT: usize = 5_500_000;
 
 /// Units one expanded frame of a cyclic file costs when queried at `at`.
 /// Each event the frame acts on costs one unit: top-level events, and events
-/// in a function whose body contains `at`. Each `source()` call costs four
-/// more, since the walk tries to descend into its target. Four units cover
-/// the frame itself.
+/// in a function whose body contains `at`. A function's boundary counts as
+/// inside its own body. Each `source()` call the frame acts on costs four
+/// more, since the walk tries to descend into its target. So does a
+/// `source(local = TRUE)` the frame skips whose child's global assignments
+/// can still reach the file environment, such as one in a top-level
+/// `local()` block. Four units cover the frame itself.
 ///
 /// The frame still classifies each event in a function body it doesn't
 /// enter. That takes about a sixteenth of a unit's time, so such an event
-/// costs a sixteenth of a unit. A full unit put the budget note on a project
-/// whose guarded helpers had long bodies, which the unlimited walk checked
-/// in 0.2 seconds. Nothing at all let a ring of files with 5,000-line bodies
-/// run for 14 seconds. With these weights, rings of 300-line files, dense
-/// rings of small files, mutually sourcing files and rings of long function
-/// bodies all exhaust [`CYCLIC_SCOPE_WORK_LIMIT`] in about the same time.
+/// costs a sixteenth of a unit. A skipped `source()` costs a quarter, since
+/// the frame also indexes its edge. A full unit put the budget note on a
+/// project whose guarded helpers had long bodies, which the unlimited walk
+/// checked in 0.2 seconds. Nothing at all let a ring of files with
+/// 5,000-line bodies run for 14 seconds. With these weights, rings of
+/// 300-line files, dense rings of small files, mutually sourcing files and
+/// rings of long function bodies all exhaust [`CYCLIC_SCOPE_WORK_LIMIT`] in
+/// about the same time.
 fn cyclic_frame_cost(artifacts: &ScopeArtifacts, at: Position) -> usize {
-    let (mut acted_on, mut skipped, mut sources) = (0, 0, 0);
+    let (mut acted_on, mut skipped_sixteenths, mut sources) = (0, 0, 0);
     for event in &artifacts.timeline {
-        if EventContext::new(event)
-            .owner
-            .is_none_or(|scope| scope.contains(at))
-        {
+        let context = EventContext::new(event);
+        let walked = context
+            .walked_within()
+            .is_none_or(|scope| scope.contains(at));
+        let source = match event {
+            ScopeEvent::Source { source, .. } => Some(source),
+            _ => None,
+        };
+        if walked {
             acted_on += 1;
         } else {
-            skipped += 1;
+            skipped_sixteenths += if source.is_some() { 4 } else { 1 };
         }
-        if matches!(event, ScopeEvent::Source { .. }) {
+        if source.is_some_and(|source| {
+            walked
+                || current_frame_source_reaches_global(
+                    source,
+                    context.owner,
+                    &artifacts.function_scope_tree,
+                )
+        }) {
             sources += 1;
         }
     }
-    4 + acted_on + skipped / 16 + 4 * sources
+    4 + acted_on + skipped_sixteenths / 16 + 4 * sources
 }
 
 /// Shared by the CLI footer and editor warning.

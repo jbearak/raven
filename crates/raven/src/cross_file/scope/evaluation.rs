@@ -180,6 +180,16 @@ impl EventContext {
         self
     }
 
+    /// The interval a query position must lie in for a walk to act on this
+    /// event: a function boundary's own body, otherwise the event's owner.
+    /// `None` means the walk acts on it from anywhere.
+    pub(super) fn walked_within(self) -> Option<FunctionScopeInterval> {
+        match self.timing {
+            EventTiming::FunctionBody(interval) => Some(interval),
+            _ => self.owner,
+        }
+    }
+
     /// Whether this event belongs in the completed global frame.
     pub(super) fn is_global(self) -> bool {
         self.owner.is_none() && !matches!(self.timing, EventTiming::FunctionBody(_))

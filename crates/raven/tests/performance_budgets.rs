@@ -1090,6 +1090,54 @@ fn budget_source_fanout_guarded_helpers_with_long_bodies() {
     );
 }
 
+/// A local `source()` inside a helper body the walk skips is never followed,
+/// so it must not cost what a followed `source()` does.
+#[test]
+fn budget_source_fanout_guarded_helpers_with_skipped_local_sources() {
+    let helpers = 20;
+    let dir = guarded_helper_steps(14, helpers, "library(stats)\n");
+    for j in 0..60 {
+        std::fs::write(dir.path().join(format!("c{j}.R")), format!("c{j} <- {j}\n")).unwrap();
+    }
+    for h in 1..=helpers {
+        let mut code =
+            format!("if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh{h} <- function() {{\n");
+        for j in 0..60 {
+            writeln!(code, "  source(\"c{j}.R\", local = TRUE)").unwrap();
+        }
+        writeln!(code, "  {h}\n}}").unwrap();
+        std::fs::write(dir.path().join(format!("h{h}.R")), code).unwrap();
+    }
+    check_fanout_file(
+        dir.path(),
+        "s7.R",
+        "guarded helpers with skipped local sources",
+        false,
+    );
+}
+
+/// A closure nested in a helper body the walk skips is skipped with it.
+#[test]
+fn budget_source_fanout_guarded_helpers_with_skipped_closures() {
+    let helpers = 20;
+    let dir = guarded_helper_steps(14, helpers, "library(stats)\n");
+    for h in 1..=helpers {
+        let mut code =
+            format!("if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh{h} <- function() {{\n");
+        for j in 0..240 {
+            writeln!(code, "  x{j} <- function() {{{j}}}").unwrap();
+        }
+        writeln!(code, "  {h}\n}}").unwrap();
+        std::fs::write(dir.path().join(format!("h{h}.R")), code).unwrap();
+    }
+    check_fanout_file(
+        dir.path(),
+        "s7.R",
+        "guarded helpers with skipped closures",
+        false,
+    );
+}
+
 #[test]
 fn budget_source_fanout_ring_of_long_files() {
     // Each visit to a 300-line file costs more than a visit to a short one,
