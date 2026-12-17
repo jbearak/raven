@@ -950,6 +950,21 @@ impl ForwardSource {
             && call.line == self.line
     }
 
+    /// The line a diagnostic about this source's path sits on, in a document
+    /// whose last line is `last_line`.
+    ///
+    /// A directive's call site need not be a document line: `line=eof` stores
+    /// the `u32::MAX` sentinel, and `line=N` may name a line past the end. Such
+    /// a directive's findings sit on the directive itself. Every other source
+    /// reports on `line`.
+    pub(crate) fn report_line(&self, last_line: u32) -> u32 {
+        if self.is_directive && (self.line == u32::MAX || self.line > last_line) {
+            self.directive_line
+        } else {
+            self.line
+        }
+    }
+
     /// Whether this source is one member of an ordered expansion batch.
     pub fn is_source_batch_member(&self) -> bool {
         self.tar_source_ordinal.is_some()
