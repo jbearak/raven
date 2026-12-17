@@ -6611,12 +6611,32 @@ fn destructuring_symbol_from_identifier(
     })
 }
 
+/// The signature `name(params)` stored with a function symbol, its parameter
+/// list joined onto one line with comments removed: a comment left in would
+/// run into the next parameter once the lines are joined.
 fn extract_function_signature(func_node: Node, name: &str, content: &str) -> String {
     // Find the parameters node
     let mut cursor = func_node.walk();
     for child in func_node.children(&mut cursor) {
         if child.kind() == "parameters" {
-            let params: String = node_text(child, content)
+            let mut comments = Vec::new();
+            let mut stack = vec![child];
+            while let Some(node) = stack.pop() {
+                if node.kind() == "comment" {
+                    comments.push(node.byte_range());
+                } else {
+                    stack.extend(node.children(&mut node.walk()));
+                }
+            }
+            comments.sort_by_key(|range| range.start);
+            let mut text = String::new();
+            let mut from = child.start_byte();
+            for range in comments {
+                text.push_str(&content[from..range.start]);
+                from = range.end;
+            }
+            text.push_str(&content[from..child.end_byte()]);
+            let params: String = text
                 .lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())

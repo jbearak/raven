@@ -1243,10 +1243,11 @@ impl PathInsertSyntax {
             Self::RString { .. } => true,
             Self::Directive { quote: Some(quote) } => !name.contains(quote),
             // A quote at the start of the path would make the directive parser
-            // read a quoted path.
+            // read a quoted path, and a colon there would be read as the
+            // optional separator after the keyword (`# raven: source: a.R`).
             Self::Directive { quote: None } => {
-                let opens_quoted_path = dir_prefix.is_empty() && name.starts_with(['"', '\'']);
-                !name.contains(char::is_whitespace) && !opens_quoted_path
+                let misread_start = dir_prefix.is_empty() && name.starts_with(['"', '\'', ':']);
+                !name.contains(char::is_whitespace) && !misread_start
             }
         }
     }
@@ -2008,6 +2009,7 @@ mod tests {
             r"back\slash.R",
             r#"q"t.R"#,
             "'lead.R",
+            ":colon.R",
             "ok.R",
         ] {
             std::fs::write(dir.path().join(name), "").unwrap();
@@ -2022,12 +2024,12 @@ mod tests {
             (
                 "# raven: source \"",
                 "\"",
-                vec!["'lead.R", r"back\slash.R", "my file.R", "ok.R"],
+                vec!["'lead.R", ":colon.R", r"back\slash.R", "my file.R", "ok.R"],
             ),
             (
                 "# raven: source '",
                 "'",
-                vec![r"back\slash.R", "my file.R", "ok.R", r#"q"t.R"#],
+                vec![":colon.R", r"back\slash.R", "my file.R", "ok.R", r#"q"t.R"#],
             ),
         ] {
             let items = completions_at_end(dir.path(), code);

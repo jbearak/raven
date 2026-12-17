@@ -27349,21 +27349,32 @@ fn position_in_string_or_comment(
     line_idx: usize,
     cursor_byte: usize,
 ) -> bool {
+    literal_kind_at(tree, line_idx, cursor_byte).is_some()
+}
+
+/// A string literal or a comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiteralKind {
+    String,
+    Comment,
+}
+
+/// Whether the byte before `cursor_byte` on line `line_idx` is in a string
+/// literal or a comment, and which.
+fn literal_kind_at(
+    tree: &tree_sitter::Tree,
+    line_idx: usize,
+    cursor_byte: usize,
+) -> Option<LiteralKind> {
     let check_byte = cursor_byte.saturating_sub(1);
     let point = Point::new(line_idx, check_byte);
-    let Some(mut node) = tree.root_node().descendant_for_point_range(point, point) else {
-        return false;
+    let node = tree.root_node().descendant_for_point_range(point, point)?;
+    let kind_of = |node: tree_sitter::Node| match node.kind() {
+        "comment" => Some(LiteralKind::Comment),
+        kind if kind.contains("string") => Some(LiteralKind::String),
+        _ => None,
     };
-    loop {
-        let kind = node.kind();
-        if kind == "comment" || kind.contains("string") {
-            return true;
-        }
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        node = parent;
-    }
+    kind_of(node).or_else(|| crate::parser_pool::ancestors(node).find_map(kind_of))
 }
 
 fn is_r_identifier_start_byte(byte: u8) -> bool {
@@ -27411,64 +27422,74 @@ fn scope_symbol_inserts_bare(name: &str) -> bool {
             && !name[1..name.len() - 1].contains('%')
 }
 
+/// Insert text for a `pkg::name` or `pkg:::name` symbol (a
+/// `# raven: func pkg::name` declaration): the qualifier as it is, with the
+/// member quoted by [`accessor_member_insert_text`]. `None` unless the package
+/// part is a syntactic name and the member can be spelled safely.
+fn qualified_symbol_insert_text(name: &str) -> Option<String> {
+    let (package, separator, member) = match name.split_once(":::") {
+        Some((package, member)) => (package, ":::", member),
+        None => {
+            let (package, member) = name.split_once("::")?;
+            (package, "::", member)
+        }
+    };
+    if !crate::r_names::is_syntactic_r_name(package) {
+        return None;
+    }
+    let member = accessor_member_insert_text(member)?;
+    Some(format!("{package}{separator}{member}"))
+}
+
 /// Where the cursor sits, as far as spelling a completed symbol name goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SymbolInsertContext {
     /// An ordinary identifier position.
     Code,
-    /// Inside a backtick-quoted name being typed (`` `my zz| `` or
-    /// `` `my zz|` ``). `replace` runs from the opening backtick to the cursor,
-    /// or past a closing backtick right after the cursor, so an accepted name
-    /// replaces the whole typed token.
-    OpenBacktick { replace: Range },
-    /// Inside a string literal or a comment.
-    StringOrComment,
+    /// After an opening backtick on the line (`` `my zz| ``), where the name
+    /// is inserted without backticks.
+    OpenBacktick,
+    /// Inside a string literal.
+    String,
+    /// Inside a comment.
+    Comment,
 }
 
 impl SymbolInsertContext {
     /// Classify the cursor. The syntax tree decides whether the cursor, or a
     /// backtick before it on the line, is in a string or a comment, so a quote
     /// on an earlier line of a multi-line string isn't mistaken for code. The
-    /// backticks left on the line before the cursor then pair up in order
-    /// (an escaped one inside a name doesn't count): an odd count means the
-    /// last one opens a name the cursor is inside. A backtick name that starts
-    /// on an earlier line isn't seen.
+    /// backticks left on the line before the cursor then pair up in order (a
+    /// backslash inside a name escapes the next character): an odd count means
+    /// the cursor is inside a backtick name. A backtick name that starts on an
+    /// earlier line isn't seen.
+    ///
+    /// The result only chooses between inserting a name quoted or bare, and
+    /// never sets an edit range, so a misclassification can't replace code.
     fn at(tree: &tree_sitter::Tree, text: &str, position: Position) -> Self {
         let line_idx = position.line as usize;
         let Some(line) = text.lines().nth(line_idx) else {
             return Self::Code;
         };
         let cursor_byte = utf16_column_to_byte_offset(line, position.character).min(line.len());
-        if position_in_string_or_comment(tree, line_idx, cursor_byte) {
-            return Self::StringOrComment;
+        match literal_kind_at(tree, line_idx, cursor_byte) {
+            Some(LiteralKind::String) => return Self::String,
+            Some(LiteralKind::Comment) => return Self::Comment,
+            None => {}
         }
         let bytes = line.as_bytes();
-        let mut open = None;
-        for index in 0..cursor_byte {
-            if bytes[index] != b'`'
-                || open.is_some() && index > 0 && bytes[index - 1] == b'\\'
+        let mut open = false;
+        let mut index = 0;
+        while index < cursor_byte {
+            match bytes[index] {
+                b'\\' if open => index += 1,
                 // Inspects the byte before its argument: the backtick itself.
-                || position_in_string_or_comment(tree, line_idx, index + 1)
-            {
-                continue;
+                b'`' if literal_kind_at(tree, line_idx, index + 1).is_none() => open = !open,
+                _ => {}
             }
-            open = if open.is_some() { None } else { Some(index) };
+            index += 1;
         }
-        let Some(open) = open else {
-            return Self::Code;
-        };
-        let end = if bytes.get(cursor_byte) == Some(&b'`') {
-            cursor_byte + 1
-        } else {
-            cursor_byte
-        };
-        let column = |byte: usize| line[..byte].encode_utf16().count() as u32;
-        Self::OpenBacktick {
-            replace: Range::new(
-                Position::new(position.line, column(open)),
-                Position::new(position.line, column(end)),
-            ),
-        }
+        if open { Self::OpenBacktick } else { Self::Code }
     }
 }
 
@@ -27479,21 +27500,21 @@ enum SymbolInsert {
     Label,
     /// This text instead of the label.
     Text(String),
-    /// This edit, which replaces an opened backtick name.
-    Edit(TextEdit),
 }
 
 impl SymbolInsert {
+    /// `text`, or [`SymbolInsert::Label`] when it is the label.
+    fn of(text: &str, label: &str) -> Self {
+        if text == label {
+            Self::Label
+        } else {
+            Self::Text(text.to_string())
+        }
+    }
+
     fn apply(self, item: &mut CompletionItem) {
-        match self {
-            Self::Label => {}
-            Self::Text(text) => item.insert_text = Some(text),
-            Self::Edit(edit) => {
-                // The client filters on the text from the edit's start to the
-                // cursor, which includes the opening backtick.
-                item.filter_text = Some(edit.new_text.clone());
-                item.text_edit = Some(CompletionTextEdit::Edit(edit));
-            }
+        if let Self::Text(text) = self {
+            item.insert_text = Some(text);
         }
     }
 }
@@ -27504,38 +27525,47 @@ impl SymbolInsert {
 /// Symbol names come from workspace files, so they are untrusted: the name of a
 /// backtick definition whose text spans lines around `system("x")`, or of
 /// `assign("x; system('y')", 1)`, inserted verbatim would put that code in the
-/// user's buffer. The rules:
+/// user's buffer. Parameters, `for` variables and `# raven: var` declarations
+/// are stored with their backticks (`` `my arg` ``), so the rules apply to the
+/// name inside them:
 /// - A name with a control character (a newline, say) is dropped.
-/// - Inside a string or a comment only syntactic names are offered: there a
-///   backtick doesn't quote, and a quote in the name could end the string.
-/// - A name with a backtick or a backslash is dropped. The scope keeps a
-///   backtick definition's raw inner text (`` `a\`b` `` stores ``a\`b``) but a
-///   string definition's decoded value (`assign("a`b", 1)` stores ``a`b``), so
-///   no single escaping is right for both, and neither spelling is worth
-///   guessing at. This holds for `%op%` names too, which can be typed after a
-///   backtick.
-/// - After an opening backtick, the edit replaces the typed token with the
-///   backtick-quoted name (`` `my zz b` ``).
-/// - Otherwise a bare-insertable name ([`scope_symbol_inserts_bare`]) is
-///   inserted as it is, and any other name backtick-quoted.
+/// - In a comment any other name is offered. In a string, a name with a quote
+///   or a backslash, which could end the string, is dropped.
+/// - Elsewhere a name with a backtick or a backslash is dropped. The scope
+///   keeps a backtick definition's raw inner text (`` `a\`b` `` stores
+///   ``a\`b``) but a string definition's decoded value (`assign("a`b", 1)`
+///   stores ``a`b``), so no single escaping is right for both, and neither
+///   spelling is worth guessing at.
+/// - After an opening backtick, the name is inserted bare, as typed text
+///   inside the backticks.
+/// - Otherwise a bare-insertable name ([`scope_symbol_inserts_bare`]) or a
+///   valid `pkg::name` ([`qualified_symbol_insert_text`]) is inserted as it
+///   is, and any other name backtick-quoted.
 fn scope_symbol_insert_text(name: &str, context: SymbolInsertContext) -> Option<SymbolInsert> {
-    if name.chars().any(char::is_control) {
+    let inner = unquote_backtick_name(name).unwrap_or(name);
+    if inner.chars().any(char::is_control) {
         return None;
     }
-    if context == SymbolInsertContext::StringOrComment {
-        return crate::r_names::is_syntactic_r_name(name).then_some(SymbolInsert::Label);
+    match context {
+        SymbolInsertContext::Comment => return Some(SymbolInsert::Label),
+        SymbolInsertContext::String => {
+            return (!name.contains(['\\', '"', '\''])).then_some(SymbolInsert::Label);
+        }
+        SymbolInsertContext::Code | SymbolInsertContext::OpenBacktick => {}
     }
-    if name.contains(['`', '\\']) {
+    if context == SymbolInsertContext::Code {
+        // Before the backtick rule: the member may be quoted (`pkg::`my fn``).
+        if let Some(text) = qualified_symbol_insert_text(inner) {
+            return Some(SymbolInsert::of(&text, name));
+        }
+    }
+    if inner.contains(['`', '\\']) {
         return None;
     }
-    Some(match context {
-        SymbolInsertContext::OpenBacktick { replace } => SymbolInsert::Edit(TextEdit {
-            range: replace,
-            new_text: format!("`{name}`"),
-        }),
-        _ if scope_symbol_inserts_bare(name) => SymbolInsert::Label,
-        _ => SymbolInsert::Text(format!("`{name}`")),
-    })
+    if context == SymbolInsertContext::OpenBacktick || scope_symbol_inserts_bare(inner) {
+        return Some(SymbolInsert::of(inner, name));
+    }
+    Some(SymbolInsert::of(&format!("`{inner}`"), name))
 }
 
 /// Render a container path for completion-item detail text, e.g.
@@ -28138,9 +28168,9 @@ fn get_token_at_cursor(text: &str, position: Position) -> String {
 /// each as a `CompletionItem` with appropriate sort prefix, kind, and metadata.
 ///
 /// A workspace function's parameter names are its source text, backticks
-/// included, so a name with a control character (a backtick name spanning
-/// lines) isn't offered. After an opening backtick (`` f(`my|`) ``) the item
-/// replaces the typed token, so the backticks aren't doubled.
+/// included, so only a name [`insertable_parameter_name`] accepts is offered.
+/// After an opening backtick (`` f(`my|`) ``) the name is inserted bare, so the
+/// backticks aren't doubled.
 ///
 /// Requirements: 2.2, 2.3, 2.6, 5.1-5.7, 6.1-6.6
 fn get_parameter_completions(
@@ -28185,22 +28215,15 @@ fn get_parameter_completions(
                 p.name.to_lowercase().contains(&token_lower)
             }
         })
-        .filter(|(_, p)| !p.name.chars().any(char::is_control))
         .filter_map(|(idx, p)| {
+            let inner = insertable_parameter_name(&p.name)?;
             // For `...`, insert as-is (no ` = `) since `... = value` is invalid R.
             // For all other params, append ` = ` for convenience.
             let suffix = if p.is_dots { "" } else { " = " };
             let insert = match insert_context {
-                SymbolInsertContext::OpenBacktick { replace } => {
-                    let bare = unquote_backtick_name(&p.name).unwrap_or(&p.name);
-                    if p.is_dots || bare.contains(['`', '\\']) {
-                        return None;
-                    }
-                    SymbolInsert::Edit(TextEdit {
-                        range: replace,
-                        new_text: format!("`{bare}`{suffix}"),
-                    })
-                }
+                // Typed text inside the backticks: the name alone.
+                SymbolInsertContext::OpenBacktick => SymbolInsert::Text(inner.to_string()),
+                SymbolInsertContext::String if p.name.contains(['\\', '"', '\'']) => return None,
                 _ => SymbolInsert::Text(format!("{}{suffix}", p.name)),
             };
 
@@ -28223,6 +28246,23 @@ fn get_parameter_completions(
             Some(item)
         })
         .collect()
+}
+
+/// The name a parameter's spelling holds, or `None` when the spelling isn't
+/// one parameter name: a syntactic name, `...`, `..N`, or one backtick token
+/// with no backtick, backslash or control character inside. A stored
+/// signature joins the lines of its parameter list, so a comment in it would
+/// otherwise run into the next name (`# notes zz_two`).
+fn insertable_parameter_name(name: &str) -> Option<&str> {
+    let dot_dot_n = name
+        .strip_prefix("..")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    if crate::r_names::is_syntactic_r_name(name) || name == "..." || dot_dot_n {
+        return Some(name);
+    }
+    let inner = unquote_backtick_name(name)?;
+    (!inner.is_empty() && !inner.contains(['`', '\\']) && !inner.chars().any(char::is_control))
+        .then_some(inner)
 }
 
 /// Build the `data` JSON for a parameter completion item.
@@ -85142,9 +85182,9 @@ mod scope_symbol_completion_quoting_tests {
     }
 
     #[test]
-    fn inside_an_opened_backtick_the_typed_token_is_replaced() {
+    fn inside_an_opened_backtick_the_name_is_inserted_bare() {
         let code = "`zz3 b` <- 2\nx <- `zz";
-        assert_eq!(accept_label(code, 1, 8, "zz3 b"), "x <- `zz3 b`");
+        assert_eq!(accept_label(code, 1, 8, "zz3 b"), "x <- `zz3 b");
         // A backtick inside a string literal opens nothing.
         let code = "`zz3 b` <- 2\nx <- \"`\"; zz";
         assert_eq!(accept_label(code, 1, 12, "zz3 b"), "x <- \"`\"; `zz3 b`");
@@ -85152,80 +85192,98 @@ mod scope_symbol_completion_quoting_tests {
 
     #[test]
     fn symbol_insert_context_detection() {
+        use SymbolInsertContext::{Code, Comment, OpenBacktick};
         let at = |code: &str, line: u32, column: u32| {
             let tree = crate::parser_pool::parse_r(code).unwrap();
             SymbolInsertContext::at(&tree, code, Position::new(line, column))
         };
-        let open = |line: u32, start: u32, end: u32| SymbolInsertContext::OpenBacktick {
-            replace: Range::new(Position::new(line, start), Position::new(line, end)),
-        };
-        assert_eq!(at("x <- `zz", 0, 8), open(0, 5, 8));
-        // Before the closing backtick of `zz`, which the edit replaces too.
-        assert_eq!(at("x <- `zz`", 0, 8), open(0, 5, 9));
-        assert_eq!(at("x <- `my zz", 0, 11), open(0, 5, 11));
+        assert_eq!(at("x <- `zz", 0, 8), OpenBacktick);
+        // Before the closing backtick of `zz`.
+        assert_eq!(at("x <- `zz`", 0, 8), OpenBacktick);
+        assert_eq!(at("x <- `my zz", 0, 11), OpenBacktick);
         // Columns are UTF-16.
-        assert_eq!(at("`é` + `😀 zz", 0, 12), open(0, 6, 12));
+        assert_eq!(at("`é` + `😀 zz", 0, 12), OpenBacktick);
         // Quotes and `#` inside an opened name are part of it.
-        assert_eq!(at("x <- `it's # zz", 0, 15), open(0, 5, 15));
+        assert_eq!(at("x <- `it's # zz", 0, 15), OpenBacktick);
         // A string before the name, holding a backtick.
-        assert_eq!(at("x <- \"`\"; `zz", 0, 13), open(0, 10, 13));
+        assert_eq!(at("x <- \"`\"; `zz", 0, 13), OpenBacktick);
         // An escaped backtick inside a name doesn't close it.
-        assert_eq!(at("x <- `a\\`b zz", 0, 13), open(0, 5, 13));
-        assert_eq!(at("x <- `a b`; zz", 0, 14), SymbolInsertContext::Code);
-        assert_eq!(at("x <- `a b`", 0, 10), SymbolInsertContext::Code);
-        assert_eq!(at("x <- zz", 0, 7), SymbolInsertContext::Code);
-        assert_eq!(at("x <- \"`\"; zz", 0, 12), SymbolInsertContext::Code);
+        assert_eq!(at("x <- `a\\`b zz", 0, 13), OpenBacktick);
+        // An escaped backslash before a closing backtick doesn't escape it.
+        assert_eq!(at("x <- `a\\\\` + zz", 0, 15), Code);
+        assert_eq!(at("x <- `a b`; zz", 0, 14), Code);
+        assert_eq!(at("x <- `a b`", 0, 10), Code);
+        assert_eq!(at("x <- zz", 0, 7), Code);
+        assert_eq!(at("x <- \"`\"; zz", 0, 12), Code);
         // A backtick on an earlier line of a multi-line string opens nothing.
-        assert_eq!(
-            at("x <- \"first\nsecond ` line\"; zz", 1, 17),
-            SymbolInsertContext::Code
-        );
-        assert_eq!(
-            at("x <- \"zz\"", 0, 8),
-            SymbolInsertContext::StringOrComment
-        );
-        assert_eq!(
-            at("x <- 1 # zz", 0, 11),
-            SymbolInsertContext::StringOrComment
-        );
+        assert_eq!(at("x <- \"first\nsecond ` line\"; zz", 1, 17), Code);
+        assert_eq!(at("x <- \"zz\"", 0, 8), SymbolInsertContext::String);
+        // After an escape sequence, a node below the string content.
+        assert_eq!(at("x <- \"a\\tzz\"", 0, 9), SymbolInsertContext::String);
+        assert_eq!(at("x <- 1 # zz", 0, 11), Comment);
     }
 
     #[test]
     fn scope_symbol_insert_text_rules() {
-        use SymbolInsertContext::{Code, StringOrComment};
+        use SymbolInsertContext::{Code, Comment, OpenBacktick};
         let text = |text: &str| Some(SymbolInsert::Text(text.to_string()));
-        assert_eq!(
-            scope_symbol_insert_text("zz", Code),
-            Some(SymbolInsert::Label)
-        );
-        assert_eq!(
-            scope_symbol_insert_text("%in%", Code),
-            Some(SymbolInsert::Label)
-        );
-        assert_eq!(scope_symbol_insert_text("%x", Code), text("`%x`"));
-        assert_eq!(scope_symbol_insert_text(".2way", Code), text("`.2way`"));
-        let replace = Range::new(Position::new(0, 5), Position::new(0, 8));
-        let open = SymbolInsertContext::OpenBacktick { replace };
-        assert_eq!(
-            scope_symbol_insert_text("zz b", open),
-            Some(SymbolInsert::Edit(TextEdit {
-                range: replace,
-                new_text: "`zz b`".to_string(),
-            }))
-        );
-        assert_eq!(scope_symbol_insert_text("%ab`cd%", Code), None);
-        assert_eq!(scope_symbol_insert_text("%ab`cd%", open), None);
-        assert_eq!(scope_symbol_insert_text("%a\\%", Code), None);
-        assert_eq!(scope_symbol_insert_text("a`b", Code), None);
-        assert_eq!(scope_symbol_insert_text("a\\b", Code), None);
-        assert_eq!(scope_symbol_insert_text("a\nb", Code), None);
-        assert_eq!(scope_symbol_insert_text("%a\n%", Code), None);
-        assert_eq!(
-            scope_symbol_insert_text("zz", StringOrComment),
-            Some(SymbolInsert::Label)
-        );
-        assert_eq!(scope_symbol_insert_text("zz b", StringOrComment), None);
-        assert_eq!(scope_symbol_insert_text("%\"%", StringOrComment), None);
+        let label = Some(SymbolInsert::Label);
+        let insert = scope_symbol_insert_text;
+        assert_eq!(insert("zz", Code), label);
+        assert_eq!(insert("%in%", Code), label);
+        assert_eq!(insert("%x", Code), text("`%x`"));
+        assert_eq!(insert(".2way", Code), text("`.2way`"));
+        // After an opening backtick, the bare name.
+        assert_eq!(insert("zz b", OpenBacktick), label);
+        assert_eq!(insert("`zz b`", OpenBacktick), text("zz b"));
+        // Stored with its backticks: a parameter, a `for` variable, a
+        // `# raven: var` declaration.
+        assert_eq!(insert("`zz b`", Code), label);
+        assert_eq!(insert("`zz`", Code), text("zz"));
+        assert_eq!(insert("`a`b`", Code), None);
+        assert_eq!(insert("`a\nb`", Code), None);
+        // A `# raven: func pkg::name` declaration.
+        assert_eq!(insert("zzpkg::zzfoo", Code), label);
+        assert_eq!(insert("zzpkg:::zzfoo", Code), label);
+        assert_eq!(insert("zzpkg::`my fn`", Code), label);
+        assert_eq!(insert("zzpkg::my fn", Code), text("zzpkg::`my fn`"));
+        assert_eq!(insert("zzpkg::%+%", Code), text("zzpkg::`%+%`"));
+        assert_eq!(insert("zz pkg::zzfoo", Code), text("`zz pkg::zzfoo`"));
+        assert_eq!(insert("zzpkg::`a`b`", Code), None);
+        assert_eq!(insert("%ab`cd%", Code), None);
+        assert_eq!(insert("%ab`cd%", OpenBacktick), None);
+        assert_eq!(insert("%a\\%", Code), None);
+        assert_eq!(insert("a`b", Code), None);
+        assert_eq!(insert("a\\b", Code), None);
+        assert_eq!(insert("a\nb", Code), None);
+        assert_eq!(insert("%a\n%", Code), None);
+        // In a string, only a quote or a backslash could end it.
+        let string = SymbolInsertContext::String;
+        assert_eq!(insert("zz", string), label);
+        assert_eq!(insert("%in%", string), label);
+        assert_eq!(insert("[<-", string), label);
+        assert_eq!(insert("zz b", string), label);
+        assert_eq!(insert("%\"%", string), None);
+        assert_eq!(insert("a'b", string), None);
+        assert_eq!(insert("a\\b", string), None);
+        assert_eq!(insert("a\nb", string), None);
+        // In a comment, anything on one line.
+        assert_eq!(insert("a\"b`c\\", Comment), label);
+        assert_eq!(insert("a\nb", Comment), None);
+    }
+
+    #[test]
+    fn insertable_parameter_name_rules() {
+        assert_eq!(insertable_parameter_name("zz"), Some("zz"));
+        assert_eq!(insertable_parameter_name("..."), Some("..."));
+        assert_eq!(insertable_parameter_name("..2"), Some("..2"));
+        assert_eq!(insertable_parameter_name("`my arg`"), Some("my arg"));
+        assert_eq!(insertable_parameter_name("# some notes zz_two"), None);
+        assert_eq!(insertable_parameter_name("zz one"), None);
+        assert_eq!(insertable_parameter_name("``"), None);
+        assert_eq!(insertable_parameter_name("`a`b`"), None);
+        assert_eq!(insertable_parameter_name("`a\\`"), None);
+        assert_eq!(insertable_parameter_name("`a\nb`"), None);
     }
 
     #[test]
@@ -85251,6 +85309,16 @@ mod scope_symbol_completion_quoting_tests {
             .filter(|item| item.label.contains("system"))
             .collect();
         assert!(offenders.is_empty(), "{offenders:?}");
+    }
+
+    #[test]
+    fn in_a_string_or_a_comment_operator_names_are_offered() {
+        let code = "`%zz%` <- function(a, b) a\n`zz b` <- 1\nget(\"%zz\")";
+        let items = items_at(&mut WorldState::new(), code, 2, 8);
+        assert_eq!(inserted(&items, "%zz%"), "%zz%");
+        let code = "`%zz%` <- function(a, b) a\n`zz b` <- 1\n# zz";
+        let items = items_at(&mut WorldState::new(), code, 2, 4);
+        assert_eq!(inserted(&items, "zz b"), "zz b");
     }
 
     #[test]
@@ -85321,19 +85389,23 @@ mod scope_symbol_completion_quoting_tests {
         accept(code, line, column, find(&items, label))
     }
 
+    /// After an opening backtick the bare name is inserted, with no edit
+    /// range, as before L10-1. VS Code then replaces only the word before the
+    /// cursor (`zz` in `` `my zz ``), so accepting `my zz b` there gives
+    /// `` `my my zz b ``: a limit of the client's word range that predates this
+    /// change and that completion doesn't try to fix.
     #[test]
-    fn an_opened_backtick_name_with_a_space_completes_to_one_quoted_name() {
+    fn an_opened_backtick_name_is_inserted_bare() {
         let code = "`my zz b` <- 1\nzz_ok <- 2\nx <- `my zz";
-        assert_eq!(accept_label(code, 2, 11, "my zz b"), "x <- `my zz b`");
+        let items = items_at(&mut WorldState::new(), code, 2, 11);
+        assert_eq!(inserted(&items, "my zz b"), "my zz b");
         // The editor has already closed the backtick.
         let code = "`my zz b` <- 1\nx <- `my zz`";
-        assert_eq!(accept_label(code, 1, 11, "my zz b"), "x <- `my zz b`");
-        // A non-ASCII name.
-        let code = "`é zz b` <- 1\nx <- `é zz";
-        assert_eq!(accept_label(code, 1, 10, "é zz b"), "x <- `é zz b`");
+        let items = items_at(&mut WorldState::new(), code, 1, 11);
+        assert_eq!(inserted(&items, "my zz b"), "my zz b");
         // A syntactic name typed after a backtick.
         let code = "zz_ok <- 2\nx <- `zz";
-        assert_eq!(accept_label(code, 1, 8, "zz_ok"), "x <- `zz_ok`");
+        assert_eq!(accept_label(code, 1, 8, "zz_ok"), "x <- `zz_ok");
     }
 
     #[test]
@@ -85404,7 +85476,7 @@ mod scope_symbol_completion_quoting_tests {
     fn parameter_names_after_an_opened_backtick_are_not_double_quoted() {
         // Parameter completion needs the closing backtick to see the call.
         let code = "f <- function(`my arg`, b) 1\nf(`my`)";
-        assert_eq!(accept_label(code, 1, 5, "`my arg`"), "f(`my arg` = )");
+        assert_eq!(accept_label(code, 1, 5, "`my arg`"), "f(`my arg`)");
         let code = "f <- function(`my arg`, b) 1\nf(";
         assert_eq!(accept_label(code, 1, 2, "`my arg`"), "f(`my arg` = ");
     }
@@ -85417,6 +85489,80 @@ mod scope_symbol_completion_quoting_tests {
         assert!(
             items.iter().all(|item| !item.label.contains('\n')),
             "{items:?}"
+        );
+    }
+
+    #[test]
+    fn backtick_quoted_parameters_and_loop_variables_are_offered() {
+        let code = "f <- function(`my arg`, other) {\n  my\n}";
+        assert_eq!(accept_label(code, 1, 4, "`my arg`"), "  `my arg`");
+        let code = "for (`my i` in 1:3) {\n  my\n}";
+        assert_eq!(accept_label(code, 1, 4, "`my i`"), "  `my i`");
+        let code = "# raven: var \"zz name\"\nzz";
+        assert_eq!(accept_label(code, 1, 2, "`zz name`"), "`zz name`");
+    }
+
+    /// `` `a\\` `` is a closed name, so completing after it leaves it alone.
+    #[test]
+    fn an_escaped_backslash_before_a_backtick_closes_the_name() {
+        let code = "`zz b` <- 1\nx <- `a\\\\` + zz";
+        assert_eq!(accept_label(code, 1, 15, "zz b"), "x <- `a\\\\` + `zz b`");
+    }
+
+    #[test]
+    fn a_declared_qualified_function_is_inserted_unquoted() {
+        let code = "# raven: func zzpkg::zzfoo\n# raven: func \"zzpkg::my zz\"\nzz";
+        assert_eq!(accept_label(code, 2, 2, "zzpkg::zzfoo"), "zzpkg::zzfoo");
+        assert_eq!(accept_label(code, 2, 2, "zzpkg::`my zz`"), "zzpkg::`my zz`");
+    }
+
+    /// Completion items at (`line`, `column`) of `main.R`, next to `helper.R`.
+    fn items_with_helper(main: &str, helper: &str, line: u32, column: u32) -> Vec<CompletionItem> {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let workspace_uri = Url::from_file_path(temp_dir.path()).unwrap();
+        let mut state = WorldState::new();
+        state.workspace_scan_complete = true;
+        state.workspace_folders.push(workspace_uri.clone());
+        let mut main_uri = None;
+        for (name, code) in [("helper.R", helper), ("main.R", main)] {
+            let path = temp_dir.path().join(name);
+            std::fs::write(&path, code).unwrap();
+            let uri = Url::from_file_path(&path).unwrap();
+            state
+                .documents
+                .insert(uri.clone(), Document::new(code, None));
+            state.cross_file_graph.update_file(
+                &uri,
+                &crate::cross_file::extract_metadata(code),
+                Some(&workspace_uri),
+                |_| None,
+            );
+            main_uri = Some(uri);
+        }
+        match completion(
+            &state,
+            &main_uri.unwrap(),
+            Position::new(line, column),
+            None,
+        ) {
+            Some(CompletionResponse::Array(items)) => items,
+            other => panic!("expected completion array, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_comment_in_a_sourced_parameter_list_is_not_offered() {
+        let helper =
+            "zz_fn <- function(zz_one, # some notes\n                  zz_two = 2) zz_one\n";
+        let items = items_with_helper("source(\"helper.R\")\nzz_fn(", helper, 1, 6);
+        let parameters: Vec<_> = items
+            .iter()
+            .filter(|item| item.detail.as_deref() == Some("parameter"))
+            .map(|item| (item.label.as_str(), item.insert_text.as_deref()))
+            .collect();
+        assert_eq!(
+            parameters,
+            [("zz_one", Some("zz_one = ")), ("zz_two", Some("zz_two = "))]
         );
     }
 }
