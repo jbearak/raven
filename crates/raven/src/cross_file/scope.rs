@@ -1860,7 +1860,8 @@ pub(crate) struct ForwardChildMemo {
     source_paths: SourcePathCache,
     /// EOF scopes of `tar_source()` batch members classified
     /// [`TarMemberInputs::Revisit`], with the ancestor visits each one read.
-    /// Shared with every [`Self::isolated`] memo of the query. See
+    /// Shared with every [`Self::isolated`] memo of the query, except an R6
+    /// creator resolution's ([`Self::isolated_with_own_revisits`]). See
     /// [`TarRevisitMemo`].
     tar_revisits: TarRevisitMemo,
 }
@@ -1871,8 +1872,9 @@ type SourcePathCache =
 
 /// Inputs of a [`TarMemberInputs::Revisit`] member's resolution other than
 /// the ancestor path. A revisit reads no prefix, so the rolling batch state is
-/// not among them. Base exports, artifacts and metadata are fixed for a query,
-/// and the memo is used only with [`SourceBindingMerge::Ordinary`].
+/// not among them. Base exports, artifacts and metadata are fixed for a query
+/// (an R6 creator resolution, whose artifact lookup differs, has its own
+/// memo), and the memo is used only with [`SourceBindingMerge::Ordinary`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TarRevisitKey {
     member: Url,
@@ -2107,6 +2109,16 @@ impl ForwardChildMemo {
             tar_revisits: owner.tar_revisits.clone(),
             ..Self::default()
         })
+    }
+
+    /// [`Self::isolated`] with an empty [`Self::tar_revisits`], for a
+    /// resolution whose artifact lookup differs from the query's. A reused
+    /// revisit skips the lookups that produced it, so that resolution must
+    /// make its own.
+    fn isolated_with_own_revisits(owner: &std::cell::RefCell<Self>) -> std::cell::RefCell<Self> {
+        let memo = Self::isolated(owner);
+        memo.borrow_mut().tar_revisits = TarRevisitMemo::default();
+        memo
     }
 
     /// A rejected descent still allocates a depth diagnostic. A dense
@@ -13325,6 +13337,9 @@ where
         let merge_policy = SourceBindingMerge::ExecutionOrder(&uncertain_names);
         // Only this creator's refusals make it incomplete, not earlier ones.
         let rejected_before = self.forward_child_memo.borrow().frames.rejected();
+        // Revisits reused from the query would skip `get_artifacts` above, and
+        // with it the record of a missing file.
+        let creator_memo = ForwardChildMemo::isolated_with_own_revisits(&self.forward_child_memo);
         let mut prefix_visited = HashMap::from([(uri.clone(), (u32::MAX, u32::MAX))]);
         let prefix = Arc::new(parent_prefix_at(
             uri,
@@ -13340,7 +13355,7 @@ where
             true,
             self.backward_dep_mode,
             self.is_cancelled,
-            &ForwardChildMemo::isolated(&self.forward_child_memo),
+            &ForwardChildMemo::isolated(&creator_memo),
             merge_policy,
         ));
         let metadata = get_metadata(uri);
@@ -13379,7 +13394,7 @@ where
             self.selective_import_provider,
             false,
             None,
-            &ForwardChildMemo::isolated(&self.forward_child_memo),
+            &ForwardChildMemo::isolated(&creator_memo),
             merge_policy,
         );
         if unavailable.get()
@@ -28875,6 +28890,107 @@ sapply(libs, library, character.only = TRUE)
         let column = code.lines().nth(1).unwrap().find("inh + 0").unwrap() as u32;
         stream.advance_to(1, column);
         assert!(stream.is_visible("inh"));
+    }
+
+    #[test]
+    fn creator_scope_lookups_ignore_outer_revisit_memo() {
+        // The creator lookup marks a file whose artifacts are missing as it
+        // asks for it, so it must ask for every file its walk reads. Here its
+        // walk reaches the batch in `d2/drive.R` through an attachment
+        // projection (the `observe()` block), in ordinary merge mode, where
+        // `p.R` is a revisit that reads `x.R`. The outer query resolved that
+        // same revisit first. Reusing it would skip those lookups, so the
+        // creator must make the same lookups whether or not the outer query's
+        // revisit memo is populated.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        for sub in ["R", "helpers", "d2/R"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let code = "B <- R6::R6Class(portable=FALSE, public=list(inh=1))\n\
+                    C <- R6::R6Class(portable=FALSE, inherit=B, public=list(run=function() inh + 0))\n";
+        let files: &[(&str, &str)] = &[
+            (
+                "_targets.R",
+                "observe({ 1 })\ntargets::tar_source(\"R\")\nsource(\"R/s1.R\")\n",
+            ),
+            ("R/s1.R", "source(\"helpers/utils.R\")\n"),
+            (
+                "R/s2.R",
+                "source(\"helpers/utils.R\")\nsource(\"d2/h2.R\")\n",
+            ),
+            ("helpers/utils.R", code),
+            ("d2/drive.R", "targets::tar_source(\"R\")\n"),
+            ("d2/R/p.R", "source(\"d2/h2.R\")\nsource(\"x.R\")\n"),
+            ("d2/R/q.R", "source(\"d2/h2.R\")\n"),
+            ("d2/h2.R", "h2 <- 1\n"),
+            ("d2/R/x.R", "x <- 1\n"),
+        ];
+        let root = Url::from_directory_path(&dir).unwrap();
+        let mut arts: CacheArtifacts = HashMap::new();
+        let mut metas: CacheMetas = HashMap::new();
+        let mut graph = crate::cross_file::dependency::DependencyGraph::new();
+        for (path, code) in files {
+            std::fs::write(dir.join(path), code).unwrap();
+        }
+        for (path, code) in files {
+            let uri = root.join(path).unwrap();
+            let tree = parse_r(code);
+            let mut meta = crate::cross_file::extract_metadata_with_tree(code, Some(&tree));
+            crate::cross_file::tar_source::finalize_tar_source_requests(
+                &mut meta,
+                &uri,
+                Some(&root),
+            );
+            graph.update_file(&uri, &meta, Some(&root), |_| None);
+            let artifacts = compute_artifacts_with_metadata(&uri, &tree, code, Some(&meta));
+            arts.insert(uri.clone(), Arc::new(artifacts));
+            metas.insert(uri, Arc::new(meta));
+        }
+        let main = root.join("helpers/utils.R").unwrap();
+        let lookups = std::cell::RefCell::new(HashMap::<Url, usize>::new());
+        let get_artifacts = |u: &Url| {
+            *lookups.borrow_mut().entry(u.clone()).or_default() += 1;
+            arts.get(u).cloned()
+        };
+        let get_metadata = |u: &Url| metas.get(u).cloned();
+        let base_exports = HashSet::new();
+        let prefix_cache = std::cell::RefCell::new(ParentPrefixCache::new());
+        let mut stream = ScopeStream::new(
+            &main,
+            &get_artifacts,
+            &get_metadata,
+            &graph,
+            Some(&root),
+            64,
+            &base_exports,
+            true,
+            crate::cross_file::config::BackwardDependencyMode::Auto,
+            &|| false,
+            &prefix_cache,
+            None,
+            None,
+        )
+        .unwrap();
+        stream.advance_to(u32::MAX, u32::MAX);
+        let outer = stream.forward_child_memo.borrow().tar_revisits.clone();
+        let p = root.join("d2/R/p.R").unwrap();
+        assert!(
+            outer.lock().unwrap().keys().any(|key| key.member == p),
+            "the outer query must have memoized the revisit of p.R"
+        );
+        let creator_lookups = || {
+            lookups.borrow_mut().clear();
+            assert!(matches!(
+                stream.completed_creator_scope(&main),
+                r6::CreatorScope::Complete { .. }
+            ));
+            lookups.take()
+        };
+        let with_outer_memo = creator_lookups();
+        outer.lock().unwrap().clear();
+        let without_outer_memo = creator_lookups();
+        assert_eq!(with_outer_memo, without_outer_memo);
     }
 
     #[test]
