@@ -1960,3 +1960,68 @@ fn budget_check_long_suppression_code_list() {
         }
     }
 }
+
+/// Write `main.R` sourcing `n` distinct files in one directory, `lib/`. When
+/// `case_mismatched`, each file is stored as `lib/F{i}.R` but sourced as
+/// `lib/f{i}.R`, so every call resolves through the case-lenient path.
+fn source_one_directory(n: usize, case_mismatched: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    let mut main = String::new();
+    for i in 1..=n {
+        let stored = if case_mismatched {
+            format!("F{i}.R")
+        } else {
+            format!("f{i}.R")
+        };
+        std::fs::write(lib.join(stored), format!("f{i} <- function() {i}\n")).unwrap();
+        writeln!(main, "source(\"lib/f{i}.R\")").unwrap();
+    }
+    writeln!(main, "f1() + f{n}()").unwrap();
+    std::fs::write(dir.path().join("main.R"), main).unwrap();
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    dir
+}
+
+/// Check `main.R` from [`source_one_directory`]. Each resolution used to read
+/// the whole target directory, so `n` sources cost `n²` directory entries.
+fn check_source_one_directory(n: usize, case_mismatched: bool, label: &str) -> String {
+    let dir = source_one_directory(n, case_mismatched);
+    let start = Instant::now();
+    let output = std::process::Command::new(raven_bin())
+        .current_dir(dir.path())
+        .args(["check", "--no-color", "main.R"])
+        .output()
+        .unwrap();
+    assert_within_budget(label, start.elapsed(), 2500);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("is not defined"), "{stdout}");
+    assert!(!stdout.contains("unresolved-source-path"), "{stdout}");
+    stdout
+}
+
+#[test]
+fn budget_source_5000_present_files_in_one_directory() {
+    let stdout = check_source_one_directory(5000, false, "5000 sources into one directory");
+    assert!(stdout.ends_with("0 issues (0 errors, 0 warnings, 0 infos, 0 hints, 0 notes)\n"));
+}
+
+#[test]
+fn budget_source_5000_case_mismatched_files_in_one_directory() {
+    let stdout = check_source_one_directory(
+        5000,
+        true,
+        "5000 case-mismatched sources into one directory",
+    );
+    let mismatches = stdout
+        .lines()
+        .filter(|l| l.ends_with("[source-path-case-mismatch]"))
+        .count();
+    assert_eq!(mismatches, 5000, "{stdout}");
+}

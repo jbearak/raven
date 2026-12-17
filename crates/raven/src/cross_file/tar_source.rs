@@ -18,9 +18,9 @@ use tower_lsp::lsp_types::Url;
 use crate::config_file::exclusions::CompiledWorkspaceExclusions;
 
 use super::path_resolve::{
-    CaseMismatchRegime, PathContext, forward_child_path_context, forward_path_candidate_tiers,
-    normalize_path_public, path_to_uri, resolve_path_with_workspace_fallback,
-    resolve_source_path_rich,
+    CaseMismatchRegime, DirListingScope, PathContext, forward_child_path_context,
+    forward_path_candidate_tiers, normalize_path_public, path_to_uri,
+    resolve_path_with_workspace_fallback, resolve_source_path_rich,
 };
 use super::types::{
     CrossFileMetadata, ForwardSource, ListFilesSourceRequest, ShinyApplicationMetadata,
@@ -176,6 +176,7 @@ where
     G: Fn(&Url) -> Option<std::sync::Arc<CrossFileMetadata>>,
     E: Fn(&Url, &ForwardSource) -> GraphPrefixEdgeLookup,
 {
+    let _listings = DirListingScope::enter();
     let Some(root_context) = PathContext::from_metadata(root_uri, root_metadata, workspace_root)
     else {
         return ContextualTarProviders::default();
@@ -466,6 +467,7 @@ fn expand_with_search_limit(
     exclusions: &CompiledWorkspaceExclusions,
     entry_limit: usize,
 ) -> TarSourceExpansion {
+    let _listings = DirListingScope::enter();
     let shiny = super::shiny::discover_shiny_application(uri, exclusions);
     let mut effective_metadata = metadata.clone();
     effective_metadata.application_working_directory = shiny

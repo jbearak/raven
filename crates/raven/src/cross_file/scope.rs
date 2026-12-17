@@ -7887,6 +7887,9 @@ where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
     G: Fn(&Url) -> Option<std::sync::Arc<super::types::CrossFileMetadata>>,
 {
+    // The walk resolves each visited file's sources; read each target
+    // directory once.
+    let _listings = super::path_resolve::DirListingScope::enter();
     // R6 needs the stream's actual frame ownership for local source/import
     // bindings. Internal recursive/EOF walks keep the ordinary point path.
     if get_artifacts(uri).is_some_and(|artifacts| {
@@ -8213,6 +8216,8 @@ where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
     G: Fn(&Url) -> Option<std::sync::Arc<super::types::CrossFileMetadata>>,
 {
+    // As in `scope_at_position_with_graph_budgeted`.
+    let _listings = super::path_resolve::DirListingScope::enter();
     if get_artifacts(uri).is_some_and(|artifacts| {
         artifacts
             .r6

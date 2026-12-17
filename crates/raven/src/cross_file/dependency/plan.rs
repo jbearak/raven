@@ -22,8 +22,8 @@ use tower_lsp::lsp_types::Url;
 use super::{DependencyEdge, DependencyEdgeKind, DirectiveConflictIdentity, GraphEdgeDedupKey};
 use crate::cross_file::parent_resolve::{infer_call_site_from_parent, resolve_match_pattern};
 use crate::cross_file::path_resolve::{
-    CaseMismatchRegime, PathContext, ResolveOutcome, path_to_uri, resolve_backward_path_rich,
-    resolve_source_path_rich,
+    CaseMismatchRegime, DirListingScope, PathContext, ResolveOutcome, path_to_uri,
+    resolve_backward_path_rich, resolve_source_path_rich,
 };
 use crate::cross_file::types::{
     BackwardDirective, CallSiteSpec, CrossFileMetadata, ForwardSource, SourceLocality,
@@ -224,6 +224,8 @@ pub(crate) fn plan_file_edges<F>(
 where
     F: Fn(&Url) -> Option<String>,
 {
+    // Every source in the file resolves against the same few directories.
+    let _listings = DirListingScope::enter();
     // Forward sources and directives resolve with the file's `# raven: cd`
     // (explicit or inherited); backward directives always resolve relative to
     // the file's own directory. See `DependencyGraph::update_file`.

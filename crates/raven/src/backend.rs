@@ -41736,6 +41736,95 @@ mod project_config_initialize_tests {
         assert_eq!(child_wd().await, None);
     }
 
+    /// Case lookups cache a directory's listing for one pass
+    /// (`DirListingScope`). A rename or creation on disk after one edit's pass
+    /// must be seen by the next edit's graph update and diagnostics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edit_after_rename_resolves_against_the_directory_as_it_is_now() {
+        let tmp = TempDir::new().unwrap();
+        let root_path = tmp.path().canonicalize().unwrap();
+        let lib = root_path.join("lib");
+        fs::create_dir(&lib).unwrap();
+        fs::write(lib.join("Util.R"), "u <- 1\n").unwrap();
+        let main_path = root_path.join("main.R");
+        let code = "source(\"lib/util.R\")\nsource(\"lib/new.R\")\n";
+        fs::write(&main_path, code).unwrap();
+
+        let root = Url::from_file_path(&root_path).unwrap();
+        let main_uri = Url::from_file_path(&main_path).unwrap();
+        let (svc, _socket) = tower_lsp::LspService::new(Backend::new);
+        let backend = svc.inner();
+        backend
+            .initialize(InitializeParams {
+                workspace_folders: Some(vec![WorkspaceFolder {
+                    uri: root,
+                    name: "t".into(),
+                }]),
+                initialization_options: Some(serde_json::json!({
+                    "crossFile": { "indexWorkspace": false },
+                    "packages": { "enabled": false }
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let target = |name: &str| Url::from_file_path(lib.join(name)).unwrap();
+        let main = &main_uri;
+        let has_edge = |to: Url| async move {
+            backend
+                .state
+                .read()
+                .await
+                .cross_file_graph
+                .get_dependencies(main)
+                .iter()
+                .any(|edge| edge.to == to)
+        };
+
+        open_doc(backend, &main_uri, "r", 1, code).await;
+        assert!(has_edge(target("Util.R")).await, "precondition");
+        assert!(!has_edge(target("New.R")).await, "precondition");
+
+        // A case-only rename of the existing target and a wrong-cased
+        // creation of the missing one, then an edit that re-plans the edges.
+        fs::rename(lib.join("Util.R"), lib.join("UTIL.R")).unwrap();
+        fs::write(lib.join("New.R"), "n <- 1\n").unwrap();
+        let edited = format!("{code}source(\"lib/other.R\")\n");
+        change_doc(backend, &main_uri, 2, &edited).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !(has_edge(target("UTIL.R")).await && has_edge(target("New.R")).await)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(has_edge(target("UTIL.R")).await, "renamed target");
+        assert!(has_edge(target("New.R")).await, "created target");
+        assert!(!has_edge(target("Util.R")).await, "old spelling is gone");
+
+        // Diagnostics name the on-disk spellings as they are now.
+        let state = backend.state.read().await;
+        let snapshot =
+            crate::handlers::DiagnosticsSnapshot::build(&state, &main_uri).expect("snapshot");
+        drop(state);
+        let diagnostics = snapshot
+            .missing_file_checks()
+            .apply(&main_uri, Vec::new())
+            .await;
+        let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert!(
+            messages.iter().any(|m| m.contains("lib/UTIL.R")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("lib/New.R")),
+            "{messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|m| m.contains("lib/Util.R")),
+            "{messages:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn workspace_exclusion_reload_reindexes_newly_included_files() {
         use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};

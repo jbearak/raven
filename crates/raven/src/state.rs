@@ -7460,6 +7460,7 @@ impl WorldState {
             return (Cow::Borrowed(meta), removed);
         }
 
+        let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
         let forward_ctx =
             crate::cross_file::path_resolve::PathContext::from_metadata(uri, meta, workspace_root);
         let backward_ctx = crate::cross_file::path_resolve::PathContext::new(uri, workspace_root);

@@ -2535,6 +2535,9 @@ fn diagnostics_from_snapshot_counting(
     scope_counts: &mut PassScopeCounts,
 ) -> Option<Vec<Diagnostic>> {
     let start = std::time::Instant::now();
+    // The collectors below resolve every source path in the file, some more
+    // than once; read each target directory once for the whole pass.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
 
     if !snapshot
         .cross_file_config
@@ -7039,6 +7042,7 @@ pub async fn diagnostics_async_standalone(
     // authoritative phase — and gated by their OWN severity policy, OUTSIDE the
     // `missing_file_severity` block, so `missingFileSeverity = "off"` does not
     // silence them.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     diagnostics.extend(collect_case_mismatch_diagnostics_standalone(
         uri,
         directive_meta,
@@ -7174,6 +7178,8 @@ async fn collect_missing_file_diagnostics_standalone(
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let workspace_root = workspace_folders.and_then(|w| w.to_file_path().ok());
+    // Dropped before the existence check below awaits.
+    let listings = crate::cross_file::path_resolve::DirListingScope::enter();
 
     // Forward sources use `# raven: cd` for path resolution
     let forward_ctx =
@@ -7293,6 +7299,7 @@ async fn collect_missing_file_diagnostics_standalone(
         }
     }
 
+    drop(listings);
     if paths_to_check.is_empty() {
         return diagnostics;
     }
