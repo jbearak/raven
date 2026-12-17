@@ -38,8 +38,12 @@ impl HelpRuntime {
     /// working directory, and the returned guard owns that directory: keep it
     /// alive until the child exits. An error means the directory could not be
     /// created, and the caller must not spawn R at all.
+    ///
+    /// Stdin is always null: R must never read the server's stdin, which is
+    /// the LSP's JSON-RPC stream.
     pub(crate) fn command(&self) -> std::io::Result<(Command, Option<tempfile::TempDir>)> {
         let mut cmd = Command::new(&self.r_path);
+        cmd.stdin(std::process::Stdio::null());
         match self.workspace_trust {
             WorkspaceTrust::Trusted => Ok((cmd, None)),
             WorkspaceTrust::Restricted => {
