@@ -65,9 +65,9 @@ use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
 use crate::linting::config::{CompiledRegex, ObjectNameStyle};
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 /// Accepted named styles and regexes for one symbol kind.
 #[derive(Debug, Clone, Copy)]
@@ -92,13 +92,14 @@ pub(crate) struct ObjectNameStyles<'a> {
 }
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     styles: ObjectNameStyles<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let declared_generics = collect_declared_s3_generics(root, text);
     let cx = CheckContext {
         styles: &styles,
@@ -106,7 +107,7 @@ pub(crate) fn collect(
         severity,
         suppressions,
     };
-    visit(root, text, &cx, out);
+    visit(root, src, &cx, out);
 }
 
 /// Immutable per-run inputs threaded through the AST walk.
@@ -216,22 +217,28 @@ enum SymbolKind {
     Argument,
 }
 
-fn visit(node: Node<'_>, text: &str, cx: &CheckContext<'_>, out: &mut Vec<Diagnostic>) {
+fn visit(node: Node<'_>, src: &LintText<'_>, cx: &CheckContext<'_>, out: &mut Vec<Diagnostic>) {
     match node.kind() {
-        "binary_operator" => check_assignment(node, text, cx, out),
-        "function_definition" => check_parameters(node, text, cx, out),
-        "call" => check_binding_call(node, text, cx, out),
+        "binary_operator" => check_assignment(node, src, cx, out),
+        "function_definition" => check_parameters(node, src, cx, out),
+        "call" => check_binding_call(node, src, cx, out),
         _ => {}
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, cx, out);
+        visit(child, src, cx, out);
     }
 }
 
 /// Check the assignment target of a `binary_operator` node.
-fn check_assignment(node: Node<'_>, text: &str, cx: &CheckContext<'_>, out: &mut Vec<Diagnostic>) {
+fn check_assignment(
+    node: Node<'_>,
+    src: &LintText<'_>,
+    cx: &CheckContext<'_>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let text = src.text();
     let op_node = match node.child_by_field_name("operator") {
         Some(n) => n,
         None => return,
@@ -291,17 +298,18 @@ fn check_assignment(node: Node<'_>, text: &str, cx: &CheckContext<'_>, out: &mut
         return;
     }
 
-    report_if_bad(target, name, kind, patterns, text, cx, out);
+    report_if_bad(target, name, kind, patterns, src, cx, out);
 }
 
 /// Check the literal binding name of `assign("name", …)` (a variable) and
 /// `setGeneric("name", …)` (a function) — lintr lints both.
 fn check_binding_call(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     cx: &CheckContext<'_>,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let Some(function) = node.child_by_field_name("function") else {
         return;
     };
@@ -329,7 +337,7 @@ fn check_binding_call(
         node_text(name_node, text),
         kind,
         patterns,
-        text,
+        src,
         cx,
         out,
     );
@@ -376,7 +384,13 @@ pub(crate) fn binding_call_literal_name<'t>(
 }
 
 /// Check formal arguments of a `function_definition` node.
-fn check_parameters(node: Node<'_>, text: &str, cx: &CheckContext<'_>, out: &mut Vec<Diagnostic>) {
+fn check_parameters(
+    node: Node<'_>,
+    src: &LintText<'_>,
+    cx: &CheckContext<'_>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let text = src.text();
     let patterns = patterns_for(SymbolKind::Argument, cx.styles);
     if patterns.is_disabled() {
         return;
@@ -413,7 +427,7 @@ fn check_parameters(node: Node<'_>, text: &str, cx: &CheckContext<'_>, out: &mut
             if name.is_empty() {
                 continue;
             }
-            report_if_bad(ident, name, SymbolKind::Argument, patterns, text, cx, out);
+            report_if_bad(ident, name, SymbolKind::Argument, patterns, src, cx, out);
         }
     }
 }
@@ -433,7 +447,7 @@ fn report_if_bad(
     name: &str,
     kind: SymbolKind,
     patterns: KindPatterns<'_>,
-    text: &str,
+    src: &LintText<'_>,
     cx: &CheckContext<'_>,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -458,17 +472,10 @@ fn report_if_bad(
     {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, name_node.start_position().column);
+    let start_col = src.column(name_node.start_byte(), name_node.start_position().column);
     // The node can span lines (a multi-line string target), so the end
     // column must be converted against the *end* line's text.
-    let end_line_no = name_node.end_position().row as u32;
-    let end_line_text = if end_line_no == line_no {
-        line_text
-    } else {
-        text.lines().nth(end_line_no as usize).unwrap_or("")
-    };
-    let end_col = byte_offset_to_utf16_column(end_line_text, name_node.end_position().column);
+    let end_col = src.column(name_node.end_byte(), name_node.end_position().column);
     let kind_label = match kind {
         SymbolKind::Function => "Function",
         SymbolKind::Variable => "Variable",
@@ -1268,7 +1275,7 @@ mod tests {
         };
         let mut diags = Vec::new();
         collect(
-            "f <- function(y) y\n",
+            &LintText::new("f <- function(y) y\n"),
             tree.root_node(),
             styles,
             DiagnosticSeverity::INFORMATION,
@@ -1332,7 +1339,7 @@ mod tests {
         };
         let mut diags = Vec::new();
         collect(
-            text,
+            &LintText::new(text),
             tree.root_node(),
             styles,
             DiagnosticSeverity::INFORMATION,

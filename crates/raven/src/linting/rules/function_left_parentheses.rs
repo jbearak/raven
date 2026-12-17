@@ -18,36 +18,36 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
-    visit(root, text, severity, suppressions, out);
+    visit(root, src, severity, suppressions, out);
 }
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
     if node.kind() == "function_definition" {
-        check_definition(node, text, severity, suppressions, out);
+        check_definition(node, src, severity, suppressions, out);
     }
     if node.kind() == "call" {
-        check_call(node, text, severity, suppressions, out);
+        check_call(node, src, severity, suppressions, out);
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, severity, suppressions, out);
+        visit(child, src, severity, suppressions, out);
     }
 }
 
@@ -95,11 +95,12 @@ fn callee_checks(function: Node<'_>, text: &str) -> CalleeChecks {
 
 fn check_call(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let Some(function) = node.child_by_field_name("function") else {
         return;
     };
@@ -123,7 +124,7 @@ fn check_call(
         args,
         "Remove whitespace between a function's name and its `(`.",
         "A function call's `(` should be on the same line as the function's name.",
-        text,
+        src,
         severity,
         suppressions,
         out,
@@ -132,11 +133,12 @@ fn check_call(
 
 fn check_definition(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let Some(name) = node.child_by_field_name("name") else {
         return;
     };
@@ -154,7 +156,7 @@ fn check_definition(
         params,
         &same_line,
         &cross_line,
-        text,
+        src,
         severity,
         suppressions,
         out,
@@ -172,11 +174,12 @@ fn emit_gap_between(
     params: Node<'_>,
     same_line_message: &str,
     cross_line_message: &str,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let gap_start = name.end_byte();
     let gap_end = params.start_byte();
     if gap_end <= gap_start {
@@ -203,11 +206,9 @@ fn emit_gap_between(
     if suppressions.is_suppressed_code(line_no, rule_ids::FUNCTION_LEFT_PARENTHESES) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, name.end_position().column);
+    let start_col = src.column(name.end_byte(), name.end_position().column);
     let end_line = params.start_position().row as u32;
-    let end_line_text = text.lines().nth(end_line as usize).unwrap_or("");
-    let end_col = byte_offset_to_utf16_column(end_line_text, params.start_position().column);
+    let end_col = src.column(params.start_byte(), params.start_position().column);
     out.push(Diagnostic {
         range: Range {
             start: Position::new(line_no, start_col),

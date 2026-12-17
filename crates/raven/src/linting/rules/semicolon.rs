@@ -19,19 +19,19 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
     let exclusions = collect_exclusions(root);
-    scan(text, &exclusions, severity, suppressions, out);
+    scan(src, &exclusions, severity, suppressions, out);
 }
 
 /// Sorted, non-overlapping byte ranges of complete strings and other leaf
@@ -64,12 +64,13 @@ fn walk(node: Node<'_>, out: &mut Vec<(usize, usize)>) {
 }
 
 fn scan(
-    text: &str,
+    src: &LintText<'_>,
     exclusions: &[(usize, usize)],
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let bytes = text.as_bytes();
     let mut excl_idx = 0;
     let mut line_starts = vec![0usize];
@@ -110,8 +111,8 @@ fn scan(
         if suppressions.is_suppressed_code(line_no_u32, rule_ids::SEMICOLON) {
             continue;
         }
-        let start_col = byte_offset_to_utf16_column(line_text, col_byte);
-        let end_col = byte_offset_to_utf16_column(line_text, col_byte + 1);
+        let start_col = src.column_on(line_text, col_byte);
+        let end_col = src.column_on(line_text, col_byte + 1);
         out.push(Diagnostic {
             range: Range {
                 start: Position::new(line_no_u32, start_col),

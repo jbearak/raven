@@ -1,0 +1,548 @@
+lf lints 25:80-25:90 Some(Information) line_length Line is 90 characters long; limit is 80.
+lf lints 23:13-23:16 Some(Information) trailing_whitespace Trailing whitespace.
+lf lints 21:0-21:1 Some(Information) no_tab Tab character; use spaces.
+lf lints 22:0-22:1 Some(Information) no_tab Tab character; use spaces.
+lf lints 47:0-49:0 Some(Information) trailing_blank_lines 2 trailing blank lines at end of file.
+lf lints 0:3-0:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints 22:3-22:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints 26:14-26:15 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints 27:17-27:18 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints 9:0-9:56 Some(Information) object_name Variable name `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` does not match any accepted naming style (snake_case, symbols).
+lf lints 10:0-10:9 Some(Information) object_name Variable name `camelCase` does not match any accepted naming style (snake_case, symbols).
+lf lints 32:0-33:37 Some(Information) object_name Variable name `shortFirst\nandAMuchLongerSecondLineThanTheFirst` does not match any accepted naming style (snake_case, symbols).
+lf lints 19:6-19:7 Some(Information) infix_spaces missing space before `+`.
+lf lints 19:6-19:7 Some(Information) infix_spaces missing space after `+`.
+lf lints 26:36-26:37 Some(Information) infix_spaces missing space before `+`.
+lf lints 26:36-26:37 Some(Information) infix_spaces missing space after `+`.
+lf lints 24:0-24:11 Some(Information) commented_code Commented code should be removed.
+lf lints 2:5-2:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints 27:6-27:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints 27:25-27:28 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints 28:5-29:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints 30:0-31:23 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints 32:0-33:37 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints 1:9-1:10 Some(Information) commas Unexpected whitespace before `,`.
+lf lints 1:9-1:10 Some(Information) commas Missing space after `,`.
+lf lints 22:9-22:10 Some(Information) commas Unexpected whitespace before `,`.
+lf lints 22:9-22:10 Some(Information) commas Missing space after `,`.
+lf lints 26:23-26:24 Some(Information) commas Unexpected whitespace before `,`.
+lf lints 26:23-26:24 Some(Information) commas Missing space after `,`.
+lf lints 26:31-26:32 Some(Information) commas Unexpected whitespace before `,`.
+lf lints 26:31-26:32 Some(Information) commas Missing space after `,`.
+lf lints 27:24-27:25 Some(Information) commas Unexpected whitespace before `,`.
+lf lints 27:24-27:25 Some(Information) commas Missing space after `,`.
+lf lints 3:2-3:3 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+lf lints 3:5-3:6 Some(Information) t_and_f_symbol Use `FALSE` instead of the symbol `F`.
+lf lints 26:16-26:17 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+lf lints 20:6-20:7 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints 26:10-26:11 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints 26:17-26:18 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints 26:26-26:27 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints 26:34-26:35 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints 27:13-27:14 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints 7:7-7:9 Some(Information) equals_na Use `is.na(x)` instead of `x == NA`; comparison with `NA` returns `NA`.
+lf lints 8:7-8:11 Some(Information) equals_na Use `is.na(x)` instead of `x %in% NA`; comparison with `NA` returns `NA`.
+lf lints 9:0-9:56 Some(Information) object_length Identifier `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` is 56 characters long; maximum is 30.
+lf lints 30:0-31:23 Some(Information) object_length Identifier `thisIsAVeryLongStringTargetNameOver\n😀ThirtyCharactersLong` is 57 characters long; maximum is 30.
+lf lints 32:0-33:37 Some(Information) object_length Identifier `shortFirst\nandAMuchLongerSecondLineThanTheFirst` is 47 characters long; maximum is 30.
+lf lints 5:6-5:7 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+lf lints 45:6-45:7 Some(Information) vector_logic Use `||` in `if` / `while` conditions; `|` is the vectorised form.
+lf lints 45:15-45:16 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+lf lints 11:1-11:2 Some(Information) function_left_parentheses Remove whitespace between a function\'s name and its `(`.
+lf lints 12:13-12:14 Some(Information) function_left_parentheses Remove whitespace between `function` and `(`.
+lf lints 15:13-16:0 Some(Information) function_left_parentheses The `(` should be on the same line as `function`.
+lf lints 17:2-17:3 Some(Information) spaces_inside Remove whitespace after `(`.
+lf lints 17:4-17:5 Some(Information) spaces_inside Remove whitespace before `)`.
+lf lints 18:2-18:3 Some(Information) spaces_inside Remove whitespace after `[`.
+lf lints 18:4-18:5 Some(Information) spaces_inside Remove whitespace before `]`.
+lf lints 27:21-27:22 Some(Information) spaces_inside Remove whitespace after `(`.
+lf lints 27:28-27:29 Some(Information) spaces_inside Remove whitespace before `)`.
+lf lints 43:0-43:3 Some(Information) indentation Indentation should be 2 spaces, not 3.
+lf lints_raw 25:80-25:90 Some(Information) line_length Line is 90 characters long; limit is 80.
+lf lints_raw 23:13-23:16 Some(Information) trailing_whitespace Trailing whitespace.
+lf lints_raw 21:0-21:1 Some(Information) no_tab Tab character; use spaces.
+lf lints_raw 22:0-22:1 Some(Information) no_tab Tab character; use spaces.
+lf lints_raw 47:0-49:0 Some(Information) trailing_blank_lines 2 trailing blank lines at end of file.
+lf lints_raw 0:3-0:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints_raw 22:3-22:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints_raw 26:14-26:15 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints_raw 27:17-27:18 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints_raw 34:2-34:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints_raw 35:2-35:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints_raw 37:2-37:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints_raw 40:3-40:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints_raw 41:3-41:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+lf lints_raw 9:0-9:56 Some(Information) object_name Variable name `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` does not match any accepted naming style (snake_case, symbols).
+lf lints_raw 10:0-10:9 Some(Information) object_name Variable name `camelCase` does not match any accepted naming style (snake_case, symbols).
+lf lints_raw 32:0-33:37 Some(Information) object_name Variable name `shortFirst\nandAMuchLongerSecondLineThanTheFirst` does not match any accepted naming style (snake_case, symbols).
+lf lints_raw 19:6-19:7 Some(Information) infix_spaces missing space before `+`.
+lf lints_raw 19:6-19:7 Some(Information) infix_spaces missing space after `+`.
+lf lints_raw 26:36-26:37 Some(Information) infix_spaces missing space before `+`.
+lf lints_raw 26:36-26:37 Some(Information) infix_spaces missing space after `+`.
+lf lints_raw 24:0-24:11 Some(Information) commented_code Commented code should be removed.
+lf lints_raw 2:5-2:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints_raw 27:6-27:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints_raw 27:25-27:28 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints_raw 28:5-29:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints_raw 30:0-31:23 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints_raw 32:0-33:37 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints_raw 41:5-41:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+lf lints_raw 1:9-1:10 Some(Information) commas Unexpected whitespace before `,`.
+lf lints_raw 1:9-1:10 Some(Information) commas Missing space after `,`.
+lf lints_raw 22:9-22:10 Some(Information) commas Unexpected whitespace before `,`.
+lf lints_raw 22:9-22:10 Some(Information) commas Missing space after `,`.
+lf lints_raw 26:23-26:24 Some(Information) commas Unexpected whitespace before `,`.
+lf lints_raw 26:23-26:24 Some(Information) commas Missing space after `,`.
+lf lints_raw 26:31-26:32 Some(Information) commas Unexpected whitespace before `,`.
+lf lints_raw 26:31-26:32 Some(Information) commas Missing space after `,`.
+lf lints_raw 27:24-27:25 Some(Information) commas Unexpected whitespace before `,`.
+lf lints_raw 27:24-27:25 Some(Information) commas Missing space after `,`.
+lf lints_raw 37:8-37:9 Some(Information) commas Unexpected whitespace before `,`.
+lf lints_raw 37:8-37:9 Some(Information) commas Missing space after `,`.
+lf lints_raw 3:2-3:3 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+lf lints_raw 3:5-3:6 Some(Information) t_and_f_symbol Use `FALSE` instead of the symbol `F`.
+lf lints_raw 26:16-26:17 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+lf lints_raw 40:5-40:6 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+lf lints_raw 20:6-20:7 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints_raw 26:10-26:11 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints_raw 26:17-26:18 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints_raw 26:26-26:27 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints_raw 26:34-26:35 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints_raw 27:13-27:14 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+lf lints_raw 7:7-7:9 Some(Information) equals_na Use `is.na(x)` instead of `x == NA`; comparison with `NA` returns `NA`.
+lf lints_raw 8:7-8:11 Some(Information) equals_na Use `is.na(x)` instead of `x %in% NA`; comparison with `NA` returns `NA`.
+lf lints_raw 9:0-9:56 Some(Information) object_length Identifier `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` is 56 characters long; maximum is 30.
+lf lints_raw 30:0-31:23 Some(Information) object_length Identifier `thisIsAVeryLongStringTargetNameOver\n😀ThirtyCharactersLong` is 57 characters long; maximum is 30.
+lf lints_raw 32:0-33:37 Some(Information) object_length Identifier `shortFirst\nandAMuchLongerSecondLineThanTheFirst` is 47 characters long; maximum is 30.
+lf lints_raw 5:6-5:7 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+lf lints_raw 45:6-45:7 Some(Information) vector_logic Use `||` in `if` / `while` conditions; `|` is the vectorised form.
+lf lints_raw 45:15-45:16 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+lf lints_raw 11:1-11:2 Some(Information) function_left_parentheses Remove whitespace between a function\'s name and its `(`.
+lf lints_raw 12:13-12:14 Some(Information) function_left_parentheses Remove whitespace between `function` and `(`.
+lf lints_raw 15:13-16:0 Some(Information) function_left_parentheses The `(` should be on the same line as `function`.
+lf lints_raw 17:2-17:3 Some(Information) spaces_inside Remove whitespace after `(`.
+lf lints_raw 17:4-17:5 Some(Information) spaces_inside Remove whitespace before `)`.
+lf lints_raw 18:2-18:3 Some(Information) spaces_inside Remove whitespace after `[`.
+lf lints_raw 18:4-18:5 Some(Information) spaces_inside Remove whitespace before `]`.
+lf lints_raw 27:21-27:22 Some(Information) spaces_inside Remove whitespace after `(`.
+lf lints_raw 27:28-27:29 Some(Information) spaces_inside Remove whitespace before `)`.
+lf lints_raw 43:0-43:3 Some(Information) indentation Indentation should be 2 spaces, not 3.
+lf semantic 6:11-6:12 Some(Warning) mixed_logical Mixed `&` and `|` without parentheses; `&` binds tighter than `|`. Add parentheses to clarify intent: `(a & b) | c` or `a & (b | c)`.
+lf semantic 45:10-45:12 Some(Warning) mixed_logical Mixed `&` and `||` without parentheses; `&` binds tighter than `||`. Add parentheses to clarify intent: `(a & b) || c` or `a & (b || c)`.
+lf semantic 4:6-4:7 Some(Error) condition_assignment Use `==` to test equality; `=` is not valid in R conditions. For assignment use `<-`.
+lf semantic 46:9-46:10 Some(Error) condition_assignment Use `==` to test equality; `=` is not valid in R conditions. For assignment use `<-`.
+crlf lints 25:80-25:90 Some(Information) line_length Line is 90 characters long; limit is 80.
+crlf lints 23:13-23:16 Some(Information) trailing_whitespace Trailing whitespace.
+crlf lints 21:0-21:1 Some(Information) no_tab Tab character; use spaces.
+crlf lints 22:0-22:1 Some(Information) no_tab Tab character; use spaces.
+crlf lints 47:0-49:0 Some(Information) trailing_blank_lines 2 trailing blank lines at end of file.
+crlf lints 0:3-0:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints 22:3-22:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints 26:14-26:15 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints 27:17-27:18 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints 9:0-9:56 Some(Information) object_name Variable name `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` does not match any accepted naming style (snake_case, symbols).
+crlf lints 10:0-10:9 Some(Information) object_name Variable name `camelCase` does not match any accepted naming style (snake_case, symbols).
+crlf lints 32:0-33:37 Some(Information) object_name Variable name `shortFirst\r\nandAMuchLongerSecondLineThanTheFirst` does not match any accepted naming style (snake_case, symbols).
+crlf lints 19:6-19:7 Some(Information) infix_spaces missing space before `+`.
+crlf lints 19:6-19:7 Some(Information) infix_spaces missing space after `+`.
+crlf lints 26:36-26:37 Some(Information) infix_spaces missing space before `+`.
+crlf lints 26:36-26:37 Some(Information) infix_spaces missing space after `+`.
+crlf lints 24:0-24:11 Some(Information) commented_code Commented code should be removed.
+crlf lints 2:5-2:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints 27:6-27:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints 27:25-27:28 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints 28:5-29:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints 30:0-31:23 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints 32:0-33:37 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints 1:9-1:10 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints 1:9-1:10 Some(Information) commas Missing space after `,`.
+crlf lints 22:9-22:10 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints 22:9-22:10 Some(Information) commas Missing space after `,`.
+crlf lints 26:23-26:24 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints 26:23-26:24 Some(Information) commas Missing space after `,`.
+crlf lints 26:31-26:32 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints 26:31-26:32 Some(Information) commas Missing space after `,`.
+crlf lints 27:24-27:25 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints 27:24-27:25 Some(Information) commas Missing space after `,`.
+crlf lints 3:2-3:3 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf lints 3:5-3:6 Some(Information) t_and_f_symbol Use `FALSE` instead of the symbol `F`.
+crlf lints 26:16-26:17 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf lints 20:6-20:7 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints 26:10-26:11 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints 26:17-26:18 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints 26:26-26:27 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints 26:34-26:35 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints 27:13-27:14 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints 7:7-7:9 Some(Information) equals_na Use `is.na(x)` instead of `x == NA`; comparison with `NA` returns `NA`.
+crlf lints 8:7-8:11 Some(Information) equals_na Use `is.na(x)` instead of `x %in% NA`; comparison with `NA` returns `NA`.
+crlf lints 9:0-9:56 Some(Information) object_length Identifier `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` is 56 characters long; maximum is 30.
+crlf lints 30:0-31:23 Some(Information) object_length Identifier `thisIsAVeryLongStringTargetNameOver\r\n😀ThirtyCharactersLong` is 58 characters long; maximum is 30.
+crlf lints 32:0-33:37 Some(Information) object_length Identifier `shortFirst\r\nandAMuchLongerSecondLineThanTheFirst` is 48 characters long; maximum is 30.
+crlf lints 5:6-5:7 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+crlf lints 45:6-45:7 Some(Information) vector_logic Use `||` in `if` / `while` conditions; `|` is the vectorised form.
+crlf lints 45:15-45:16 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+crlf lints 11:1-11:2 Some(Information) function_left_parentheses Remove whitespace between a function\'s name and its `(`.
+crlf lints 12:13-12:14 Some(Information) function_left_parentheses Remove whitespace between `function` and `(`.
+crlf lints 15:13-16:0 Some(Information) function_left_parentheses The `(` should be on the same line as `function`.
+crlf lints 17:2-17:3 Some(Information) spaces_inside Remove whitespace after `(`.
+crlf lints 17:4-17:5 Some(Information) spaces_inside Remove whitespace before `)`.
+crlf lints 18:2-18:3 Some(Information) spaces_inside Remove whitespace after `[`.
+crlf lints 18:4-18:5 Some(Information) spaces_inside Remove whitespace before `]`.
+crlf lints 27:21-27:22 Some(Information) spaces_inside Remove whitespace after `(`.
+crlf lints 27:28-27:29 Some(Information) spaces_inside Remove whitespace before `)`.
+crlf lints 43:0-43:3 Some(Information) indentation Indentation should be 2 spaces, not 3.
+crlf lints_raw 25:80-25:90 Some(Information) line_length Line is 90 characters long; limit is 80.
+crlf lints_raw 23:13-23:16 Some(Information) trailing_whitespace Trailing whitespace.
+crlf lints_raw 21:0-21:1 Some(Information) no_tab Tab character; use spaces.
+crlf lints_raw 22:0-22:1 Some(Information) no_tab Tab character; use spaces.
+crlf lints_raw 47:0-49:0 Some(Information) trailing_blank_lines 2 trailing blank lines at end of file.
+crlf lints_raw 0:3-0:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints_raw 22:3-22:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints_raw 26:14-26:15 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints_raw 27:17-27:18 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints_raw 34:2-34:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints_raw 35:2-35:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints_raw 37:2-37:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints_raw 40:3-40:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints_raw 41:3-41:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf lints_raw 9:0-9:56 Some(Information) object_name Variable name `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` does not match any accepted naming style (snake_case, symbols).
+crlf lints_raw 10:0-10:9 Some(Information) object_name Variable name `camelCase` does not match any accepted naming style (snake_case, symbols).
+crlf lints_raw 32:0-33:37 Some(Information) object_name Variable name `shortFirst\r\nandAMuchLongerSecondLineThanTheFirst` does not match any accepted naming style (snake_case, symbols).
+crlf lints_raw 19:6-19:7 Some(Information) infix_spaces missing space before `+`.
+crlf lints_raw 19:6-19:7 Some(Information) infix_spaces missing space after `+`.
+crlf lints_raw 26:36-26:37 Some(Information) infix_spaces missing space before `+`.
+crlf lints_raw 26:36-26:37 Some(Information) infix_spaces missing space after `+`.
+crlf lints_raw 24:0-24:11 Some(Information) commented_code Commented code should be removed.
+crlf lints_raw 2:5-2:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints_raw 27:6-27:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints_raw 27:25-27:28 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints_raw 28:5-29:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints_raw 30:0-31:23 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints_raw 32:0-33:37 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints_raw 41:5-41:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf lints_raw 1:9-1:10 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints_raw 1:9-1:10 Some(Information) commas Missing space after `,`.
+crlf lints_raw 22:9-22:10 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints_raw 22:9-22:10 Some(Information) commas Missing space after `,`.
+crlf lints_raw 26:23-26:24 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints_raw 26:23-26:24 Some(Information) commas Missing space after `,`.
+crlf lints_raw 26:31-26:32 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints_raw 26:31-26:32 Some(Information) commas Missing space after `,`.
+crlf lints_raw 27:24-27:25 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints_raw 27:24-27:25 Some(Information) commas Missing space after `,`.
+crlf lints_raw 37:8-37:9 Some(Information) commas Unexpected whitespace before `,`.
+crlf lints_raw 37:8-37:9 Some(Information) commas Missing space after `,`.
+crlf lints_raw 3:2-3:3 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf lints_raw 3:5-3:6 Some(Information) t_and_f_symbol Use `FALSE` instead of the symbol `F`.
+crlf lints_raw 26:16-26:17 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf lints_raw 40:5-40:6 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf lints_raw 20:6-20:7 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints_raw 26:10-26:11 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints_raw 26:17-26:18 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints_raw 26:26-26:27 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints_raw 26:34-26:35 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints_raw 27:13-27:14 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf lints_raw 7:7-7:9 Some(Information) equals_na Use `is.na(x)` instead of `x == NA`; comparison with `NA` returns `NA`.
+crlf lints_raw 8:7-8:11 Some(Information) equals_na Use `is.na(x)` instead of `x %in% NA`; comparison with `NA` returns `NA`.
+crlf lints_raw 9:0-9:56 Some(Information) object_length Identifier `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` is 56 characters long; maximum is 30.
+crlf lints_raw 30:0-31:23 Some(Information) object_length Identifier `thisIsAVeryLongStringTargetNameOver\r\n😀ThirtyCharactersLong` is 58 characters long; maximum is 30.
+crlf lints_raw 32:0-33:37 Some(Information) object_length Identifier `shortFirst\r\nandAMuchLongerSecondLineThanTheFirst` is 48 characters long; maximum is 30.
+crlf lints_raw 5:6-5:7 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+crlf lints_raw 45:6-45:7 Some(Information) vector_logic Use `||` in `if` / `while` conditions; `|` is the vectorised form.
+crlf lints_raw 45:15-45:16 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+crlf lints_raw 11:1-11:2 Some(Information) function_left_parentheses Remove whitespace between a function\'s name and its `(`.
+crlf lints_raw 12:13-12:14 Some(Information) function_left_parentheses Remove whitespace between `function` and `(`.
+crlf lints_raw 15:13-16:0 Some(Information) function_left_parentheses The `(` should be on the same line as `function`.
+crlf lints_raw 17:2-17:3 Some(Information) spaces_inside Remove whitespace after `(`.
+crlf lints_raw 17:4-17:5 Some(Information) spaces_inside Remove whitespace before `)`.
+crlf lints_raw 18:2-18:3 Some(Information) spaces_inside Remove whitespace after `[`.
+crlf lints_raw 18:4-18:5 Some(Information) spaces_inside Remove whitespace before `]`.
+crlf lints_raw 27:21-27:22 Some(Information) spaces_inside Remove whitespace after `(`.
+crlf lints_raw 27:28-27:29 Some(Information) spaces_inside Remove whitespace before `)`.
+crlf lints_raw 43:0-43:3 Some(Information) indentation Indentation should be 2 spaces, not 3.
+crlf semantic 6:11-6:12 Some(Warning) mixed_logical Mixed `&` and `|` without parentheses; `&` binds tighter than `|`. Add parentheses to clarify intent: `(a & b) | c` or `a & (b | c)`.
+crlf semantic 45:10-45:12 Some(Warning) mixed_logical Mixed `&` and `||` without parentheses; `&` binds tighter than `||`. Add parentheses to clarify intent: `(a & b) || c` or `a & (b || c)`.
+crlf semantic 4:6-4:7 Some(Error) condition_assignment Use `==` to test equality; `=` is not valid in R conditions. For assignment use `<-`.
+crlf semantic 46:9-46:10 Some(Error) condition_assignment Use `==` to test equality; `=` is not valid in R conditions. For assignment use `<-`.
+no_final_newline lints 25:80-25:90 Some(Information) line_length Line is 90 characters long; limit is 80.
+no_final_newline lints 23:13-23:16 Some(Information) trailing_whitespace Trailing whitespace.
+no_final_newline lints 21:0-21:1 Some(Information) no_tab Tab character; use spaces.
+no_final_newline lints 22:0-22:1 Some(Information) no_tab Tab character; use spaces.
+no_final_newline lints 47:20-47:20 Some(Information) trailing_blank_lines File should end with a newline.
+no_final_newline lints 0:2-0:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints 22:3-22:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints 26:14-26:15 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints 27:17-27:18 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints 47:5-47:6 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints 47:16-47:17 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints 9:0-9:56 Some(Information) object_name Variable name `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` does not match any accepted naming style (snake_case, symbols).
+no_final_newline lints 10:0-10:9 Some(Information) object_name Variable name `camelCase` does not match any accepted naming style (snake_case, symbols).
+no_final_newline lints 32:0-33:37 Some(Information) object_name Variable name `shortFirst\nandAMuchLongerSecondLineThanTheFirst` does not match any accepted naming style (snake_case, symbols).
+no_final_newline lints 19:6-19:7 Some(Information) infix_spaces missing space before `+`.
+no_final_newline lints 19:6-19:7 Some(Information) infix_spaces missing space after `+`.
+no_final_newline lints 26:36-26:37 Some(Information) infix_spaces missing space before `+`.
+no_final_newline lints 26:36-26:37 Some(Information) infix_spaces missing space after `+`.
+no_final_newline lints 24:0-24:11 Some(Information) commented_code Commented code should be removed.
+no_final_newline lints 2:5-2:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints 27:6-27:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints 27:25-27:28 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints 28:5-29:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints 30:0-31:23 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints 32:0-33:37 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints 47:7-47:10 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints 1:9-1:10 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints 1:9-1:10 Some(Information) commas Missing space after `,`.
+no_final_newline lints 22:9-22:10 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints 22:9-22:10 Some(Information) commas Missing space after `,`.
+no_final_newline lints 26:23-26:24 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints 26:23-26:24 Some(Information) commas Missing space after `,`.
+no_final_newline lints 26:31-26:32 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints 26:31-26:32 Some(Information) commas Missing space after `,`.
+no_final_newline lints 27:24-27:25 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints 27:24-27:25 Some(Information) commas Missing space after `,`.
+no_final_newline lints 3:2-3:3 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+no_final_newline lints 3:5-3:6 Some(Information) t_and_f_symbol Use `FALSE` instead of the symbol `F`.
+no_final_newline lints 26:16-26:17 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+no_final_newline lints 47:18-47:19 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+no_final_newline lints 20:6-20:7 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints 26:10-26:11 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints 26:17-26:18 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints 26:26-26:27 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints 26:34-26:35 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints 27:13-27:14 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints 47:11-47:12 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints 7:7-7:9 Some(Information) equals_na Use `is.na(x)` instead of `x == NA`; comparison with `NA` returns `NA`.
+no_final_newline lints 8:7-8:11 Some(Information) equals_na Use `is.na(x)` instead of `x %in% NA`; comparison with `NA` returns `NA`.
+no_final_newline lints 9:0-9:56 Some(Information) object_length Identifier `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` is 56 characters long; maximum is 30.
+no_final_newline lints 30:0-31:23 Some(Information) object_length Identifier `thisIsAVeryLongStringTargetNameOver\n😀ThirtyCharactersLong` is 57 characters long; maximum is 30.
+no_final_newline lints 32:0-33:37 Some(Information) object_length Identifier `shortFirst\nandAMuchLongerSecondLineThanTheFirst` is 47 characters long; maximum is 30.
+no_final_newline lints 5:6-5:7 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+no_final_newline lints 45:6-45:7 Some(Information) vector_logic Use `||` in `if` / `while` conditions; `|` is the vectorised form.
+no_final_newline lints 45:15-45:16 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+no_final_newline lints 11:1-11:2 Some(Information) function_left_parentheses Remove whitespace between a function\'s name and its `(`.
+no_final_newline lints 12:13-12:14 Some(Information) function_left_parentheses Remove whitespace between `function` and `(`.
+no_final_newline lints 15:13-16:0 Some(Information) function_left_parentheses The `(` should be on the same line as `function`.
+no_final_newline lints 17:2-17:3 Some(Information) spaces_inside Remove whitespace after `(`.
+no_final_newline lints 17:4-17:5 Some(Information) spaces_inside Remove whitespace before `)`.
+no_final_newline lints 18:2-18:3 Some(Information) spaces_inside Remove whitespace after `[`.
+no_final_newline lints 18:4-18:5 Some(Information) spaces_inside Remove whitespace before `]`.
+no_final_newline lints 27:21-27:22 Some(Information) spaces_inside Remove whitespace after `(`.
+no_final_newline lints 27:28-27:29 Some(Information) spaces_inside Remove whitespace before `)`.
+no_final_newline lints 43:0-43:3 Some(Information) indentation Indentation should be 2 spaces, not 3.
+no_final_newline lints_raw 25:80-25:90 Some(Information) line_length Line is 90 characters long; limit is 80.
+no_final_newline lints_raw 23:13-23:16 Some(Information) trailing_whitespace Trailing whitespace.
+no_final_newline lints_raw 21:0-21:1 Some(Information) no_tab Tab character; use spaces.
+no_final_newline lints_raw 22:0-22:1 Some(Information) no_tab Tab character; use spaces.
+no_final_newline lints_raw 47:20-47:20 Some(Information) trailing_blank_lines File should end with a newline.
+no_final_newline lints_raw 0:2-0:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 22:3-22:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 26:14-26:15 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 27:17-27:18 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 34:2-34:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 35:2-35:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 37:2-37:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 40:3-40:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 41:3-41:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 47:5-47:6 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 47:16-47:17 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+no_final_newline lints_raw 9:0-9:56 Some(Information) object_name Variable name `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` does not match any accepted naming style (snake_case, symbols).
+no_final_newline lints_raw 10:0-10:9 Some(Information) object_name Variable name `camelCase` does not match any accepted naming style (snake_case, symbols).
+no_final_newline lints_raw 32:0-33:37 Some(Information) object_name Variable name `shortFirst\nandAMuchLongerSecondLineThanTheFirst` does not match any accepted naming style (snake_case, symbols).
+no_final_newline lints_raw 19:6-19:7 Some(Information) infix_spaces missing space before `+`.
+no_final_newline lints_raw 19:6-19:7 Some(Information) infix_spaces missing space after `+`.
+no_final_newline lints_raw 26:36-26:37 Some(Information) infix_spaces missing space before `+`.
+no_final_newline lints_raw 26:36-26:37 Some(Information) infix_spaces missing space after `+`.
+no_final_newline lints_raw 24:0-24:11 Some(Information) commented_code Commented code should be removed.
+no_final_newline lints_raw 2:5-2:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints_raw 27:6-27:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints_raw 27:25-27:28 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints_raw 28:5-29:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints_raw 30:0-31:23 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints_raw 32:0-33:37 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints_raw 41:5-41:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints_raw 47:7-47:10 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+no_final_newline lints_raw 1:9-1:10 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints_raw 1:9-1:10 Some(Information) commas Missing space after `,`.
+no_final_newline lints_raw 22:9-22:10 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints_raw 22:9-22:10 Some(Information) commas Missing space after `,`.
+no_final_newline lints_raw 26:23-26:24 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints_raw 26:23-26:24 Some(Information) commas Missing space after `,`.
+no_final_newline lints_raw 26:31-26:32 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints_raw 26:31-26:32 Some(Information) commas Missing space after `,`.
+no_final_newline lints_raw 27:24-27:25 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints_raw 27:24-27:25 Some(Information) commas Missing space after `,`.
+no_final_newline lints_raw 37:8-37:9 Some(Information) commas Unexpected whitespace before `,`.
+no_final_newline lints_raw 37:8-37:9 Some(Information) commas Missing space after `,`.
+no_final_newline lints_raw 3:2-3:3 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+no_final_newline lints_raw 3:5-3:6 Some(Information) t_and_f_symbol Use `FALSE` instead of the symbol `F`.
+no_final_newline lints_raw 26:16-26:17 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+no_final_newline lints_raw 40:5-40:6 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+no_final_newline lints_raw 47:18-47:19 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+no_final_newline lints_raw 20:6-20:7 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints_raw 26:10-26:11 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints_raw 26:17-26:18 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints_raw 26:26-26:27 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints_raw 26:34-26:35 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints_raw 27:13-27:14 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints_raw 47:11-47:12 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+no_final_newline lints_raw 7:7-7:9 Some(Information) equals_na Use `is.na(x)` instead of `x == NA`; comparison with `NA` returns `NA`.
+no_final_newline lints_raw 8:7-8:11 Some(Information) equals_na Use `is.na(x)` instead of `x %in% NA`; comparison with `NA` returns `NA`.
+no_final_newline lints_raw 9:0-9:56 Some(Information) object_length Identifier `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` is 56 characters long; maximum is 30.
+no_final_newline lints_raw 30:0-31:23 Some(Information) object_length Identifier `thisIsAVeryLongStringTargetNameOver\n😀ThirtyCharactersLong` is 57 characters long; maximum is 30.
+no_final_newline lints_raw 32:0-33:37 Some(Information) object_length Identifier `shortFirst\nandAMuchLongerSecondLineThanTheFirst` is 47 characters long; maximum is 30.
+no_final_newline lints_raw 5:6-5:7 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+no_final_newline lints_raw 45:6-45:7 Some(Information) vector_logic Use `||` in `if` / `while` conditions; `|` is the vectorised form.
+no_final_newline lints_raw 45:15-45:16 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+no_final_newline lints_raw 11:1-11:2 Some(Information) function_left_parentheses Remove whitespace between a function\'s name and its `(`.
+no_final_newline lints_raw 12:13-12:14 Some(Information) function_left_parentheses Remove whitespace between `function` and `(`.
+no_final_newline lints_raw 15:13-16:0 Some(Information) function_left_parentheses The `(` should be on the same line as `function`.
+no_final_newline lints_raw 17:2-17:3 Some(Information) spaces_inside Remove whitespace after `(`.
+no_final_newline lints_raw 17:4-17:5 Some(Information) spaces_inside Remove whitespace before `)`.
+no_final_newline lints_raw 18:2-18:3 Some(Information) spaces_inside Remove whitespace after `[`.
+no_final_newline lints_raw 18:4-18:5 Some(Information) spaces_inside Remove whitespace before `]`.
+no_final_newline lints_raw 27:21-27:22 Some(Information) spaces_inside Remove whitespace after `(`.
+no_final_newline lints_raw 27:28-27:29 Some(Information) spaces_inside Remove whitespace before `)`.
+no_final_newline lints_raw 43:0-43:3 Some(Information) indentation Indentation should be 2 spaces, not 3.
+no_final_newline semantic 6:11-6:12 Some(Warning) mixed_logical Mixed `&` and `|` without parentheses; `&` binds tighter than `|`. Add parentheses to clarify intent: `(a & b) | c` or `a & (b | c)`.
+no_final_newline semantic 45:10-45:12 Some(Warning) mixed_logical Mixed `&` and `||` without parentheses; `&` binds tighter than `||`. Add parentheses to clarify intent: `(a & b) || c` or `a & (b || c)`.
+no_final_newline semantic 4:6-4:7 Some(Error) condition_assignment Use `==` to test equality; `=` is not valid in R conditions. For assignment use `<-`.
+no_final_newline semantic 46:9-46:10 Some(Error) condition_assignment Use `==` to test equality; `=` is not valid in R conditions. For assignment use `<-`.
+crlf_no_final_newline lints 25:80-25:90 Some(Information) line_length Line is 90 characters long; limit is 80.
+crlf_no_final_newline lints 23:13-23:16 Some(Information) trailing_whitespace Trailing whitespace.
+crlf_no_final_newline lints 21:0-21:1 Some(Information) no_tab Tab character; use spaces.
+crlf_no_final_newline lints 22:0-22:1 Some(Information) no_tab Tab character; use spaces.
+crlf_no_final_newline lints 47:14-47:14 Some(Information) trailing_blank_lines File should end with a newline.
+crlf_no_final_newline lints 0:2-0:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints 22:3-22:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints 26:14-26:15 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints 27:17-27:18 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints 47:5-47:6 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints 9:0-9:56 Some(Information) object_name Variable name `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` does not match any accepted naming style (snake_case, symbols).
+crlf_no_final_newline lints 10:0-10:9 Some(Information) object_name Variable name `camelCase` does not match any accepted naming style (snake_case, symbols).
+crlf_no_final_newline lints 32:0-33:37 Some(Information) object_name Variable name `shortFirst\r\nandAMuchLongerSecondLineThanTheFirst` does not match any accepted naming style (snake_case, symbols).
+crlf_no_final_newline lints 19:6-19:7 Some(Information) infix_spaces missing space before `+`.
+crlf_no_final_newline lints 19:6-19:7 Some(Information) infix_spaces missing space after `+`.
+crlf_no_final_newline lints 26:36-26:37 Some(Information) infix_spaces missing space before `+`.
+crlf_no_final_newline lints 26:36-26:37 Some(Information) infix_spaces missing space after `+`.
+crlf_no_final_newline lints 24:0-24:11 Some(Information) commented_code Commented code should be removed.
+crlf_no_final_newline lints 2:5-2:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints 27:6-27:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints 27:25-27:28 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints 28:5-29:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints 30:0-31:23 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints 32:0-33:37 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints 1:9-1:10 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints 1:9-1:10 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints 22:9-22:10 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints 22:9-22:10 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints 26:23-26:24 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints 26:23-26:24 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints 26:31-26:32 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints 26:31-26:32 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints 27:24-27:25 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints 27:24-27:25 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints 47:11-47:12 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints 47:11-47:12 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints 3:2-3:3 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf_no_final_newline lints 3:5-3:6 Some(Information) t_and_f_symbol Use `FALSE` instead of the symbol `F`.
+crlf_no_final_newline lints 26:16-26:17 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf_no_final_newline lints 20:6-20:7 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints 26:10-26:11 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints 26:17-26:18 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints 26:26-26:27 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints 26:34-26:35 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints 27:13-27:14 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints 7:7-7:9 Some(Information) equals_na Use `is.na(x)` instead of `x == NA`; comparison with `NA` returns `NA`.
+crlf_no_final_newline lints 8:7-8:11 Some(Information) equals_na Use `is.na(x)` instead of `x %in% NA`; comparison with `NA` returns `NA`.
+crlf_no_final_newline lints 9:0-9:56 Some(Information) object_length Identifier `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` is 56 characters long; maximum is 30.
+crlf_no_final_newline lints 30:0-31:23 Some(Information) object_length Identifier `thisIsAVeryLongStringTargetNameOver\r\n😀ThirtyCharactersLong` is 58 characters long; maximum is 30.
+crlf_no_final_newline lints 32:0-33:37 Some(Information) object_length Identifier `shortFirst\r\nandAMuchLongerSecondLineThanTheFirst` is 48 characters long; maximum is 30.
+crlf_no_final_newline lints 5:6-5:7 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+crlf_no_final_newline lints 45:6-45:7 Some(Information) vector_logic Use `||` in `if` / `while` conditions; `|` is the vectorised form.
+crlf_no_final_newline lints 45:15-45:16 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+crlf_no_final_newline lints 11:1-11:2 Some(Information) function_left_parentheses Remove whitespace between a function\'s name and its `(`.
+crlf_no_final_newline lints 12:13-12:14 Some(Information) function_left_parentheses Remove whitespace between `function` and `(`.
+crlf_no_final_newline lints 15:13-16:0 Some(Information) function_left_parentheses The `(` should be on the same line as `function`.
+crlf_no_final_newline lints 17:2-17:3 Some(Information) spaces_inside Remove whitespace after `(`.
+crlf_no_final_newline lints 17:4-17:5 Some(Information) spaces_inside Remove whitespace before `)`.
+crlf_no_final_newline lints 18:2-18:3 Some(Information) spaces_inside Remove whitespace after `[`.
+crlf_no_final_newline lints 18:4-18:5 Some(Information) spaces_inside Remove whitespace before `]`.
+crlf_no_final_newline lints 27:21-27:22 Some(Information) spaces_inside Remove whitespace after `(`.
+crlf_no_final_newline lints 27:28-27:29 Some(Information) spaces_inside Remove whitespace before `)`.
+crlf_no_final_newline lints 43:0-43:3 Some(Information) indentation Indentation should be 2 spaces, not 3.
+crlf_no_final_newline lints_raw 25:80-25:90 Some(Information) line_length Line is 90 characters long; limit is 80.
+crlf_no_final_newline lints_raw 23:13-23:16 Some(Information) trailing_whitespace Trailing whitespace.
+crlf_no_final_newline lints_raw 21:0-21:1 Some(Information) no_tab Tab character; use spaces.
+crlf_no_final_newline lints_raw 22:0-22:1 Some(Information) no_tab Tab character; use spaces.
+crlf_no_final_newline lints_raw 47:14-47:14 Some(Information) trailing_blank_lines File should end with a newline.
+crlf_no_final_newline lints_raw 0:2-0:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 22:3-22:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 26:14-26:15 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 27:17-27:18 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 34:2-34:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 35:2-35:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 37:2-37:3 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 40:3-40:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 41:3-41:4 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 47:5-47:6 Some(Information) assignment_operator Use `<-` for assignment instead of `=`.
+crlf_no_final_newline lints_raw 9:0-9:56 Some(Information) object_name Variable name `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` does not match any accepted naming style (snake_case, symbols).
+crlf_no_final_newline lints_raw 10:0-10:9 Some(Information) object_name Variable name `camelCase` does not match any accepted naming style (snake_case, symbols).
+crlf_no_final_newline lints_raw 32:0-33:37 Some(Information) object_name Variable name `shortFirst\r\nandAMuchLongerSecondLineThanTheFirst` does not match any accepted naming style (snake_case, symbols).
+crlf_no_final_newline lints_raw 19:6-19:7 Some(Information) infix_spaces missing space before `+`.
+crlf_no_final_newline lints_raw 19:6-19:7 Some(Information) infix_spaces missing space after `+`.
+crlf_no_final_newline lints_raw 26:36-26:37 Some(Information) infix_spaces missing space before `+`.
+crlf_no_final_newline lints_raw 26:36-26:37 Some(Information) infix_spaces missing space after `+`.
+crlf_no_final_newline lints_raw 24:0-24:11 Some(Information) commented_code Commented code should be removed.
+crlf_no_final_newline lints_raw 2:5-2:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints_raw 27:6-27:13 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints_raw 27:25-27:28 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints_raw 28:5-29:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints_raw 30:0-31:23 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints_raw 32:0-33:37 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints_raw 41:5-41:8 Some(Information) quotes String uses `\'`; configured delimiter is `\"`.
+crlf_no_final_newline lints_raw 1:9-1:10 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints_raw 1:9-1:10 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints_raw 22:9-22:10 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints_raw 22:9-22:10 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints_raw 26:23-26:24 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints_raw 26:23-26:24 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints_raw 26:31-26:32 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints_raw 26:31-26:32 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints_raw 27:24-27:25 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints_raw 27:24-27:25 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints_raw 37:8-37:9 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints_raw 37:8-37:9 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints_raw 47:11-47:12 Some(Information) commas Unexpected whitespace before `,`.
+crlf_no_final_newline lints_raw 47:11-47:12 Some(Information) commas Missing space after `,`.
+crlf_no_final_newline lints_raw 3:2-3:3 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf_no_final_newline lints_raw 3:5-3:6 Some(Information) t_and_f_symbol Use `FALSE` instead of the symbol `F`.
+crlf_no_final_newline lints_raw 26:16-26:17 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf_no_final_newline lints_raw 40:5-40:6 Some(Information) t_and_f_symbol Use `TRUE` instead of the symbol `T`.
+crlf_no_final_newline lints_raw 20:6-20:7 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints_raw 26:10-26:11 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints_raw 26:17-26:18 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints_raw 26:26-26:27 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints_raw 26:34-26:35 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints_raw 27:13-27:14 Some(Information) semicolon Put each statement on its own line instead of separating them with `;`.
+crlf_no_final_newline lints_raw 7:7-7:9 Some(Information) equals_na Use `is.na(x)` instead of `x == NA`; comparison with `NA` returns `NA`.
+crlf_no_final_newline lints_raw 8:7-8:11 Some(Information) equals_na Use `is.na(x)` instead of `x %in% NA`; comparison with `NA` returns `NA`.
+crlf_no_final_newline lints_raw 9:0-9:56 Some(Information) object_length Identifier `aVeryLongIdentifierNameThatIsDefinitelyTooLongForTheRule` is 56 characters long; maximum is 30.
+crlf_no_final_newline lints_raw 30:0-31:23 Some(Information) object_length Identifier `thisIsAVeryLongStringTargetNameOver\r\n😀ThirtyCharactersLong` is 58 characters long; maximum is 30.
+crlf_no_final_newline lints_raw 32:0-33:37 Some(Information) object_length Identifier `shortFirst\r\nandAMuchLongerSecondLineThanTheFirst` is 48 characters long; maximum is 30.
+crlf_no_final_newline lints_raw 5:6-5:7 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+crlf_no_final_newline lints_raw 45:6-45:7 Some(Information) vector_logic Use `||` in `if` / `while` conditions; `|` is the vectorised form.
+crlf_no_final_newline lints_raw 45:15-45:16 Some(Information) vector_logic Use `&&` in `if` / `while` conditions; `&` is the vectorised form.
+crlf_no_final_newline lints_raw 11:1-11:2 Some(Information) function_left_parentheses Remove whitespace between a function\'s name and its `(`.
+crlf_no_final_newline lints_raw 12:13-12:14 Some(Information) function_left_parentheses Remove whitespace between `function` and `(`.
+crlf_no_final_newline lints_raw 15:13-16:0 Some(Information) function_left_parentheses The `(` should be on the same line as `function`.
+crlf_no_final_newline lints_raw 17:2-17:3 Some(Information) spaces_inside Remove whitespace after `(`.
+crlf_no_final_newline lints_raw 17:4-17:5 Some(Information) spaces_inside Remove whitespace before `)`.
+crlf_no_final_newline lints_raw 18:2-18:3 Some(Information) spaces_inside Remove whitespace after `[`.
+crlf_no_final_newline lints_raw 18:4-18:5 Some(Information) spaces_inside Remove whitespace before `]`.
+crlf_no_final_newline lints_raw 27:21-27:22 Some(Information) spaces_inside Remove whitespace after `(`.
+crlf_no_final_newline lints_raw 27:28-27:29 Some(Information) spaces_inside Remove whitespace before `)`.
+crlf_no_final_newline lints_raw 43:0-43:3 Some(Information) indentation Indentation should be 2 spaces, not 3.
+crlf_no_final_newline semantic 6:11-6:12 Some(Warning) mixed_logical Mixed `&` and `|` without parentheses; `&` binds tighter than `|`. Add parentheses to clarify intent: `(a & b) | c` or `a & (b | c)`.
+crlf_no_final_newline semantic 45:10-45:12 Some(Warning) mixed_logical Mixed `&` and `||` without parentheses; `&` binds tighter than `||`. Add parentheses to clarify intent: `(a & b) || c` or `a & (b || c)`.
+crlf_no_final_newline semantic 4:6-4:7 Some(Error) condition_assignment Use `==` to test equality; `=` is not valid in R conditions. For assignment use `<-`.
+crlf_no_final_newline semantic 46:9-46:10 Some(Error) condition_assignment Use `==` to test equality; `=` is not valid in R conditions. For assignment use `<-`.

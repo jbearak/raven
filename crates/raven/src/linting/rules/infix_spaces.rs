@@ -40,39 +40,39 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
-    visit(root, text, severity, suppressions, out);
+    visit(root, src, severity, suppressions, out);
 }
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
     match node.kind() {
-        "binary_operator" => check_binary(node, text, severity, suppressions, out),
+        "binary_operator" => check_binary(node, src, severity, suppressions, out),
         // Named call arguments (`f(a = 1)`) and formal-parameter defaults
         // (`function(x = 1)`) carry their `=` as a direct child, not as a
         // `binary_operator` — lintr lints these as EQ_SUB / EQ_FORMALS.
-        "argument" | "parameter" => check_named_eq(node, text, severity, suppressions, out),
+        "argument" | "parameter" => check_named_eq(node, src, severity, suppressions, out),
         _ => {}
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, severity, suppressions, out);
+        visit(child, src, severity, suppressions, out);
     }
 }
 
@@ -115,11 +115,12 @@ fn requires_spaces(op_text: &str) -> bool {
 
 fn check_binary(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let Some(op) = node.child_by_field_name("operator") else {
         return;
     };
@@ -144,7 +145,7 @@ fn check_binary(
     }
 
     check_gaps(
-        text,
+        src,
         op,
         op_text,
         Some(lhs.end_byte()),
@@ -161,7 +162,7 @@ fn check_binary(
 /// matching lintr.
 fn check_named_eq(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
@@ -181,7 +182,7 @@ fn check_named_eq(
         .or_else(|| node.next_sibling().map(|sib| sib.start_byte()));
 
     check_gaps(
-        text,
+        src,
         eq,
         "=",
         name_end,
@@ -198,7 +199,7 @@ fn check_named_eq(
 // re-window the same seven values.
 #[allow(clippy::too_many_arguments)]
 fn check_gaps(
-    text: &str,
+    src: &LintText<'_>,
     op: Node<'_>,
     op_text: &str,
     left_end: Option<usize>,
@@ -207,12 +208,13 @@ fn check_gaps(
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let left_gap = left_end.and_then(|end| gap_text(text, end, op.start_byte()));
     let right_gap = right_start.and_then(|start| gap_text(text, op.end_byte(), start));
 
     if left_gap.is_some_and(|g| g.is_empty()) {
         report(
-            text,
+            src,
             op,
             "missing space before `",
             op_text,
@@ -224,7 +226,7 @@ fn check_gaps(
     }
     if right_gap.is_some_and(|g| g.is_empty()) {
         report(
-            text,
+            src,
             op,
             "missing space after `",
             op_text,
@@ -279,7 +281,7 @@ fn gap_text(text: &str, start: usize, end: usize) -> Option<&str> {
 
 #[allow(clippy::too_many_arguments)]
 fn report(
-    text: &str,
+    src: &LintText<'_>,
     op: Node<'_>,
     prefix: &str,
     op_text: &str,
@@ -292,9 +294,8 @@ fn report(
     if suppressions.is_suppressed_code(line_no, rule_ids::INFIX_SPACES) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, op.start_position().column);
-    let end_col = byte_offset_to_utf16_column(line_text, op.end_position().column);
+    let start_col = src.column(op.start_byte(), op.start_position().column);
+    let end_col = src.column(op.start_byte(), op.end_position().column);
     out.push(Diagnostic {
         range: Range {
             start: Position::new(line_no, start_col),

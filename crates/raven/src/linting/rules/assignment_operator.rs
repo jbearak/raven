@@ -21,29 +21,30 @@ use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
 use crate::linting::config::AssignmentOperatorStyle;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     style: AssignmentOperatorStyle,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
-    visit(root, text, style, severity, suppressions, out);
+    visit(root, src, style, severity, suppressions, out);
 }
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     style: AssignmentOperatorStyle,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     if node.kind() == "binary_operator"
         && let Some(op_node) = node.child_by_field_name("operator")
     {
@@ -67,11 +68,9 @@ fn visit(
             if bad && !in_implicit_assignment_context(node) {
                 let line_no = op_node.start_position().row as u32;
                 if !suppressions.is_suppressed_code(line_no, rule_ids::ASSIGNMENT_OPERATOR) {
-                    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
                     let start_col =
-                        byte_offset_to_utf16_column(line_text, op_node.start_position().column);
-                    let end_col =
-                        byte_offset_to_utf16_column(line_text, op_node.end_position().column);
+                        src.column(op_node.start_byte(), op_node.start_position().column);
+                    let end_col = src.column(op_node.start_byte(), op_node.end_position().column);
                     let message = match op_text {
                         "%<>%" => "Avoid the assignment pipe `%<>%`; prefer pipes and \
                                    assignment in separate steps."
@@ -103,7 +102,7 @@ fn visit(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, style, severity, suppressions, out);
+        visit(child, src, style, severity, suppressions, out);
     }
 }
 

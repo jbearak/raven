@@ -10,43 +10,44 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
-    visit(root, text, severity, suppressions, out);
+    visit(root, src, severity, suppressions, out);
 }
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
     if node.kind() == "comma" {
-        check_comma(node, text, severity, suppressions, out);
+        check_comma(node, src, severity, suppressions, out);
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, severity, suppressions, out);
+        visit(child, src, severity, suppressions, out);
     }
 }
 
 fn check_comma(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let bytes = text.as_bytes();
     let start = node.start_byte();
     let end = node.end_byte();
@@ -61,12 +62,12 @@ fn check_comma(
     if start > 0 {
         let prev = bytes[start - 1];
         if (prev == b' ' || prev == b'\t')
-            && !is_first_token_on_line(text, node)
+            && !is_first_token_on_line(src, node)
             && !prev_token_exempts_space_before(node)
         {
             emit(
                 node,
-                text,
+                src,
                 severity,
                 suppressions,
                 "Unexpected whitespace before `,`.",
@@ -84,7 +85,7 @@ fn check_comma(
         if !is_ws {
             emit(
                 node,
-                text,
+                src,
                 severity,
                 suppressions,
                 "Missing space after `,`.",
@@ -95,11 +96,9 @@ fn check_comma(
 }
 
 /// True when only whitespace precedes `node` on its line.
-fn is_first_token_on_line(text: &str, node: Node<'_>) -> bool {
-    let line_no = node.start_position().row;
+fn is_first_token_on_line(src: &LintText<'_>, node: Node<'_>) -> bool {
     let col = node.start_position().column;
-    text.lines()
-        .nth(line_no)
+    src.line_at(node.start_byte())
         .and_then(|line| line.get(..col))
         .is_some_and(|prefix| prefix.bytes().all(|b| b == b' ' || b == b'\t'))
 }
@@ -123,7 +122,7 @@ fn prev_token_exempts_space_before(node: Node<'_>) -> bool {
 
 fn emit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     message: &str,
@@ -133,9 +132,8 @@ fn emit(
     if suppressions.is_suppressed_code(line_no, rule_ids::COMMAS) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, node.start_position().column);
-    let end_col = byte_offset_to_utf16_column(line_text, node.end_position().column);
+    let start_col = src.column(node.start_byte(), node.start_position().column);
+    let end_col = src.column(node.start_byte(), node.end_position().column);
     out.push(Diagnostic {
         range: Range {
             start: Position::new(line_no, start_col),
