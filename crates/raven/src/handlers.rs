@@ -2678,13 +2678,7 @@ fn diagnostics_from_snapshot_counting(
         let line = out.call_site_line.unwrap_or(0);
         let col = out.call_site_column.unwrap_or(0);
         let max_line = snapshot.text.lines().count().saturating_sub(1) as u32;
-        // A `line=eof` edge's line is the `u32::MAX` sentinel, and a backward
-        // directive's column is `u32::MAX` (end of line): keep both in range.
-        let (line, col) = if line > max_line {
-            (max_line, 0)
-        } else {
-            (line, col.min(LSP_EOL_CHARACTER))
-        };
+        let (line, col) = call_site_report_position(line, col, max_line);
 
         let closing_file = close
             .from
@@ -8207,6 +8201,23 @@ mod source_path_finding_tests {
 // Snapshot-based diagnostic collectors
 // ============================================================================
 
+/// Where a diagnostic anchored on an edge's call site goes, given the file's
+/// last line `max_line`.
+///
+/// Edge call sites carry sentinels that are not document positions: a
+/// `line=eof` directive's line is `u32::MAX`, and a backward `line=N`
+/// directive's column is `u32::MAX` (end of line). A sentinel line moves to
+/// the start of the last line; a sentinel column to the start of its line.
+fn call_site_report_position(line: u32, col: u32, max_line: u32) -> (u32, u32) {
+    if line > max_line {
+        (max_line, 0)
+    } else if col >= LSP_EOL_CHARACTER {
+        (line, 0)
+    } else {
+        (line, col)
+    }
+}
+
 fn collect_max_depth_diagnostics_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
     uri: &Url,
@@ -8268,18 +8279,10 @@ fn collect_max_depth_diagnostics_from_snapshot(
     );
 
     {
-        // A cutoff at a `line=eof` call site carries the `u32::MAX` line
-        // sentinel (and, from a backward directive, a `u32::MAX` column).
-        // Report it at the start of the file's last line, as the cycle
-        // diagnostic clamps its line.
         let max_line = snapshot.text.lines().count().saturating_sub(1) as u32;
         for &(ref exceeded_uri, line, col) in &scope_result.depth_exceeded {
             if exceeded_uri == uri {
-                let (line, col) = if line > max_line {
-                    (max_line, 0)
-                } else {
-                    (line, col.min(LSP_EOL_CHARACTER))
-                };
+                let (line, col) = call_site_report_position(line, col, max_line);
                 diagnostics.push(Diagnostic {
                     range: Range {
                         start: Position::new(line, col),
@@ -65730,39 +65733,58 @@ pacman::p_load(__qualified_missing_package__)";
             used.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
 
-        // Cycles closed by forward and backward `line=eof` directives.
+        // Cycles closed by forward and backward `line=eof` directives, and a
+        // backward `line=N` edge, whose column is the end-of-line sentinel.
         for files in [
             [
                 ("a.R", "# raven: source b.R line=eof\nx <- 1\n"),
                 ("b.R", "source(\"a.R\")\n"),
             ],
             [
-                ("a.R", "# raven: sourced-by b.R line=eof\nx <- 1\n"),
+                (
+                    "a.R",
+                    "# raven: sourced-by b.R line=eof\nsource(\"b.R\")\nx <- 1\n",
+                ),
                 ("b.R", "y <- 1\nsource(\"a.R\")\n"),
+            ],
+            [
+                ("a.R", "# raven: sourced-by b.R line=1\nsource(\"b.R\")\n"),
+                ("b.R", "y <- 1\n"),
             ],
         ] {
             for main in ["a.R", "b.R"] {
-                eof_directive_published_diagnostics(&files, main, |_| {});
+                let found = eof_directive_published_diagnostics(&files, main, |_| {});
+                assert!(
+                    found
+                        .iter()
+                        .any(|d| d.message.starts_with("Circular dependency")),
+                    "{main} in {files:?}: {found:?}"
+                );
             }
         }
 
-        // A chain cut off at a `line=eof` directive.
-        let depth = eof_directive_published_diagnostics(
-            &[
-                ("a.R", "# raven: source b.R line=eof\nx <- 1\n"),
-                ("b.R", "source(\"c.R\")\n"),
-                ("c.R", "z <- 1\n"),
-            ],
-            "a.R",
-            |state| state.cross_file_config.max_chain_depth = 1,
-        );
-        assert!(
-            depth
-                .iter()
-                .any(|d| d.message.starts_with("Maximum chain depth")),
-            "{:?}",
-            depth.iter().map(|d| &d.message).collect::<Vec<_>>()
-        );
+        // A chain cut off at a forward or backward `line=eof` directive.
+        for main in [
+            "# raven: source b.R line=eof\nx <- 1\n",
+            "# raven: sourced-by b.R line=eof\nx <- 1\n",
+        ] {
+            let depth = eof_directive_published_diagnostics(
+                &[
+                    ("a.R", main),
+                    ("b.R", "source(\"c.R\")\n"),
+                    ("c.R", "z <- 1\n"),
+                ],
+                "a.R",
+                |state| state.cross_file_config.max_chain_depth = 1,
+            );
+            assert!(
+                depth
+                    .iter()
+                    .any(|d| d.message.starts_with("Maximum chain depth")),
+                "{main:?}: {:?}",
+                depth.iter().map(|d| &d.message).collect::<Vec<_>>()
+            );
+        }
     }
 
     // ============================================================================

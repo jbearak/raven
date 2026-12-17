@@ -37,11 +37,20 @@ fn check(root: &Path) -> Vec<Row> {
         String::from_utf8(output.stdout).unwrap()
     };
 
+    // `path:line:col level: ...`: line and column are 1-based and small.
     let text = run("text");
-    for line in text.lines() {
+    let findings = text.lines().filter(|row| {
+        row.split_once(':')
+            .is_some_and(|(path, _)| path.ends_with(".R") && !path.contains(' '))
+    });
+    for row in findings {
+        let position = row.split(' ').next().unwrap();
+        let mut fields = position.split(':').skip(1);
+        let mut number = || fields.next().unwrap().parse::<u64>().unwrap();
+        let (line, col) = (number(), number());
         assert!(
-            !line.contains(".R:0:"),
-            "a finding is printed at line 0:\n{text}"
+            (1..100).contains(&line) && (1..1000).contains(&col),
+            "a finding is printed outside the file:\n{text}"
         );
     }
 
@@ -58,8 +67,9 @@ fn check(root: &Path) -> Vec<Row> {
                 .unwrap()
                 .lines()
                 .count() as u64;
+            let character = diagnostic["range"]["start"]["character"].as_u64().unwrap();
             assert!(
-                line < lines.max(1),
+                line < lines.max(1) && character < 1000,
                 "{path}: diagnostic starts on line {line}, past the file's {lines} lines: {diagnostic}"
             );
             let message = diagnostic["message"].as_str().unwrap().to_owned();
@@ -164,33 +174,49 @@ fn use_before_an_eof_directive_names_the_end_of_file() {
 }
 
 /// A cycle closed by a `line=eof` directive, forward or backward, names the
-/// closing file without a line number.
+/// closing file without a line number. A backward `line=N` edge (whose column
+/// is the end-of-line sentinel) is reported at the start of its line.
 #[test]
 fn cycle_through_an_eof_directive() {
-    for (a, b) in [
+    for (a, b, message) in [
         (
             "# raven: source b.R line=eof\nx <- 1\n",
             "source(\"a.R\")\n",
+            Some("Circular dependency: a.R sources this file"),
         ),
         (
-            "# raven: sourced-by b.R line=eof\nx <- 1\n",
+            "# raven: sourced-by b.R line=eof\nsource(\"b.R\")\nx <- 1\n",
             "y <- 1\nsource(\"a.R\")\n",
+            Some("Circular dependency: b.R sources this file"),
+        ),
+        (
+            "# raven: sourced-by b.R line=1\nsource(\"b.R\")\n",
+            "y <- 1\n",
+            None,
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "a.R", a);
         write(dir.path(), "b.R", b);
-        check(dir.path());
+        let rows = check(dir.path());
+        let cycles = rows
+            .iter()
+            .filter(|(_, _, m)| m.starts_with("Circular dependency"))
+            .count();
+        assert_eq!(cycles, 2, "{rows:?}");
+        if let Some(message) = message {
+            assert!(rows.iter().any(|(_, _, m)| m == message), "{rows:?}");
+        }
     }
 }
 
-/// A chain cut off at a `line=eof` directive reports the depth limit inside
-/// the file.
+/// A chain cut off at a `line=eof` directive, forward or backward, reports the
+/// depth limit inside the file.
 #[test]
 fn depth_limit_at_an_eof_directive() {
     for main in [
         "# raven: source b.R line=eof\nx <- 1\n",
-        "x <- 1\n# raven: sourced-by b.R line=eof\n",
+        "# raven: sourced-by b.R line=eof\nx <- 1\n",
     ] {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "raven.toml", "[crossFile]\nmaxChainDepth = 1\n");
@@ -199,8 +225,9 @@ fn depth_limit_at_an_eof_directive() {
         write(dir.path(), "c.R", "z <- 1\n");
         let rows = check(dir.path());
         assert!(
-            rows.iter()
-                .any(|(_, _, message)| message.starts_with("Maximum chain depth")),
+            rows.iter().any(|(path, line, message)| path == "a.R"
+                && *line == 1
+                && message.starts_with("Maximum chain depth")),
             "main: {main:?}: {rows:?}"
         );
     }
