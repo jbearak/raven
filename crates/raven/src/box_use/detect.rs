@@ -145,7 +145,7 @@ fn strip_delims(s: &str) -> &str {
 /// Start position of `node` as (0-based line, 0-based UTF-16 column).
 fn node_start_utf16(node: Node, content: &str) -> (u32, u32) {
     let start = node.start_position();
-    let line_text = content.lines().nth(start.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.start_byte()).unwrap_or("");
     (
         start.row as u32,
         byte_offset_to_utf16_column(line_text, start.column),
@@ -158,7 +158,10 @@ fn node_start_utf16(node: Node, content: &str) -> (u32, u32) {
 /// single-line and well-formed (the provenance model is single-line).
 fn node_end_utf16_column(node: Node, content: &str, start_line: u32) -> u32 {
     let end = node.end_position();
-    let start_line_text = content.lines().nth(start_line as usize).unwrap_or("");
+    // `start_line` is at or above the node's end row, so walk back from there.
+    let start_line_text =
+        crate::utf16::line_at_row_near(content, node.end_byte(), end.row, start_line as usize)
+            .unwrap_or("");
     if end.row as u32 == start_line {
         byte_offset_to_utf16_column(start_line_text, end.column)
     } else {

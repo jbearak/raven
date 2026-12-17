@@ -79,9 +79,167 @@ pub fn byte_offset_to_utf16_column(line: &str, byte_offset: usize) -> u32 {
     utf16_count
 }
 
+/// The line of `text` that holds byte offset `byte`, exactly as
+/// `text.lines().nth(row)` returns it, where `row` counts the `\n`s before
+/// `byte`.
+///
+/// Use it instead of `lines().nth(row)` wherever a byte offset on the line is
+/// at hand (a tree-sitter node's `start_byte()` / `end_byte()` sits on its
+/// `start_position().row` / `end_position().row`). `lines().nth(row)` walks
+/// every earlier line, so a per-node call makes a pass over a file quadratic;
+/// this scans only the line itself.
+///
+/// Matches `str::lines` in every edge case: a `\r\n` ending loses its `\r`, a
+/// bare `\r` ending the unterminated last line is kept, and the empty "line"
+/// after a trailing `\n`, an offset past the end, and row 0 of `""` are
+/// `None`. `byte` need not be a char boundary.
+pub fn line_at_byte(text: &str, byte: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let before = bytes.get(..byte)?;
+    let start = memchr::memrchr(b'\n', before).map_or(0, |i| i + 1);
+    match memchr::memchr(b'\n', &bytes[byte..]) {
+        Some(offset) => {
+            // Both ends sit next to a `\n`, so they are char boundaries.
+            let line = &text[start..byte + offset];
+            Some(line.strip_suffix('\r').unwrap_or(line))
+        }
+        None if start == text.len() => None,
+        None => Some(&text[start..]),
+    }
+}
+
+/// `text.lines().nth(row)`, found by walking from `anchor_byte`, a byte offset
+/// known to sit on row `anchor_row` (a tree-sitter node's `start_byte()` and
+/// `start_position().row`). Costs the distance between the two rows rather
+/// than everything before `row`, so use it for rows inside or near a node
+/// when only the row is known.
+pub fn line_at_row_near(
+    text: &str,
+    anchor_byte: usize,
+    anchor_row: usize,
+    row: usize,
+) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut start = line_start_at_byte(text, anchor_byte);
+    if row >= anchor_row {
+        for _ in anchor_row..row {
+            start += memchr::memchr(b'\n', bytes.get(start..)?)? + 1;
+        }
+    } else {
+        for _ in row..anchor_row {
+            // `start - 1` is the `\n` ending the previous line.
+            start =
+                memchr::memrchr(b'\n', bytes.get(..start.checked_sub(1)?)?).map_or(0, |i| i + 1);
+        }
+    }
+    line_at_byte(text, start)
+}
+
+/// Byte offset at which the line holding byte offset `byte` starts: one past
+/// the last `\n` before `byte`, or 0. A `byte` past the end is clamped to
+/// `text.len()`. Scans only that line, unlike counting rows from the start.
+pub fn line_start_at_byte(text: &str, byte: usize) -> usize {
+    let before = &text.as_bytes()[..byte.min(text.len())];
+    memchr::memrchr(b'\n', before).map_or(0, |i| i + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every string up to `max_len` characters drawn from `alphabet`.
+    fn all_strings(alphabet: &[char], max_len: usize) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..max_len {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for &c in alphabet {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            out.extend(next.iter().cloned());
+            frontier = next;
+        }
+        out
+    }
+
+    /// Exhaustive oracle: for every byte offset of every short string over
+    /// LF, CR, a BOM, a two-byte char, and ASCII, `line_at_byte` equals
+    /// `lines().nth(row)` for that offset's row, and `line_start_at_byte`
+    /// is that row's first byte. Covers CRLF, bare CR (mid-text and ending
+    /// the last line), a trailing newline, an empty last line, empty text, and
+    /// offsets inside multi-byte chars and past the end.
+    #[test]
+    fn line_at_byte_matches_lines_nth_for_every_offset() {
+        for text in all_strings(&['a', 'é', '\u{FEFF}', '\r', '\n'], 6) {
+            for byte in 0..=text.len() + 2 {
+                let expected = if byte > text.len() {
+                    None
+                } else {
+                    let row = text.as_bytes()[..byte]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    text.lines().nth(row)
+                };
+                assert_eq!(
+                    line_at_byte(&text, byte),
+                    expected,
+                    "text {text:?}, byte {byte}"
+                );
+                let clamped = byte.min(text.len());
+                let row_start = text.as_bytes()[..clamped]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                assert_eq!(
+                    line_start_at_byte(&text, byte),
+                    row_start,
+                    "text {text:?}, byte {byte}"
+                );
+            }
+        }
+    }
+
+    /// `line_at_row_near` equals `lines().nth(row)` from every anchor, for
+    /// rows before, at, and past the anchor's row and past the end.
+    #[test]
+    fn line_at_row_near_matches_lines_nth_from_every_anchor() {
+        for text in all_strings(&['a', 'é', '\r', '\n'], 6) {
+            for anchor_byte in 0..=text.len() {
+                let anchor_row = text.as_bytes()[..anchor_byte]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                for row in 0..anchor_row + 4 {
+                    assert_eq!(
+                        line_at_row_near(&text, anchor_byte, anchor_row, row),
+                        text.lines().nth(row),
+                        "text {text:?}, anchor {anchor_byte}, row {row}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_at_byte_edge_cases() {
+        // CRLF endings lose the CR; the unterminated last line keeps a bare CR.
+        assert_eq!(line_at_byte("ab\r\ncd\r", 1), Some("ab"));
+        assert_eq!(line_at_byte("ab\r\ncd\r", 5), Some("cd\r"));
+        // The phantom line after a trailing newline, and empty text.
+        assert_eq!(line_at_byte("ab\n", 3), None);
+        assert_eq!(line_at_byte("", 0), None);
+        // An empty line between two newlines is a real line.
+        assert_eq!(line_at_byte("a\n\nb", 2), Some(""));
+        // A leading BOM stays on the first line, as `lines()` keeps it.
+        assert_eq!(line_at_byte("\u{FEFF}x\ny", 3), Some("\u{FEFF}x"));
+        // Past the end.
+        assert_eq!(line_at_byte("ab", 3), None);
+    }
 
     #[test]
     fn strip_leading_bom_removes_one_leading_feff() {

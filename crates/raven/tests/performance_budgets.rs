@@ -1513,6 +1513,65 @@ fn budget_lint_2100_step_pipeline() {
     assert_within_budget("lint_2100_step_pipeline", elapsed, 5000);
 }
 
+// ---------------------------------------------------------------------------
+// Per-node line lookups
+// ---------------------------------------------------------------------------
+
+/// `raven check` on a file `name` holding `code`, in a workspace of its own
+/// with package loading off, so the time does not depend on whether R is
+/// installed. Returns the elapsed time and the text report.
+fn check_one_file(name: &str, code: &str) -> (Duration, String) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(name), code).unwrap();
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    let start = Instant::now();
+    let output = std::process::Command::new(raven_bin())
+        .current_dir(dir.path())
+        .args(["check", "--no-color", name])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+    (elapsed, String::from_utf8(output.stdout).unwrap())
+}
+
+/// 100,000 comment lines. Classifying each comment for `# raven: ignore`
+/// looked its line up with `lines().nth(row)`, and the `#' @export` check for
+/// box modules scanned back over every earlier comment, so `raven check` took
+/// 46 seconds. Each comment's line now comes from its own byte offset, and it
+/// takes about a second. The
+/// trailing `# raven: ignore` must still suppress its line, so the comments
+/// are really classified.
+#[test]
+fn budget_check_100000_comment_lines() {
+    let code = "# c\n".repeat(100_000) + "y <- yy # raven: ignore\nz <- zz\n";
+    let (elapsed, report) = check_one_file("comments.R", &code);
+    assert!(!report.contains("yy is not defined"), "{report}");
+    assert!(
+        report.contains("comments.R:100002:6 warning: zz is not defined"),
+        "{report}"
+    );
+    assert_within_budget("check_100000_comment_lines", elapsed, 8000);
+}
+
+/// 40,000 `library()` calls. Each call's attach position looked its line up
+/// with `lines().nth(row)` on every metadata pass, so `raven check` took 67
+/// seconds (17 to 30 at 20,000 calls). It now takes about 2.
+#[test]
+fn budget_check_40000_library_calls() {
+    let code = "library(zzz)\n".repeat(40_000) + "z <- zz\n";
+    let (elapsed, report) = check_one_file("libraries.R", &code);
+    assert!(
+        report.contains("libraries.R:40001:6 warning: zz is not defined"),
+        "{report}"
+    );
+    assert_within_budget("check_40000_library_calls", elapsed, 8000);
+}
+
 /// `c0,c1,…` — a suppression code list of `n` codes that match no rule.
 fn long_code_list(n: usize) -> String {
     (0..n)
