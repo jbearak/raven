@@ -31,19 +31,98 @@
 //! `line_length` lint, leaving others in place. Both kebab-case and lintr
 //! `snake_case` spellings are accepted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::cross_file::directive::{SuppressionKind, SuppressionMarker};
 use crate::cross_file::types::LineSuppression;
 use crate::linting::parse_gate::looks_like_code;
 
-/// Pre-computed line-suppression map for a document: each suppressed line maps
-/// to *what* it suppresses (a blanket [`LineSuppression::All`] or a code-scoped
-/// set). Code-scoped entries come from a `[code]` selector
-/// (`# raven: ignore[line-length]`) or the lintr `# nolint: rule` filter.
+/// Pre-computed lint suppressions for a document: *what* each line suppresses
+/// (blanket, or a set of codes). Code-scoped entries come from a `[code]`
+/// selector (`# raven: ignore[line-length]`) or the lintr `# nolint: rule`
+/// filter.
+///
+/// Storage is proportional to the markers, not to the lines they cover: a
+/// block or file-wide marker is stored once as a line range with one code set,
+/// and a lookup finds the range by binary search. Expanding each block onto
+/// every line it covered stored N × M codes for an N-code marker over M lines,
+/// and merging them per line was quadratic in N; a 3000-code block over 20,000
+/// lines took minutes and gigabytes. A line's answer is the union of what
+/// covers it, as before: its same-line and next-line markers, the block it
+/// sits in, and the file-wide markers.
 #[derive(Debug, Default)]
 pub(crate) struct Suppressions {
-    suppressed: HashMap<u32, LineSuppression>,
+    /// Same-line (`# nolint`, `# raven: ignore`) and next-line
+    /// (`# raven: ignore-next`) markers, keyed by the line they target.
+    lines: HashMap<u32, CodeFilter>,
+    /// Block markers, sorted by `start` and disjoint: blocks don't nest (a
+    /// start inside an open block is ignored), and each ends before the next
+    /// one starts.
+    blocks: Vec<BlockRange>,
+    /// The union of every `# raven: ignore-file` marker; covers lines
+    /// `0..line_count`.
+    file: Option<CodeFilter>,
+    /// The number of lines in the text (`str::lines`).
+    line_count: u32,
+}
+
+/// A block suppression over the 0-based, inclusive lines `start..=end`.
+#[derive(Debug)]
+struct BlockRange {
+    start: u32,
+    end: u32,
+    what: CodeFilter,
+}
+
+/// What a suppression covers: every rule, or the rules whose code (or one of
+/// whose umbrella parents) is in a set of normalized codes. Answers as
+/// [`LineSuppression::covers`] does for the same codes, without scanning the
+/// list per lookup.
+#[derive(Debug)]
+enum CodeFilter {
+    All,
+    Codes(HashSet<String>),
+}
+
+impl CodeFilter {
+    fn new(what: LineSuppression) -> Self {
+        let mut filter = Self::Codes(HashSet::new());
+        filter.add(what);
+        filter
+    }
+
+    /// Union `what` into this filter; `All` is absorbing.
+    fn add(&mut self, what: LineSuppression) {
+        match (&mut *self, what) {
+            (Self::All, _) => {}
+            (slot, LineSuppression::All) => *slot = Self::All,
+            (Self::Codes(set), LineSuppression::Codes(codes)) => set.extend(
+                codes
+                    .iter()
+                    .map(|code| crate::diagnostic_code::normalize(code)),
+            ),
+        }
+    }
+
+    /// Does this filter cover the rule `rule_id`? Matches
+    /// [`suppresses`](crate::diagnostic_code::suppresses): the code itself or
+    /// one of its cascading parents must be listed.
+    fn covers(&self, rule_id: &str) -> bool {
+        let set = match self {
+            Self::All => return true,
+            Self::Codes(set) => set,
+        };
+        let mut code = crate::diagnostic_code::normalize(rule_id);
+        loop {
+            if set.contains(&code) {
+                return true;
+            }
+            match crate::diagnostic_code::parent(&code) {
+                Some(parent) => code = parent.to_string(),
+                None => return false,
+            }
+        }
+    }
 }
 
 impl Suppressions {
@@ -59,20 +138,22 @@ impl Suppressions {
     /// Parse `# nolint` / `# raven:` / `# @lsp-ignore` markers out of `text`,
     /// line by line. Use [`Self::from_tree`] when the text has a tree.
     pub(crate) fn from_text(text: &str) -> Self {
-        let mut suppressed: HashMap<u32, LineSuppression> = HashMap::new();
-        let mut in_block = false;
-        let mut block_start: Option<u32> = None;
-        let mut block_codes = LineSuppression::All;
-        let mut file_level: Option<LineSuppression> = None;
+        let mut out = Self::default();
+        // The open block's start line and codes.
+        let mut open_block: Option<(u32, LineSuppression)> = None;
+        let mut line_count = 0u32;
 
-        let insert = |map: &mut HashMap<u32, LineSuppression>, line: u32, what: LineSuppression| {
-            map.entry(line)
-                .and_modify(|e| e.merge(what.clone()))
-                .or_insert(what);
-        };
+        let add_line =
+            |lines: &mut HashMap<u32, CodeFilter>, line: u32, what| match lines.get_mut(&line) {
+                Some(existing) => existing.add(what),
+                None => {
+                    lines.insert(line, CodeFilter::new(what));
+                }
+            };
 
         for (idx, line) in text.lines().enumerate() {
             let line_no = idx as u32;
+            line_count = line_no + 1;
             // A leading BOM is not part of the first line's text; strip it as
             // `parse_directives` does so line-anchored markers still match.
             let line = if idx == 0 {
@@ -80,67 +161,58 @@ impl Suppressions {
             } else {
                 line
             };
-            let marker = find_marker(line);
 
             // Collapsing these inner `if`s into match guards would force a
             // wildcard arm and lose exhaustiveness over `NolintMarker` variants.
             #[allow(clippy::collapsible_match)]
-            match marker {
+            match find_marker(line) {
                 Some(NolintMarker::Start(codes)) => {
-                    if !in_block {
-                        in_block = true;
-                        block_start = Some(line_no);
-                        block_codes = codes;
+                    if open_block.is_none() {
+                        open_block = Some((line_no, codes));
                     }
                 }
                 Some(NolintMarker::End) => {
-                    if in_block {
-                        let start = block_start.unwrap_or(line_no);
-                        for l in start..=line_no {
-                            insert(&mut suppressed, l, block_codes.clone());
-                        }
-                        in_block = false;
-                        block_start = None;
-                        block_codes = LineSuppression::All;
+                    if let Some((start, codes)) = open_block.take() {
+                        out.blocks.push(BlockRange {
+                            start,
+                            end: line_no,
+                            what: CodeFilter::new(codes),
+                        });
                     }
                 }
-                Some(NolintMarker::Line(codes)) => {
-                    insert(&mut suppressed, line_no, codes);
-                }
-                Some(NolintMarker::NextLine(codes)) => {
-                    insert(&mut suppressed, line_no + 1, codes);
-                }
-                Some(NolintMarker::File(codes)) => match &mut file_level {
-                    Some(existing) => existing.merge(codes),
-                    None => file_level = Some(codes),
+                Some(NolintMarker::Line(codes)) => add_line(&mut out.lines, line_no, codes),
+                Some(NolintMarker::NextLine(codes)) => add_line(&mut out.lines, line_no + 1, codes),
+                Some(NolintMarker::File(codes)) => match &mut out.file {
+                    Some(existing) => existing.add(codes),
+                    None => out.file = Some(CodeFilter::new(codes)),
                 },
                 None => {}
-            }
-
-            if in_block {
-                insert(&mut suppressed, line_no, block_codes.clone());
             }
         }
 
         // Unterminated `nolint start` — treat as suppressing to EOF, matching
         // lintr's behavior so a missing `end` doesn't silently lose coverage.
-        if in_block && let Some(start) = block_start {
-            let total_lines = text.lines().count() as u32;
-            for l in start..total_lines {
-                insert(&mut suppressed, l, block_codes.clone());
-            }
+        if let Some((start, codes)) = open_block {
+            out.blocks.push(BlockRange {
+                start,
+                end: line_count - 1,
+                what: CodeFilter::new(codes),
+            });
         }
+        out.line_count = line_count;
+        out
+    }
 
-        // `# raven: ignore-file` suppresses every line in the file (for the
-        // matching codes).
-        if let Some(codes) = file_level {
-            let total_lines = text.lines().count() as u32;
-            for l in 0..total_lines {
-                insert(&mut suppressed, l, codes.clone());
-            }
-        }
+    /// The block covering `line`, if any.
+    fn block_at(&self, line: u32) -> Option<&BlockRange> {
+        let after = self.blocks.partition_point(|b| b.start <= line);
+        let block = self.blocks[..after].last()?;
+        (line <= block.end).then_some(block)
+    }
 
-        Self { suppressed }
+    /// The file-wide markers, if any cover `line`.
+    fn file_at(&self, line: u32) -> Option<&CodeFilter> {
+        self.file.as_ref().filter(|_| line < self.line_count)
     }
 
     /// Is the given zero-indexed line suppressed for *any* rule? True when the
@@ -148,7 +220,21 @@ impl Suppressions {
     /// helper; production code uses [`Suppressions::is_suppressed_code`].
     #[cfg(test)]
     pub(crate) fn is_suppressed(&self, line: u32) -> bool {
-        self.suppressed.contains_key(&line)
+        self.lines.contains_key(&line)
+            || self.block_at(line).is_some()
+            || self.file_at(line).is_some()
+    }
+
+    /// Stored entries plus stored codes: what the representation costs.
+    #[cfg(test)]
+    fn storage_size(&self) -> usize {
+        let size = |f: &CodeFilter| match f {
+            CodeFilter::All => 1,
+            CodeFilter::Codes(codes) => 1 + codes.len(),
+        };
+        self.lines.values().map(size).sum::<usize>()
+            + self.blocks.iter().map(|b| size(&b.what)).sum::<usize>()
+            + self.file.iter().map(size).sum::<usize>()
     }
 
     /// Is the given zero-indexed line suppressed for the lint rule `rule_id`
@@ -157,9 +243,9 @@ impl Suppressions {
     /// [`suppresses`](crate::diagnostic_code::suppresses)-covered by one of its
     /// listed codes.
     pub(crate) fn is_suppressed_code(&self, line: u32, rule_id: &str) -> bool {
-        self.suppressed
-            .get(&line)
-            .is_some_and(|s| s.covers(Some(rule_id)))
+        self.lines.get(&line).is_some_and(|f| f.covers(rule_id))
+            || self.block_at(line).is_some_and(|b| b.what.covers(rule_id))
+            || self.file_at(line).is_some_and(|f| f.covers(rule_id))
     }
 }
 
@@ -822,6 +908,195 @@ mod tests {
         assert!(s.is_suppressed_code(0, rule_ids::LINE_LENGTH));
         assert!(s.is_suppressed_code(0, rule_ids::OBJECT_NAME));
         assert!(!s.is_suppressed_code(0, rule_ids::NO_TAB));
+    }
+
+    // ---- Storage proportional to markers, not lines × codes ----
+
+    /// A block or file marker stores its code list once, however many lines
+    /// it covers. Expanding it onto every line stored N × M strings and
+    /// merged each line twice, which took minutes and gigabytes for a 3000-code
+    /// marker over 20,000 lines.
+    #[test]
+    fn long_code_lists_are_stored_once_per_marker() {
+        let codes: Vec<String> = (0..300).map(|i| format!("c{i}")).collect();
+        let codes = codes.join(",");
+        let body = "x <- 1\n".repeat(2000);
+        for text in [
+            format!("# raven: ignore-start[{codes}]\n{body}# raven: ignore-end\n"),
+            format!("# nolint start: {codes}\n{body}# nolint end\n"),
+            format!("# nolint start: {codes}\n{body}"),
+            format!("# raven: ignore-file[{codes}]\n{body}"),
+        ] {
+            let s = Suppressions::from_text(&text);
+            assert!(
+                s.storage_size() <= 2 * 300,
+                "{}: storage {} for one 300-code marker",
+                text.lines().next().unwrap().get(..30).unwrap(),
+                s.storage_size()
+            );
+            assert!(s.is_suppressed_code(1000, "c299"));
+            assert!(!s.is_suppressed_code(1000, rule_ids::LINE_LENGTH));
+        }
+    }
+
+    // ---- Range representation answers exactly as the old expansion ----
+
+    /// The pre-range expansion, kept as the oracle: every suppressed line maps
+    /// to the union of what covers it.
+    fn expanded(text: &str) -> HashMap<u32, LineSuppression> {
+        let mut suppressed: HashMap<u32, LineSuppression> = HashMap::new();
+        let mut in_block = false;
+        let mut block_start: Option<u32> = None;
+        let mut block_codes = LineSuppression::All;
+        let mut file_level: Option<LineSuppression> = None;
+        let insert = |map: &mut HashMap<u32, LineSuppression>, line: u32, what: LineSuppression| {
+            map.entry(line)
+                .and_modify(|e| e.merge(what.clone()))
+                .or_insert(what);
+        };
+        for (idx, line) in text.lines().enumerate() {
+            let line_no = idx as u32;
+            let line = if idx == 0 {
+                line.strip_prefix('\u{feff}').unwrap_or(line)
+            } else {
+                line
+            };
+            match find_marker(line) {
+                Some(NolintMarker::Start(codes)) => {
+                    if !in_block {
+                        in_block = true;
+                        block_start = Some(line_no);
+                        block_codes = codes;
+                    }
+                }
+                Some(NolintMarker::End) => {
+                    if in_block {
+                        let start = block_start.unwrap_or(line_no);
+                        for l in start..=line_no {
+                            insert(&mut suppressed, l, block_codes.clone());
+                        }
+                        in_block = false;
+                        block_start = None;
+                        block_codes = LineSuppression::All;
+                    }
+                }
+                Some(NolintMarker::Line(codes)) => insert(&mut suppressed, line_no, codes),
+                Some(NolintMarker::NextLine(codes)) => insert(&mut suppressed, line_no + 1, codes),
+                Some(NolintMarker::File(codes)) => match &mut file_level {
+                    Some(existing) => existing.merge(codes),
+                    None => file_level = Some(codes),
+                },
+                None => {}
+            }
+            if in_block {
+                insert(&mut suppressed, line_no, block_codes.clone());
+            }
+        }
+        let total_lines = text.lines().count() as u32;
+        if in_block && let Some(start) = block_start {
+            for l in start..total_lines {
+                insert(&mut suppressed, l, block_codes.clone());
+            }
+        }
+        if let Some(codes) = file_level {
+            for l in 0..total_lines {
+                insert(&mut suppressed, l, codes.clone());
+            }
+        }
+        suppressed
+    }
+
+    /// Codes a marker may list or a lookup may ask about: lint rules in both
+    /// spellings, a cascading child and its umbrella, and unknown codes.
+    const CODE_UNIVERSE: &[&str] = &[
+        "line_length",
+        "line-length",
+        "NO_TAB",
+        "object-name",
+        "syntax-error",
+        "unclosed-paren",
+        "package-not-installed",
+        "package-outside-active-library",
+        "c1",
+        "c2",
+    ];
+
+    fn assert_same_as_expanded(text: &str) {
+        let s = Suppressions::from_text(text);
+        let oracle = expanded(text);
+        let total = text.lines().count() as u32;
+        for line in 0..total + 3 {
+            assert_eq!(
+                s.is_suppressed(line),
+                oracle.contains_key(&line),
+                "line {line} of {text:?}"
+            );
+            for code in CODE_UNIVERSE {
+                assert_eq!(
+                    s.is_suppressed_code(line, code),
+                    oracle.get(&line).is_some_and(|w| w.covers(Some(code))),
+                    "line {line}, code {code:?} of {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ranges_answer_as_the_expansion_on_marker_mixes() {
+        for text in [
+            "",
+            "x\n",
+            "# nolint start\na\n# nolint start: c1\nb\n# nolint end\nc\n# nolint end\nd\n",
+            "# raven: ignore-start[c1]\na\n# nolint end\nb\n# nolint start: line_length\nc\n",
+            "a # nolint: c2\n# raven: ignore-next[no-tab]\n# raven: ignore-file[syntax-error]\n",
+            "# raven: ignore-file[c1]\n# raven: ignore-file[c2]\n# raven: ignore-file\nx\n",
+            "# raven: ignore-start[unclosed-paren]\na # nolint: package-not-installed\n\
+             # raven: ignore-next[c1]\n# raven: ignore-end\nb\n# raven: ignore-next",
+            "\u{feff}# nolint start: c1, C2\na\n# @lsp-ignore-next[object_name]\nb\n",
+            "# nolint end\n# raven: ignore-end\na # raven: ignore[c1]\n# raven: ignore-next\n",
+            "# x <- 1 # nolint start\n# y <- 2\n# z <- 3 # nolint end\nw\n",
+        ] {
+            assert_same_as_expanded(text);
+        }
+    }
+
+    const MARKER_LINES: &[&str] = &[
+        "x <- 1",
+        "y = 2 # nolint",
+        "y = 2 # nolint: line_length, c1",
+        "# nolint start",
+        "# nolint start: c2, no_tab",
+        "# nolint end",
+        "z # raven: ignore",
+        "z # raven: ignore[package-not-installed]",
+        "# raven: ignore-next",
+        "# raven: ignore-next[c1]",
+        "# @lsp-ignore-next[syntax-error]",
+        "# raven: ignore-start",
+        "# raven: ignore-start[unclosed-paren, c1]",
+        "# raven: ignore-end",
+        "# raven: ignore-file[c2]",
+        "# raven: ignore-file[package-outside-active-library]",
+        "# raven: ignore-file",
+        "# x <- 1 # nolint: object_name",
+    ];
+
+    proptest::proptest! {
+        #[test]
+        fn ranges_answer_as_the_expansion(
+            picks in proptest::collection::vec(0..MARKER_LINES.len(), 0..24),
+            trailing_newline in proptest::bool::ANY,
+        ) {
+            let mut text = picks
+                .iter()
+                .map(|&i| MARKER_LINES[i])
+                .collect::<Vec<_>>()
+                .join("\n");
+            if trailing_newline {
+                text.push('\n');
+            }
+            assert_same_as_expanded(&text);
+        }
     }
 
     #[test]

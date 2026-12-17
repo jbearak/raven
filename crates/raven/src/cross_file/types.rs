@@ -6,7 +6,7 @@
 
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tower_lsp::lsp_types::Url;
 
 use super::source_detect::{LibraryCall, NamespaceReference};
@@ -33,30 +33,44 @@ impl LineSuppression {
     /// `All` covers everything. `Codes` covers a diagnostic only when its code
     /// is known (`Some`) and one of the listed codes
     /// [`suppresses`](crate::diagnostic_code::suppresses) it.
+    ///
+    /// The diagnostic's code and its umbrella parents are normalized once, and
+    /// each listed code is compared without allocating: this runs once per
+    /// diagnostic, and a marker may list thousands of codes.
     pub fn covers(&self, diagnostic_code: Option<&str>) -> bool {
+        use crate::diagnostic_code::{normalize, normalizes_to, parent};
         match self {
             LineSuppression::All => true,
             LineSuppression::Codes(codes) => match diagnostic_code {
-                Some(dc) => codes
-                    .iter()
-                    .any(|c| crate::diagnostic_code::suppresses(c, dc)),
+                Some(dc) => {
+                    let code = normalize(dc);
+                    let mut covering: Vec<&str> = vec![&code];
+                    covering.extend(std::iter::successors(parent(&code), |p| parent(p)));
+                    codes
+                        .iter()
+                        .any(|c| covering.iter().any(|want| normalizes_to(c, want)))
+                }
                 None => false,
             },
         }
     }
 
     /// Merge another suppression into this one. `All` is absorbing; otherwise
-    /// the code lists are concatenated.
+    /// the code lists are concatenated, keeping the first occurrence of each
+    /// code. Linear in the two lists' lengths, so merging long code lists
+    /// isn't quadratic.
     pub fn merge(&mut self, other: LineSuppression) {
         match (&mut *self, other) {
             (LineSuppression::All, _) => {}
             (slot, LineSuppression::All) => *slot = LineSuppression::All,
             (LineSuppression::Codes(existing), LineSuppression::Codes(more)) => {
-                for c in more {
-                    if !existing.contains(&c) {
-                        existing.push(c);
-                    }
-                }
+                let mut seen: HashSet<&str> = existing.iter().map(String::as_str).collect();
+                let keep: Vec<bool> = more.iter().map(|c| seen.insert(c.as_str())).collect();
+                existing.extend(
+                    more.into_iter()
+                        .zip(keep)
+                        .filter_map(|(c, keep)| keep.then_some(c)),
+                );
             }
         }
     }
@@ -1034,6 +1048,70 @@ pub fn enrich_metadata_with_inherited_wd<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn codes(list: &[&str]) -> LineSuppression {
+        LineSuppression::Codes(list.iter().map(|c| c.to_string()).collect())
+    }
+
+    /// `covers` answers as testing each listed code with `suppresses`.
+    #[test]
+    fn covers_matches_suppresses_per_code() {
+        let spellings = [
+            "line_length",
+            " Line-Length ",
+            "LINE_LENGTH",
+            "syntax-error",
+            "Syntax_Error",
+            "unclosed-paren",
+            "UNCLOSED_PAREN",
+            "package-not-installed",
+            "package_outside_active_library",
+            "undefined-variable",
+            "unknown-code",
+            "",
+            "-",
+            "é_x",
+        ];
+        for listed in spellings {
+            for other in spellings {
+                let s = codes(&[listed, other]);
+                for dc in spellings {
+                    let expected = [listed, other]
+                        .iter()
+                        .any(|c| crate::diagnostic_code::suppresses(c, dc));
+                    assert_eq!(
+                        s.covers(Some(dc)),
+                        expected,
+                        "{listed:?}+{other:?} vs {dc:?}"
+                    );
+                }
+                assert!(!s.covers(None));
+            }
+        }
+    }
+
+    #[test]
+    fn merge_concatenates_codes_keeping_first_occurrences() {
+        let mut s = codes(&["a", "b"]);
+        s.merge(codes(&["b", "c", "a", "c", "d"]));
+        assert_eq!(s, codes(&["a", "b", "c", "d"]));
+        s.merge(LineSuppression::All);
+        assert_eq!(s, LineSuppression::All);
+        s.merge(codes(&["e"]));
+        assert_eq!(s, LineSuppression::All);
+    }
+
+    /// Two long code lists merge in linear time; a membership scan per code
+    /// made this quadratic.
+    #[test]
+    fn merge_of_long_code_lists_is_not_quadratic() {
+        let list: Vec<String> = (0..50_000).map(|i| format!("c{i}")).collect();
+        let mut s = LineSuppression::Codes(list.clone());
+        let start = std::time::Instant::now();
+        s.merge(LineSuppression::Codes(list.clone()));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(s, LineSuppression::Codes(list));
+    }
 
     #[test]
     fn referenced_packages_include_static_box_packages_only() {
