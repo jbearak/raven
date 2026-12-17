@@ -29882,7 +29882,7 @@ async fn try_build_package_signature(
         label: format!("{}(...)", display_name),
         documentation: Some(Documentation::MarkupContent(MarkupContent {
             kind: MarkupKind::Markdown,
-            value: format!("from `{}`", package_name),
+            value: format!("from {}", markdown_code_span(package_name)),
         })),
         parameters: None,
         active_parameter: None,
@@ -30300,7 +30300,7 @@ fn build_fallback_signature(
         {
             Some(Documentation::MarkupContent(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: format!("from `{}`", pkg),
+                value: format!("from {}", markdown_code_span(pkg)),
             }))
         } else if symbol.source_uri != *uri {
             let workspace_root = state.workspace_folders.first();
@@ -54225,6 +54225,37 @@ add <- function(x, y) { x + y }
             panic!("expected Markdown documentation");
         };
         assert_eq!(doc.value, "defined in ``a` [x](command:evil)`.R``");
+    }
+
+    #[test]
+    fn test_fallback_signature_package_name_is_a_safe_code_span() {
+        let state = WorldState::new();
+        let uri = Url::parse("file:///ws/main.R").unwrap();
+        let pkg_uri = Url::parse("package:a` [x](command:evil)`").unwrap();
+        assert_eq!(
+            crate::cross_file::scope::package_name_from_uri(&pkg_uri),
+            Some("a` [x](command:evil)`")
+        );
+        let mut scope = scope::ScopeAtPosition::default();
+        scope.symbols.insert(
+            Arc::from("f"),
+            crate::cross_file::scope::ScopedSymbol {
+                name: Arc::from("f"),
+                kind: crate::cross_file::scope::SymbolKind::Function,
+                source_uri: pkg_uri,
+                defined_line: 0,
+                defined_column: 0,
+                defined_end_column: crate::handlers::scoped_symbol_default_end(0, "f"),
+                signature: None,
+                is_declared: false,
+            },
+        );
+
+        let sig = build_fallback_signature("f", &scope, &uri, &state);
+        let Some(Documentation::MarkupContent(doc)) = sig.documentation else {
+            panic!("expected Markdown documentation");
+        };
+        assert_eq!(doc.value, "from `` a` [x](command:evil)` ``");
     }
 
     /// Test try_build_user_signature with plain comments (fallback)
