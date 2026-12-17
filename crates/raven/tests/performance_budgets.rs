@@ -1661,6 +1661,42 @@ fn budget_diagnostics_2000_term_chain() {
     assert_within_budget("diagnostics_2000_term_chain", elapsed, 5000);
 }
 
+/// `raven check` on 1,000 nested lambdas, `\(a0) a0 + \(a1) a1 + ...`, which
+/// open no brackets for the pre-scan to refuse. For every usage the Reference
+/// Class check asks about the surroundings of each enclosing function. With a
+/// `Node::parent` root descent per question that was cubic and took 46
+/// seconds; reading the parents from the usage's lineage takes about one. The
+/// undefined name at the bottom must still be reported, so the usages are
+/// really checked.
+#[test]
+fn budget_check_1000_nested_lambdas() {
+    let lambdas: String = (0..1000).map(|i| format!("\\(a{i}) a{i} + ")).collect();
+    let code = format!("f <- {lambdas}zz\n");
+    let (elapsed, report) = check_one_file("lambdas.R", &code);
+    assert!(
+        report.contains("warning: zz is not defined [undefined-variable]"),
+        "{report}"
+    );
+    assert_within_budget("check_1000_nested_lambdas", elapsed, 5000);
+}
+
+/// `raven check` on 600 nested braced functions, each binding a local, the
+/// same climb as `budget_check_1000_nested_lambdas` in another shape. It took
+/// 23 seconds.
+#[test]
+fn budget_check_600_nested_functions() {
+    let opened: String = (0..600)
+        .map(|i| format!("f{i} <- function(a{i}) {{ v{i} <- a{i}\n"))
+        .collect();
+    let code = format!("{opened}zz\n{}", "}\n".repeat(600));
+    let (elapsed, report) = check_one_file("functions.R", &code);
+    assert!(
+        report.contains("functions.R:601:1 warning: zz is not defined"),
+        "{report}"
+    );
+    assert_within_budget("check_600_nested_functions", elapsed, 5000);
+}
+
 // ---------------------------------------------------------------------------
 // Deep pipeline indentation budgets (issue #906)
 // ---------------------------------------------------------------------------
