@@ -29,6 +29,8 @@ A name is offered only where it would exist when the line runs. A variable assig
 | File paths | `.R` and `.r` files and directories inside `source()` strings and path directives |
 | `$` members | Known members after `$`, from assignments and constructors |
 
+A symbol name that isn't a valid bare name, such as `` `zz b` <- 2 ``, is inserted in backticks, so accepting it produces `` `zz b` ``. Operators such as `%+%` are inserted as they are, and after an opening backtick you've typed, Raven inserts the bare name. A name with a line break isn't offered, and neither is a name that needs backticks but holds a backtick or a backslash.
+
 ## Position-aware filtering
 
 Completions follow execution order. A symbol is offered only if it would be defined at the cursor when the code runs:
@@ -114,6 +116,8 @@ source("utils/  # Offers: utils/helpers.R, utils/config.R, ...
 ```
 
 Path completion uses the same rules as path resolution. `source()` calls and forward directives (`# raven: source`, `# raven: run`, `# raven: include`) respect `# raven: cd` and fall back to the workspace root. Backward directives (`# raven: sourced-by`, `# raven: run-by`, `# raven: included-by`) resolve relative to the file's own directory. See [Cross-file analysis](cross-file.md) for the full rules.
+
+A file name is inserted so that it reads back as that name. Inside a `source()` string, a backslash or the string's own quote character is escaped: in `source("`, the file `it"s.R` completes as `it\"s.R`. Directive paths have no escapes, so a path directive offers only names it can hold. An unquoted path can't contain spaces, and a quoted path can't contain its own quote character. Names with line breaks aren't offered in either place.
 
 In files under `tests/testthat/` or `tests/testit/`, forward-path completion starts from that test directory. For files nested deeper, Raven also lists entries from the file's own directory; a name in both places appears once, from the test directory. An explicit or inherited `# raven: cd` overrides both.
 
