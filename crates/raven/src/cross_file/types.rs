@@ -284,8 +284,10 @@ pub struct CrossFileMetadata {
     ///
     /// Reuse is valid only when these match the current compiled exclusions;
     /// otherwise entries, helpers, or disable markers may remain stale.
+    /// Shared with the compiled exclusions rather than copied: every file's
+    /// metadata holds it, and metadata is cloned often.
     #[serde(default)]
-    pub source_batch_exclusion_patterns: Vec<String>,
+    pub source_batch_exclusion_patterns: std::sync::Arc<[String]>,
     /// The source batches that failed closed in the last
     /// filesystem expansion, so they contributed no members to `sources`.
     ///

@@ -1961,7 +1961,7 @@ pub(crate) struct WorkspaceScanInputBasis {
     pub(crate) workspace_folders: Vec<Url>,
     pub(crate) max_chain_depth: usize,
     pub(crate) max_transitive_dependents_visited: usize,
-    pub(crate) exclusion_patterns: Vec<String>,
+    pub(crate) exclusion_patterns: Arc<[String]>,
     pub(crate) index_workspace: bool,
 }
 
@@ -2051,7 +2051,7 @@ struct AnalysisConfigStamp {
     on_demand_indexing_enabled: bool,
     packages_enabled: bool,
     revalidation_debounce_ms: u64,
-    exclusion_patterns: Vec<String>,
+    exclusion_patterns: Arc<[String]>,
     chunk_kind: ChunkKind,
 }
 
@@ -2348,7 +2348,7 @@ struct SystemFileAnalysisBasis {
     analysis_config_generation: AnalysisConfigGeneration,
     chunk_override_generation: ChunkOverrideGeneration,
     workspace_folders: Vec<Url>,
-    exclusion_patterns: Vec<String>,
+    exclusion_patterns: Arc<[String]>,
     max_chain_depth: usize,
     open_records: std::collections::BTreeMap<Url, OpenRecordToken>,
 }
@@ -3035,7 +3035,7 @@ pub(crate) struct OpenPackageWarmBasis {
     package_config_generation: u64,
     package_state_record_generation: u64,
     workspace_folders: Vec<Url>,
-    exclusion_patterns: Vec<String>,
+    exclusion_patterns: Arc<[String]>,
     max_chain_depth: usize,
     max_transitive_dependents_visited: usize,
     backward_dependencies: crate::cross_file::config::BackwardDependencyMode,
@@ -3330,7 +3330,7 @@ pub(crate) struct PackageProjectionBasis {
     open_context_authority_generation: OpenContextAuthorityGeneration,
     workspace_root: Option<std::path::PathBuf>,
     workspace_folders: Vec<Url>,
-    exclusion_patterns: Vec<String>,
+    exclusion_patterns: Arc<[String]>,
     package_mode: crate::cross_file::config::PackageMode,
     model_rprofile: bool,
     post_seed_ownership: PostSeedPackageProjectionOwnership,
@@ -5722,7 +5722,7 @@ impl WorldState {
             package_config_generation: self.package_config_generation,
             package_state_record_generation: self.package_state_record_generation,
             workspace_folders: self.workspace_folders.clone(),
-            exclusion_patterns: self.workspace_exclusions.patterns().to_vec(),
+            exclusion_patterns: self.workspace_exclusions.shared_patterns(),
             max_chain_depth: self.cross_file_config.max_chain_depth,
             max_transitive_dependents_visited: self
                 .cross_file_config
@@ -5767,7 +5767,7 @@ impl WorldState {
             && self.package_config_generation == basis.package_config_generation
             && self.package_state_record_generation == basis.package_state_record_generation
             && self.workspace_folders == basis.workspace_folders
-            && self.workspace_exclusions.patterns() == basis.exclusion_patterns.as_slice()
+            && self.workspace_exclusions.patterns() == &*basis.exclusion_patterns
             && self.cross_file_config.max_chain_depth == basis.max_chain_depth
             && self.cross_file_config.max_transitive_dependents_visited
                 == basis.max_transitive_dependents_visited
@@ -6360,7 +6360,7 @@ impl WorldState {
             max_transitive_dependents_visited: self
                 .cross_file_config
                 .max_transitive_dependents_visited,
-            exclusion_patterns: self.workspace_exclusions.patterns().to_vec(),
+            exclusion_patterns: self.workspace_exclusions.shared_patterns(),
             index_workspace: self.cross_file_config.index_workspace,
         })
     }
@@ -6418,7 +6418,7 @@ impl WorldState {
             && self.cross_file_config.max_chain_depth == basis.max_chain_depth
             && self.cross_file_config.max_transitive_dependents_visited
                 == basis.max_transitive_dependents_visited
-            && self.workspace_exclusions.patterns() == basis.exclusion_patterns.as_slice()
+            && self.workspace_exclusions.patterns() == &*basis.exclusion_patterns
             && self.cross_file_config.index_workspace == basis.index_workspace
     }
 
@@ -6934,7 +6934,7 @@ impl WorldState {
             open_context_authority_generation: self.open_context_authority_generation,
             workspace_root: self.package_inputs.workspace_root.clone(),
             workspace_folders: self.workspace_folders.clone(),
-            exclusion_patterns: self.workspace_exclusions.patterns().to_vec(),
+            exclusion_patterns: self.workspace_exclusions.shared_patterns(),
             package_mode: self.package_inputs.package_mode,
             model_rprofile: self.package_inputs.model_rprofile,
             post_seed_ownership: PostSeedPackageProjectionOwnership::Unrestricted,
@@ -7081,7 +7081,7 @@ impl WorldState {
             && self.open_context_authority_generation == basis.open_context_authority_generation
             && self.package_inputs.workspace_root == basis.workspace_root
             && self.workspace_folders == basis.workspace_folders
-            && self.workspace_exclusions.patterns() == basis.exclusion_patterns
+            && self.workspace_exclusions.patterns() == &*basis.exclusion_patterns
             && self.package_inputs.package_mode == basis.package_mode
             && self.package_inputs.model_rprofile == basis.model_rprofile
             && match basis.post_seed_ownership {
@@ -9065,7 +9065,7 @@ impl WorldState {
                 on_demand_indexing_enabled: self.cross_file_config.on_demand_indexing_enabled,
                 packages_enabled: self.cross_file_config.packages_enabled,
                 revalidation_debounce_ms: self.cross_file_config.revalidation_debounce_ms,
-                exclusion_patterns: self.workspace_exclusions.patterns().to_vec(),
+                exclusion_patterns: self.workspace_exclusions.shared_patterns(),
                 chunk_kind: self.chunk_kind_for_closed_file(uri),
             },
         }
@@ -9544,7 +9544,7 @@ impl WorldState {
                     on_demand_indexing_enabled: self.cross_file_config.on_demand_indexing_enabled,
                     packages_enabled: self.cross_file_config.packages_enabled,
                     revalidation_debounce_ms: self.cross_file_config.revalidation_debounce_ms,
-                    exclusion_patterns: self.workspace_exclusions.patterns().to_vec(),
+                    exclusion_patterns: self.workspace_exclusions.shared_patterns(),
                     chunk_kind: self.chunk_kind_for_closed_file(uri),
                 })
     }
@@ -10000,7 +10000,7 @@ impl WorldState {
             && self.analysis_config_generation == basis.analysis_config_generation
             && self.chunk_override_generation == basis.chunk_override_generation
             && self.workspace_folders == basis.workspace_folders
-            && self.workspace_exclusions.patterns() == basis.exclusion_patterns.as_slice()
+            && self.workspace_exclusions.patterns() == &*basis.exclusion_patterns
             && self.cross_file_config.max_chain_depth == basis.max_chain_depth
             && open_records == basis.open_records
     }
@@ -11715,7 +11715,7 @@ impl WorldState {
                 analysis_config_generation: self.analysis_config_generation,
                 chunk_override_generation: self.chunk_override_generation,
                 workspace_folders: self.workspace_folders.clone(),
-                exclusion_patterns: self.workspace_exclusions.patterns().to_vec(),
+                exclusion_patterns: self.workspace_exclusions.shared_patterns(),
                 max_chain_depth: self.cross_file_config.max_chain_depth,
                 open_records,
             },

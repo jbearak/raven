@@ -2849,3 +2849,272 @@ fn budget_document_symbol_stan_20000_blocks() {
     assert_eq!((roots, total), (20_000, 60_000));
     assert_within_budget("document_symbol_stan_20000_blocks", elapsed, 2000);
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial project configs
+// ---------------------------------------------------------------------------
+
+/// Peak memory and wall time of one `raven check .` run in `dir`.
+#[cfg(unix)]
+struct CheckCost {
+    exit_code: Option<i32>,
+    peak_rss_bytes: u64,
+    wall: Duration,
+}
+
+/// Run `raven check .` in `dir` and measure that child's own peak RSS with
+/// `wait4`. `getrusage(RUSAGE_CHILDREN)` would mix in other tests' children.
+#[cfg(unix)]
+// `wait4` below reaps the child; clippy only recognizes `Child::wait`.
+#[allow(clippy::zombie_processes)]
+fn raven_check_cost(dir: &std::path::Path) -> CheckCost {
+    use std::process::{Command, Stdio};
+
+    let started = Instant::now();
+    let child = Command::new(raven_bin())
+        .args(["check", "."])
+        .current_dir(dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as libc::pid_t;
+    let mut status = 0;
+    // SAFETY: `rusage` is plain data, fully written by a successful `wait4`.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `pid` is our own unreaped child; both out-pointers are valid.
+    let reaped = unsafe { libc::wait4(pid, &mut status, 0, &mut usage) };
+    assert_eq!(
+        reaped,
+        pid,
+        "wait4 failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let wall = started.elapsed();
+    // `ru_maxrss` is bytes on macOS and KiB on Linux.
+    let scale = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    let exit_code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+    CheckCost {
+        exit_code,
+        peak_rss_bytes: usage.ru_maxrss as u64 * scale,
+        wall,
+    }
+}
+
+/// One adversarial-config scenario for [`assert_config_is_cheap`].
+#[cfg(unix)]
+struct ConfigCase<'a> {
+    label: &'a str,
+    /// `raven.toml` or `.lintr`.
+    config_name: &'a str,
+    config_text: &'a str,
+    /// R files in the project, one top-level assignment each.
+    r_files: usize,
+    exit_code: i32,
+    /// Allowed peak-RSS growth over the same project with an empty config.
+    rss_margin_mib: u64,
+}
+
+/// `raven check` on the case's project exits with `exit_code`, peaks within
+/// `rss_margin_mib` of the same project with an empty `raven.toml`, and adds at
+/// most 5 s of wall time to it. Memory is the main signal: the time check is
+/// loose because both runs share the machine with the rest of this binary.
+#[cfg(unix)]
+fn assert_config_is_cheap(case: ConfigCase<'_>) {
+    let project = |name: &str, text: &str| {
+        let dir = tempfile::TempDir::new().unwrap();
+        for i in 0..case.r_files {
+            let sub = dir.path().join(format!("R/sub{}", i % 50));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("f{i}.R")), format!("v{i} <- {i}\n")).unwrap();
+        }
+        std::fs::write(dir.path().join(name), text).unwrap();
+        dir
+    };
+    let label = case.label;
+    let baseline_dir = project("raven.toml", "");
+    let adversarial_dir = project(case.config_name, case.config_text);
+    let baseline = raven_check_cost(baseline_dir.path());
+    let adversarial = raven_check_cost(adversarial_dir.path());
+    assert_eq!(baseline.exit_code, Some(0), "baseline raven check");
+    assert_eq!(
+        adversarial.exit_code,
+        Some(case.exit_code),
+        "'{label}': raven check"
+    );
+    let mib = |bytes: u64| bytes / (1024 * 1024);
+    assert!(
+        adversarial.peak_rss_bytes <= baseline.peak_rss_bytes + case.rss_margin_mib * 1024 * 1024,
+        "'{label}': peak RSS {} MiB, baseline {} MiB, margin {} MiB",
+        mib(adversarial.peak_rss_bytes),
+        mib(baseline.peak_rss_bytes),
+        case.rss_margin_mib,
+    );
+    assert_within_budget(
+        &format!("{label} (over baseline)"),
+        adversarial.wall.saturating_sub(baseline.wall),
+        5_000,
+    );
+}
+
+#[cfg(unix)]
+fn workspace_exclude_toml(patterns: impl IntoIterator<Item = String>) -> String {
+    let mut text = String::from("[workspace]\nexclude = [");
+    for pattern in patterns {
+        let _ = write!(text, "\"{pattern}\",");
+    }
+    text.push_str("]\n");
+    text
+}
+
+/// A committed `raven.toml` listing 100,000 `[workspace].exclude` globs took
+/// about 3.4 GB in `raven check` (9 GB in the language server), one compiled
+/// matcher per glob. The file is over the config size cap, so Raven refuses
+/// it without parsing, as it does a malformed config (exit 2).
+#[cfg(unix)]
+#[test]
+fn budget_raven_check_100k_workspace_excludes() {
+    let toml = workspace_exclude_toml((0..100_000).map(|i| format!("**/a{i}/**")));
+    assert!(toml.len() > 1024 * 1024);
+    assert_config_is_cheap(ConfigCase {
+        label: "100k workspace.exclude",
+        config_name: "raven.toml",
+        config_text: &toml,
+        r_files: 1,
+        exit_code: 2,
+        rss_margin_mib: 100,
+    });
+}
+
+/// The same attack under the size cap: 60,000 globs in 0.9 MB (2 GB before).
+/// Only the first 1,000 are compiled, into shared glob sets.
+#[cfg(unix)]
+#[test]
+fn budget_raven_check_60k_workspace_excludes_under_size_cap() {
+    let toml = workspace_exclude_toml((0..60_000).map(|i| format!("**/a{i}/**")));
+    assert!(toml.len() < 1024 * 1024);
+    assert_config_is_cheap(ConfigCase {
+        label: "60k workspace.exclude",
+        config_name: "raven.toml",
+        config_text: &toml,
+        r_files: 1,
+        exit_code: 0,
+        rss_margin_mib: 100,
+    });
+}
+
+/// A `.lintr` with 50,000 `exclusions:` entries became one lint override
+/// with 100,000 compiled matchers (0.76 GB).
+#[cfg(unix)]
+#[test]
+fn budget_raven_check_50k_lintr_exclusions() {
+    let mut lintr = String::from("linters: linters_with_defaults()\nexclusions: list(");
+    for i in 0..50_000 {
+        let _ = write!(lintr, "\"R/f{i}.R\",");
+    }
+    lintr.push_str("\"R/last.R\")\n");
+    assert_config_is_cheap(ConfigCase {
+        label: "50k .lintr exclusions",
+        config_name: ".lintr",
+        config_text: &lintr,
+        r_files: 1,
+        exit_code: 0,
+        rss_margin_mib: 100,
+    });
+}
+
+/// At the cap, the pattern list used to be copied into every file's
+/// cross-file metadata: 1,000 short globs and 3,000 files took 265 MB more
+/// than no config. The trailing `!` rule, entry 1,000 and so within the
+/// cap, sends every path through the last-match search.
+#[cfg(unix)]
+#[test]
+fn budget_raven_check_1000_excludes_3000_files() {
+    let toml = workspace_exclude_toml(
+        (0..999)
+            .map(|i| format!("d{i}/*.R"))
+            .chain(["!keep.R".to_string()]),
+    );
+    assert_config_is_cheap(ConfigCase {
+        label: "1,000 excludes x 3,000 files",
+        config_name: "raven.toml",
+        config_text: &toml,
+        r_files: 3_000,
+        exit_code: 0,
+        rss_margin_mib: 100,
+    });
+}
+
+/// The worst shape found within the caps: 1,000 globs of about 900 bytes,
+/// too large for one glob set, so compilation splits them. With per-file
+/// copies this took 9.3 GB on 3,000 files; compiling stays well under 1 GB.
+#[cfg(unix)]
+#[test]
+fn budget_raven_check_1000_large_excludes_3000_files() {
+    let toml =
+        workspace_exclude_toml((0..1_000).map(|i| format!("**/x{i}{}/**", "[a-z]?".repeat(148))));
+    assert!(toml.len() < 1024 * 1024);
+    assert_config_is_cheap(ConfigCase {
+        label: "1,000 large excludes x 3,000 files",
+        config_name: "raven.toml",
+        config_text: &toml,
+        r_files: 3_000,
+        exit_code: 0,
+        rss_margin_mib: 768,
+    });
+}
+
+/// At the cap, every path is still tested against every exclusion rule. With
+/// one matcher per rule that was 1,000 regex searches per path: 250 ms here,
+/// against about 6 ms with the rules in shared glob sets.
+#[test]
+fn budget_workspace_exclusions_1000_rules_3000_paths() {
+    let root = std::path::PathBuf::from("/workspace");
+    let patterns: Vec<String> = (0..1_000).map(|i| format!("**/a{i}/**")).collect();
+    let paths: Vec<std::path::PathBuf> = (0..3_000)
+        .map(|i| root.join(format!("R/sub{}/f{i}.R", i % 50)))
+        .collect();
+    let settings = serde_json::json!({ "workspace": { "exclude": patterns } });
+    let measured = median_of_3(|| {
+        let exclusions =
+            raven::config_file::compile_workspace_exclusions(&settings, [root.clone()]);
+        let mut excluded = 0;
+        for path in &paths {
+            if exclusions.is_excluded_path(path)
+                || path
+                    .parent()
+                    .is_some_and(|dir| exclusions.can_prune_directory(dir))
+            {
+                excluded += 1;
+            }
+        }
+        assert_eq!(excluded, 0);
+    });
+    assert_within_budget("1,000 exclusion rules x 3,000 paths", measured, 40);
+}
+
+/// Compiling the worst shape within the caps (see
+/// `budget_raven_check_1000_large_excludes_3000_files`) and matching paths
+/// against it, with a negation forcing the last-match search.
+#[test]
+fn budget_workspace_exclusions_1000_large_rules_3000_paths() {
+    let root = std::path::PathBuf::from("/workspace");
+    let mut patterns: Vec<String> = (0..999)
+        .map(|i| format!("**/x{i}{}/**", "[a-z]?".repeat(148)))
+        .collect();
+    patterns.push("!keep.R".to_string());
+    let paths: Vec<std::path::PathBuf> = (0..3_000)
+        .map(|i| root.join(format!("R/sub{}/f{i}.R", i % 50)))
+        .collect();
+    let settings = serde_json::json!({ "workspace": { "exclude": patterns } });
+    let measured = median_of_3(|| {
+        let exclusions =
+            raven::config_file::compile_workspace_exclusions(&settings, [root.clone()]);
+        let excluded = paths
+            .iter()
+            .filter(|path| exclusions.is_excluded_path(path))
+            .count();
+        assert_eq!(excluded, 0);
+    });
+    assert_within_budget("1,000 large exclusion rules x 3,000 paths", measured, 300);
+}
