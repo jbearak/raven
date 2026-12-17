@@ -29,7 +29,7 @@ A name is offered only where it would exist when the line runs. A variable assig
 | File paths | `.R` and `.r` files and directories inside `source()` strings and path directives |
 | `$` members | Known members after `$`, from assignments and constructors |
 
-A symbol name that isn't a valid bare name, such as `` `zz b` <- 2 ``, is inserted in backticks, so accepting it produces `` `zz b` ``. Operators such as `%+%` are inserted as they are, and after an opening backtick you've typed, Raven inserts the bare name. A name with a line break isn't offered, and neither is a name that needs backticks but holds a backtick or a backslash.
+A symbol name that isn't a valid bare name, such as `` `zz b` <- 2 ``, is inserted in backticks, so accepting it produces `` `zz b` ``. Operators such as `%+%` are inserted as they are, and after an opening backtick you've typed, Raven inserts the bare name. Inside a string or a comment, only valid bare names are offered. A name with a line break isn't offered, and neither is a name that needs backticks but holds a backtick or a backslash.
 
 ## Position-aware filtering
 
