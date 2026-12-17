@@ -1160,20 +1160,28 @@ fn bound_argument<'tree>(
 /// namespace-qualified declaration call. Bare calls are deliberately excluded:
 /// deciding whether an attached package or a user binding owns a bare callee
 /// requires package-aware resolution outside this syntax-only structural hook.
-pub(crate) fn is_qualified_target_declaration_name(node: Node, content: &str) -> bool {
+///
+/// Takes `node`'s ancestors, nearest first (`parser_pool::ancestors`, or a
+/// `parser_pool::Lineage` the caller already holds), alongside `node`.
+pub(crate) fn is_qualified_target_declaration_name_under<'a>(
+    node: Node<'a>,
+    ancestors: impl IntoIterator<Item = Node<'a>>,
+    content: &str,
+) -> bool {
     if node.kind() != "identifier" {
         return false;
     }
-    let Some(argument) = node.parent().filter(|parent| parent.kind() == "argument") else {
+    let mut ancestors = ancestors.into_iter();
+    if ancestors
+        .next()
+        .is_none_or(|parent| parent.kind() != "argument")
+        || ancestors
+            .next()
+            .is_none_or(|parent| parent.kind() != "arguments")
+    {
         return false;
-    };
-    let Some(arguments) = argument
-        .parent()
-        .filter(|parent| parent.kind() == "arguments")
-    else {
-        return false;
-    };
-    let Some(call) = arguments.parent().filter(|parent| parent.kind() == "call") else {
+    }
+    let Some(call) = ancestors.next().filter(|parent| parent.kind() == "call") else {
         return false;
     };
     let is_declaration = callee_kind(call, "targets", "tar_target", content)

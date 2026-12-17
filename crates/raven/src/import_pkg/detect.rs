@@ -437,8 +437,15 @@ fn canonical_package_name(spec: &str) -> Option<String> {
 
 /// True only for identifier tokens belonging to a call that the detector
 /// consumed completely. Dynamic/inert calls deliberately return false.
-pub(crate) fn is_static_declaration_token(token: Node, content: &str) -> bool {
-    crate::parser_pool::ancestors(token)
+///
+/// Takes the token's ancestors, nearest first (`parser_pool::ancestors`, or a
+/// `parser_pool::Lineage` the caller already holds), rather than the token.
+pub(crate) fn is_static_declaration_token_under<'a>(
+    ancestors: impl IntoIterator<Item = Node<'a>>,
+    content: &str,
+) -> bool {
+    ancestors
+        .into_iter()
         .find_map(|parent| {
             import_call_kind(parent, content)
                 .map(|kind| parse_call(parent, content, kind, false).is_some())

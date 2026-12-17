@@ -23,7 +23,19 @@ pub fn extract_operator_rhs(node: Node) -> Option<(Node, ExtractOp)> {
     if node.kind() != "identifier" {
         return None;
     }
-    let parent = node.parent()?;
+    extract_operator_rhs_under(node, node.parent())
+}
+
+/// [`extract_operator_rhs`] for a caller that already holds `node.parent()`
+/// as `parent`, which saves the descent from the root that finding it costs.
+pub(crate) fn extract_operator_rhs_under<'a>(
+    node: Node<'a>,
+    parent: Option<Node<'a>>,
+) -> Option<(Node<'a>, ExtractOp)> {
+    if node.kind() != "identifier" {
+        return None;
+    }
+    let parent = parent?;
     if parent.kind() != "extract_operator" {
         return None;
     }

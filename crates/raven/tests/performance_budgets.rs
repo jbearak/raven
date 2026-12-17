@@ -2426,3 +2426,106 @@ fn budget_check_one_long_line_of_syntax_errors() {
     );
     assert_within_budget("check_one_long_line_of_syntax_errors", elapsed, 10_000);
 }
+
+// ---------------------------------------------------------------------------
+// Undefined-variable checks per identifier
+// ---------------------------------------------------------------------------
+
+/// CPU time the calling thread has used. Load on the machine delays a thread
+/// without adding to its CPU time, so a ratio of two CPU times holds steadier
+/// than a ratio of wall times.
+#[cfg(unix)]
+fn thread_cpu_time() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec for the call to fill in.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    assert_eq!(status, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
+/// Wall time since the first call, where there is no thread CPU clock.
+#[cfg(not(unix))]
+fn thread_cpu_time() -> Duration {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
+}
+
+/// Thread CPU time `f` takes.
+fn cpu_time_of<F: FnOnce()>(f: F) -> Duration {
+    let start = thread_cpu_time();
+    f();
+    thread_cpu_time().saturating_sub(start)
+}
+
+/// The undefined-variable pass over 20,000 lines of `x => 1`, an error-heavy
+/// file where every line holds one free identifier. Measured against a
+/// yardstick taken on the same tree in the same thread (one `Node::parent`
+/// call per identifier), so the speed of the machine cancels out.
+///
+/// Each identifier's checks used to find its parent or an enclosing construct
+/// for themselves, and every `Node::parent` call is a descent from the root:
+/// about eighteen descents per identifier, which made the pass cost about 27
+/// yardsticks. The checks now share one chain of ancestors per identifier
+/// (`parser_pool::Lineage`), and the pass costs about 12.
+#[test]
+fn budget_undefined_variables_per_identifier() {
+    let lines = 20_000;
+    let code = "x => 1\n".repeat(lines);
+    let uri = Url::parse("file:///arrows.R").unwrap();
+    let mut state = WorldState::new();
+    state.open_document(uri.clone(), &code, None);
+    // Undefined-variable diagnostics wait for the workspace scan.
+    state.workspace_scan_complete = true;
+    let undefined_count = |state: &WorldState| {
+        diagnostics(state, &uri, &DiagCancelToken::never())
+            .iter()
+            .filter(|d| d.message == "x is not defined")
+            .count()
+    };
+    let tree = make_r_parser().parse(&code, None).unwrap();
+    let mut identifiers = Vec::new();
+    let mut cursor = tree.walk();
+    'walk: loop {
+        if cursor.node().kind() == "identifier" {
+            identifiers.push(cursor.node());
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    assert_eq!(identifiers.len(), lines);
+
+    let severity = state.cross_file_config.undefined_variable_severity;
+    assert_eq!(undefined_count(&state), lines);
+    // Each round takes all three measurements back to back, so they run under
+    // the same conditions (on a machine with fast and slow cores, most likely
+    // on the same kind of core); the median round sets the ratio.
+    let mut ratios = Vec::new();
+    for _ in 0..7 {
+        state.cross_file_config.undefined_variable_severity = severity;
+        let with = cpu_time_of(|| assert_eq!(undefined_count(&state), lines));
+        state.cross_file_config.undefined_variable_severity = None;
+        let without = cpu_time_of(|| assert_eq!(undefined_count(&state), 0));
+        let yardstick = cpu_time_of(|| {
+            for identifier in &identifiers {
+                std::hint::black_box(identifier.parent());
+            }
+        });
+        ratios.push(with.saturating_sub(without).as_secs_f64() / yardstick.as_secs_f64());
+    }
+    ratios.sort_by(f64::total_cmp);
+    let ratio = ratios[ratios.len() / 2];
+    assert!(
+        ratio <= 18.0,
+        "the undefined-variable pass took {ratio:.1} times as long as one \
+         Node::parent call per identifier (limit 18; rounds: {ratios:.1?})"
+    );
+}

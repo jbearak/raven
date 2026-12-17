@@ -23,6 +23,7 @@ use crate::file_type::{FileType, file_type_from_uri};
 use crate::foreign_syntax::{
     DelimiterEvent, DelimiterIndex, DelimiterKind as ForeignDelimiterKind,
 };
+use crate::parser_pool::{Lineage, lineage_chain};
 use crate::state::WorldState;
 use crate::utf16::{Utf16Cursor, byte_offset_to_utf16_column, utf16_column_to_byte_offset};
 
@@ -10853,8 +10854,12 @@ fn collect_undefined_variables_from_snapshot(
                 continue;
             }
             let unquoted_usage_name = unquote_backtick_name(&name).map(str::to_string);
-            let replacement_function_name =
-                replacement_function_name_for_lhs_call(&name, usage_node);
+            // The checks below ask about the usage's parent and enclosing
+            // constructs; they share one chain of ancestors (see
+            // `parser_pool::Lineage`).
+            let usage_chain = lineage_chain(usage_node);
+            let usage = Lineage::new(&usage_chain);
+            let replacement_function_name = replacement_function_name_for_lhs_call_in(&name, usage);
             if replacement_function_name.as_deref().is_some_and(is_builtin) {
                 continue;
             }
@@ -10873,12 +10878,7 @@ fn collect_undefined_variables_from_snapshot(
             if is_s3_method_special_variable_usage(usage_node, text, &name) {
                 continue;
             }
-            if is_reference_class_method_special_variable_usage(
-                usage_node,
-                text,
-                &name,
-                &nse_analysis,
-            ) {
+            if is_reference_class_method_special_variable_usage(usage, text, &name, &nse_analysis) {
                 continue;
             }
 
@@ -10922,7 +10922,7 @@ fn collect_undefined_variables_from_snapshot(
             }
 
             if default_expression_resolves_lazily(
-                usage_node,
+                usage,
                 text,
                 &name,
                 usage_line,
@@ -11172,7 +11172,7 @@ fn collect_undefined_variables_from_snapshot(
             // non-syntactic name) so the footer can copy it verbatim; `callee`
             // retains the source spelling.
             let nse_hint =
-                nse_hint_for_usage(usage_node, text, &nse_analysis).map(|(callee, formal)| {
+                nse_hint_for_usage_in(usage, text, &nse_analysis).map(|(callee, formal)| {
                     crate::diagnostic_code::NseHint {
                         dir: callee_directive_form(&callee),
                         callee,
@@ -11215,9 +11215,15 @@ fn collect_undefined_variables_from_snapshot(
 /// `add <- function(...)`). That is why hover suppresses on `is_structural_label`
 /// rather than the full predicate.
 fn is_assignment_target(node: Node) -> bool {
+    is_assignment_target_in(Lineage::new(&lineage_chain(node)))
+}
+
+/// [`is_assignment_target`] for an identifier whose ancestors are known.
+fn is_assignment_target_in(identifier: Lineage) -> bool {
+    let node = identifier.node();
     debug_assert_eq!(node.kind(), "identifier");
 
-    let Some(parent) = node.parent() else {
+    let Some(parent) = identifier.parent() else {
         return false;
     };
     assignment_target_node(parent).is_some_and(|t| t.id() == node.id())
@@ -11252,6 +11258,13 @@ fn assignment_target_node(binop: Node) -> Option<Node> {
 /// arbitrary `%foo%` operator requires the source text, which
 /// `is_structural_non_reference`'s signature does not carry.
 fn is_destructuring_assignment_target(node: Node, text: &str) -> bool {
+    is_destructuring_assignment_target_in(Lineage::new(&lineage_chain(node)), text)
+}
+
+/// [`is_destructuring_assignment_target`] for an identifier whose ancestors are
+/// known.
+fn is_destructuring_assignment_target_in(identifier: Lineage, text: &str) -> bool {
+    let node = identifier.node();
     debug_assert_eq!(node.kind(), "identifier");
 
     // Climb from the identifier through nested `c(...)` argument positions to
@@ -11259,7 +11272,7 @@ fn is_destructuring_assignment_target(node: Node, text: &str) -> bool {
     // names a list element, it does not bind `a`.
     let mut current = node;
     loop {
-        let Some(parent) = current.parent() else {
+        let Some(parent) = identifier.parent_of(current) else {
             return false;
         };
         match parent.kind() {
@@ -11285,10 +11298,13 @@ fn is_destructuring_assignment_target(node: Node, text: &str) -> bool {
                 {
                     return false;
                 }
-                let Some(args) = parent.parent().filter(|p| p.kind() == "arguments") else {
+                let Some(args) = identifier
+                    .parent_of(parent)
+                    .filter(|p| p.kind() == "arguments")
+                else {
                     return false;
                 };
-                let Some(call) = args.parent().filter(|p| p.kind() == "call") else {
+                let Some(call) = identifier.parent_of(args).filter(|p| p.kind() == "call") else {
                     return false;
                 };
                 if call
@@ -11321,15 +11337,25 @@ fn replacement_function_name_for_lhs_call(name: &str, node: Node) -> Option<Stri
     if node.kind() != "identifier" {
         return None;
     }
-    let call = node.parent().filter(|parent| parent.kind() == "call")?;
+    replacement_function_name_for_lhs_call_in(name, Lineage::new(&lineage_chain(node)))
+}
+
+/// [`replacement_function_name_for_lhs_call`] for a node whose ancestors are
+/// known.
+fn replacement_function_name_for_lhs_call_in(name: &str, usage: Lineage) -> Option<String> {
+    let node = usage.node();
+    if node.kind() != "identifier" {
+        return None;
+    }
+    let call = usage.parent().filter(|parent| parent.kind() == "call")?;
     if call
         .child_by_field_name("function")
         .is_none_or(|function| function.id() != node.id())
     {
         return None;
     }
-    let parent = call
-        .parent()
+    let parent = usage
+        .parent_of(call)
         .filter(|parent| parent.kind() == "binary_operator")?;
     assignment_target_node(parent)
         .is_some_and(|target| target.id() == call.id())
@@ -11368,6 +11394,12 @@ fn replacement_function_name_for_lhs_call(name: &str, node: Node) -> Option<Stri
 /// usage when the callee is standard-eval. Removing the branch would
 /// re-introduce the named-arg false positive in both pipelines.
 fn is_structural_label(node: Node) -> bool {
+    is_structural_label_in(Lineage::new(&lineage_chain(node)))
+}
+
+/// [`is_structural_label`] for an identifier whose ancestors are known.
+fn is_structural_label_in(identifier: Lineage) -> bool {
+    let node = identifier.node();
     debug_assert_eq!(node.kind(), "identifier");
 
     // Named-argument label (`n` in `f(n = 1)`) or function-parameter name.
@@ -11377,11 +11409,11 @@ fn is_structural_label(node: Node) -> bool {
     // expressions* are intentionally NOT labels — they are treated as usages so
     // the out-of-scope diagnostic flags source-order dependencies like
     // `function(a = b)` before a later `source()` that defines `b`.
-    if is_named_argument_label(node) || is_parameter_name(node) {
+    if is_named_argument_label_in(identifier) || is_parameter_name_in(identifier) {
         return true;
     }
 
-    let Some(parent) = node.parent() else {
+    let Some(parent) = identifier.parent() else {
         return false;
     };
 
@@ -11394,7 +11426,7 @@ fn is_structural_label(node: Node) -> bool {
     // RHS of `extract_operator` (`obj$X`, `obj@slot`) — member-name string.
     // Centralized in `crate::extract_op` so go-to-def's qualified-member
     // resolver and this predicate cannot drift on the AST shape.
-    crate::extract_op::extract_operator_rhs(node).is_some()
+    crate::extract_op::extract_operator_rhs_under(node, Some(parent)).is_some()
 }
 
 /// True when `node` is the *label* (name) of a named call argument — the `name`
@@ -11406,7 +11438,13 @@ fn is_structural_label(node: Node) -> bool {
 /// `crate::extract_op` applies to the `$`/`@` member shape. A positional value
 /// (`x` in `f(x)`) has no `name` field and is not a label.
 fn is_named_argument_label(node: Node) -> bool {
-    node.parent().is_some_and(|parent| {
+    is_named_argument_label_in(Lineage::new(&lineage_chain(node)))
+}
+
+/// [`is_named_argument_label`] for a node whose ancestors are known.
+fn is_named_argument_label_in(lineage: Lineage) -> bool {
+    let node = lineage.node();
+    lineage.parent().is_some_and(|parent| {
         parent.kind() == "argument"
             && parent
                 .child_by_field_name("name")
@@ -11421,9 +11459,16 @@ fn enclosing_box_declaration_argument<'a>(
     node: Node<'a>,
     text: &str,
 ) -> Option<(Node<'a>, Node<'a>)> {
-    // One root descent for the whole climb (see `parser_pool::ancestors`);
+    enclosing_box_declaration_argument_in(Lineage::new(&lineage_chain(node)), text)
+}
+
+/// [`enclosing_box_declaration_argument`] for a node whose ancestors are known.
+fn enclosing_box_declaration_argument_in<'a>(
+    lineage: Lineage<'_, 'a>,
+    text: &str,
+) -> Option<(Node<'a>, Node<'a>)> {
     // `window[1]` and `window[2]` are the parent and grandparent of `window[0]`.
-    let chain: Vec<Node<'a>> = crate::parser_pool::ancestors(node).collect();
+    let chain: Vec<Node<'a>> = lineage.ancestors().collect();
     chain.windows(3).find_map(|window| {
         let (argument, arguments, call) = (window[0], window[1], window[2]);
         (argument.kind() == "argument"
@@ -11445,9 +11490,16 @@ fn enclosing_box_declaration_argument<'a>(
 /// only a direct positional identifier argument of a top-level declaration is
 /// structural; nested expressions and function-scoped calls remain ordinary R.
 fn is_static_box_declaration_identifier(node: Node, text: &str) -> bool {
+    is_static_box_declaration_identifier_in(Lineage::new(&lineage_chain(node)), text)
+}
+
+/// [`is_static_box_declaration_identifier`] for an identifier whose ancestors
+/// are known.
+fn is_static_box_declaration_identifier_in(identifier: Lineage, text: &str) -> bool {
+    let node = identifier.node();
     debug_assert_eq!(node.kind(), "identifier");
 
-    let Some((argument, call)) = enclosing_box_declaration_argument(node, text) else {
+    let Some((argument, call)) = enclosing_box_declaration_argument_in(identifier, text) else {
         return false;
     };
 
@@ -11459,8 +11511,8 @@ fn is_static_box_declaration_identifier(node: Node, text: &str) -> bool {
     }
 
     crate::box_use::exports::is_box_export_call(call, text)
-        && call
-            .parent()
+        && identifier
+            .parent_of(call)
             .is_some_and(|parent| parent.kind() == "program")
         && argument.child_by_field_name("name").is_none()
         && argument
@@ -11468,9 +11520,9 @@ fn is_static_box_declaration_identifier(node: Node, text: &str) -> bool {
             .is_some_and(|value| value.id() == node.id())
 }
 
-fn is_static_import_declaration_identifier(node: Node, text: &str) -> bool {
-    debug_assert_eq!(node.kind(), "identifier");
-    crate::import_pkg::detect::is_static_declaration_token(node, text)
+fn is_static_import_declaration_identifier_in(identifier: Lineage, text: &str) -> bool {
+    debug_assert_eq!(identifier.node().kind(), "identifier");
+    crate::import_pkg::detect::is_static_declaration_token_under(identifier.ancestors(), text)
 }
 
 /// Returns true if the given identifier node is a *structural non-reference*:
@@ -11491,12 +11543,23 @@ fn is_static_import_declaration_identifier(node: Node, text: &str) -> bool {
 /// `is_structural_label` ONLY, not this full predicate: assignment targets are
 /// definition sites it must still surface.
 fn is_structural_non_reference(node: Node, text: &str) -> bool {
-    debug_assert_eq!(node.kind(), "identifier");
-    is_assignment_target(node)
-        || is_structural_label(node)
-        || is_static_box_declaration_identifier(node, text)
-        || is_static_import_declaration_identifier(node, text)
-        || crate::cross_file::targets::is_qualified_target_declaration_name(node, text)
+    is_structural_non_reference_in(Lineage::new(&lineage_chain(node)), text)
+}
+
+/// [`is_structural_non_reference`] for an identifier whose ancestors are known:
+/// every half reads the identifier's parent and enclosing calls from the one
+/// chain instead of climbing for itself.
+fn is_structural_non_reference_in(identifier: Lineage, text: &str) -> bool {
+    debug_assert_eq!(identifier.node().kind(), "identifier");
+    is_assignment_target_in(identifier)
+        || is_structural_label_in(identifier)
+        || is_static_box_declaration_identifier_in(identifier, text)
+        || is_static_import_declaration_identifier_in(identifier, text)
+        || crate::cross_file::targets::is_qualified_target_declaration_name_under(
+            identifier.node(),
+            identifier.ancestors(),
+            text,
+        )
 }
 
 /// Returns true when `node` is a default-parameter-expression identifier that
@@ -11517,19 +11580,27 @@ fn is_structural_non_reference(node: Node, text: &str) -> bool {
 /// undefined-variable diagnostics, and `function(a = x)` must still allow
 /// source-order diagnostics when `x` is only provided by a later `source()`.
 fn default_expression_exemption(node: Node, text: &str) -> bool {
-    debug_assert_eq!(node.kind(), "identifier");
-    let Some(parameter) = default_value_parameter(node) else {
-        return false;
-    };
-    default_references_sibling_formal(parameter, node, text)
-        || default_of_defused_formal(parameter, node, text)
+    default_expression_exemption_in(Lineage::new(&lineage_chain(node)), text)
 }
 
-/// The parameter node whose **default expression** contains `node`, or `None`
-/// when `node` is not inside a default value (including when it is the
-/// parameter's own name identifier).
-fn default_value_parameter(node: Node) -> Option<Node> {
-    let parameter = containing_default_parameter(node)?;
+/// [`default_expression_exemption`] for an identifier whose ancestors are
+/// known.
+fn default_expression_exemption_in(identifier: Lineage, text: &str) -> bool {
+    let node = identifier.node();
+    debug_assert_eq!(node.kind(), "identifier");
+    let Some(parameter) = default_value_parameter(identifier) else {
+        return false;
+    };
+    default_references_sibling_formal(identifier, parameter, text)
+        || default_of_defused_formal(identifier, parameter, text)
+}
+
+/// The parameter node whose **default expression** contains the lineage's
+/// node, or `None` when it is not inside a default value (including when it is
+/// the parameter's own name identifier).
+fn default_value_parameter<'a>(lineage: Lineage<'_, 'a>) -> Option<Node<'a>> {
+    let node = lineage.node();
+    let parameter = containing_default_parameter_in(lineage)?;
     if parameter
         .child_by_field_name("name")
         .is_some_and(|name_node| name_node.id() == node.id())
@@ -11542,8 +11613,12 @@ fn default_value_parameter(node: Node) -> Option<Node> {
 /// True when the default-expression identifier `node` (inside `parameter`'s
 /// default) names one of the containing function's formals. See
 /// [`default_expression_exemption`] for the semantics.
-fn default_references_sibling_formal(parameter: Node, node: Node, text: &str) -> bool {
-    let Some(parameters) = parameter.parent().filter(|n| n.kind() == "parameters") else {
+fn default_references_sibling_formal(identifier: Lineage, parameter: Node, text: &str) -> bool {
+    let node = identifier.node();
+    let Some(parameters) = identifier
+        .parent_of(parameter)
+        .filter(|n| n.kind() == "parameters")
+    else {
         return false;
     };
 
@@ -11580,8 +11655,8 @@ fn default_references_sibling_formal(parameter: Node, node: Node, text: &str) ->
 ///   closure default) resolves through ordinary lexical scope when the
 ///   closure is eventually called, mask or no mask, so the walk stops at a
 ///   closure boundary.
-fn default_of_defused_formal(parameter: Node, node: Node, text: &str) -> bool {
-    for parent in crate::parser_pool::ancestors(node) {
+fn default_of_defused_formal(identifier: Lineage, parameter: Node, text: &str) -> bool {
+    for parent in identifier.ancestors() {
         if parent.id() == parameter.id() {
             break;
         }
@@ -11593,7 +11668,11 @@ fn default_of_defused_formal(parameter: Node, node: Node, text: &str) -> bool {
     let Some(formal_name) = parameter_node_name(parameter, text) else {
         return false;
     };
-    let Some(fn_def) = containing_function_definition(parameter) else {
+    let fn_def = match identifier.of(parameter) {
+        Some(parameter) => containing_function_definition_in(parameter),
+        None => containing_function_definition(parameter),
+    };
+    let Some(fn_def) = fn_def else {
         return false;
     };
     let Some(body) = function_body_node(fn_def) else {
@@ -11610,7 +11689,13 @@ fn default_of_defused_formal(parameter: Node, node: Node, text: &str) -> bool {
 }
 
 fn containing_default_parameter(node: Node) -> Option<Node> {
-    for parent in crate::parser_pool::ancestors(node) {
+    containing_default_parameter_in(Lineage::new(&lineage_chain(node)))
+}
+
+/// [`containing_default_parameter`] for a node whose ancestors are known.
+fn containing_default_parameter_in<'a>(lineage: Lineage<'_, 'a>) -> Option<Node<'a>> {
+    let node = lineage.node();
+    for parent in lineage.ancestors() {
         // The nested closure is created while the outer default is forced, but
         // identifiers in its formals/body are evaluated only when that closure
         // is called. They therefore use ordinary lexical late binding and must
@@ -11644,7 +11729,7 @@ fn containing_default_parameter(node: Node) -> Option<Node> {
 /// forced. This is still evidence-based: a removed or genuinely missing default
 /// name remains diagnosable.
 fn default_expression_resolves_lazily(
-    node: Node,
+    usage: Lineage,
     text: &str,
     name: &str,
     usage_line: u32,
@@ -11652,7 +11737,8 @@ fn default_expression_resolves_lazily(
     top_level_defs_by_name: &HashMap<String, Vec<(u32, u32)>>,
     live_top_level_exports: Option<&HashSet<String>>,
 ) -> bool {
-    if containing_default_parameter(node).is_none() {
+    let node = usage.node();
+    if containing_default_parameter_in(usage).is_none() {
         return false;
     }
 
@@ -11758,6 +11844,13 @@ fn function_scope_contains(
 
 fn containing_function_definition(node: Node) -> Option<Node> {
     crate::parser_pool::ancestors(node).find(|parent| parent.kind() == "function_definition")
+}
+
+/// [`containing_function_definition`] for a node whose ancestors are known.
+fn containing_function_definition_in<'a>(lineage: Lineage<'_, 'a>) -> Option<Node<'a>> {
+    lineage
+        .ancestors()
+        .find(|parent| parent.kind() == "function_definition")
 }
 
 /// Whether the containing function proves that `name` is bound before the
@@ -23305,24 +23398,33 @@ fn callee_directive_form(callee: &str) -> String {
     }
 }
 
-/// If `usage_node` (an undefined identifier) sits inside a call argument whose
+/// [`nse_hint_for_usage_in`] for a bare node.
+#[cfg(test)]
+fn nse_hint_for_usage<'t>(
+    usage_node: Node<'t>,
+    text: &'t str,
+    analysis: &NseAnalysis<'_>,
+) -> Option<(String, Option<String>)> {
+    nse_hint_for_usage_in(Lineage::new(&lineage_chain(usage_node)), text, analysis)
+}
+
+/// If the usage (an undefined identifier) sits inside a call argument whose
 /// callee is a *plausible* NSE boundary (not a high-confidence standard-eval
 /// builtin or base export), return the callee name and the matched formal name
 /// (when the argument is named) so the diagnostic can suggest `# raven: nse`.
 /// Returns `None` when no hint should be shown (top-level usage, builtin
 /// callee, base-export callee, or a callee already governed by a directive).
-fn nse_hint_for_usage<'t>(
-    usage_node: Node<'t>,
+fn nse_hint_for_usage_in<'t>(
+    usage: Lineage<'_, 't>,
     text: &'t str,
     analysis: &NseAnalysis<'_>,
 ) -> Option<(String, Option<String>)> {
     // Issue #475: suppress the hint for a bare call to a file-local function
     // definition (raven analyzed its body). Read the `local_function_policies`
     // keys directly off the already-built analysis.
-    let (call, callee, formal) =
-        nse_eligible_call_arg(usage_node, text, analysis.base_exports, |n| {
-            analysis.local_function_policies.contains_key(n)
-        })?;
+    let (call, callee, formal) = nse_eligible_call_arg(usage, text, analysis.base_exports, |n| {
+        analysis.local_function_policies.contains_key(n)
+    })?;
     // Discoverability only: suppress the hint when a `# raven: nse` directive
     // ALREADY governs this exact call. A surviving diagnostic under a governing
     // directive is on an argument the user deliberately left uncaptured, so
@@ -23364,14 +23466,15 @@ fn nse_hint_for_usage<'t>(
 /// directive does not — see [`NseAnalysis::own_directive_nse_policy`]). Callers that
 /// filter against builtin/base names use the bare suffix.
 fn enclosing_call_arg_context<'t>(
-    usage_node: Node<'t>,
+    usage: Lineage<'_, 't>,
     text: &'t str,
 ) -> Option<(Node<'t>, String, Option<String>)> {
+    let usage_node = usage.node();
     // An identifier in callee position — the `function` child of a call, e.g.
     // `undefined_fn` in `g(undefined_fn(x))` — is an (undefined) function name,
     // not an NSE-captured argument. Climbing from it would resolve the *outer*
     // call and wrongly suggest `# raven: nse g(...)`, so bail before climbing.
-    if let Some(parent) = usage_node.parent()
+    if let Some(parent) = usage.parent()
         && parent.kind() == "call"
         && parent.child_by_field_name("function") == Some(usage_node)
     {
@@ -23380,7 +23483,7 @@ fn enclosing_call_arg_context<'t>(
     // `usage_node`, then its ancestors nearest first: each adjacent pair is a
     // (node, parent) step of the climb.
     let chain: Vec<Node<'t>> = std::iter::once(usage_node)
-        .chain(crate::parser_pool::ancestors(usage_node))
+        .chain(usage.ancestors())
         .collect();
     let arg_index = chain
         .windows(2)
@@ -23407,8 +23510,8 @@ fn enclosing_call_arg_context<'t>(
     Some((call, callee, formal))
 }
 
-/// The eligible NSE call-argument context for `usage_node`, used by the
-/// diagnostic hint ([`nse_hint_for_usage`]) to decide what counts as an NSE
+/// The eligible NSE call-argument context for the usage, used by the
+/// diagnostic hint ([`nse_hint_for_usage_in`]) to decide what counts as an NSE
 /// candidate. Returns the enclosing `call`, the callee name (qualified for a
 /// `pkg::name` call), and the matched formal name (named arguments only) — or
 /// `None` when the usage is not a candidate: top-level, callee position, or a
@@ -23416,12 +23519,12 @@ fn enclosing_call_arg_context<'t>(
 /// matches on the bare suffix (so a qualified `base::paste(...)` is caught)
 /// while the returned `callee` keeps its qualifier for the suggested directive.
 fn nse_eligible_call_arg<'t>(
-    usage_node: Node<'t>,
+    usage: Lineage<'_, 't>,
     text: &'t str,
     base_exports: Option<&HashSet<String>>,
     is_local_fn_def: impl Fn(&str) -> bool,
 ) -> Option<(Node<'t>, String, Option<String>)> {
-    let (call, callee, formal) = enclosing_call_arg_context(usage_node, text)?;
+    let (call, callee, formal) = enclosing_call_arg_context(usage, text)?;
     let (pkg, bare) = split_callee_qualifier(&callee);
     // Canonicalize a redundantly backticked syntactic callee before the
     // builtin/base filter (issue #460 Codex review): `resolve_call_arg_policy`
@@ -23464,18 +23567,19 @@ fn nse_eligible_call_arg<'t>(
 /// search path — local definition, then a loaded/imported package, then base —
 /// and an unresolved callee suppresses its arguments (the quiet failure mode).
 fn resolve_call_arg_policy(
-    call_node: Node,
+    call: Lineage,
     text: &str,
     analysis: &NseAnalysis,
 ) -> crate::nse::ArgPolicy {
     use crate::nse::ArgPolicy;
+    let call_node = call.node();
     let Some(func) = call_node.child_by_field_name("function") else {
         return ArgPolicy::WholeCall;
     };
     // Shiny helper functions close over the completed shared support
     // environment. The collector supplies a distinct foreign-directive set for
     // this phase; ordinary files receive identical eager/deferred maps.
-    let deferred = containing_function_definition(call_node).is_some();
+    let deferred = containing_function_definition_in(call).is_some();
 
     // Namespace-qualified `pkg::name` resolves purely from syntax.
     if func.kind() == "namespace_operator" {
@@ -23970,18 +24074,26 @@ fn collect_usages_with_analysis<'a>(
         if context.in_formula {
             return;
         }
-        if context.suppressed && !(context.check_call_heads && is_call_function_head(node)) {
+        if context.suppressed && !context.check_call_heads {
             return;
         }
-        if is_structural_non_reference(node, text) {
+        // Every check below asks about the identifier's parent or an enclosing
+        // construct. Each `Node::parent` call is a descent from the root, so
+        // they share one chain of ancestors (see `parser_pool::Lineage`).
+        let chain = lineage_chain(node);
+        let identifier = Lineage::new(&chain);
+        if context.suppressed && !is_call_function_head(identifier) {
+            return;
+        }
+        if is_structural_non_reference_in(identifier, text) {
             return;
         }
         // zeallot `%<-%` / rlang `%<~%` binding targets — text-dependent, so
         // checked alongside (not inside) `is_structural_non_reference`.
-        if is_destructuring_assignment_target(node, text) {
+        if is_destructuring_assignment_target_in(identifier, text) {
             return;
         }
-        if default_expression_exemption(node, text) {
+        if default_expression_exemption_in(identifier, text) {
             return;
         }
         // Magrittr exposition operator: `lhs %$% rhs` evaluates `rhs` in a
@@ -23994,20 +24106,20 @@ fn collect_usages_with_analysis<'a>(
         // is NOT a column — R looks up the callee as a function in the lexical
         // scope, so an undefined function name still errors at runtime. Keep
         // checking call heads so genuine undefined-function bugs are reported.
-        if is_inside_exposition_rhs(node, text) && !is_call_function_head(node) {
+        if is_inside_exposition_rhs(identifier, text) && !is_call_function_head(identifier) {
             return;
         }
         // Magrittr dot pronoun: `.` on the RHS of `%>%`/`%<>%` is the piped
         // value, not a free variable. Walk up to find a binary_operator parent
         // whose operator is a magrittr forward-flow pipe and whose RHS contains
         // this node.
-        if node_text(node, text) == "." && is_inside_magrittr_rhs(node, text) {
+        if node_text(node, text) == "." && is_inside_magrittr_rhs(identifier, text) {
             return;
         }
         // Magrittr functional-sequence head: a leading `.` that is the LHS of a
         // `%>%` chain (`. %>% step1() %>% ...`) is the formal of the anonymous
         // function the sequence builds, not a free variable.
-        if node_text(node, text) == "." && is_functional_sequence_head_dot(node, text) {
+        if node_text(node, text) == "." && is_functional_sequence_head_dot(identifier, text) {
             return;
         }
         // dplyr current-group / scoped-verb dot: `.` inside `do(...)`,
@@ -24015,18 +24127,25 @@ fn collect_usages_with_analysis<'a>(
         // (or the column under evaluation), not a free variable. Scoped to
         // these calls only — a `.` used as a native-`|>` placeholder outside
         // them is a genuine bug and stays flagged.
-        if node_text(node, text) == "." && is_inside_dplyr_dot_context(node, text) {
+        if node_text(node, text) == "." && is_inside_dplyr_dot_context(identifier, text) {
             return;
         }
         // Native pipe placeholder: `_` on the RHS of `|>` (R 4.2+) is the
         // placeholder for the piped value, not a free variable.
-        if node_text(node, text) == "_" && is_inside_native_pipe_rhs(node, text) {
+        if node_text(node, text) == "_" && is_inside_native_pipe_rhs(identifier, text) {
             return;
         }
         // Pipeline-specific skip: an identifier following an ERROR node that
         // holds a right-assignment operator (`-> x` / `->> x` with no LHS
         // value), which the structural predicate cannot see in a broken tree.
-        if let Some(prev) = node.prev_sibling()
+        // Between two visible siblings there is only whitespace and the text of
+        // hidden tokens (newlines and `;`), so such an ERROR leaves `->` or
+        // `->>` right before the identifier. Checking the text first skips
+        // most calls to `prev_sibling`, which is another descent from the root.
+        let before =
+            text[..node.start_byte()].trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+        if (before.ends_with("->") || before.ends_with("->>"))
+            && let Some(prev) = node.prev_sibling()
             && prev.is_error()
         {
             let prev_text = &text[prev.start_byte()..prev.end_byte()];
@@ -24090,17 +24209,21 @@ fn collect_call_usages<'a>(
     context: &UsageContext,
     used: &mut Vec<(String, Node<'a>)>,
 ) {
-    let internal_routine_call = call_is_internal_routine_argument(node, text);
+    // The checks below ask about the call's parent and enclosing function; they
+    // share one chain of ancestors (see `parser_pool::Lineage`).
+    let chain = lineage_chain(node);
+    let call = Lineage::new(&chain);
+    let internal_routine_call = call_is_internal_routine_argument(call, text);
     let policy = if internal_routine_call {
         crate::nse::ArgPolicy::Standard
     } else if context.suppressed || !analysis.call_args_enabled {
         crate::nse::ArgPolicy::WholeCall
     } else {
-        resolve_call_arg_policy(node, text, analysis)
+        resolve_call_arg_policy(call, text, analysis)
     };
     // A pipe (`df %>% f(...)` / `df |> f(...)`) supplies the first formal, so
     // the syntactic positional arguments bind starting one formal later.
-    let pipe_fed = call_is_pipe_fed(node, text);
+    let pipe_fed = call_is_pipe_fed_in(call, text);
     if let Some(func) = node.child_by_field_name("function")
         && !internal_routine_call
     {
@@ -24112,7 +24235,7 @@ fn collect_call_usages<'a>(
         && context.check_call_heads
         && analysis.call_args_enabled
         && !internal_routine_call)
-        .then(|| resolve_call_arg_policy(node, text, analysis));
+        .then(|| resolve_call_arg_policy(call, text, analysis));
     if let Some(args) = node.child_by_field_name("arguments") {
         apply_arg_policy(
             args,
@@ -24133,11 +24256,12 @@ fn collect_call_usages<'a>(
 /// `getRegisteredNamespace` or `.addCondHands`), not an R binding. Its
 /// arguments still follow the routine's normal evaluation rules, so the caller
 /// skips only the nested callee and walks the argument list as standard-eval.
-fn call_is_internal_routine_argument(call_node: Node, text: &str) -> bool {
+fn call_is_internal_routine_argument(call: Lineage, text: &str) -> bool {
+    let call_node = call.node();
     if call_node.kind() != "call" {
         return false;
     }
-    let Some(arg) = call_node.parent().filter(|node| node.kind() == "argument") else {
+    let Some(arg) = call.parent().filter(|node| node.kind() == "argument") else {
         return false;
     };
     if arg.child_by_field_name("name").is_some() {
@@ -24149,13 +24273,16 @@ fn call_is_internal_routine_argument(call_node: Node, text: &str) -> bool {
     {
         return false;
     }
-    let Some(args) = arg.parent().filter(|node| node.kind() == "arguments") else {
+    let Some(args) = call
+        .parent_of(arg)
+        .filter(|node| node.kind() == "arguments")
+    else {
         return false;
     };
     if first_positional_arg_value(args).is_none_or(|value| value.id() != call_node.id()) {
         return false;
     }
-    let Some(outer_call) = args.parent().filter(|node| node.kind() == "call") else {
+    let Some(outer_call) = call.parent_of(args).filter(|node| node.kind() == "call") else {
         return false;
     };
     outer_call
@@ -24186,7 +24313,13 @@ fn special_is_magrittr_pipe(op_text: &str) -> bool {
 /// (`%>%`/`%<>%` magrittr or `|>` native), so its first formal is supplied
 /// implicitly.
 fn call_is_pipe_fed(call_node: Node, text: &str) -> bool {
-    let Some(parent) = call_node.parent() else {
+    call_is_pipe_fed_in(Lineage::new(&lineage_chain(call_node)), text)
+}
+
+/// [`call_is_pipe_fed`] for a call whose ancestors are known.
+fn call_is_pipe_fed_in(call: Lineage, text: &str) -> bool {
+    let call_node = call.node();
+    let Some(parent) = call.parent() else {
         return false;
     };
     if parent.kind() != "binary_operator"
@@ -24208,9 +24341,9 @@ fn call_is_pipe_fed(call_node: Node, text: &str) -> bool {
 /// the piped value — it is always defined and should not be flagged as
 /// undefined. `%<>%` flows the same value into the RHS as `%>%` (issue #537), so
 /// its RHS `.` is equally a pronoun.
-fn is_inside_magrittr_rhs(node: Node, text: &str) -> bool {
-    let mut current = node;
-    for parent in crate::parser_pool::ancestors(node) {
+fn is_inside_magrittr_rhs(identifier: Lineage, text: &str) -> bool {
+    let mut current = identifier.node();
+    for parent in identifier.ancestors() {
         if parent.kind() == "binary_operator" {
             // Check if the operator is a magrittr pipe and `current` is on the RHS.
             let is_rhs = parent
@@ -24236,8 +24369,9 @@ fn is_inside_magrittr_rhs(node: Node, text: &str) -> bool {
 /// surrounding construct (e.g. the `%$%` data mask) otherwise suppresses free
 /// identifiers: a column reference is never in call position, but an undefined
 /// function name is, and it still errors at runtime.
-fn is_call_function_head(node: Node) -> bool {
-    node.parent().is_some_and(|parent| {
+fn is_call_function_head(identifier: Lineage) -> bool {
+    let node = identifier.node();
+    identifier.parent().is_some_and(|parent| {
         parent.kind() == "call"
             && parent
                 .child_by_field_name("function")
@@ -24251,9 +24385,9 @@ fn is_call_function_head(node: Node) -> bool {
 /// — so every free identifier in the RHS names a component of `lhs`, not a
 /// free variable. Scoped strictly to the `%$%` operator; ordinary `%>%`/`|>`
 /// pipes are unaffected.
-fn is_inside_exposition_rhs(node: Node, text: &str) -> bool {
-    let mut current = node;
-    for parent in crate::parser_pool::ancestors(node) {
+fn is_inside_exposition_rhs(identifier: Lineage, text: &str) -> bool {
+    let mut current = identifier.node();
+    for parent in identifier.ancestors() {
         if parent.kind() == "binary_operator" {
             let is_rhs = parent
                 .child_by_field_name("rhs")
@@ -24278,8 +24412,9 @@ fn is_inside_exposition_rhs(node: Node, text: &str) -> bool {
 /// Such a leading `.` is the formal of the anonymous function the sequence
 /// builds (magrittr lambda syntax), not a free variable. The RHS dots of a
 /// pipe are handled separately by [`is_inside_magrittr_rhs`].
-fn is_functional_sequence_head_dot(node: Node, text: &str) -> bool {
-    let Some(parent) = node.parent() else {
+fn is_functional_sequence_head_dot(identifier: Lineage, text: &str) -> bool {
+    let node = identifier.node();
+    let Some(parent) = identifier.parent() else {
         return false;
     };
     if parent.kind() != "binary_operator" {
@@ -24311,8 +24446,9 @@ fn is_functional_sequence_head_dot(node: Node, text: &str) -> bool {
 /// Deliberately scoped to these calls — a `.` used as a native `|>`
 /// placeholder elsewhere (a common `%>%`→`|>` migration bug) is NOT inside
 /// such a call and stays flagged.
-fn is_inside_dplyr_dot_context(node: Node, text: &str) -> bool {
-    for parent in crate::parser_pool::ancestors(node) {
+fn is_inside_dplyr_dot_context(identifier: Lineage, text: &str) -> bool {
+    let node = identifier.node();
+    for parent in identifier.ancestors() {
         if parent.kind() == "call"
             && let Some(func) = parent.child_by_field_name("function")
         {
@@ -24331,9 +24467,9 @@ fn is_inside_dplyr_dot_context(node: Node, text: &str) -> bool {
 /// True when `node` (an identifier `_`) is inside the RHS of a native `|>`
 /// pipe operator. In R 4.2+, `_` on the RHS is the placeholder for the piped
 /// value — it is always defined and should not be flagged as undefined.
-fn is_inside_native_pipe_rhs(node: Node, _text: &str) -> bool {
-    let mut current = node;
-    for parent in crate::parser_pool::ancestors(node) {
+fn is_inside_native_pipe_rhs(identifier: Lineage, _text: &str) -> bool {
+    let mut current = identifier.node();
+    for parent in identifier.ancestors() {
         if parent.kind() == "binary_operator" {
             let is_rhs = parent
                 .child_by_field_name("rhs")
@@ -24972,15 +25108,18 @@ fn normalized_assignment_target_name<'a>(target: Node<'a>, text: &'a str) -> Opt
 /// names. Keep this contextual: ordinary functions using the same names should
 /// still get undefined-variable diagnostics.
 fn is_reference_class_method_special_variable_usage(
-    node: Node,
+    usage: Lineage,
     text: &str,
     name: &str,
     analysis: &NseAnalysis,
 ) -> bool {
     let is_special = matches!(name, ".self" | ".refClassDef" | "callSuper");
 
-    let mut current = node;
-    while let Some(function) = containing_function_definition(current) {
+    // Each enclosing function definition, innermost first.
+    for function in usage
+        .ancestors()
+        .filter(|parent| parent.kind() == "function_definition")
+    {
         if let Some(generators) = reference_class_method_generators(function, text, analysis) {
             if is_special {
                 return true;
@@ -24999,7 +25138,6 @@ fn is_reference_class_method_special_variable_usage(
                 return true;
             }
         }
-        current = function;
     }
 
     false
@@ -27613,7 +27751,13 @@ fn package_metadata_hover(state: &WorldState, pkg: &str) -> Option<String> {
 /// (suppression) and hover's `@param` resolution (#382 step 3) call this, so the
 /// two cannot drift — the same discipline `crate::extract_op` applies to `$`/`@`.
 fn is_parameter_name(node: Node) -> bool {
-    let Some(parent) = node.parent() else {
+    is_parameter_name_in(Lineage::new(&lineage_chain(node)))
+}
+
+/// [`is_parameter_name`] for a node whose ancestors are known.
+fn is_parameter_name_in(lineage: Lineage) -> bool {
+    let node = lineage.node();
+    let Some(parent) = lineage.parent() else {
         return false;
     };
     if matches!(parent.kind(), "parameter" | "default_parameter") {
