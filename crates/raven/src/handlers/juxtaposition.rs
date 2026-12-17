@@ -29,6 +29,8 @@
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 use tree_sitter::Node;
 
+use crate::utf16::Utf16Cursor;
+
 /// Report every pair the module-level rule matches under `root`, which was
 /// parsed from `text`. `diagnostics` holds the syntax diagnostics collected so
 /// far; a pair one of them already covers is not reported again.
@@ -45,13 +47,17 @@ pub(super) fn collect_juxtaposed_expression_errors(
         return;
     }
     let mut found = Vec::new();
+    // Every block on a line reports its own leftmost pair before the
+    // per-line dedup below, so one cursor serves the whole walk: blocks come
+    // one after another, and each column costs the distance from the last.
+    let mut utf16 = Utf16Cursor::new(text);
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.is_error() || node.is_missing() {
             continue;
         }
         if matches!(node.kind(), "program" | "braced_expression") {
-            check_sequence(node, text, &mut found);
+            check_sequence(node, &mut utf16, &mut found);
         }
         let mut cursor = node.walk();
         stack.extend(node.children(&mut cursor));
@@ -71,7 +77,7 @@ pub(super) fn collect_juxtaposed_expression_errors(
 }
 
 /// Push onto `found` each pair of `sequence`'s statements the rule matches.
-fn check_sequence(sequence: Node, text: &str, found: &mut Vec<Diagnostic>) {
+fn check_sequence(sequence: Node, utf16: &mut Utf16Cursor<'_>, found: &mut Vec<Diagnostic>) {
     let mut cursor = sequence.walk();
     let mut previous: Option<Node> = None;
     // Only a line's leftmost pair is reported, and the children come in
@@ -91,7 +97,7 @@ fn check_sequence(sequence: Node, text: &str, found: &mut Vec<Diagnostic>) {
         }
         if let Some(first) = previous
             && reported_row != Some(child.start_position().row)
-            && let Some(diagnostic) = juxtaposition(first, child, text)
+            && let Some(diagnostic) = juxtaposition(first, child, utf16)
         {
             reported_row = Some(child.start_position().row);
             found.push(diagnostic);
@@ -100,7 +106,8 @@ fn check_sequence(sequence: Node, text: &str, found: &mut Vec<Diagnostic>) {
     }
 }
 
-fn juxtaposition(first: Node, second: Node, text: &str) -> Option<Diagnostic> {
+fn juxtaposition(first: Node, second: Node, utf16: &mut Utf16Cursor<'_>) -> Option<Diagnostic> {
+    let text = utf16.text();
     if first.end_position().row != second.start_position().row {
         return None;
     }
@@ -117,17 +124,17 @@ fn juxtaposition(first: Node, second: Node, text: &str) -> Option<Diagnostic> {
         let joined = text.get(first_token.start_byte()..second_token.end_byte())?;
         (
             Range::new(
-                position(first_token, text, false),
-                position(second_token, text, true),
+                position(first_token, utf16, false),
+                position(second_token, utf16, true),
             ),
             format!("Malformed number `{joined}`: {reason}"),
         )
     } else if gap.bytes().all(|b| matches!(b, b' ' | b'\t' | 0x0c)) {
-        let start = position(second_token, text, false);
+        let start = position(second_token, utf16, false);
         // A first token that runs past its line (a multi-line string) is
         // underlined at its first character.
         let end = if second_token.end_position().row == second_token.start_position().row {
-            position(second_token, text, true)
+            position(second_token, utf16, true)
         } else {
             Position::new(start.line, start.character + 1)
         };
@@ -203,17 +210,21 @@ fn is_bare_else(node: Node, text: &str) -> bool {
 
 /// The LSP position of `node`'s start (or end), counting the column in
 /// UTF-16 from the line's first byte.
-fn position(node: Node, text: &str, end: bool) -> Position {
+fn position(node: Node, utf16: &mut Utf16Cursor<'_>, end: bool) -> Position {
     let (point, byte) = if end {
         (node.end_position(), node.end_byte())
     } else {
         (node.start_position(), node.start_byte())
     };
-    let line_start = byte.saturating_sub(point.column);
-    let character = text
-        .get(line_start..byte)
-        .map_or(point.column, |prefix| prefix.encode_utf16().count());
-    Position::new(point.row as u32, character as u32)
+    // The prefix of the raw line, with any `\r` before the `\n`, counted
+    // from the cursor's last column on the line.
+    let character = if utf16.text().is_char_boundary(byte) {
+        let line = utf16.raw_line_at_byte(byte);
+        utf16.column(line, point.column)
+    } else {
+        point.column as u32
+    };
+    Position::new(point.row as u32, character)
 }
 
 #[cfg(test)]

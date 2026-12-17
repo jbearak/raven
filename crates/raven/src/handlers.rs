@@ -24,7 +24,7 @@ use crate::foreign_syntax::{
     DelimiterEvent, DelimiterIndex, DelimiterKind as ForeignDelimiterKind,
 };
 use crate::state::WorldState;
-use crate::utf16::{byte_offset_to_utf16_column, utf16_column_to_byte_offset};
+use crate::utf16::{Utf16Cursor, byte_offset_to_utf16_column, utf16_column_to_byte_offset};
 
 use crate::builtins;
 use crate::reserved_words::is_reserved_word;
@@ -9321,8 +9321,6 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         return;
     };
 
-    use crate::cross_file::types::byte_offset_to_utf16_column;
-
     // Filter out function-body source() calls: they only execute when the
     // enclosing function is invoked, so they are not load-time ordering
     // constraints for usages elsewhere in the file. See issue #138.
@@ -9400,7 +9398,8 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     // advances monotonically. tree-sitter's `walk()` typically yields
     // nodes in document order; the sort is a defensive guarantee.
     let mut usages: Vec<(String, u32, u32, Node)> = Vec::new();
-    collect_identifier_usages_utf16(node, text, &line_starts, &mut usages);
+    let mut utf16 = Utf16Cursor::new(text);
+    collect_identifier_usages_utf16(node, text, &line_starts, &mut utf16, &mut usages);
     usages.sort_by_key(|(_, l, c, _)| (*l, *c));
 
     // Pre-compute the names of test-attached packages (testthat under
@@ -9732,11 +9731,9 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
             }
 
             let line_text = get_line(usage_node.start_position().row);
-            let start_col =
-                byte_offset_to_utf16_column(line_text, usage_node.start_position().column);
+            let start_col = utf16.column(line_text, usage_node.start_position().column);
             let end_line_text = get_line(usage_node.end_position().row);
-            let end_col =
-                byte_offset_to_utf16_column(end_line_text, usage_node.end_position().column);
+            let end_col = utf16.column(end_line_text, usage_node.end_position().column);
 
             if suppressed_line {
                 if let Some(out) = suppressed_out.as_deref_mut() {
@@ -10286,7 +10283,6 @@ fn infix_sites_from_snapshot(
     cancel: &DiagCancelToken,
 ) -> Option<HashMap<usize, InfixSite>> {
     use crate::cross_file::scope::{ScopeLayer, package_name_from_uri};
-    use crate::cross_file::types::byte_offset_to_utf16_column;
 
     analysis.package_library?;
     if !text.contains(":=") && !text.contains('%') {
@@ -10327,6 +10323,9 @@ fn infix_sites_from_snapshot(
             .map_or(text.len(), |next| next.saturating_sub(1));
         text.get(start..end).unwrap_or("")
     };
+    // `calls` is in source order, so one cursor costs the distance between
+    // operators on a long line.
+    let mut utf16 = Utf16Cursor::new(text);
     snapshot.with_scope_stream(uri, cancel, |stream| {
         let stream = stream?;
         let mut sites = HashMap::with_capacity(calls.len());
@@ -10336,7 +10335,7 @@ fn infix_sites_from_snapshot(
             }
             let position = operator.start_position();
             let line = position.row as u32;
-            let column = byte_offset_to_utf16_column(line_text(position.row), position.column);
+            let column = utf16.column(line_text(position.row), position.column);
             stream.advance_to(line, column);
             // As the undefined-variable collector: a same-file binding made
             // later is no binding here, unless R binds it late.
@@ -10609,7 +10608,6 @@ fn collect_undefined_variables_from_snapshot(
     mut suppressed_out: Option<&mut Vec<(u32, String)>>,
 ) {
     use crate::cross_file::config::BackwardDependencyMode;
-    use crate::cross_file::types::byte_offset_to_utf16_column;
 
     // Auto + no `# raven: sourced-by` + scan-in-progress: backward-dependency edges
     // may not be visible yet, so any symbol could be inherited from a parent
@@ -10883,9 +10881,10 @@ fn collect_undefined_variables_from_snapshot(
 
             // Compute usage_col_utf16 once per iteration; subsequent checks
             // share it.
-            let usage_line_text = lines.get_line(usage_node.start_position().row);
-            let usage_col_utf16 =
-                byte_offset_to_utf16_column(usage_line_text, usage_node.start_position().column);
+            let usage_col_utf16 = lines.utf16_column(
+                usage_node.start_position().row,
+                usage_node.start_position().column,
+            );
 
             if hoist_globals
                 && let Some((ref exports, ref fn_tree)) = local_opt
@@ -11107,12 +11106,14 @@ fn collect_undefined_variables_from_snapshot(
                 }
             }
 
-            let start_line_text = lines.get_line(usage_node.start_position().row);
-            let end_line_text = lines.get_line(usage_node.end_position().row);
-            let start_col =
-                byte_offset_to_utf16_column(start_line_text, usage_node.start_position().column);
-            let end_col =
-                byte_offset_to_utf16_column(end_line_text, usage_node.end_position().column);
+            let start_col = lines.utf16_column(
+                usage_node.start_position().row,
+                usage_node.start_position().column,
+            );
+            let end_col = lines.utf16_column(
+                usage_node.end_position().row,
+                usage_node.end_position().column,
+            );
 
             // If the name is defined later in this same file at top level, point
             // the user at that line — R does not hoist top-level bindings, so the
@@ -11907,16 +11908,18 @@ fn parameter_node_name<'a>(node: Node<'a>, text: &'a str) -> Option<&'a str> {
 /// default-parameter expressions, plus the pipeline-specific `for_statement`
 /// iterator skip (this pipeline lacks the scope resolution that the
 /// undefined-variable pipeline uses to define the iterator).
-fn collect_identifier_usages_utf16<'a>(
+///
+/// `utf16` is shared across the walk, so identifiers on one long line cost
+/// the distance between them rather than each one's offset in the line.
+fn collect_identifier_usages_utf16<'a, 't>(
     node: Node<'a>,
-    text: &str,
+    text: &'t str,
     line_starts: &[usize],
+    utf16: &mut Utf16Cursor<'t>,
     usages: &mut Vec<(String, u32, u32, Node<'a>)>,
 ) {
-    use crate::cross_file::types::byte_offset_to_utf16_column;
-
     // O(1) line text lookup from pre-computed offsets
-    let get_line = |row: usize| -> &str {
+    let get_line = |row: usize| -> &'t str {
         if row >= line_starts.len() {
             return "";
         }
@@ -11959,14 +11962,14 @@ fn collect_identifier_usages_utf16<'a>(
         let name = text[node.byte_range()].to_string();
         let line = node.start_position().row as u32;
         let line_text = get_line(node.start_position().row);
-        let col = byte_offset_to_utf16_column(line_text, node.start_position().column);
+        let col = utf16.column(line_text, node.start_position().column);
         usages.push((name, line, col, node));
         return;
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_identifier_usages_utf16(child, text, line_starts, usages);
+        collect_identifier_usages_utf16(child, text, line_starts, utf16, usages);
     }
 }
 
@@ -12050,33 +12053,27 @@ fn end_of_meaningful_content(line: &str) -> u32 {
 /// backward via `rfind('\n')`, touching only the bytes of lines we actually
 /// visit — far better than re-scanning the prefix of `text` for every call,
 /// which would be linear in file size even when the offending code line is
-/// just a few rows above the MISSING.
+/// just a few rows above the MISSING. The raw line and its column come from
+/// `cursor`, so successive calls on one long line cost the distance between
+/// them rather than the line's length.
 fn anchor_missing_position(
     raw_row: usize,
     raw_col: usize,
     lower_bound: usize,
     raw_byte: usize,
-    text: &str,
+    utf16: &mut Utf16Cursor<'_>,
 ) -> (u32, u32) {
-    use crate::cross_file::types::byte_offset_to_utf16_column;
-
+    let text = utf16.text();
     let is_code_line = |s: &str| {
         let t = s.trim_start();
         !t.is_empty() && !t.starts_with('#')
     };
 
     let raw_line_start = raw_byte.saturating_sub(raw_col);
-    let raw_line_end = text[raw_line_start..]
-        .find('\n')
-        .map(|i| raw_line_start + i)
-        .unwrap_or(text.len());
-    let raw_line = &text[raw_line_start..raw_line_end];
+    let raw_line = utf16.raw_line_at_byte(raw_byte);
 
     if is_code_line(raw_line) {
-        return (
-            raw_row as u32,
-            byte_offset_to_utf16_column(raw_line, raw_col),
-        );
+        return (raw_row as u32, utf16.column(raw_line, raw_col));
     }
 
     let lower = lower_bound.min(raw_row);
@@ -12100,10 +12097,7 @@ fn anchor_missing_position(
         cur_start = prev_line_start;
     }
 
-    (
-        raw_row as u32,
-        byte_offset_to_utf16_column(raw_line, raw_col),
-    )
+    (raw_row as u32, utf16.column(raw_line, raw_col))
 }
 
 /// Walk up one level from a bracket-kind MISSING node to its structural
@@ -12115,9 +12109,11 @@ fn anchor_missing_position(
 /// Returns None when:
 /// - `missing.kind()` is not `)`, `}`, `]`, or `]]`
 /// - the parent's kind is not one of the three structural kinds above
-fn find_opener_for_missing<'a>(missing: Node<'a>, text: &str) -> Option<(Node<'a>, Range)> {
-    use crate::cross_file::types::byte_offset_to_utf16_column;
-
+fn find_opener_for_missing<'a>(
+    missing: Node<'a>,
+    utf16: &mut Utf16Cursor<'_>,
+) -> Option<(Node<'a>, Range)> {
+    let text = utf16.text();
     if !matches!(missing.kind(), ")" | "}" | "]" | "]]") {
         return None;
     }
@@ -12139,8 +12135,8 @@ fn find_opener_for_missing<'a>(missing: Node<'a>, text: &str) -> Option<(Node<'a
     let opener_row = opener.start_position().row as u32;
     let opener_start_byte_col = opener.start_position().column;
 
-    let line = crate::utf16::line_at_byte(text, opener.start_byte()).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line, opener_start_byte_col);
+    let line = utf16.line_at_byte(opener.start_byte()).unwrap_or("");
+    let start_col = utf16.column(line, opener_start_byte_col);
     let end_col = end_of_meaningful_content(line);
 
     let end_col = if end_col > start_col {
@@ -12148,7 +12144,7 @@ fn find_opener_for_missing<'a>(missing: Node<'a>, text: &str) -> Option<(Node<'a
     } else {
         // For multi-char openers like `[[`, span the opener token's width.
         let opener_end_byte_col = opener.end_position().column;
-        byte_offset_to_utf16_column(line, opener_end_byte_col).max(start_col + 1)
+        utf16.column(line, opener_end_byte_col).max(start_col + 1)
     };
 
     Some((
@@ -12364,12 +12360,18 @@ fn find_first_content_line(node: Node) -> Option<usize> {
 /// enclosing block. This avoids distracting red squiggles on structurally
 /// valid code (like `if`, `{`, `}`) when the only problem is an incomplete
 /// expression on one line.
-fn minimize_error_range(node: Node, text: &str) -> Range {
-    use crate::cross_file::types::byte_offset_to_utf16_column;
-
+///
+/// A pass shares one `cursor` across its errors, so errors on one long line
+/// cost the distance between them rather than the line's length.
+fn minimize_error_range<'t>(node: Node, utf16: &mut Utf16Cursor<'t>) -> Range {
+    let text = utf16.text();
     // Every row below is inside `node`, so walk from its start rather than
-    // from the top of the file.
-    let line_at = |row: usize| -> &str {
+    // from the top of the file. The start row, the only one a single-line
+    // error reads, comes from the cursor's cached line.
+    let line_at = |utf16: &mut Utf16Cursor<'t>, row: usize| -> &'t str {
+        if row == node.start_position().row {
+            return utf16.line_at_byte(node.start_byte()).unwrap_or("");
+        }
         crate::utf16::line_at_row_near(text, node.start_byte(), node.start_position().row, row)
             .unwrap_or("")
     };
@@ -12386,7 +12388,7 @@ fn minimize_error_range(node: Node, text: &str) -> Range {
             missing.start_position().column,
             node.start_position().row,
             missing.start_byte(),
-            text,
+            utf16,
         );
         return Range {
             start: Position::new(m_row, m_col),
@@ -12402,10 +12404,9 @@ fn minimize_error_range(node: Node, text: &str) -> Range {
 
         // If innermost is single-line, return its full range
         if inner_start_row == inner_end_row {
-            let lt = line_at(inner_start_row);
-            let inner_start_col =
-                byte_offset_to_utf16_column(lt, innermost.start_position().column);
-            let inner_end_col = byte_offset_to_utf16_column(lt, innermost.end_position().column);
+            let lt = line_at(utf16, inner_start_row);
+            let inner_start_col = utf16.column(lt, innermost.start_position().column);
+            let inner_end_col = utf16.column(lt, innermost.end_position().column);
             return Range {
                 start: Position::new(inner_start_row as u32, inner_start_col),
                 end: Position::new(inner_end_row as u32, inner_end_col),
@@ -12429,11 +12430,9 @@ fn minimize_error_range(node: Node, text: &str) -> Range {
             }
 
             if let Some(last_child) = last_child_on_row {
-                let lc_line = line_at(content_row);
-                let lc_start_col =
-                    byte_offset_to_utf16_column(lc_line, last_child.start_position().column);
-                let lc_end_col =
-                    byte_offset_to_utf16_column(lc_line, last_child.end_position().column);
+                let lc_line = line_at(utf16, content_row);
+                let lc_start_col = utf16.column(lc_line, last_child.start_position().column);
+                let lc_end_col = utf16.column(lc_line, last_child.end_position().column);
                 let end_col = if lc_end_col <= lc_start_col {
                     lc_start_col.saturating_add(1)
                 } else {
@@ -12446,13 +12445,12 @@ fn minimize_error_range(node: Node, text: &str) -> Range {
             }
 
             // Fallback: span the content line (no children found on it)
-            let first_line_end_col = utf16_len(line_at(content_row));
+            let content_line = line_at(utf16, content_row);
+            let first_line_end_col = utf16.width(content_line);
 
             let start_col = if content_row == inner_start_row {
-                byte_offset_to_utf16_column(
-                    line_at(inner_start_row),
-                    innermost.start_position().column,
-                )
+                let inner_start_line = line_at(utf16, inner_start_row);
+                utf16.column(inner_start_line, innermost.start_position().column)
             } else {
                 0
             };
@@ -12472,18 +12470,18 @@ fn minimize_error_range(node: Node, text: &str) -> Range {
 
     // Phase 3: Fallback - Single-line ERROR: keep the full range as-is (already precise).
     if start_row == end_row {
-        let lt = line_at(start_row);
+        let lt = line_at(utf16, start_row);
         return Range {
-            start: Position::new(start_row as u32, byte_offset_to_utf16_column(lt, start_col)),
-            end: Position::new(end_row as u32, byte_offset_to_utf16_column(lt, end_col)),
+            start: Position::new(start_row as u32, utf16.column(lt, start_col)),
+            end: Position::new(end_row as u32, utf16.column(lt, end_col)),
         };
     }
 
     // Phase 3: Fallback - Multi-line ERROR: collapse to the first line only.
     // Find the end column on the first line from the source text.
-    let start_line_text = line_at(start_row);
-    let first_line_end_col = utf16_len(start_line_text);
-    let start_col_utf16 = byte_offset_to_utf16_column(start_line_text, start_col);
+    let start_line_text = line_at(utf16, start_row);
+    let first_line_end_col = utf16.width(start_line_text);
+    let start_col_utf16 = utf16.column(start_line_text, start_col);
 
     // Ensure we have at least some width
     let end_col_clamped = if first_line_end_col <= start_col_utf16 {
@@ -12528,7 +12526,7 @@ pub(crate) fn r_syntax_diagnostics(root: Node, text: &str) -> Vec<Diagnostic> {
 mod juxtaposition;
 
 fn collect_syntax_errors(node: Node, text: &str, diagnostics: &mut Vec<Diagnostic>) {
-    let mut state = CollectState::default();
+    let mut state = CollectState::new(text);
     collect_syntax_errors_inner(node, text, diagnostics, &mut state);
 }
 
@@ -14854,6 +14852,7 @@ fn collect_foreign_syntax_errors_with_cancel_check_and_retention(
         }
     }
     let mut stack = vec![root];
+    let mut utf16 = Utf16Cursor::new(text);
 
     while let Some(node) = stack.pop() {
         if is_cancelled() {
@@ -14875,7 +14874,7 @@ fn collect_foreign_syntax_errors_with_cancel_check_and_retention(
                 file.start_position().column,
                 node.start_position().row,
                 file.start_byte(),
-                text,
+                &mut utf16,
             );
             retain_foreign_syntax_diagnostic(
                 &mut diagnostics,
@@ -14929,15 +14928,19 @@ fn collect_foreign_syntax_errors_with_cancel_check_and_retention(
                     )? {
                         foreign_syntax_diagnostic_with_message(classified.range, classified.message)
                     } else {
-                        let range =
-                            clamp_foreign_diagnostic_range(text, minimize_error_range(node, text));
+                        let range = clamp_foreign_diagnostic_range(
+                            text,
+                            minimize_error_range(node, &mut utf16),
+                        );
                         foreign_syntax_diagnostic(language, range)
                     }
                 }
                 ForeignDelimiterClassification::CoveredByMismatch
                 | ForeignDelimiterClassification::Ambiguous => {
-                    let range =
-                        clamp_foreign_diagnostic_range(text, minimize_error_range(node, text));
+                    let range = clamp_foreign_diagnostic_range(
+                        text,
+                        minimize_error_range(node, &mut utf16),
+                    );
                     foreign_syntax_diagnostic(language, range)
                 }
             };
@@ -14975,7 +14978,7 @@ fn collect_foreign_syntax_errors_with_cancel_check_and_retention(
                             node.start_position().column,
                             0,
                             node.start_byte(),
-                            text,
+                            &mut utf16,
                         );
                         retain_foreign_syntax_diagnostic(
                             &mut diagnostics,
@@ -14995,7 +14998,7 @@ fn collect_foreign_syntax_errors_with_cancel_check_and_retention(
                 node.start_position().column,
                 0,
                 node.start_byte(),
-                text,
+                &mut utf16,
             );
             let kind = node.kind();
             let message = if matches!(kind, ";" | "," | "in" | "else" | "while") {
@@ -15128,7 +15131,7 @@ fn collect_syntax_errors_inner(
     node: Node,
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
-    state: &mut CollectState,
+    state: &mut CollectState<'_>,
 ) {
     if node.is_error() {
         match classify_error(node, text, state) {
@@ -15146,7 +15149,7 @@ fn collect_syntax_errors_inner(
             ErrorClassification::Multi(diags) if diags.is_empty() => {
                 // Fallback: generic parse-failure message at the minimized range.
                 diagnostics.push(Diagnostic {
-                    range: minimize_error_range(node, text),
+                    range: minimize_error_range(node, &mut state.cursor),
                     severity: Some(DiagnosticSeverity::ERROR),
                     message: "R code could not be parsed here".to_string(),
                     code: Some(NumberOrString::String(
@@ -15180,7 +15183,7 @@ fn collect_syntax_errors_inner(
         // unless the opener is already covered by a mismatched-bracket
         // diagnostic emitted earlier in this traversal.
         if matches!(node.kind(), ")" | "}" | "]" | "]]")
-            && let Some((opener, range)) = find_opener_for_missing(node, text)
+            && let Some((opener, range)) = find_opener_for_missing(node, &mut state.cursor)
         {
             if !state.covered_openers.contains(&opener.id()) {
                 let opener_text = text
@@ -15220,7 +15223,7 @@ fn collect_syntax_errors_inner(
             node.start_position().column,
             0,
             node.start_byte(),
-            text,
+            &mut state.cursor,
         );
         let message = if is_string_quote_kind(node.kind()) {
             "Unclosed string literal".to_string()
@@ -15321,6 +15324,19 @@ struct DelimEvent {
     row: u32,
 }
 
+/// The UTF-16 columns of `bytes.start` and `bytes.end`, both counted on the
+/// line that holds `bytes.start`. An end past that line clamps to its end.
+fn byte_span_columns(cursor: &mut Utf16Cursor<'_>, bytes: &std::ops::Range<usize>) -> (u32, u32) {
+    let Some(line) = cursor.line_at_byte(bytes.start) else {
+        return (0, 0);
+    };
+    let line_start = cursor.line_start_at_byte(bytes.start);
+    (
+        cursor.column(line, bytes.start - line_start),
+        cursor.column(line, bytes.end - line_start),
+    )
+}
+
 /// One classified syntax-error diagnostic produced by [`classify_error`].
 /// The caller in [`collect_syntax_errors_inner`] attaches `severity` and
 /// `source` when constructing the final [`Diagnostic`].
@@ -15348,12 +15364,24 @@ enum ErrorClassification {
 /// Per-traversal mutable state threaded through `collect_syntax_errors_inner`
 /// so that the mismatched-bracket coalescing rule can suppress a duplicate
 /// `Unclosed X` diagnostic for the same opener.
-#[derive(Default)]
-struct CollectState {
+struct CollectState<'t> {
     /// `Node::id()` values of opener tokens already covered by a
     /// `Mismatched brackets` diagnostic. The MISSING-anchoring branch
     /// skips emitting `Unclosed X` for any opener whose id appears here.
     covered_openers: std::collections::HashSet<usize>,
+    /// Every line lookup and UTF-16 column in the pass goes through this
+    /// one cursor: errors are visited in source order, so errors on one
+    /// long line cost the distance between them, not the line's length.
+    cursor: Utf16Cursor<'t>,
+}
+
+impl<'t> CollectState<'t> {
+    fn new(text: &'t str) -> Self {
+        CollectState {
+            covered_openers: std::collections::HashSet::new(),
+            cursor: Utf16Cursor::new(text),
+        }
+    }
 }
 
 /// Walk an ERROR node's direct children and produce a flat stream of
@@ -15548,8 +15576,8 @@ fn extract_from_leaf(raw: &str, base_byte: usize, row: u32, out: &mut Vec<DelimE
 ///
 /// Returns `ErrorClassification::Whole` when a single classifier matched, or
 /// `ErrorClassification::Multi` with the scan's results otherwise.
-fn classify_error(node: Node, text: &str, state: &mut CollectState) -> ErrorClassification {
-    let range = minimize_error_range(node, text);
+fn classify_error(node: Node, text: &str, state: &mut CollectState<'_>) -> ErrorClassification {
+    let range = minimize_error_range(node, &mut state.cursor);
 
     if has_unclosed_quote_child(node) {
         return ErrorClassification::Whole(ClassifiedSyntaxDiagnostic {
@@ -15563,7 +15591,7 @@ fn classify_error(node: Node, text: &str, state: &mut CollectState) -> ErrorClas
             range,
         });
     }
-    if let Some(diag) = detect_mismatched_bracket(node, text) {
+    if let Some(diag) = detect_mismatched_bracket(node, text, &mut state.cursor) {
         return ErrorClassification::Whole(diag);
     }
     if let Some(diag) = detect_mismatched_via_structural_parent(node, text, state) {
@@ -15595,10 +15623,8 @@ fn classify_error(node: Node, text: &str, state: &mut CollectState) -> ErrorClas
 fn classify_via_delimiter_scan(
     error: Node,
     text: &str,
-    state: &mut CollectState,
+    state: &mut CollectState<'_>,
 ) -> Vec<ClassifiedSyntaxDiagnostic> {
-    use crate::cross_file::types::byte_offset_to_utf16_column;
-
     struct StackItem {
         kind: DelimiterKind,
         row: u32,
@@ -15656,18 +15682,12 @@ fn classify_via_delimiter_scan(
         // closer
         match stack.last() {
             None => {
-                let line = crate::utf16::line_at_byte(text, ev.range_bytes.start).unwrap_or("");
-                let line_start = crate::utf16::line_start_at_byte(text, ev.range_bytes.start);
-                let start_col_byte = ev.range_bytes.start - line_start;
-                let end_col_byte = ev.range_bytes.end - line_start;
+                let (start_col, end_col) = byte_span_columns(&mut state.cursor, &ev.range_bytes);
                 out.push(ClassifiedSyntaxDiagnostic {
                     message: format!("Missing opening `{}`", ev.kind.opener_str()),
                     range: Range {
-                        start: Position::new(
-                            ev.row,
-                            byte_offset_to_utf16_column(line, start_col_byte),
-                        ),
-                        end: Position::new(ev.row, byte_offset_to_utf16_column(line, end_col_byte)),
+                        start: Position::new(ev.row, start_col),
+                        end: Position::new(ev.row, end_col),
                     },
                 });
             }
@@ -15677,10 +15697,7 @@ fn classify_via_delimiter_scan(
             Some(top) => {
                 let opener_kind = top.kind;
                 let opener_node_id = top.node_id;
-                let line = crate::utf16::line_at_byte(text, ev.range_bytes.start).unwrap_or("");
-                let line_start = crate::utf16::line_start_at_byte(text, ev.range_bytes.start);
-                let start_col_byte = ev.range_bytes.start - line_start;
-                let end_col_byte = ev.range_bytes.end - line_start;
+                let (start_col, end_col) = byte_span_columns(&mut state.cursor, &ev.range_bytes);
                 out.push(ClassifiedSyntaxDiagnostic {
                     message: format!(
                         "Mismatched brackets: `{}` opened here; close with `{}` not `{}`.",
@@ -15689,11 +15706,8 @@ fn classify_via_delimiter_scan(
                         ev.kind.closer_str(),
                     ),
                     range: Range {
-                        start: Position::new(
-                            ev.row,
-                            byte_offset_to_utf16_column(line, start_col_byte),
-                        ),
-                        end: Position::new(ev.row, byte_offset_to_utf16_column(line, end_col_byte)),
+                        start: Position::new(ev.row, start_col),
+                        end: Position::new(ev.row, end_col),
                     },
                 });
                 // Task 7 reads `covered_openers` from the MISSING-handling branch of
@@ -15715,18 +15729,27 @@ fn classify_via_delimiter_scan(
         // byte on an item's row can only be the next stack entry.
         debug_assert!(stack.windows(2).all(|w| w[0].start_byte < w[1].start_byte));
 
+        // Items on one row share a line, and so its end of content.
+        let mut row_eomc: Option<(u32, u32)> = None;
         for (i, item) in stack.iter().enumerate() {
-            let line = crate::utf16::line_at_byte(text, item.start_byte).unwrap_or("");
-            let line_start = crate::utf16::line_start_at_byte(text, item.start_byte);
-            let start_col_utf16 = byte_offset_to_utf16_column(line, item.start_byte - line_start);
+            let cursor = &mut state.cursor;
+            let start_col_utf16 = cursor.column_at_byte(item.start_byte);
 
             // Next opener at a later byte on the SAME row
             let next_on_row = stack
                 .get(i + 1)
                 .filter(|next| next.row == item.row)
-                .map(|next| byte_offset_to_utf16_column(line, next.start_byte - line_start));
+                .map(|next| cursor.column_at_byte(next.start_byte));
 
-            let eomc = end_of_meaningful_content(line);
+            let eomc = match row_eomc {
+                Some((row, eomc)) if row == item.row => eomc,
+                _ => {
+                    let line = cursor.line_at_byte(item.start_byte).unwrap_or("");
+                    let eomc = end_of_meaningful_content(line);
+                    row_eomc = Some((item.row, eomc));
+                    eomc
+                }
+            };
             let mut end_col = next_on_row.unwrap_or(eomc).min(eomc);
             if end_col <= start_col_utf16 {
                 // Collapse to opener-token width
@@ -15787,9 +15810,11 @@ fn detect_consecutive_pipe(node: Node, text: &str) -> Option<String> {
 /// the bad delimiter, not the whole expression). The range is
 /// single-line; the closer leaves tree-sitter produces here are always
 /// single tokens.
-fn detect_mismatched_bracket(node: Node, text: &str) -> Option<ClassifiedSyntaxDiagnostic> {
-    use crate::cross_file::types::byte_offset_to_utf16_column;
-
+fn detect_mismatched_bracket(
+    node: Node,
+    text: &str,
+    utf16: &mut Utf16Cursor<'_>,
+) -> Option<ClassifiedSyntaxDiagnostic> {
     let mut cursor = node.walk();
     let children: Vec<_> = node.children(&mut cursor).collect();
 
@@ -15833,10 +15858,7 @@ fn detect_mismatched_bracket(node: Node, text: &str) -> Option<ClassifiedSyntaxD
                 .iter()
                 .filter(|&&b| b == b'\n')
                 .count()) as u32;
-        let line = crate::utf16::line_at_byte(text, closer_start_byte).unwrap_or("");
-        let line_start = crate::utf16::line_start_at_byte(text, closer_start_byte);
-        let start_col = byte_offset_to_utf16_column(line, closer_start_byte - line_start);
-        let end_col = byte_offset_to_utf16_column(line, closer_end_byte - line_start);
+        let (start_col, end_col) = byte_span_columns(utf16, &(closer_start_byte..closer_end_byte));
         return Some(ClassifiedSyntaxDiagnostic {
             message: format!(
                 "Mismatched brackets: `{opener}` opened here; \
@@ -15860,10 +15882,8 @@ fn detect_mismatched_bracket(node: Node, text: &str) -> Option<ClassifiedSyntaxD
 fn detect_mismatched_via_structural_parent(
     node: Node,
     text: &str,
-    state: &mut CollectState,
+    state: &mut CollectState<'_>,
 ) -> Option<ClassifiedSyntaxDiagnostic> {
-    use crate::cross_file::types::byte_offset_to_utf16_column;
-
     // Only fire on ERROR nodes whose text (trimmed) is a single closer token.
     let inner_text = text.get(node.start_byte()..node.end_byte())?.trim();
     let wrong_kind = DelimiterKind::from_closer(inner_text)?;
@@ -15904,10 +15924,7 @@ fn detect_mismatched_via_structural_parent(
     state.covered_openers.insert(opener.id());
 
     let row = node.start_position().row as u32;
-    let line = crate::utf16::line_at_byte(text, node.start_byte()).unwrap_or("");
-    let line_start = crate::utf16::line_start_at_byte(text, node.start_byte());
-    let start_col = byte_offset_to_utf16_column(line, node.start_byte() - line_start);
-    let end_col = byte_offset_to_utf16_column(line, node.end_byte() - line_start);
+    let (start_col, end_col) = byte_span_columns(&mut state.cursor, &node.byte_range());
 
     Some(ClassifiedSyntaxDiagnostic {
         message: format!(
@@ -16096,6 +16113,7 @@ mod syntax_error_range_tests {
         collect_syntax_errors, delimiter_events, end_of_meaningful_content,
         find_first_content_line, find_innermost_error, find_opener_for_missing,
     };
+    use crate::utf16::Utf16Cursor;
     use tower_lsp::lsp_types::Diagnostic;
 
     fn parse_r(code: &str) -> tree_sitter::Tree {
@@ -16285,7 +16303,7 @@ mod syntax_error_range_tests {
         // should skip the comment and the two blank lines above it to land on
         // the code line containing the unclosed expression.
         let text = "x <-\n\n\n# more";
-        let (row, col) = anchor_missing_position(3, 6, 0, text.len(), text);
+        let (row, col) = anchor_missing_position(3, 6, 0, text.len(), &mut Utf16Cursor::new(text));
         assert_eq!((row, col), (0, 4));
     }
 
@@ -16294,7 +16312,7 @@ mod syntax_error_range_tests {
         // When the MISSING's own row already has code, the fast path returns
         // immediately without inspecting prior lines.
         let text = "x <- mean(c(1, 2, 3";
-        let (row, col) = anchor_missing_position(0, 19, 0, 19, text);
+        let (row, col) = anchor_missing_position(0, 19, 0, 19, &mut Utf16Cursor::new(text));
         assert_eq!((row, col), (0, 19));
     }
 
@@ -16305,7 +16323,7 @@ mod syntax_error_range_tests {
         // bound — this protects nested ERROR contexts from anchoring on code
         // that's outside the enclosing node's span.
         let text = "code()\n\n\n# bad";
-        let (row, col) = anchor_missing_position(3, 5, 2, text.len(), text);
+        let (row, col) = anchor_missing_position(3, 5, 2, text.len(), &mut Utf16Cursor::new(text));
         assert_eq!((row, col), (3, 5));
     }
 
@@ -16315,7 +16333,7 @@ mod syntax_error_range_tests {
         // arithmetic (`raw_byte - raw_col`) must land on a valid char boundary,
         // and the returned column must be a UTF-16 offset, not a byte offset.
         let text = "café <- 1\n\n\n# trailing";
-        let (row, col) = anchor_missing_position(3, 10, 0, text.len(), text);
+        let (row, col) = anchor_missing_position(3, 10, 0, text.len(), &mut Utf16Cursor::new(text));
         // "café <- 1" has 10 bytes but 9 UTF-16 code units.
         assert_eq!((row, col), (0, 9));
     }
@@ -16327,7 +16345,7 @@ mod syntax_error_range_tests {
         // matches what `text.lines()` would have produced.
         let text = "x()\r\n\r\n# eof\r\n";
         // MISSING positioned at the end of "# eof" on row 2.
-        let (row, col) = anchor_missing_position(2, 5, 0, 12, text);
+        let (row, col) = anchor_missing_position(2, 5, 0, 12, &mut Utf16Cursor::new(text));
         assert_eq!((row, col), (0, 3));
     }
 
@@ -16338,7 +16356,7 @@ mod syntax_error_range_tests {
         // byte — col 2, just after the `(` — not the end of "# tail".
         let text = "f( # tail\n\n# more\n";
         // MISSING positioned at end of "# more" on row 2 (raw_byte = 17).
-        let (row, col) = anchor_missing_position(2, 6, 0, 17, text);
+        let (row, col) = anchor_missing_position(2, 6, 0, 17, &mut Utf16Cursor::new(text));
         assert_eq!((row, col), (0, 2));
     }
 
@@ -18142,7 +18160,7 @@ mod syntax_error_range_tests {
         let code = "library(";
         let tree = parse_r(code);
         let missing = first_missing(&tree).expect("expected MISSING");
-        let (opener, range) = find_opener_for_missing(missing, code)
+        let (opener, range) = find_opener_for_missing(missing, &mut Utf16Cursor::new(code))
             .expect("should find opener for ( inside arguments");
         assert_eq!(opener.kind(), "(");
         assert_eq!(range.start.line, 0);
@@ -18156,7 +18174,8 @@ mod syntax_error_range_tests {
         let code = "vec[1, 2\n";
         let tree = parse_r(code);
         let missing = first_missing(&tree).unwrap();
-        let (opener, range) = find_opener_for_missing(missing, code).unwrap();
+        let (opener, range) =
+            find_opener_for_missing(missing, &mut Utf16Cursor::new(code)).unwrap();
         assert_eq!(opener.kind(), "[");
         assert_eq!(range.start.character, 3);
         assert_eq!(range.end.character, 8);
@@ -18167,7 +18186,8 @@ mod syntax_error_range_tests {
         let code = "vec[[1, 2\n";
         let tree = parse_r(code);
         let missing = first_missing(&tree).unwrap();
-        let (opener, range) = find_opener_for_missing(missing, code).unwrap();
+        let (opener, range) =
+            find_opener_for_missing(missing, &mut Utf16Cursor::new(code)).unwrap();
         assert_eq!(opener.kind(), "[[");
         assert_eq!(range.start.character, 3);
         assert_eq!(range.end.character, 9);
@@ -18178,7 +18198,8 @@ mod syntax_error_range_tests {
         let code = "f <- function() {\n  x <- 1\n";
         let tree = parse_r(code);
         let missing = first_missing(&tree).unwrap();
-        let (opener, range) = find_opener_for_missing(missing, code).unwrap();
+        let (opener, range) =
+            find_opener_for_missing(missing, &mut Utf16Cursor::new(code)).unwrap();
         assert_eq!(opener.kind(), "{");
         assert_eq!(range.start.line, 0);
         assert_eq!(range.start.character, 16);
@@ -18190,7 +18211,7 @@ mod syntax_error_range_tests {
         let code = "x <-";
         let tree = parse_r(code);
         let missing = first_missing(&tree).unwrap();
-        assert!(find_opener_for_missing(missing, code).is_none());
+        assert!(find_opener_for_missing(missing, &mut Utf16Cursor::new(code)).is_none());
     }
 
     // ------------------------------------------------------------------
@@ -18300,7 +18321,7 @@ mod syntax_error_range_tests {
     fn run_scan(code: &str) -> Vec<(String, tower_lsp::lsp_types::Range)> {
         let tree = parse_r(code);
         let err = find_first_error(&tree).expect("expected ERROR node");
-        let mut state = CollectState::default();
+        let mut state = CollectState::new(code);
         classify_via_delimiter_scan(err, code, &mut state)
             .into_iter()
             .map(|d| (d.message, d.range))
@@ -18729,6 +18750,19 @@ mod syntax_error_range_tests {
         .map(|s| s.to_string())
         .collect();
         corpus.push("x <- 1\n".repeat(5) + "  )\n  x[[1)]]\n");
+        // Many errors on one long line with non-ASCII text before, between,
+        // and after them, so each conversion continues from the last.
+        corpus.push(
+            "é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ "
+                .repeat(3)
+                + "\n",
+        );
+        corpus.push("(é [ ]] 😀 ( [[ é\n".to_string());
+        corpus.push("é => 1; ".repeat(4) + "\nif (x) {1}\nelse 2; é; else 3\n");
+        corpus.push("f(😀, é, [y".repeat(2) + "\n");
+        // Juxtaposed statements in several blocks on each line, after
+        // non-ASCII text.
+        corpus.push("{é b}; {\"😀\" c}\n{ü <- 0xg}; é d\nx <- \"日本\"; {a\tb}\n".to_string());
         let crlf: Vec<String> = corpus
             .iter()
             .filter(|s| s.contains('\n') && !s.contains('\r'))
@@ -18759,8 +18793,9 @@ mod syntax_error_range_tests {
     }
 
     /// These are the diagnostics the syntax-error pass produced before the
-    /// delimiter scan and the `else` check were made linear, so those changes
-    /// kept every message, range, and order.
+    /// delimiter scan and the `else` check were made linear, and before its
+    /// columns were counted with a `Utf16Cursor`, so those changes kept every
+    /// message, range, and order.
     #[test]
     fn syntax_diagnostics_match_golden_corpus() {
         let actual: String = golden_corpus()
@@ -18855,6 +18890,44 @@ mod syntax_error_range_tests {
   5:2-5:3 [syntax-error] Missing opening `(`
   6:6-6:7 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
   6:7-6:9 [syntax-error] Missing opening `[[`
+"é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ \n"
+  0:15-0:16 [syntax-error] R code could not be parsed here
+  0:26-0:28 [syntax-error] Consecutive pipe `|>`: expected an expression before this operator.
+  0:45-0:47 [syntax-error] R code could not be parsed here
+  0:50-0:51 [syntax-error] Missing opening `{`
+  0:69-0:78 [syntax-error] R code could not be parsed here
+  0:97-0:99 [syntax-error] R code could not be parsed here
+  0:108-0:110 [syntax-error] R code could not be parsed here
+  0:129-0:130 [syntax-error] R code could not be parsed here
+  0:65-0:236 [syntax-error] Unclosed `(`: missing matching `)`
+  0:148-0:157 [syntax-error] R code could not be parsed here
+  0:176-0:178 [syntax-error] R code could not be parsed here
+  0:187-0:189 [syntax-error] R code could not be parsed here
+  0:208-0:209 [syntax-error] R code could not be parsed here
+  0:144-0:236 [syntax-error] Unclosed `(`: missing matching `)`
+  0:223-0:236 [syntax-error] Unclosed `(`: missing matching `)`
+  0:56-0:60 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+  0:135-0:139 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+  0:214-0:218 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+  0:38-0:39 [chained-comparison] R does not support chained comparisons: `a < b < c` is a parse error. Combine separate comparisons with `&&` for scalar conditions (`x > 0 && x < 1`) or `&` for vectorized expressions (`x > 0 & x < 1`).
+"(é [ ]] 😀 ( [[ é\n"
+  0:0-0:17 [syntax-error] Unclosed `(`: missing matching `)`
+"é => 1; é => 1; é => 1; é => 1; \nif (x) {1}\nelse 2; é; else 3\n"
+  0:2-0:3 [syntax-error] R code could not be parsed here
+  0:10-0:11 [syntax-error] R code could not be parsed here
+  0:18-0:19 [syntax-error] R code could not be parsed here
+  0:26-0:27 [syntax-error] R code could not be parsed here
+  2:0-2:4 [] In R, 'else' must appear on the same line as the closing '}' of the if block
+  2:11-2:15 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"f(😀, é, [yf(😀, é, [y\n"
+  0:1-0:9 [syntax-error] Unclosed `(`: missing matching `)`
+  0:9-0:12 [syntax-error] Unclosed `[`: missing matching `]`
+  0:12-0:20 [syntax-error] Unclosed `(`: missing matching `)`
+  0:20-0:22 [syntax-error] Unclosed `[`: missing matching `]`
+"{é b}; {\"😀\" c}\n{ü <- 0xg}; é d\nx <- \"日本\"; {a\tb}\n"
+  0:3-0:4 [syntax-error] Unexpected expression: R needs a newline or `;` between two expressions on one line
+  1:6-1:9 [syntax-error] Malformed number `0xg`: a hexadecimal number needs digits after `0x`
+  2:14-2:15 [syntax-error] Unexpected expression: R needs a newline or `;` between two expressions on one line
 ")\r\n}\r\n]\r\n]]\r\n"
   0:0-0:1 [syntax-error] Missing opening `(`
   1:0-1:1 [syntax-error] Missing opening `{`
@@ -18931,6 +19004,44 @@ mod syntax_error_range_tests {
   5:2-5:3 [syntax-error] Missing opening `(`
   6:6-6:7 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
   6:7-6:9 [syntax-error] Missing opening `[[`
+"é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ \r\n"
+  0:15-0:16 [syntax-error] R code could not be parsed here
+  0:26-0:28 [syntax-error] Consecutive pipe `|>`: expected an expression before this operator.
+  0:45-0:47 [syntax-error] R code could not be parsed here
+  0:50-0:51 [syntax-error] Missing opening `{`
+  0:69-0:78 [syntax-error] R code could not be parsed here
+  0:97-0:99 [syntax-error] R code could not be parsed here
+  0:108-0:110 [syntax-error] R code could not be parsed here
+  0:129-0:130 [syntax-error] R code could not be parsed here
+  0:65-0:236 [syntax-error] Unclosed `(`: missing matching `)`
+  0:148-0:157 [syntax-error] R code could not be parsed here
+  0:176-0:178 [syntax-error] R code could not be parsed here
+  0:187-0:189 [syntax-error] R code could not be parsed here
+  0:208-0:209 [syntax-error] R code could not be parsed here
+  0:144-0:236 [syntax-error] Unclosed `(`: missing matching `)`
+  0:223-0:236 [syntax-error] Unclosed `(`: missing matching `)`
+  0:56-0:60 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+  0:135-0:139 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+  0:214-0:218 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+  0:38-0:39 [chained-comparison] R does not support chained comparisons: `a < b < c` is a parse error. Combine separate comparisons with `&&` for scalar conditions (`x > 0 && x < 1`) or `&` for vectorized expressions (`x > 0 & x < 1`).
+"(é [ ]] 😀 ( [[ é\r\n"
+  0:0-0:17 [syntax-error] Unclosed `(`: missing matching `)`
+"é => 1; é => 1; é => 1; é => 1; \r\nif (x) {1}\r\nelse 2; é; else 3\r\n"
+  0:2-0:3 [syntax-error] R code could not be parsed here
+  0:10-0:11 [syntax-error] R code could not be parsed here
+  0:18-0:19 [syntax-error] R code could not be parsed here
+  0:26-0:27 [syntax-error] R code could not be parsed here
+  2:0-2:4 [] In R, 'else' must appear on the same line as the closing '}' of the if block
+  2:11-2:15 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"f(😀, é, [yf(😀, é, [y\r\n"
+  0:1-0:9 [syntax-error] Unclosed `(`: missing matching `)`
+  0:9-0:12 [syntax-error] Unclosed `[`: missing matching `]`
+  0:12-0:20 [syntax-error] Unclosed `(`: missing matching `)`
+  0:20-0:22 [syntax-error] Unclosed `[`: missing matching `]`
+"{é b}; {\"😀\" c}\r\n{ü <- 0xg}; é d\r\nx <- \"日本\"; {a\tb}\r\n"
+  0:3-0:4 [syntax-error] Unexpected expression: R needs a newline or `;` between two expressions on one line
+  1:6-1:9 [syntax-error] Malformed number `0xg`: a hexadecimal number needs digits after `0x`
+  2:14-2:15 [syntax-error] Unexpected expression: R needs a newline or `;` between two expressions on one line
 "###;
 }
 
@@ -19898,6 +20009,17 @@ mod semantic_warning_pipeline_tests {
 /// searching the parent's children: called for every `else`, they made a file
 /// of `if (x) 1` / `else 2` lines quadratic in its length.
 fn collect_else_newline_errors(node: Node, text: &str, diagnostics: &mut Vec<Diagnostic>) {
+    collect_else_newline_errors_in(node, &mut Utf16Cursor::new(text), diagnostics);
+}
+
+/// [`collect_else_newline_errors`] with one cursor for the whole pass, so
+/// `else`s on one long line cost the distance between them.
+fn collect_else_newline_errors_in(
+    node: Node,
+    utf16: &mut Utf16Cursor<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let text = utf16.text();
     let mut cursor = node.walk();
     let children: Vec<Node> = node.children(&mut cursor).collect();
     for (index, &child) in children.iter().enumerate() {
@@ -19906,15 +20028,21 @@ fn collect_else_newline_errors(node: Node, text: &str, diagnostics: &mut Vec<Dia
             && node_text(child, text) == "else"
             && !child.is_error()
         {
-            check_else(child, &children[..index], text, diagnostics);
+            check_else(child, &children[..index], utf16, diagnostics);
         }
-        collect_else_newline_errors(child, text, diagnostics);
+        collect_else_newline_errors_in(child, utf16, diagnostics);
     }
 }
 
 /// Emit the diagnostic for the `else` identifier `node`, whose earlier
 /// siblings are `before` in order.
-fn check_else(node: Node, before: &[Node], text: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn check_else(
+    node: Node,
+    before: &[Node],
+    utf16: &mut Utf16Cursor<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let text = utf16.text();
     let mut used_same_line_message = false;
     // The nearest earlier named sibling that is not a comment.
     let prev = before
@@ -19934,13 +20062,13 @@ fn check_else(node: Node, before: &[Node], text: &str, diagnostics: &mut Vec<Dia
             if let Some(brace_line) = find_closing_brace_line(&sibling, text)
                 && node.start_position().row > brace_line
             {
-                emit_else_newline_diagnostic(node, text, diagnostics);
+                emit_else_newline_diagnostic(node, utf16, diagnostics);
                 used_same_line_message = true;
             }
         }
     }
     if !used_same_line_message {
-        emit_orphan_else_diagnostic(node, text, diagnostics);
+        emit_orphan_else_diagnostic(node, utf16, diagnostics);
     }
 }
 
@@ -19994,14 +20122,29 @@ fn ts_end_to_lsp(node: Node, text: &str) -> Position {
     )
 }
 
+/// [`ts_start_to_lsp`] and [`ts_end_to_lsp`] through a pass's shared cursor.
+fn node_lsp_range(node: Node, utf16: &mut Utf16Cursor<'_>) -> Range {
+    Range {
+        start: Position::new(
+            node.start_position().row as u32,
+            utf16.column_at_byte(node.start_byte()),
+        ),
+        end: Position::new(
+            node.end_position().row as u32,
+            utf16.column_at_byte(node.end_byte()),
+        ),
+    }
+}
+
 /// Emit a diagnostic for an `else` keyword that appears on a new line after
 /// an `if (...) {...}` block.
-fn emit_else_newline_diagnostic(node: Node, text: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn emit_else_newline_diagnostic(
+    node: Node,
+    utf16: &mut Utf16Cursor<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     diagnostics.push(Diagnostic {
-        range: Range {
-            start: ts_start_to_lsp(node, text),
-            end: ts_end_to_lsp(node, text),
-        },
+        range: node_lsp_range(node, utf16),
         severity: Some(DiagnosticSeverity::ERROR),
         message: "In R, 'else' must appear on the same line as the closing '}' of the if block"
             .to_string(),
@@ -20012,12 +20155,13 @@ fn emit_else_newline_diagnostic(node: Node, text: &str, diagnostics: &mut Vec<Di
 /// Emit a diagnostic for a statement-level `else` with no preceding `if` body.
 /// Distinct from `emit_else_newline_diagnostic` so users see the right hint:
 /// here the fix is to add the missing `if`, not to move `else` up a line.
-fn emit_orphan_else_diagnostic(node: Node, text: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn emit_orphan_else_diagnostic(
+    node: Node,
+    utf16: &mut Utf16Cursor<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     diagnostics.push(Diagnostic {
-        range: Range {
-            start: ts_start_to_lsp(node, text),
-            end: ts_end_to_lsp(node, text),
-        },
+        range: node_lsp_range(node, utf16),
         severity: Some(DiagnosticSeverity::ERROR),
         message: "'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line"
             .to_string(),
@@ -20085,6 +20229,16 @@ fn find_closing_brace_line(node: &Node, text: &str) -> Option<usize> {
 /// parse error for the dangling operator — they anchor on different tokens
 /// and both are real.
 fn collect_chained_comparison_errors(node: Node, text: &str, diagnostics: &mut Vec<Diagnostic>) {
+    collect_chained_comparison_errors_in(node, &mut Utf16Cursor::new(text), diagnostics);
+}
+
+/// [`collect_chained_comparison_errors`] with one cursor for the whole pass,
+/// so chains on one long line cost the distance between them.
+fn collect_chained_comparison_errors_in(
+    node: Node,
+    utf16: &mut Utf16Cursor<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     if node.is_error() || node.is_missing() {
         return;
     }
@@ -20110,10 +20264,7 @@ fn collect_chained_comparison_errors(node: Node, text: &str, diagnostics: &mut V
         let outer_text = outer_op.kind();
         let inner_text = inner_op.kind();
         diagnostics.push(Diagnostic {
-            range: Range {
-                start: ts_start_to_lsp(outer_op, text),
-                end: ts_end_to_lsp(outer_op, text),
-            },
+            range: node_lsp_range(outer_op, utf16),
             severity: Some(DiagnosticSeverity::ERROR),
             code: Some(NumberOrString::String(
                 crate::diagnostic_code::CHAINED_COMPARISON.to_string(),
@@ -20129,7 +20280,7 @@ fn collect_chained_comparison_errors(node: Node, text: &str, diagnostics: &mut V
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_chained_comparison_errors(child, text, diagnostics);
+        collect_chained_comparison_errors_in(child, utf16, diagnostics);
     }
 }
 
@@ -71885,7 +72036,13 @@ source(\"helpers.R\")
             .chain(code.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
         let mut usages: Vec<(String, u32, u32, tree_sitter::Node)> = Vec::new();
-        collect_identifier_usages_utf16(tree.root_node(), code, &line_starts, &mut usages);
+        collect_identifier_usages_utf16(
+            tree.root_node(),
+            code,
+            &line_starts,
+            &mut crate::utf16::Utf16Cursor::new(code),
+            &mut usages,
+        );
 
         let names: Vec<&str> = usages.iter().map(|(n, _, _, _)| n.as_str()).collect();
         assert!(
@@ -71923,7 +72080,13 @@ source(\"helpers.R\")
             .chain(code.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
         let mut usages: Vec<(String, u32, u32, tree_sitter::Node)> = Vec::new();
-        collect_identifier_usages_utf16(tree.root_node(), code, &line_starts, &mut usages);
+        collect_identifier_usages_utf16(
+            tree.root_node(),
+            code,
+            &line_starts,
+            &mut crate::utf16::Utf16Cursor::new(code),
+            &mut usages,
+        );
 
         let names: Vec<&str> = usages.iter().map(|(n, _, _, _)| n.as_str()).collect();
         assert!(

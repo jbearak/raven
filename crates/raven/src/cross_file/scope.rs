@@ -22,7 +22,7 @@ use super::source_detect::{
     detect_source_calls_with_bindings_and_frames,
 };
 use super::static_path::LazyStaticBindings;
-use super::types::{ForwardSource, byte_offset_to_utf16_column};
+use super::types::ForwardSource;
 use crate::selective_import::{ImportSource, SelectiveImportRequest};
 
 mod contributions;
@@ -51,6 +51,8 @@ mod contribution_tests;
 pub(crate) struct LineIndex<'a> {
     text: &'a str,
     line_starts: Vec<usize>,
+    /// The row and column anchor of the last `utf16_column` answer.
+    column_cache: std::cell::Cell<(usize, crate::utf16::ColumnAnchor)>,
 }
 
 impl<'a> LineIndex<'a> {
@@ -58,7 +60,31 @@ impl<'a> LineIndex<'a> {
         let line_starts: Vec<usize> = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        Self { text, line_starts }
+        Self {
+            text,
+            line_starts,
+            column_cache: std::cell::Cell::new((usize::MAX, Default::default())),
+        }
+    }
+
+    /// `byte_offset_to_utf16_column(self.get_line(row), byte_column)`.
+    ///
+    /// Counted from the previous answer when it was on the same row, so a
+    /// pass that converts every node in source order costs the distance
+    /// between nodes rather than each node's offset from the start of its
+    /// line. Without this, a long line of non-ASCII text, such as one
+    /// statement repeated 30,000 times, made scope analysis quadratic.
+    pub fn utf16_column(&self, row: usize, byte_column: usize) -> u32 {
+        let line = self.get_line(row);
+        let (cached_row, anchor) = self.column_cache.get();
+        let from = if cached_row == row {
+            anchor
+        } else {
+            Default::default()
+        };
+        let anchor = from.seek(line, byte_column);
+        self.column_cache.set((row, anchor));
+        anchor.column()
     }
 
     pub fn get_line(&self, row: usize) -> &str {
@@ -90,7 +116,7 @@ impl<'a> LineIndex<'a> {
         let byte_column = byte.saturating_sub(line_start).min(line.len());
         Some(Position::new(
             row as u32,
-            byte_offset_to_utf16_column(line, byte_column),
+            self.utf16_column(row, byte_column),
         ))
     }
 }
@@ -142,6 +168,31 @@ mod line_index_tests {
     fn out_of_bounds() {
         let idx = LineIndex::new("foo\nbar");
         assert_eq!(idx.get_line(99), "");
+    }
+
+    /// `utf16_column` answers as `byte_offset_to_utf16_column` does for
+    /// every pair of successive queries: forward, backward, inside a
+    /// multi-byte char, past the line's end, and on another row.
+    #[test]
+    fn utf16_column_matches_byte_offset_to_utf16_column_for_every_query_pair() {
+        use crate::utf16::byte_offset_to_utf16_column;
+        let text = "a\u{e9}\u{1F600}b\r\n\u{6f22}x\n\nz\u{1F600}";
+        let idx = LineIndex::new(text);
+        let queries: Vec<(usize, usize)> = (0..5)
+            .flat_map(|row| (0..=idx.get_line(row).len() + 2).map(move |col| (row, col)))
+            .collect();
+        for &first in &queries {
+            for &second in &queries {
+                let idx = LineIndex::new(text);
+                for (row, col) in [first, second] {
+                    assert_eq!(
+                        idx.utf16_column(row, col),
+                        byte_offset_to_utf16_column(idx.get_line(row), col),
+                        "{first:?} then {second:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -4528,10 +4579,8 @@ fn try_extract_function_scope(node: Node, line_index: &LineIndex, uri: &Url) -> 
     let body_end = body_node.end_position();
 
     // Convert to UTF-16 columns
-    let start_line_text = line_index.get_line(frame_start.row);
-    let end_line_text = line_index.get_line(body_end.row);
-    let start_column = byte_offset_to_utf16_column(start_line_text, frame_start.column);
-    let end_column = byte_offset_to_utf16_column(end_line_text, body_end.column);
+    let start_column = line_index.utf16_column(frame_start.row, frame_start.column);
+    let end_column = line_index.utf16_column(body_end.row, body_end.column);
 
     Some(ScopeEvent::FunctionScope {
         start_line: frame_start.row as u32,
@@ -4989,7 +5038,7 @@ fn collect_bare_shiny_deferred_scope_at_node(
     let call_start = node.start_position();
     let call_position = Position::new(
         call_start.row as u32,
-        byte_offset_to_utf16_column(line_index.get_line(call_start.row), call_start.column),
+        line_index.utf16_column(call_start.row, call_start.column),
     );
     let mut cursor = arguments.walk();
     for argument in arguments
@@ -5329,8 +5378,7 @@ fn extract_parameter_symbol(
                 if child.kind() == "identifier" {
                     let name: Arc<str> = Arc::from(node_text(child, line_index.text));
                     let start = child.start_position();
-                    let line_text = line_index.get_line(start.row);
-                    let column = byte_offset_to_utf16_column(line_text, start.column);
+                    let column = line_index.utf16_column(start.row, start.column);
 
                     return Some(ScopedSymbol {
                         name,
@@ -5345,8 +5393,7 @@ fn extract_parameter_symbol(
                     });
                 } else if child.kind() == "dots" {
                     let start = child.start_position();
-                    let line_text = line_index.get_line(start.row);
-                    let column = byte_offset_to_utf16_column(line_text, start.column);
+                    let column = line_index.utf16_column(start.row, start.column);
 
                     return Some(ScopedSymbol {
                         name: Arc::from("..."),
@@ -5365,8 +5412,7 @@ fn extract_parameter_symbol(
             // Direct identifier (some grammars may use this directly under parameters)
             let name: Arc<str> = Arc::from(node_text(param_node, line_index.text));
             let start = param_node.start_position();
-            let line_text = line_index.get_line(start.row);
-            let column = byte_offset_to_utf16_column(line_text, start.column);
+            let column = line_index.utf16_column(start.row, start.column);
 
             return Some(ScopedSymbol {
                 name,
@@ -5383,8 +5429,7 @@ fn extract_parameter_symbol(
         "dots" => {
             // Handle ellipsis (...) parameter when it's the parameter node itself
             let start = param_node.start_position();
-            let line_text = line_index.get_line(start.row);
-            let column = byte_offset_to_utf16_column(line_text, start.column);
+            let column = line_index.utf16_column(start.row, start.column);
 
             return Some(ScopedSymbol {
                 name: Arc::from("..."),
@@ -5445,8 +5490,7 @@ fn try_extract_assign_call(
     }
 
     let start = node.start_position();
-    let line_text = line_index.get_line(start.row);
-    let column = byte_offset_to_utf16_column(line_text, start.column);
+    let column = line_index.utf16_column(start.row, start.column);
     let symbol = ScopedSymbol {
         name: Arc::from(name_str.as_str()),
         kind: SymbolKind::Variable,
@@ -6276,8 +6320,7 @@ fn try_extract_for_loop_iterator(
 
     // Get position with UTF-16 column
     let start = var_node.start_position();
-    let line_text = line_index.get_line(start.row);
-    let column = byte_offset_to_utf16_column(line_text, start.column);
+    let column = line_index.utf16_column(start.row, start.column);
 
     Some(ScopedSymbol {
         name,
@@ -6329,13 +6372,12 @@ fn try_extract_assignment(node: Node, line_index: &LineIndex, uri: &Url) -> Opti
 
         // Position is at RHS (the identifier being defined)
         let start = rhs.start_position();
-        let line_text = line_index.get_line(start.row);
-        let column = byte_offset_to_utf16_column(line_text, start.column);
+        let column = line_index.utf16_column(start.row, start.column);
         // Highlight end = the RHS name token's true end (issue #459 / I-B2): a
         // backtick-quoted name is stored bare (`my fn`) but anchored at the
         // opening backtick, so the bare width would under-cover the source span.
         let end = rhs.end_position();
-        let end_column = byte_offset_to_utf16_column(line_index.get_line(end.row), end.column);
+        let end_column = line_index.utf16_column(end.row, end.column);
 
         return Some(ScopedSymbol {
             name: Arc::from(name_str),
@@ -6376,14 +6418,13 @@ fn try_extract_assignment(node: Node, line_index: &LineIndex, uri: &Url) -> Opti
 
     // Get position with UTF-16 column
     let start = lhs.start_position();
-    let line_text = line_index.get_line(start.row);
-    let column = byte_offset_to_utf16_column(line_text, start.column);
+    let column = line_index.utf16_column(start.row, start.column);
     // Highlight end = the LHS name token's true end (issue #459 / I-B2): a
     // backtick-quoted name is stored bare (`my fn`) but `defined_column` points
     // at the opening backtick, so `defined_column + utf16_len(name)` would cover
     // only the bare inner name. Carry the token's actual end column instead.
     let end = lhs.end_position();
-    let end_column = byte_offset_to_utf16_column(line_index.get_line(end.row), end.column);
+    let end_column = line_index.utf16_column(end.row, end.column);
 
     Some(ScopedSymbol {
         name: Arc::from(name_str),
@@ -6552,8 +6593,7 @@ fn destructuring_symbol_from_identifier(
         return None;
     }
     let start = node.start_position();
-    let line_text = line_index.get_line(start.row);
-    let column = byte_offset_to_utf16_column(line_text, start.column);
+    let column = line_index.utf16_column(start.row, start.column);
     Some(ScopedSymbol {
         name: Arc::from(name_str),
         kind: SymbolKind::Variable,
@@ -6610,8 +6650,7 @@ fn node_text<'a>(node: Node<'a>, content: &'a str) -> &'a str {
 /// suitable for ScopeEvent positions, which compare against UTF-16 query positions.
 fn node_end_position_utf16(node: Node, line_index: &LineIndex) -> (u32, u32) {
     let end = node.end_position();
-    let line_text = line_index.get_line(end.row);
-    let column = byte_offset_to_utf16_column(line_text, end.column);
+    let column = line_index.utf16_column(end.row, end.column);
     (end.row as u32, column)
 }
 
@@ -6622,8 +6661,7 @@ fn node_end_position_utf16(node: Node, line_index: &LineIndex) -> (u32, u32) {
 /// ScopeEvent positions, which compare against UTF-16 query positions.
 pub(crate) fn node_start_position_utf16(node: Node, line_index: &LineIndex) -> (u32, u32) {
     let start = node.start_position();
-    let line_text = line_index.get_line(start.row);
-    let column = byte_offset_to_utf16_column(line_text, start.column);
+    let column = line_index.utf16_column(start.row, start.column);
     (start.row as u32, column)
 }
 
@@ -20673,7 +20711,8 @@ base::bquote(.(source("child.R", local = TRUE)), where = env)"#,
         // expects a UTF-16 column. Convert via the line text so this test
         // stays correct if the fixture is ever extended with non-ASCII.
         let line_text = code.lines().nth(inner_call_pos.row).unwrap_or("");
-        let inner_call_utf16_col = byte_offset_to_utf16_column(line_text, inner_call_pos.column);
+        let inner_call_utf16_col =
+            crate::utf16::byte_offset_to_utf16_column(line_text, inner_call_pos.column);
         let scope = scope_at_position(
             &artifacts,
             inner_call_pos.row as u32,
@@ -20706,7 +20745,8 @@ base::bquote(.(source("child.R", local = TRUE)), where = env)"#,
             .unwrap_or_else(|| panic!("Test setup error: could not find inner `g()` call via AST"));
         let inner_call_pos = inner_call.start_position();
         let line_text = code.lines().nth(inner_call_pos.row).unwrap_or("");
-        let inner_call_utf16_col = byte_offset_to_utf16_column(line_text, inner_call_pos.column);
+        let inner_call_utf16_col =
+            crate::utf16::byte_offset_to_utf16_column(line_text, inner_call_pos.column);
         let scope = scope_at_position(
             &artifacts,
             inner_call_pos.row as u32,
