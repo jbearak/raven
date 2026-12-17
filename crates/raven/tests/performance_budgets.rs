@@ -1980,9 +1980,11 @@ fn source_one_directory(n: usize, case_mismatched: bool) -> tempfile::TempDir {
     }
     writeln!(main, "f1() + f{n}()").unwrap();
     std::fs::write(dir.path().join("main.R"), main).unwrap();
+    // A case mismatch is information on a case-insensitive host and a
+    // warning on a case-sensitive one; pin it so the exit status is 0 on both.
     std::fs::write(
         dir.path().join("raven.toml"),
-        "[packages]\nenabled = false\n",
+        "[packages]\nenabled = false\n[crossFile]\ncaseMismatchSeverity = \"information\"\n",
     )
     .unwrap();
     dir
