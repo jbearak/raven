@@ -12726,6 +12726,9 @@ fn derive_open_install_analysis(
     convergence_seed_uris: Vec<Url>,
     unindexable_prerequisites: &std::collections::HashSet<Url>,
 ) -> DerivedOpenInstallAnalysis {
+    // The derivation resolves the file's sources, its parents' sources and
+    // its backward directives; read each target directory once.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     let attempted = std::cell::RefCell::new(Vec::new());
     let metadata_lookup = |parent_uri: &Url| {
         attempted.borrow_mut().push(parent_uri.clone());

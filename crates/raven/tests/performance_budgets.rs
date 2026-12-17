@@ -1963,12 +1963,17 @@ fn budget_check_long_suppression_code_list() {
 
 /// Write `main.R` sourcing `n` distinct files in one directory, `lib/`. When
 /// `case_mismatched`, each file is stored as `lib/F{i}.R` but sourced as
-/// `lib/f{i}.R`, so every call resolves through the case-lenient path.
-fn source_one_directory(n: usize, case_mismatched: bool) -> tempfile::TempDir {
+/// `lib/f{i}.R`, so every call resolves through the case-lenient path. With
+/// `cd`, `main.R` starts with `# raven: cd .`, so it proposes a working
+/// directory to every file it sources and each call is resolved for that too.
+fn source_one_directory(n: usize, case_mismatched: bool, cd: bool) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("lib");
     std::fs::create_dir(&lib).unwrap();
     let mut main = String::new();
+    if cd {
+        main.push_str("# raven: cd .\n");
+    }
     for i in 1..=n {
         let stored = if case_mismatched {
             format!("F{i}.R")
@@ -1992,8 +1997,8 @@ fn source_one_directory(n: usize, case_mismatched: bool) -> tempfile::TempDir {
 
 /// Check `main.R` from [`source_one_directory`]. Each resolution used to read
 /// the whole target directory, so `n` sources cost `n²` directory entries.
-fn check_source_one_directory(n: usize, case_mismatched: bool, label: &str) -> String {
-    let dir = source_one_directory(n, case_mismatched);
+fn check_source_one_directory(n: usize, case_mismatched: bool, cd: bool, label: &str) -> String {
+    let dir = source_one_directory(n, case_mismatched, cd);
     let start = Instant::now();
     let output = std::process::Command::new(raven_bin())
         .current_dir(dir.path())
@@ -2010,7 +2015,7 @@ fn check_source_one_directory(n: usize, case_mismatched: bool, label: &str) -> S
 
 #[test]
 fn budget_source_5000_present_files_in_one_directory() {
-    let stdout = check_source_one_directory(5000, false, "5000 sources into one directory");
+    let stdout = check_source_one_directory(5000, false, false, "5000 sources into one directory");
     assert!(stdout.ends_with("0 issues (0 errors, 0 warnings, 0 infos, 0 hints, 0 notes)\n"));
 }
 
@@ -2019,7 +2024,25 @@ fn budget_source_5000_case_mismatched_files_in_one_directory() {
     let stdout = check_source_one_directory(
         5000,
         true,
+        false,
         "5000 case-mismatched sources into one directory",
+    );
+    let mismatches = stdout
+        .lines()
+        .filter(|l| l.ends_with("[source-path-case-mismatch]"))
+        .count();
+    assert_eq!(mismatches, 5000, "{stdout}");
+}
+
+/// A parent under `# raven: cd` proposes its directory to every file it
+/// sources, which resolves each of its calls once more (`parent_wd_proposals`).
+#[test]
+fn budget_source_5000_case_mismatched_files_in_one_directory_under_cd() {
+    let stdout = check_source_one_directory(
+        5000,
+        true,
+        true,
+        "5000 case-mismatched sources into one directory under cd",
     );
     let mismatches = stdout
         .lines()

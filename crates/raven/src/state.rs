@@ -13021,6 +13021,8 @@ fn parent_wd_proposals(
         return Vec::new();
     };
     let cd_in_effect = path_context.cd_in_effect();
+    // Under a `cd`, every call resolves; read each target directory once.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     parent_metadata
         .sources
         .iter()

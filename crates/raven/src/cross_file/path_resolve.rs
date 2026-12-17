@@ -898,9 +898,33 @@ pub(crate) fn canonicalize_case_below_unique(base: &Path, full: &Path) -> Option
 /// if `dir` is unreadable, nothing matches, or **two or more** entries match
 /// case-insensitively (ambiguous — only possible on a case-sensitive
 /// filesystem). ASCII-only comparison, matching the rest of this module. Issue
-/// #530. Reads `dir` through [`with_dir_listing`].
+/// #530. Uses the open [`DirListingScope`]'s listing of `dir` if there is one
+/// ([`cached_dir_listing`]); otherwise scans `dir`, stopping at an exact match.
 fn real_entry_name_unique(dir: &Path, name: &OsStr) -> Option<OsString> {
-    with_dir_listing(dir, |listing| listing?.unique_entry_name(name))
+    if let Some(cached) = cached_dir_listing(dir, |listing| listing?.unique_entry_name(name)) {
+        return cached;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut ci_match: Option<OsString> = None;
+    let mut ci_count = 0usize;
+    for entry in entries.flatten() {
+        let entry_name = entry.file_name();
+        if entry_name == name {
+            // Exact match always wins, regardless of any case-insensitive ones.
+            return Some(entry_name);
+        }
+        if entry_name
+            .to_str()
+            .zip(name.to_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            ci_count += 1;
+            if ci_match.is_none() {
+                ci_match = Some(entry_name);
+            }
+        }
+    }
+    (ci_count == 1).then_some(ci_match).flatten()
 }
 
 /// Resolve a working directory path.
@@ -969,7 +993,7 @@ pub fn resolve_working_directory(path: &str, context: &PathContext) -> Option<Pa
 /// real on-disk directory entries, **without resolving symlinks**. Components of
 /// `base` are kept verbatim; only the suffix `full` adds beyond `base` is
 /// corrected, component by component, against each directory's listing
-/// ([`with_dir_listing`], read once per [`DirListingScope`]).
+/// ([`real_entry_name`], read once per [`DirListingScope`]).
 ///
 /// This fixes the case-insensitive-filesystem mismatch behind issue #476: a
 /// `source("scripts/templates.r")` resolves (lexically) to `…/templates.r`,
@@ -1022,10 +1046,30 @@ fn canonicalize_case_below(base: &Path, full: &Path) -> PathBuf {
 /// Return the real directory-entry name in `dir` matching `name`: an exact-case
 /// match if present (correct on case-sensitive filesystems where two casings can
 /// coexist), otherwise the first case-insensitive match in `read_dir` order.
-/// `None` if `dir` is unreadable or nothing matches. Reads `dir` through
-/// [`with_dir_listing`].
+/// `None` if `dir` is unreadable or nothing matches. Uses the open
+/// [`DirListingScope`]'s listing of `dir` if there is one
+/// ([`cached_dir_listing`]); otherwise scans `dir`, stopping at an exact match.
 fn real_entry_name(dir: &Path, name: &OsStr) -> Option<OsString> {
-    with_dir_listing(dir, |listing| listing?.entry_name(name))
+    if let Some(cached) = cached_dir_listing(dir, |listing| listing?.entry_name(name)) {
+        return cached;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut ci_match: Option<OsString> = None;
+    for entry in entries.flatten() {
+        let entry_name = entry.file_name();
+        if entry_name == name {
+            return Some(entry_name);
+        }
+        if ci_match.is_none()
+            && entry_name
+                .to_str()
+                .zip(name.to_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            ci_match = Some(entry_name);
+        }
+    }
+    ci_match
 }
 
 /// One directory's entry names, indexed for the two lookups above.
@@ -1090,7 +1134,8 @@ thread_local! {
 }
 
 /// While alive, case lookups on this thread read each directory once and reuse
-/// the listing; outside a scope every lookup reads the directory again.
+/// the listing; outside a scope every lookup scans the directory again,
+/// stopping at an exact match.
 ///
 /// Without it, resolving `n` paths into one directory reads that directory `n`
 /// times, so a file with thousands of `source()` calls or forward directives
@@ -1100,7 +1145,9 @@ thread_local! {
 ///
 /// The cache lives only as long as the outermost scope, so it cannot go stale
 /// across edits or watched-file events: a file created or renamed after a pass
-/// is seen by the next pass. Scopes nest; only the outermost one clears the
+/// is seen by the next pass. Within a pass, a directory that could not be read
+/// stays unreadable: its failure is cached, and later lookups in it find
+/// nothing until the scope ends. Scopes nest; only the outermost one clears the
 /// cache. The guard is `!Send`, so a future holding one across an `.await` is
 /// not `Send` and cannot be spawned, which keeps a cache from being pinned to a
 /// worker thread past its pass. Do not hold a scope around code that waits on
@@ -1141,10 +1188,11 @@ impl Drop for DirListingScope {
     }
 }
 
-/// Run `f` on the listing of `dir` (`None` if unreadable), served from the
-/// open [`DirListingScope`] when there is one.
-fn with_dir_listing<R>(dir: &Path, f: impl FnOnce(Option<&DirListing>) -> R) -> R {
-    let cached = DIR_LISTINGS.with(|cache| {
+/// Run `f` on the open [`DirListingScope`]'s listing of `dir` (read now if this
+/// is the pass's first lookup there; `None` if unreadable). Returns `None`
+/// without calling `f` when no scope is open on this thread.
+fn cached_dir_listing<R>(dir: &Path, f: impl FnOnce(Option<&DirListing>) -> R) -> Option<R> {
+    let listing = DIR_LISTINGS.with(|cache| {
         let mut cache = cache.borrow_mut();
         let listings = cache.as_mut()?;
         if let Some(listing) = listings.get(dir) {
@@ -1153,11 +1201,8 @@ fn with_dir_listing<R>(dir: &Path, f: impl FnOnce(Option<&DirListing>) -> R) -> 
         let listing = DirListing::read(dir).map(Rc::new);
         listings.insert(dir.to_path_buf(), listing.clone());
         Some(listing)
-    });
-    match cached {
-        Some(listing) => f(listing.as_deref()),
-        None => f(DirListing::read(dir).as_ref()),
-    }
+    })?;
+    Some(f(listing.as_deref()))
 }
 
 /// Normalize a path by resolving . and .. components
@@ -1484,47 +1529,6 @@ mod tests {
 
     // ---- Directory listings read once per pass (DirListingScope) ----
 
-    /// The per-call `read_dir` scan `real_entry_name` did before listings were
-    /// cached: exact wins, else the first ASCII case-insensitive match.
-    fn scanned_entry_name(dir: &Path, name: &OsStr) -> Option<OsString> {
-        let mut ci_match = None;
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let entry_name = entry.file_name();
-            if entry_name == name {
-                return Some(entry_name);
-            }
-            if ci_match.is_none()
-                && entry_name
-                    .to_str()
-                    .zip(name.to_str())
-                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-            {
-                ci_match = Some(entry_name);
-            }
-        }
-        ci_match
-    }
-
-    /// The per-call scan `real_entry_name_unique` did: exact wins, else the
-    /// case-insensitive match only when there is exactly one.
-    fn scanned_unique_entry_name(dir: &Path, name: &OsStr) -> Option<OsString> {
-        let mut ci_matches = Vec::new();
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let entry_name = entry.file_name();
-            if entry_name == name {
-                return Some(entry_name);
-            }
-            if entry_name
-                .to_str()
-                .zip(name.to_str())
-                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-            {
-                ci_matches.push(entry_name);
-            }
-        }
-        (ci_matches.len() == 1).then(|| ci_matches.remove(0))
-    }
-
     /// On Linux, write a file whose name is not UTF-8 into `dir` and return
     /// queries for it; such a name only ever matches exactly. Other hosts'
     /// filesystems reject such names, so there are no queries.
@@ -1582,43 +1586,51 @@ mod tests {
         (dir, queries)
     }
 
+    /// The listing a scope caches answers every lookup as the unscoped scan
+    /// does.
     #[test]
-    fn dir_listing_lookups_match_a_read_dir_scan() {
+    fn dir_listing_lookups_match_an_unscoped_scan() {
         let (dir, queries) = lookup_fixture();
         let missing_dir = dir.path().join("no-such-dir");
-        for scoped in [false, true] {
-            let _scope = scoped.then(DirListingScope::enter);
-            for query in &queries {
-                for base in [dir.path(), missing_dir.as_path()] {
-                    assert_eq!(
+        for base in [dir.path(), missing_dir.as_path()] {
+            let scanned: Vec<_> = queries
+                .iter()
+                .map(|query| {
+                    (
                         real_entry_name(base, query),
-                        scanned_entry_name(base, query),
-                        "real_entry_name({base:?}, {query:?}), scoped = {scoped}"
-                    );
-                    assert_eq!(
                         real_entry_name_unique(base, query),
-                        scanned_unique_entry_name(base, query),
-                        "real_entry_name_unique({base:?}, {query:?}), scoped = {scoped}"
-                    );
-                }
+                    )
+                })
+                .collect();
+            let _scope = DirListingScope::enter();
+            for (query, scanned) in queries.iter().zip(scanned) {
+                assert_eq!(
+                    (
+                        real_entry_name(base, query),
+                        real_entry_name_unique(base, query)
+                    ),
+                    scanned,
+                    "lookup of {query:?} in {base:?}"
+                );
             }
         }
     }
 
+    /// A directory that could not be read when a pass first looked in it
+    /// stays unread for the rest of the pass.
     #[test]
-    fn dir_listing_keeps_first_case_insensitive_match_in_read_dir_order() {
-        if !host_is_case_sensitive() {
-            return;
-        }
+    fn dir_listing_scope_caches_an_unreadable_directory_until_it_ends() {
         let dir = tempfile::tempdir().unwrap();
-        for file in ["a.R", "A.R", "a.r"] {
-            std::fs::write(dir.path().join(file), "").unwrap();
+        let sub = dir.path().join("Sub");
+        let name = OsStr::new("Util.R");
+        {
+            let _scope = DirListingScope::enter();
+            assert_eq!(real_entry_name(&sub, name), None);
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join(name), "").unwrap();
+            assert_eq!(real_entry_name(&sub, name), None);
         }
-        let _scope = DirListingScope::enter();
-        let first = scanned_entry_name(dir.path(), OsStr::new("A.r"));
-        assert!(first.is_some());
-        assert_eq!(real_entry_name(dir.path(), OsStr::new("A.r")), first);
-        assert_eq!(real_entry_name_unique(dir.path(), OsStr::new("A.r")), None);
+        assert_eq!(real_entry_name(&sub, name), Some(name.to_owned()));
     }
 
     /// Every resolution entry point gives the same outcome whether or not

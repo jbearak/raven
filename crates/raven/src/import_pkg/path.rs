@@ -15,6 +15,7 @@ pub(crate) fn enrich_local_imports(
     imports: &mut [ImportCall],
     workspace_root: Option<&Url>,
 ) {
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     let context = PathContext::from_metadata(importing_uri, metadata, workspace_root);
     for import in imports {
         let ImportSpec::LocalScript { path, directory } = &import.spec else {
