@@ -8853,19 +8853,48 @@ impl WorldState {
         lifecycle_epoch: Option<DiagnosticsEpoch>,
     ) -> Arc<OpenDocumentRecord> {
         let document = Document::new_with_language_id(text, version, &uri, language_id);
-        self.install_open_document(uri, document, metadata, lifecycle_epoch)
+        self.install_open_document(uri, document, metadata, lifecycle_epoch, None)
     }
 
+    /// [`Self::open_document_with_language_id_and_metadata`] with no
+    /// diagnostics lifecycle and the open aliases already resolved by
+    /// [`Self::resolve_open_alias_candidates`] for these workspace folders.
+    ///
+    /// `raven check` resolves the aliases of every file it opens from disk in
+    /// one pass, under one `DirListingScope`, so a directory they share is
+    /// read once instead of once per file.
+    pub(crate) fn open_document_with_prepared_aliases(
+        &mut self,
+        uri: Url,
+        text: &str,
+        version: Option<i32>,
+        language_id: Option<&str>,
+        metadata: Arc<crate::cross_file::CrossFileMetadata>,
+        aliases: Vec<Url>,
+    ) -> Arc<OpenDocumentRecord> {
+        let document = Document::new_with_language_id(text, version, &uri, language_id);
+        self.install_open_document(uri, document, metadata, None, Some(aliases))
+    }
+
+    /// `prepared_aliases` must be what [`Self::resolve_open_alias_candidates`]
+    /// gives for `uri` and `self.workspace_folders`; `None` resolves them now.
     fn install_open_document(
         &mut self,
         uri: Url,
         document: Document,
         metadata: Arc<crate::cross_file::CrossFileMetadata>,
         lifecycle_epoch: Option<DiagnosticsEpoch>,
+        prepared_aliases: Option<Vec<Url>>,
     ) -> Arc<OpenDocumentRecord> {
         let mut tar_watch_parents = vec![uri.clone()];
         tar_watch_parents.extend(self.canonical_uris_for_open_document(&uri));
-        let aliases = self.register_open_document_aliases(&uri);
+        let aliases = match prepared_aliases {
+            Some(aliases) => {
+                self.register_prepared_open_document_aliases(&uri, aliases.clone());
+                aliases
+            }
+            None => self.register_open_document_aliases(&uri),
+        };
         tar_watch_parents.extend(aliases.iter().cloned());
         self.cross_file_file_cache.invalidate(&uri);
         self.record_editor_chunk_kind_override(&uri, document.chunk_kind);
@@ -8898,7 +8927,7 @@ impl WorldState {
         let document = Document::new_with_language_id(text, version, &uri, language_id);
         let metadata = Arc::new(document.cross_file_metadata());
         let lifecycle_epoch = self.diagnostics_gate.current_epoch(&uri);
-        self.install_open_document(uri, document, metadata, lifecycle_epoch);
+        self.install_open_document(uri, document, metadata, lifecycle_epoch, None);
     }
 
     pub fn close_document(&mut self, uri: &Url) -> Vec<Url> {
@@ -14466,6 +14495,12 @@ pub(crate) fn scan_workspace_reporting(
         entries.keys().cloned().map(|uri| (uri, 0)).collect();
     let mut module_seen: HashSet<Url> = entries.keys().cloned().collect();
     let mut discovered_modules = 0;
+    // One directory-listing pass for the whole loop: files that share a
+    // directory (a Shiny application directory beside thousands of other
+    // entries, say) read it once rather than once each. The loop is serial
+    // and waits on no rayon work, so the thread-local cache stays private to
+    // this scan.
+    let listings = crate::cross_file::path_resolve::DirListingScope::enter();
     while let Some((uri, depth)) = module_queue.pop_front() {
         let entry = entries.get_mut(&uri).expect("queued module was installed");
         failed_source_batches.extend(
@@ -14503,6 +14538,7 @@ pub(crate) fn scan_workspace_reporting(
             }
         }
     }
+    drop(listings);
 
     log::info!("Scanned {} workspace files", entries.len());
 

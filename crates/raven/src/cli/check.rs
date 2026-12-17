@@ -192,12 +192,23 @@ Exit codes:
 /// Single source of truth for both `run`'s report loop and the
 /// `collect_diagnostics_blocking` test helper, so production and test exercise
 /// identical disk-fallback behavior.
+///
+/// `prepared`, when given, must come from [`PreparedDiskOpen::read`] for `uri`
+/// and the state's workspace folders; `None` reads the same here.
 pub(crate) fn open_disk_fallback_target(
     state: &mut crate::state::WorldState,
     uri: &Url,
     path: &Path,
     text: &str,
+    prepared: Option<PreparedDiskOpen>,
 ) {
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
+    let aliases = prepared.map(|prepared| {
+        if let Some((root, entries)) = prepared.shiny_application {
+            crate::cross_file::shiny::seed_application_entries(&root, entries);
+        }
+        prepared.aliases
+    });
     // Pass an honest language id so the Document classifies the chunk kind
     // correctly: "rmd" for `.Rmd`/`.Rmarkdown`/`.qmd` (the constructor reads
     // the URI to classify it as Rmd and masks the prose), "r" otherwise.
@@ -244,14 +255,25 @@ pub(crate) fn open_disk_fallback_target(
             &state.box_search_context(),
         );
     }
-    state.open_document_with_language_id_and_metadata(
-        uri.clone(),
-        text,
-        Some(1),
-        Some(language_id),
-        std::sync::Arc::new(meta.clone()),
-        None,
-    );
+    let metadata = std::sync::Arc::new(meta.clone());
+    match aliases {
+        Some(aliases) => state.open_document_with_prepared_aliases(
+            uri.clone(),
+            text,
+            Some(1),
+            Some(language_id),
+            metadata,
+            aliases,
+        ),
+        None => state.open_document_with_language_id_and_metadata(
+            uri.clone(),
+            text,
+            Some(1),
+            Some(language_id),
+            metadata,
+            None,
+        ),
+    };
 
     // Pre-collect parent content for any backward directives (`# raven: sourced-by`
     // with `match=`/inference call sites) before the mutable `update_file`
@@ -282,6 +304,35 @@ pub(crate) fn open_disk_fallback_target(
         workspace_root.as_ref(),
         |parent_uri| parent_content.get(parent_uri).cloned(),
     );
+}
+
+/// What opening a disk-fallback target reads from directory listings: its
+/// case and symlink aliases, which read every directory from the workspace
+/// root down to the file, and the Shiny application directory beside an
+/// `R/*.R` or conventional file.
+///
+/// `raven check` opens these targets one at a time with an `.await` between
+/// them, so no `DirListingScope` can span the opens. It reads them for all
+/// targets first, under one scope, so a directory the targets share is read
+/// once rather than once per file.
+#[derive(Debug)]
+pub(crate) struct PreparedDiskOpen {
+    aliases: Vec<Url>,
+    shiny_application: Option<(PathBuf, crate::cross_file::shiny::ApplicationEntries)>,
+}
+
+impl PreparedDiskOpen {
+    /// Read what opening `uri` would read. Hold a `DirListingScope` across
+    /// the calls for a batch of files.
+    pub(crate) fn read(uri: &Url, workspace_folders: &[Url]) -> Self {
+        Self {
+            aliases: crate::state::WorldState::resolve_open_alias_candidates(
+                uri,
+                workspace_folders,
+            ),
+            shiny_application: crate::cross_file::shiny::prepare_application_entries(uri),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2119,10 +2170,35 @@ async fn collect_target_diagnostics(
     }
 
     // Phase 3 (sequential): targets not handled in phase 1 — a bad URL, or a
-    // disk-fallback target the scan didn't index (e.g. a symlink-alias path, or
-    // an `.Rmd`/`.Rmarkdown`/`.qmd` chunk file outside the R-only scan). Rare;
-    // the existing open → compute → close path (which uses `state.documents`)
+    // disk-fallback target the scan didn't index (e.g. a symlink-alias path, an
+    // `.Rmd`/`.Rmarkdown`/`.qmd` chunk file outside the R-only scan, or a file
+    // the bounded index (1,000 files by default) evicted, which in a large
+    // workspace is most of them).
+    // The existing open → compute → close path (which uses `state.documents`)
     // is preserved verbatim, so behavior for these is unchanged.
+    //
+    // Read the directory listings each open needs for all fallback targets
+    // first, under one pass (see `PreparedDiskOpen`). The pass must end before
+    // the loop below awaits. The opens then see the listings as of this pass:
+    // the same results as reading per open as long as the files don't change
+    // on disk while `raven check` runs.
+    let mut prepared_opens: std::collections::HashMap<Url, PreparedDiskOpen> = {
+        let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
+        targets
+            .iter()
+            .filter_map(|path| Url::from_file_path(path).ok())
+            .filter(|uri| {
+                !state.workspace_index.contains(uri)
+                    && !state
+                        .cross_file_config
+                        .model_language_switched_off(crate::file_type::file_type_from_uri(uri))
+            })
+            .map(|uri| {
+                let prepared = PreparedDiskOpen::read(&uri, &state.workspace_folders);
+                (uri, prepared)
+            })
+            .collect()
+    };
     for path in targets {
         let Ok(uri) = Url::from_file_path(path) else {
             eprintln_escaped!(
@@ -2169,7 +2245,8 @@ async fn collect_target_diagnostics(
                 continue;
             }
         };
-        open_disk_fallback_target(state, &uri, path, &text);
+        let prepared = prepared_opens.remove(&uri);
+        open_disk_fallback_target(state, &uri, path, &text, prepared);
         let mut loaded_packages = state
             .documents
             .get(&uri)
@@ -2266,6 +2343,67 @@ mod tests {
         tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(run(args, WorkspaceTrust::Trusted))
+    }
+
+    // ---- disk-fallback opens prepared in one listing pass ------------------
+
+    /// What `raven check` reads for many disk-fallback targets under one
+    /// listing pass equals what each open reads on its own: a case-variant
+    /// path, a symlink, an exact path, and a Shiny helper.
+    #[test]
+    fn prepared_disk_opens_match_reading_each_open() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("Sub")).unwrap();
+        fs::create_dir_all(root.join("R")).unwrap();
+        fs::write(root.join("Sub/File.R"), "x <- 1\n").unwrap();
+        fs::write(root.join("R/h.R"), "h <- 1\n").unwrap();
+        fs::write(root.join("app.R"), "a <- 1\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("Sub/File.R"), root.join("link.R")).unwrap();
+        let targets = [
+            "Sub/File.R",
+            "sub/file.r",
+            "R/h.R",
+            #[cfg(unix)]
+            "link.R",
+        ];
+        let folders = vec![Url::from_directory_path(root).unwrap()];
+        let uris: Vec<Url> = targets
+            .iter()
+            .map(|target| Url::from_file_path(root.join(target)).unwrap())
+            .collect();
+
+        let each: Vec<_> = uris
+            .iter()
+            .map(|uri| {
+                (
+                    crate::state::WorldState::resolve_open_alias_candidates(uri, &folders),
+                    crate::cross_file::shiny::prepare_application_entries(uri),
+                )
+            })
+            .collect();
+        let prepared: Vec<_> = {
+            let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
+            uris.iter()
+                .map(|uri| {
+                    let prepared = PreparedDiskOpen::read(uri, &folders);
+                    (prepared.aliases, prepared.shiny_application)
+                })
+                .collect()
+        };
+        assert_eq!(prepared, each);
+        let case_variant_aliases = &each[1].0;
+        assert_eq!(
+            case_variant_aliases.first(),
+            Some(&Url::from_file_path(root.join("Sub/File.R")).unwrap())
+        );
+        assert!(each[2].1.is_some(), "R/h.R is a Shiny candidate");
+        #[cfg(unix)]
+        assert!(
+            !each[3].0.is_empty(),
+            "the symlink has its target as an alias"
+        );
     }
 
     // ---- degraded_env_note (startup-note decision) ------------------------
@@ -3818,7 +3956,7 @@ infixContinuationStyle = "indented"
                     // Same disk-fallback path `run` uses, so production and test
                     // exercise identical behavior (including the backward-directive
                     // parent_content map).
-                    super::open_disk_fallback_target(&mut state, &uri, path, &text);
+                    super::open_disk_fallback_target(&mut state, &uri, path, &text, None);
                 }
                 let diags = compute_file_diagnostics(&mut state, &uri).await;
                 state.close_document(&uri);
@@ -5025,7 +5163,7 @@ infixContinuationStyle = "indented"
         let mut state = build_indexed_state(&canon, &workspace_url, true, None, &canon).unwrap();
         let uri = Url::from_file_path(std::fs::canonicalize(&path).unwrap()).unwrap();
         let text = crate::state::read_source(&path).unwrap();
-        open_disk_fallback_target(&mut state, &uri, &path, &text);
+        open_disk_fallback_target(&mut state, &uri, &path, &text, None);
         assert_eq!(
             active_conditional_packages_for_uri(&state, &uri),
             vec!["chunkActivePackage"]

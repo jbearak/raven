@@ -2785,6 +2785,112 @@ fn budget_check_4000_files_in_shiny_helper_directory() {
 }
 
 // ---------------------------------------------------------------------------
+// Many source files under a directory with many other entries
+// ---------------------------------------------------------------------------
+
+/// Entries beside the source directory in the large-root fixtures.
+const LARGE_ROOT_ENTRIES: usize = 20_000;
+/// Source files in the large-root fixtures: more than the index's 1,000-file
+/// full tier, so `raven check` opens most of them from disk.
+const LARGE_ROOT_SOURCE_FILES: usize = 3_000;
+
+/// Run `raven <args>` in a workspace whose root holds [`LARGE_ROOT_ENTRIES`]
+/// empty data files and a `source_dir` of [`LARGE_ROOT_SOURCE_FILES`]
+/// one-line R files. Asserts it succeeds within `budget_ms` and returns its
+/// stdout.
+///
+/// Each file of an `R/` directory runs Shiny discovery, which read the whole
+/// root once per file, and each file `raven check` opens from disk resolved
+/// its case aliases by reading every directory from the root down, so both
+/// cost time proportional to files times root entries: 3,000 files beside
+/// 20,000 entries took 28 s for `raven graph` and 54–73 s for `raven check`
+/// on an M-series Mac, and now take about 1 s. The child is killed after
+/// `60 s × ci_factor()` so a regression fails without holding CI.
+fn run_beside_large_root(source_dir: &str, args: &[&str], label: &str, budget_ms: u64) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..LARGE_ROOT_ENTRIES {
+        std::fs::File::create(dir.path().join(format!("data_{i:06}.txt"))).unwrap();
+    }
+    let sources = dir.path().join(source_dir);
+    std::fs::create_dir(&sources).unwrap();
+    for i in 0..LARGE_ROOT_SOURCE_FILES {
+        std::fs::write(sources.join(format!("f{i:05}.R")), format!("v{i} <- 1\n")).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    let report_path = dir.path().join("report.txt");
+    let deadline = Duration::from_secs_f64(60.0 * ci_factor());
+    let start = Instant::now();
+    let mut child = std::process::Command::new(raven_bin())
+        .current_dir(dir.path())
+        .args(args)
+        .stdout(std::fs::File::create(&report_path).unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("'{label}' still running after {deadline:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let elapsed = start.elapsed();
+    let report = std::fs::read_to_string(&report_path).unwrap();
+    assert!(status.success(), "{status:?}: {report}");
+    assert_within_budget(label, elapsed, budget_ms);
+    report
+}
+
+#[test]
+fn budget_graph_r_directory_beside_20000_entries() {
+    let report = run_beside_large_root(
+        "R",
+        &["graph", "--workspace", ".", "--format", "json"],
+        "raven graph: 3000 files in R/ beside 20000 entries",
+        2500,
+    );
+    assert!(report.contains("\"R/f02999.R\""), "{report}");
+}
+
+#[test]
+fn budget_check_r_directory_beside_20000_entries() {
+    let report = run_beside_large_root(
+        "R",
+        &["check", "--no-color"],
+        "raven check: 3000 files in R/ beside 20000 entries",
+        3000,
+    );
+    assert!(
+        report.ends_with("0 issues (0 errors, 0 warnings, 0 infos, 0 hints, 0 notes)\n"),
+        "{report}"
+    );
+}
+
+/// Without Shiny discovery (`lib/` is not an `R/` directory), only the case
+/// aliases of each file opened from disk read the root.
+#[test]
+fn budget_check_lib_directory_beside_20000_entries() {
+    let report = run_beside_large_root(
+        "lib",
+        &["check", "--no-color"],
+        "raven check: 3000 files in lib/ beside 20000 entries",
+        3000,
+    );
+    assert!(
+        report.ends_with("0 issues (0 errors, 0 warnings, 0 infos, 0 hints, 0 notes)\n"),
+        "{report}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Document symbols
 // ---------------------------------------------------------------------------
 
