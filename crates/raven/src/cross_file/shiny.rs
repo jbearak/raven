@@ -302,6 +302,11 @@ fn read_helpers(helpers_dir: &Path, exclusions: &CompiledWorkspaceExclusions) ->
         return Vec::new();
     };
     let mut helpers = Vec::new();
+    // Listing types skip a `stat` per entry, but a directory that can be
+    // listed and not searched (`r--`) lists regular files that `stat` cannot
+    // reach. Probe one accepted entry so such a directory yields no helpers,
+    // as a per-path `is_file()` gave before.
+    let mut searchable = None;
     for entry in entries {
         let Ok(entry) = entry else {
             return Vec::new();
@@ -318,6 +323,9 @@ fn read_helpers(helpers_dir: &Path, exclusions: &CompiledWorkspaceExclusions) ->
         }
         if os_str_starts_with_ascii_dot(&name) || !is_regular_file(&entry, &path) {
             continue;
+        }
+        if !*searchable.get_or_insert_with(|| path.is_file()) {
+            return Vec::new();
         }
         helpers.push(path);
         if helpers.len() > MAX_SHINY_HELPERS {
@@ -644,6 +652,31 @@ mod tests {
         let metadata = helper.metadata.unwrap();
         assert_eq!(metadata.mode, Some(ShinyApplicationMode::SingleFile));
         assert_eq!(metadata.role, ShinyFileRole::Candidate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsearchable_helper_directory_yields_no_helpers() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores directory permissions, so the case cannot be built.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        write(&root.path().join("app.R"));
+        write(&root.path().join("R/a.R"));
+        write(&root.path().join("R/b.R"));
+        let helpers_dir = root.path().join("R");
+        std::fs::set_permissions(&helpers_dir, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let expansion = discover(&uri(&root.path().join("app.R")));
+
+        std::fs::set_permissions(&helpers_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            expansion.helpers.is_empty(),
+            "a listable but unsearchable R/ must not lend helpers: {:?}",
+            helper_names(&expansion)
+        );
     }
 
     fn helper_names(expansion: &ShinyExpansion) -> Vec<String> {
