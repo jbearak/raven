@@ -2534,3 +2534,146 @@ fn budget_undefined_variables_per_identifier() {
          Node::parent call per identifier (limit 22; rounds: {ratios:.1?})"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Shiny discovery in a large R/ directory
+// ---------------------------------------------------------------------------
+
+/// Peak resident set size of the reaped child, in bytes.
+#[cfg(unix)]
+fn child_peak_rss_bytes(usage: &libc::rusage) -> u64 {
+    let max_rss = usage.ru_maxrss as u64;
+    // macOS reports bytes; Linux reports kilobytes.
+    if cfg!(target_os = "macos") {
+        max_rss
+    } else {
+        max_rss * 1024
+    }
+}
+
+/// Run `raven check R/f0.R` in a workspace whose `R/` directory holds `n`
+/// one-line files (and, with `app`, an `app.R` that makes `R/` a Shiny helper
+/// directory). Returns the wall time and, on Unix, the child's peak RSS.
+///
+/// Shiny discovery runs for every file in an `R/` directory. Each run used to
+/// list and stat the whole directory and keep every entry as a watch path, so
+/// 4,000 files took about 30 s and 8 GB. The child is killed after
+/// `60 s × ci_factor()` so a regression fails without holding CI.
+fn check_large_shiny_helper_directory(n: usize, app: bool) -> (Duration, Option<u64>) {
+    let dir = tempfile::tempdir().unwrap();
+    let helpers = dir.path().join("R");
+    std::fs::create_dir(&helpers).unwrap();
+    for i in 0..n {
+        std::fs::write(helpers.join(format!("f{i}.R")), format!("v{i} <- 1\n")).unwrap();
+    }
+    if app {
+        std::fs::write(dir.path().join("app.R"), "x <- 1\n").unwrap();
+    }
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    let report_path = dir.path().join("report.txt");
+    let deadline = Duration::from_secs_f64(60.0 * ci_factor());
+    let start = Instant::now();
+    // On Unix, `wait4` below reaps the child (to read its peak RSS), which
+    // clippy cannot see.
+    #[cfg_attr(unix, allow(clippy::zombie_processes))]
+    let mut child = std::process::Command::new(raven_bin())
+        .current_dir(dir.path())
+        .args(["check", "--no-color", "R/f0.R"])
+        .stdout(std::fs::File::create(&report_path).unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    #[cfg(unix)]
+    let (status, peak_rss) = loop {
+        let mut raw_status = 0;
+        // SAFETY: an all-zero rusage is a valid value for wait4 to overwrite.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `child.id()` is our unreaped child; both out-pointers are
+        // valid and writable for the call.
+        let reaped = unsafe {
+            libc::wait4(
+                child.id() as libc::pid_t,
+                &mut raw_status,
+                libc::WNOHANG,
+                &mut usage,
+            )
+        };
+        assert!(reaped >= 0, "wait4 failed");
+        if reaped > 0 {
+            assert!(
+                libc::WIFEXITED(raw_status),
+                "raven check did not exit normally: {raw_status}"
+            );
+            break (
+                libc::WEXITSTATUS(raw_status),
+                Some(child_peak_rss_bytes(&usage)),
+            );
+        }
+        if start.elapsed() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("raven check on {n} files in R/ (app: {app}) still running after {deadline:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    #[cfg(not(unix))]
+    let (status, peak_rss) = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break (status.code().unwrap(), None);
+        }
+        if start.elapsed() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("raven check on {n} files in R/ (app: {app}) still running after {deadline:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let elapsed = start.elapsed();
+    let report = std::fs::read_to_string(&report_path).unwrap();
+    assert_eq!(status, 0, "{report}");
+    assert!(
+        report.ends_with("0 issues (0 errors, 0 warnings, 0 infos, 0 hints, 0 notes)\n"),
+        "{report}"
+    );
+    (elapsed, peak_rss)
+}
+
+/// Peak memory limit for checking one file of a 4,000-file `R/` directory,
+/// which peaks near 75 MB.
+const LARGE_SHINY_HELPER_DIRECTORY_RSS_LIMIT: u64 = 512 * 1024 * 1024;
+
+fn assert_large_shiny_helper_directory_budget(app: bool) {
+    let label = if app {
+        "4000 files in R/ beside app.R"
+    } else {
+        "4000 files in R/"
+    };
+    let (elapsed, peak_rss) = check_large_shiny_helper_directory(4000, app);
+    if let Some(peak_rss) = peak_rss {
+        assert!(
+            peak_rss <= LARGE_SHINY_HELPER_DIRECTORY_RSS_LIMIT,
+            "Memory budget exceeded for '{label}': peak RSS {} MB, limit {} MB",
+            peak_rss / (1024 * 1024),
+            LARGE_SHINY_HELPER_DIRECTORY_RSS_LIMIT / (1024 * 1024),
+        );
+    }
+    // About 1 s on an M-series Mac; main took 30–45 s and 8 GB.
+    assert_within_budget(label, elapsed, 6000);
+}
+
+#[test]
+fn budget_check_4000_files_in_r_directory() {
+    assert_large_shiny_helper_directory_budget(false);
+}
+
+/// With `app.R`, `R/` is a helper directory over the 256-helper cap, so the
+/// batch fails closed; reaching that answer must not cost a full listing per
+/// file.
+#[test]
+fn budget_check_4000_files_in_shiny_helper_directory() {
+    assert_large_shiny_helper_directory_budget(true);
+}

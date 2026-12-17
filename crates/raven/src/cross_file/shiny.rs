@@ -15,6 +15,10 @@ use super::types::{ShinyApplicationMetadata, ShinyApplicationMode, ShinyFileRole
 
 /// Bound implicit helper topology to the same limit as explicit list-files
 /// source batches. An oversized directory fails closed as an empty helper batch.
+///
+/// Discovery runs once per file in an `R/` directory, so the listing stops as
+/// soon as the batch exceeds this limit; a full listing per file made an
+/// `R/` directory cost time quadratic in its size.
 const MAX_SHINY_HELPERS: usize = 256;
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +30,10 @@ pub(crate) struct ShinyExpansion {
     pub selected_entry: Option<PathBuf>,
     pub global: Option<PathBuf>,
     pub helpers: Vec<PathBuf>,
+    /// The lexical and canonical application directories and their `R/`
+    /// directories. Watch matching is recursive (`paths_overlap`), so these
+    /// cover every conventional file and helper; listing each entry too would
+    /// make every file in `R/` hold the whole directory.
     pub watch_paths: Vec<PathBuf>,
 }
 
@@ -33,6 +41,11 @@ pub(crate) struct ShinyExpansion {
 ///
 /// Only conventional entry/global names and direct `R/*.[Rr]` candidates enter
 /// this path. This keeps ordinary files filesystem-free during enrichment.
+///
+/// The cost per call is one scan of the application directory and, only when
+/// it holds `server.R` or `app.R`, a scan of `R/` that stops past
+/// [`MAX_SHINY_HELPERS`] helpers. Every file of an `R/` directory runs this, so
+/// nothing here may grow with the size of `R/`.
 pub(crate) fn discover_shiny_application(
     uri: &Url,
     exclusions: &CompiledWorkspaceExclusions,
@@ -58,7 +71,7 @@ pub(crate) fn discover_shiny_application(
         ..ShinyExpansion::default()
     };
 
-    let root_entries = read_direct_entries(&application_root)
+    let root_entries = read_conventional_entries(&application_root)
         .into_iter()
         .filter(|entry| !exclusions.is_excluded_path(entry))
         .collect::<Vec<_>>();
@@ -75,43 +88,13 @@ pub(crate) fn discover_shiny_application(
     let ui = select_case_insensitive_file(&root_entries, "ui.R");
     let global = select_case_insensitive_file(&root_entries, "global.R");
     let helpers_dir = application_root.join("R");
-    let helper_entries = if exclusions.can_prune_directory(&helpers_dir) {
+    // Without an entry every file is a candidate and no helper is returned,
+    // so `R/` is not read at all.
+    let helpers = if mode.is_none() || exclusions.can_prune_directory(&helpers_dir) {
         Vec::new()
     } else {
-        read_direct_entries(&helpers_dir)
-            .into_iter()
-            .filter(|entry| !exclusions.is_excluded_path(entry))
-            .collect()
+        read_helpers(&helpers_dir, exclusions)
     };
-    result.watch_paths.extend(root_entries.iter().cloned());
-    result.watch_paths.extend(helper_entries.iter().cloned());
-
-    let helpers_disabled = helper_entries.iter().any(|entry| {
-        entry.file_name().is_some_and(|name| {
-            os_str_eq_ignore_ascii_case(name, OsStr::new("_disable_autoload.R"))
-        })
-    });
-    let mut helpers = if helpers_disabled {
-        Vec::new()
-    } else {
-        helper_entries
-            .iter()
-            .filter(|entry| {
-                entry.is_file() && !has_hidden_file_name(entry) && has_r_extension(entry)
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    helpers.sort_by_cached_key(|path| c_locale_file_name_key(path));
-    if helpers.len() > MAX_SHINY_HELPERS {
-        log::warn!(
-            "Shiny helper batch at {} has {} members (limit {}); ignoring the batch",
-            helpers_dir.display(),
-            helpers.len(),
-            MAX_SHINY_HELPERS
-        );
-        helpers.clear();
-    }
 
     let role = match mode {
         Some(ShinyApplicationMode::Legacy) => {
@@ -281,7 +264,11 @@ fn candidate_application_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn read_direct_entries(directory: &Path) -> Vec<PathBuf> {
+/// The direct entries of `directory` whose names match a conventional Shiny
+/// file name ASCII-case-insensitively, in C-locale order. Selection reads only
+/// these, so other entries are neither kept nor stat'ed. An unreadable
+/// directory or entry yields nothing.
+fn read_conventional_entries(directory: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
     };
@@ -290,10 +277,78 @@ fn read_direct_entries(directory: &Path) -> Vec<PathBuf> {
         let Ok(entry) = entry else {
             return Vec::new();
         };
-        paths.push(entry.path());
+        let name = entry.file_name();
+        if ["server.R", "app.R", "ui.R", "global.R"]
+            .iter()
+            .any(|conventional| os_str_eq_ignore_ascii_case(&name, OsStr::new(conventional)))
+        {
+            paths.push(entry.path());
+        }
     }
     paths.sort_by_cached_key(|path| c_locale_file_name_key(path));
     paths
+}
+
+/// The helper batch in `helpers_dir`: its direct, visible, non-excluded
+/// `*.[Rr]` regular files (symlinks followed) in C-locale order.
+///
+/// The batch is empty when the directory or one of its entries cannot be
+/// read, when it holds a non-excluded `_disable_autoload.R` (any case, any
+/// entry type), or when it has more than [`MAX_SHINY_HELPERS`] helpers. Each of
+/// those empties the batch whatever else the directory holds, so the scan
+/// stops at the first one it meets.
+fn read_helpers(helpers_dir: &Path, exclusions: &CompiledWorkspaceExclusions) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(helpers_dir) else {
+        return Vec::new();
+    };
+    let mut helpers = Vec::new();
+    // Listing types skip a `stat` per entry, but a directory that can be
+    // listed and not searched (`r--`) lists regular files that `stat` cannot
+    // reach. Probe one accepted entry so such a directory yields no helpers,
+    // as a per-path `is_file()` gave before.
+    let mut searchable = None;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Vec::new();
+        };
+        let path = entry.path();
+        // `_disable_autoload.R` has an R extension too, so this test comes
+        // first without hiding the marker.
+        if !has_r_extension(&path) || exclusions.is_excluded_path(&path) {
+            continue;
+        }
+        let name = entry.file_name();
+        if os_str_eq_ignore_ascii_case(&name, OsStr::new("_disable_autoload.R")) {
+            return Vec::new();
+        }
+        if os_str_starts_with_ascii_dot(&name) || !is_regular_file(&entry, &path) {
+            continue;
+        }
+        if !*searchable.get_or_insert_with(|| path.is_file()) {
+            return Vec::new();
+        }
+        helpers.push(path);
+        if helpers.len() > MAX_SHINY_HELPERS {
+            log::warn!(
+                "Shiny helper batch at {} has more than {} members; ignoring the batch",
+                helpers_dir.display(),
+                MAX_SHINY_HELPERS
+            );
+            return Vec::new();
+        }
+    }
+    helpers.sort_by_cached_key(|path| c_locale_file_name_key(path));
+    helpers
+}
+
+/// Whether `entry` is a regular file, following a symlink. The entry's own
+/// type needs no `stat` on most filesystems; only a symlink is resolved.
+fn is_regular_file(entry: &std::fs::DirEntry, path: &Path) -> bool {
+    match entry.file_type() {
+        Ok(file_type) if file_type.is_symlink() => path.is_file(),
+        Ok(file_type) => file_type.is_file(),
+        Err(_) => path.is_file(),
+    }
 }
 
 /// Exact conventional spelling wins; otherwise one unique ASCII-case-insensitive
@@ -313,10 +368,6 @@ fn select_case_insensitive_file(entries: &[PathBuf], expected: &str) -> Option<P
     });
     let first = matches.next()?.clone();
     matches.next().is_none().then_some(first)
-}
-
-fn has_hidden_file_name(path: &Path) -> bool {
-    path.file_name().is_some_and(os_str_starts_with_ascii_dot)
 }
 
 fn has_r_extension(path: &Path) -> bool {
@@ -596,6 +647,115 @@ mod tests {
 
         let expansion = discover(&uri(&root.path().join("app.R")));
         assert!(expansion.helpers.is_empty());
+
+        let helper = discover(&uri(&root.path().join("R/helper-000.R")));
+        let metadata = helper.metadata.unwrap();
+        assert_eq!(metadata.mode, Some(ShinyApplicationMode::SingleFile));
+        assert_eq!(metadata.role, ShinyFileRole::Candidate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsearchable_helper_directory_yields_no_helpers() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores directory permissions, so the case cannot be built.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        write(&root.path().join("app.R"));
+        write(&root.path().join("R/a.R"));
+        write(&root.path().join("R/b.R"));
+        let helpers_dir = root.path().join("R");
+        std::fs::set_permissions(&helpers_dir, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let expansion = discover(&uri(&root.path().join("app.R")));
+
+        std::fs::set_permissions(&helpers_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            expansion.helpers.is_empty(),
+            "a listable but unsearchable R/ must not lend helpers: {:?}",
+            helper_names(&expansion)
+        );
+    }
+
+    fn helper_names(expansion: &ShinyExpansion) -> Vec<String> {
+        expansion
+            .helpers
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn helper_batch_at_the_cap_keeps_every_helper_in_order() {
+        let root = TempDir::new().unwrap();
+        write(&root.path().join("app.R"));
+        for index in 0..MAX_SHINY_HELPERS {
+            write(&root.path().join("R").join(format!("helper-{index:03}.R")));
+        }
+
+        let expansion = discover(&uri(&root.path().join("app.R")));
+        let names = helper_names(&expansion);
+        assert_eq!(names.len(), MAX_SHINY_HELPERS);
+        assert_eq!(names.first().map(String::as_str), Some("helper-000.R"));
+        assert_eq!(names.last().map(String::as_str), Some("helper-255.R"));
+
+        let last = discover(&uri(&root.path().join("R/helper-255.R")));
+        assert_eq!(
+            last.metadata.unwrap().role,
+            ShinyFileRole::Helper { ordinal: 255 }
+        );
+    }
+
+    /// Only entries that would be helpers count toward the cap: directories,
+    /// hidden files, excluded files, and non-R files do not.
+    #[test]
+    fn helper_cap_counts_only_selected_helpers() {
+        let root = TempDir::new().unwrap();
+        write(&root.path().join("app.R"));
+        for index in 0..MAX_SHINY_HELPERS {
+            write(&root.path().join("R").join(format!("helper-{index:03}.R")));
+        }
+        std::fs::create_dir(root.path().join("R/directory.R")).unwrap();
+        write(&root.path().join("R/.hidden.R"));
+        write(&root.path().join("R/excluded.R"));
+        write(&root.path().join("R/notes.txt"));
+        let exclusions = exclusions(root.path(), &["R/excluded.R"]);
+
+        let expansion = discover_shiny_application(&uri(&root.path().join("app.R")), &exclusions);
+        assert_eq!(expansion.helpers.len(), MAX_SHINY_HELPERS);
+        assert!(!helper_names(&expansion).iter().any(|name| {
+            ["directory.R", ".hidden.R", "excluded.R", "notes.txt"].contains(&name.as_str())
+        }));
+    }
+
+    /// Watch paths are the application and helper directories only. Watch
+    /// matching is recursive, so they already cover every entry, and listing
+    /// each entry made every `R/` file hold the whole directory.
+    #[test]
+    fn watch_paths_are_application_directories_only() {
+        let root = TempDir::new().unwrap();
+        write(&root.path().join("app.R"));
+        write(&root.path().join("global.R"));
+        write(&root.path().join("data.csv"));
+        for name in ["a.R", "b.r", "notes.txt"] {
+            write(&root.path().join("R").join(name));
+        }
+        let identity = canonical_identity_path(root.path());
+        let mut expected = vec![
+            root.path().to_path_buf(),
+            root.path().join("R"),
+            identity.clone(),
+            identity.join("R"),
+        ];
+        expected.sort();
+        expected.dedup();
+
+        for file in ["app.R", "R/a.R"] {
+            let expansion = discover(&uri(&root.path().join(file)));
+            assert_eq!(expansion.watch_paths, expected, "{file}");
+        }
     }
 
     #[test]
