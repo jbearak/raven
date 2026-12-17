@@ -27451,6 +27451,9 @@ enum SymbolInsertContext {
     OpenBacktick,
     /// Inside a string literal.
     String,
+    /// After a quote the parser doesn't read as a string (an unclosed string
+    /// inside a call, `` get("zz ``), so maybe in a string, maybe in code.
+    UnclosedQuote,
     /// Inside a comment.
     Comment,
 }
@@ -27459,10 +27462,11 @@ impl SymbolInsertContext {
     /// Classify the cursor. The syntax tree decides whether the cursor, or a
     /// backtick before it on the line, is in a string or a comment, so a quote
     /// on an earlier line of a multi-line string isn't mistaken for code. The
-    /// backticks left on the line before the cursor then pair up in order (a
-    /// backslash inside a name escapes the next character): an odd count means
-    /// the cursor is inside a backtick name. A backtick name that starts on an
-    /// earlier line isn't seen.
+    /// backticks and quotes left on the line before the cursor then pair up in
+    /// order (a backslash inside a name or a string escapes the next
+    /// character); the cursor may be left inside a backtick name or after an
+    /// unclosed quote. A backtick name or string that starts on an earlier
+    /// line isn't seen.
     ///
     /// The result only chooses between inserting a name quoted or bare, and
     /// never sets an edit range, so a misclassification can't replace code.
@@ -27478,18 +27482,30 @@ impl SymbolInsertContext {
             None => {}
         }
         let bytes = line.as_bytes();
-        let mut open = false;
+        // The delimiter of the backtick name or string the scan is inside.
+        let mut open: Option<u8> = None;
         let mut index = 0;
         while index < cursor_byte {
-            match bytes[index] {
-                b'\\' if open => index += 1,
-                // Inspects the byte before its argument: the backtick itself.
-                b'`' if literal_kind_at(tree, line_idx, index + 1).is_none() => open = !open,
-                _ => {}
+            let byte = bytes[index];
+            match open {
+                Some(_) if byte == b'\\' => index += 1,
+                Some(delimiter) if byte == delimiter => open = None,
+                Some(_) => {}
+                // Inspects the byte before its argument: the delimiter itself.
+                None if matches!(byte, b'`' | b'"' | b'\'')
+                    && literal_kind_at(tree, line_idx, index + 1).is_none() =>
+                {
+                    open = Some(byte);
+                }
+                None => {}
             }
             index += 1;
         }
-        if open { Self::OpenBacktick } else { Self::Code }
+        match open {
+            Some(b'`') => Self::OpenBacktick,
+            Some(_) => Self::UnclosedQuote,
+            None => Self::Code,
+        }
     }
 }
 
@@ -27531,6 +27547,9 @@ impl SymbolInsert {
 /// - A name with a control character (a newline, say) is dropped.
 /// - In a comment any other name is offered. In a string, a name with a quote
 ///   or a backslash, which could end the string, is dropped.
+/// - After an unclosed quote, which may or may not start a string, only a
+///   name that is safe either way is offered: a bare-insertable one with no
+///   quote or backslash.
 /// - Elsewhere a name with a backtick or a backslash is dropped. The scope
 ///   keeps a backtick definition's raw inner text (`` `a\`b` `` stores
 ///   ``a\`b``) but a string definition's decoded value (`assign("a`b", 1)`
@@ -27550,6 +27569,10 @@ fn scope_symbol_insert_text(name: &str, context: SymbolInsertContext) -> Option<
         SymbolInsertContext::Comment => return Some(SymbolInsert::Label),
         SymbolInsertContext::String => {
             return (!name.contains(['\\', '"', '\''])).then_some(SymbolInsert::Label);
+        }
+        SymbolInsertContext::UnclosedQuote => {
+            let safe = scope_symbol_inserts_bare(inner) && !inner.contains(['\\', '"', '\'']);
+            return safe.then(|| SymbolInsert::of(inner, name));
         }
         SymbolInsertContext::Code | SymbolInsertContext::OpenBacktick => {}
     }
@@ -28223,7 +28246,11 @@ fn get_parameter_completions(
             let insert = match insert_context {
                 // Typed text inside the backticks: the name alone.
                 SymbolInsertContext::OpenBacktick => SymbolInsert::Text(inner.to_string()),
-                SymbolInsertContext::String if p.name.contains(['\\', '"', '\'']) => return None,
+                SymbolInsertContext::String | SymbolInsertContext::UnclosedQuote
+                    if p.name.contains(['\\', '"', '\'']) =>
+                {
+                    return None;
+                }
                 _ => SymbolInsert::Text(format!("{}{suffix}", p.name)),
             };
 
@@ -85221,6 +85248,11 @@ mod scope_symbol_completion_quoting_tests {
         // After an escape sequence, a node below the string content.
         assert_eq!(at("x <- \"a\\tzz\"", 0, 9), SymbolInsertContext::String);
         assert_eq!(at("x <- 1 # zz", 0, 11), Comment);
+        // The parser reads an unclosed string inside a call as an error.
+        let unclosed = SymbolInsertContext::UnclosedQuote;
+        assert_eq!(at("get(\"zz", 0, 7), unclosed);
+        assert_eq!(at("f(x, 'a\\'zz", 0, 11), unclosed);
+        assert_eq!(at("f(\"a\", `b\"`, zz", 0, 16), Code);
     }
 
     #[test]
@@ -85267,6 +85299,14 @@ mod scope_symbol_completion_quoting_tests {
         assert_eq!(insert("a'b", string), None);
         assert_eq!(insert("a\\b", string), None);
         assert_eq!(insert("a\nb", string), None);
+        // After an unclosed quote, only names safe in code and in a string.
+        let unclosed = SymbolInsertContext::UnclosedQuote;
+        assert_eq!(insert("zz", unclosed), label);
+        assert_eq!(insert("%in%", unclosed), label);
+        assert_eq!(insert("`zz`", unclosed), text("zz"));
+        assert_eq!(insert("zz b", unclosed), None);
+        assert_eq!(insert("zz;system(1)", unclosed), None);
+        assert_eq!(insert("%\"%", unclosed), None);
         // In a comment, anything on one line.
         assert_eq!(insert("a\"b`c\\", Comment), label);
         assert_eq!(insert("a\nb", Comment), None);
@@ -85319,6 +85359,24 @@ mod scope_symbol_completion_quoting_tests {
         let code = "`%zz%` <- function(a, b) a\n`zz b` <- 1\n# zz";
         let items = items_at(&mut WorldState::new(), code, 2, 4);
         assert_eq!(inserted(&items, "zz b"), "zz b");
+    }
+
+    /// The parser doesn't read `get("zz` as a string, so a quoted name there
+    /// could close the string and run code.
+    #[test]
+    fn after_an_unclosed_quote_only_names_safe_in_a_string_are_offered() {
+        let names = "`zz\"); system(\"p8\") #` <- 1\n`zz;system(9)` <- 2\nzz_ok <- 3\n";
+        for last in ["get(\"zz", "f(x, \"zz", "f(x, 'zz"] {
+            let code = format!("{names}{last}");
+            let column = last.len() as u32;
+            let items = items_at(&mut WorldState::new(), &code, 3, column);
+            assert_eq!(inserted(&items, "zz_ok"), "zz_ok", "{last}");
+            let offenders: Vec<_> = items
+                .iter()
+                .filter(|item| item.label.contains("system"))
+                .collect();
+            assert!(offenders.is_empty(), "{last}: {offenders:?}");
+        }
     }
 
     #[test]

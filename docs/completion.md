@@ -29,7 +29,9 @@ A name is offered only where it would exist when the line runs. A variable assig
 | File paths | `.R` and `.r` files and directories inside `source()` strings and path directives |
 | `$` members | Known members after `$`, from assignments and constructors |
 
-A name that isn't a valid bare name, such as `` `zz b` <- 2 ``, is inserted in backticks, so accepting it produces `` `zz b` ``. This covers symbols, package functions, `$` members, and `pkg::` names. Operators such as `%+%` are inserted as they are, except after `$` or `pkg::`. A function declared as `# raven: func pkg::name` is inserted as `pkg::name`. If you've already typed an opening backtick, as in `` `zz ``, a name is inserted without backticks. Inside a string, a name with a quote or a backslash isn't offered. A name isn't offered if it holds a line break. Outside strings and comments, a name also isn't offered if it holds a backtick or backslash other than the backticks that quote it. Parameter names are offered only when they're valid bare names, `...`, or one backtick-quoted name.
+A name that isn't a valid bare name, such as `` `zz b` <- 2 ``, is inserted in backticks, so accepting it produces `` `zz b` ``. This covers symbols, package functions, `$` members, and `pkg::` names. Operators such as `%+%` are inserted as they are, except after `$` or `pkg::`. A function declared as `# raven: func pkg::name` is inserted as `pkg::name`. If you've already typed an opening backtick, as in `` `zz ``, a name is inserted without backticks.
+
+Some names aren't offered where they could break the code around them. Inside a string, a name with a quote or a backslash isn't offered. After a quote that isn't closed yet, as in `get("zz`, only valid bare names without quotes or backslashes are offered. A name isn't offered if it holds a line break. Outside strings and comments, a name also isn't offered if it holds a backtick or backslash other than the backticks that quote it. Parameter names are offered only when they're valid bare names, `...`, or one backtick-quoted name.
 
 ## Position-aware filtering
 
