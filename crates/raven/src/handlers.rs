@@ -25554,7 +25554,8 @@ fn direct_set_ref_class_method_info(function: Lineage, text: &str) -> Option<Ref
     reference_class_info_from_set_ref_class(set_ref_class_call.node(), text)
 }
 
-/// The `argument` whose value is `node` (allowing parentheses around it).
+/// The `argument` whose value is `node`. A parenthesized value such as
+/// `m = (function() ...)` does not match, as before the lineage rewrite.
 fn containing_argument_value<'s, 'tree>(node: Lineage<'s, 'tree>) -> Option<Lineage<'s, 'tree>> {
     let parent = node.parent_lineage()?;
     if parent.node().kind() != "argument" {
@@ -25569,10 +25570,14 @@ fn containing_argument_value<'s, 'tree>(node: Lineage<'s, 'tree>) -> Option<Line
 
 /// The `call` that passes `node` as an argument's value.
 fn call_of_argument_value<'s, 'tree>(node: Lineage<'s, 'tree>) -> Option<Lineage<'s, 'tree>> {
-    let args = containing_argument_value(node)?
+    call_of_argument(containing_argument_value(node)?)
+}
+
+/// The `call` whose argument list holds `arg`.
+fn call_of_argument<'s, 'tree>(arg: Lineage<'s, 'tree>) -> Option<Lineage<'s, 'tree>> {
+    arg.parent_lineage()
+        .filter(|parent| parent.node().kind() == "arguments")?
         .parent_lineage()
-        .filter(|parent| parent.node().kind() == "arguments")?;
-    args.parent_lineage()
         .filter(|parent| parent.node().kind() == "call")
 }
 
@@ -25597,7 +25602,7 @@ fn set_ref_class_call_for_methods_list<'s, 'tree>(
     {
         return None;
     }
-    let parent_call = call_of_argument_value(list_call)?;
+    let parent_call = call_of_argument(arg)?;
     (parent_call
         .node()
         .child_by_field_name("function")
