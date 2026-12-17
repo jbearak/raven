@@ -19,9 +19,14 @@ pub struct LoadedLintr {
     pub warnings: Vec<String>,
 }
 
+/// Read and parse a `.lintr`. Returns `None` if it can't be read or is larger
+/// than `MAX_CONFIG_FILE_BYTES`.
 pub fn load(path: &Path) -> Option<LoadedLintr> {
-    let text = match crate::bounded_read::read_regular_to_string(path) {
-        Ok(t) => t,
+    let text = match crate::bounded_read::read_regular_to_string_with_metadata_capped(
+        path,
+        super::MAX_CONFIG_FILE_BYTES,
+    ) {
+        Ok((t, _)) => t,
         Err(e) => {
             log::warn!(".lintr: cannot read {}: {}", path.display(), e);
             return None;
@@ -39,6 +44,8 @@ pub fn load_str(text: &str) -> LoadedLintr {
     let mut linting = serde_json::Map::new();
     let mut overrides: Vec<Value> = Vec::new();
     let mut unrecognized_constructs = 0usize;
+    // `exclusions:` entries seen across every `exclusions:` field, kept or not.
+    let mut exclusion_entries = 0usize;
     // Whether the file contained a recognized linting-config field (`linters:`
     // or `exclusions:`). This is the "expresses linting intent" signal that
     // gates auto-enable: a recognized field is present even for
@@ -75,7 +82,12 @@ pub fn load_str(text: &str) -> LoadedLintr {
             }
             "exclusions" => {
                 expresses_config = true;
-                apply_exclusions(&value, &mut overrides, &mut unrecognized_constructs);
+                apply_exclusions(
+                    &value,
+                    &mut overrides,
+                    &mut unrecognized_constructs,
+                    &mut exclusion_entries,
+                );
             }
             other => {
                 warnings.push(format!(".lintr: unknown field '{}'; ignoring", other));
@@ -89,6 +101,12 @@ pub fn load_str(text: &str) -> LoadedLintr {
         warnings.push(format!(
             ".lintr: accepted {} continuation line(s) beginning at column 0; lintr's read.dcf requires every continuation line (including the closing `)`) to be indented (\"Regular lines must have a tag\"). Indent them for lintr compatibility.",
             column0_continuation_count,
+        ));
+    }
+    if exclusion_entries > super::MAX_LINTR_EXCLUSIONS {
+        warnings.push(format!(
+            ".lintr: exclusions lists {exclusion_entries} entries; Raven reads the first {} and ignores the rest",
+            super::MAX_LINTR_EXCLUSIONS
         ));
     }
     if unrecognized_constructs > 0 {
@@ -591,7 +609,15 @@ fn disable_rule(
     linting.insert(severity_key.into(), json!("off"));
 }
 
-fn apply_exclusions(body: &str, overrides: &mut Vec<Value>, unrecognized_constructs: &mut usize) {
+/// Turn one `exclusions:` value into a disabled lint override. `entries`
+/// counts file and directory entries across all `exclusions:` fields; those
+/// past `MAX_LINTR_EXCLUSIONS` are counted but not kept.
+fn apply_exclusions(
+    body: &str,
+    overrides: &mut Vec<Value>,
+    unrecognized_constructs: &mut usize,
+    entries: &mut usize,
+) {
     let body = strip_comments(body);
     let body = body.trim();
     let inner = strip_named_call(body, "list").unwrap_or(body);
@@ -609,6 +635,10 @@ fn apply_exclusions(body: &str, overrides: &mut Vec<Value>, unrecognized_constru
         }
         let p = part.trim_matches(|c| c == '"' || c == '\'');
         if p.is_empty() {
+            continue;
+        }
+        *entries += 1;
+        if *entries > super::MAX_LINTR_EXCLUSIONS {
             continue;
         }
         // Exclusion paths map to globset globs matched against the
@@ -3449,6 +3479,62 @@ mod tests {
         assert!(
             out.warnings.is_empty(),
             "a recognized positional style after a named arg must map cleanly: {:?}",
+            out.warnings
+        );
+    }
+
+    #[test]
+    fn lintr_over_one_mib_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join(".lintr");
+        let padding = format!("# {}\n", "x".repeat(1024 * 1024));
+        std::fs::write(
+            &path,
+            format!("linters: linters_with_defaults()\n{padding}"),
+        )
+        .unwrap();
+        assert!(load(&path).is_none());
+
+        std::fs::write(&path, "linters: linters_with_defaults()\n").unwrap();
+        assert!(load(&path).is_some());
+    }
+
+    #[test]
+    fn exclusions_keep_first_1000_entries_and_warn() {
+        let entries: Vec<String> = (0..1_001).map(|i| format!("\"R/f{i}.R\"")).collect();
+        let out = load_str(&format!("exclusions: list({})\n", entries.join(", ")));
+        let overrides = out.settings["linting"]["overrides"].as_array().unwrap();
+        assert_eq!(overrides.len(), 1);
+        let files = overrides[0]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2_000, "two globs per entry");
+        assert_eq!(files[1_998], "R/f999.R");
+        let warning = out
+            .warnings
+            .iter()
+            .find(|w| w.contains("exclusions"))
+            .unwrap_or_else(|| panic!("no exclusions warning in {:?}", out.warnings));
+        assert!(warning.contains("1001"), "{warning}");
+        assert!(warning.contains("1000"), "{warning}");
+    }
+
+    #[test]
+    fn exclusions_cap_spans_repeated_fields() {
+        let first: Vec<String> = (0..600).map(|i| format!("\"a{i}/\"")).collect();
+        let second: Vec<String> = (0..600).map(|i| format!("\"b{i}/\"")).collect();
+        let out = load_str(&format!(
+            "exclusions: list({})\nexclusions: list({})\n",
+            first.join(", "),
+            second.join(", ")
+        ));
+        let overrides = out.settings["linting"]["overrides"].as_array().unwrap();
+        let total: usize = overrides
+            .iter()
+            .map(|o| o["files"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(total, 1_000, "one glob per directory entry");
+        assert!(
+            out.warnings.iter().any(|w| w.contains("1200")),
+            "{:?}",
             out.warnings
         );
     }

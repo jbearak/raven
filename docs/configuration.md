@@ -133,6 +133,20 @@ The rule governs discovery: both the startup scan and files the editor's file wa
 
 </details>
 
+### Limits
+
+Raven reads a `raven.toml` or `.lintr` of up to 1 MiB. A larger file is treated like a malformed one: the editor runs without the project config, and `raven check` and `raven lint` exit with code 2.
+
+Glob lists have limits too, because each glob costs memory and time for every file Raven discovers:
+
+| List | Raven reads |
+|---|---|
+| `[workspace].exclude` | the first 1,000 entries |
+| `files` in `[[linting.overrides]]` | the first 2,000 globs, counted across all entries |
+| `exclusions:` in `.lintr` | the first 1,000 entries |
+
+Raven ignores the rest of a longer list and warns. `raven check` and `raven lint` print the warning. In the editor it goes to the server log, which shows warnings when `raven.trace.server` is `messages` or `verbose`. Real projects stay far below these numbers. They exist so that a cloned repository can't make Raven use gigabytes of memory.
+
 ### Live reload
 
 In the editor, edits to `raven.toml` take effect live for every section: `[workspace]` (`exclude`), `[linting]` (including `overrides`), `[crossFile]`, `[packages]` (including `packageMode`, `watchLibraryPaths`, `watchDebounceMs`), `[diagnostics]`, `[indentation]`, `[symbols]`, `[completion]`, and `[box]`. Open documents re-publish diagnostics automatically, with no restart.

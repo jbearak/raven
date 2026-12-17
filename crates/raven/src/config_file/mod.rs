@@ -3,6 +3,7 @@
 pub mod discovery;
 pub mod discovery_load;
 pub mod exclusions;
+mod glob_groups;
 pub mod lintr_loader;
 pub mod merge;
 pub mod overrides;
@@ -23,6 +24,26 @@ pub use overrides::{
     resolve_lint_for_document,
 };
 pub use toml_loader::load as load_toml;
+
+// Limits on project config. A `raven.toml` or `.lintr` can arrive with a
+// cloned repository and is read in Restricted Mode too, so its size and glob
+// counts are bounded; ordinary configs are far below every limit. Documented in
+// `docs/configuration.md` ("Limits").
+
+/// Largest `raven.toml` or `.lintr` Raven reads. A bigger file fails to load,
+/// like a malformed one.
+pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+
+/// `[workspace].exclude` entries Raven reads; later entries are ignored.
+pub(crate) const MAX_WORKSPACE_EXCLUDE_PATTERNS: usize = 1_000;
+
+/// `files` globs Raven reads across all `[[linting.overrides]]` entries
+/// together; later globs, and overrides left without any, are ignored.
+pub(crate) const MAX_LINT_OVERRIDE_GLOBS: usize = 2 * MAX_LINTR_EXCLUSIONS;
+
+/// `.lintr` `exclusions:` entries Raven reads. Each becomes up to two override
+/// globs, so a capped `.lintr` always fits [`MAX_LINT_OVERRIDE_GLOBS`].
+pub(crate) const MAX_LINTR_EXCLUSIONS: usize = 1_000;
 
 /// Re-run every `parse_*_config` over the merged `(client, project)` JSON
 /// and overwrite the parsed configs on `state`. Idempotent.

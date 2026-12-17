@@ -16,14 +16,18 @@ pub struct LoadedToml {
 }
 
 /// Read `path` as TOML and convert into project-shape JSON. Returns `None`
-/// if the file cannot be read or parsed; warnings are still collected when a
-/// recoverable schema issue is encountered (unknown keys).
+/// if the file cannot be read or parsed, or is larger than
+/// `MAX_CONFIG_FILE_BYTES`; warnings are still collected when a recoverable
+/// schema issue is encountered (unknown keys, over-long glob lists).
 pub fn load(path: &Path) -> Option<LoadedToml> {
     load_with_metadata(path).map(|(loaded, _)| loaded)
 }
 
 pub(super) fn load_with_metadata(path: &Path) -> Option<(LoadedToml, std::fs::Metadata)> {
-    let (text, metadata) = match crate::bounded_read::read_regular_to_string_with_metadata(path) {
+    let (text, metadata) = match crate::bounded_read::read_regular_to_string_with_metadata_capped(
+        path,
+        super::MAX_CONFIG_FILE_BYTES,
+    ) {
         Ok(t) => t,
         Err(e) => {
             log::warn!("raven.toml: cannot read {}: {}", path.display(), e);
@@ -45,6 +49,7 @@ pub fn load_str(text: &str, source_label: &str) -> Option<LoadedToml> {
     let mut json = toml_to_json(toml_value);
     let mut warnings = Vec::new();
     normalize_shared_paths(&mut json, source_label, &mut warnings);
+    cap_glob_lists(&mut json, source_label, &mut warnings);
     if let Value::Object(map) = &json {
         validate_top_level_keys(map, source_label, &mut warnings);
     } else {
@@ -58,6 +63,62 @@ pub fn load_str(text: &str, source_label: &str) -> Option<LoadedToml> {
         settings: json,
         warnings,
     })
+}
+
+/// Truncate `workspace.exclude` to `MAX_WORKSPACE_EXCLUDE_PATTERNS` entries and
+/// the `[[linting.overrides]]` `files` globs to `MAX_LINT_OVERRIDE_GLOBS` in
+/// total, warning about each. Runs after alias normalization, so the
+/// top-level `exclude` alias is capped too. Counts the way the compile
+/// functions do, so they find nothing left to cut.
+fn cap_glob_lists(json: &mut Value, source_label: &str, warnings: &mut Vec<String>) {
+    use super::{MAX_LINT_OVERRIDE_GLOBS, MAX_WORKSPACE_EXCLUDE_PATTERNS};
+
+    if let Some(exclude) = json
+        .get_mut("workspace")
+        .and_then(|workspace| workspace.get_mut("exclude"))
+        .and_then(Value::as_array_mut)
+        && exclude.len() > MAX_WORKSPACE_EXCLUDE_PATTERNS
+    {
+        warnings.push(format!(
+            "{source_label}: workspace.exclude has {} entries; Raven reads the first {MAX_WORKSPACE_EXCLUDE_PATTERNS} and ignores the rest",
+            exclude.len()
+        ));
+        exclude.truncate(MAX_WORKSPACE_EXCLUDE_PATTERNS);
+    }
+
+    let Some(overrides) = json
+        .get_mut("linting")
+        .and_then(|linting| linting.get_mut("overrides"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    fn files_of(entry: &mut Value) -> Option<&mut Vec<Value>> {
+        entry.get_mut("files").and_then(Value::as_array_mut)
+    }
+    let total: usize = overrides
+        .iter()
+        .filter_map(|entry| entry.get("files").and_then(Value::as_array).map(Vec::len))
+        .sum();
+    if total <= MAX_LINT_OVERRIDE_GLOBS {
+        return;
+    }
+    warnings.push(format!(
+        "{source_label}: [[linting.overrides]] lists {total} `files` globs; Raven reads the first {MAX_LINT_OVERRIDE_GLOBS} and ignores the rest"
+    ));
+    let mut budget = MAX_LINT_OVERRIDE_GLOBS;
+    let mut keep = overrides.len();
+    for (index, entry) in overrides.iter_mut().enumerate() {
+        if budget == 0 {
+            keep = index;
+            break;
+        }
+        if let Some(files) = files_of(entry) {
+            files.truncate(budget);
+            budget -= files.len();
+        }
+    }
+    overrides.truncate(keep);
 }
 
 /// Normalize the shared Raven/Sight TOML paths into Raven's existing LSP
@@ -548,5 +609,95 @@ exclude = ["generated/**"]
         assert!(out.settings.get("exclude").is_none());
         assert_eq!(out.warnings.len(), 1);
         assert!(out.warnings[0].contains("replacing it to apply compatibility alias 'exclude'"));
+    }
+
+    fn toml_string_list(prefix: &str, count: usize) -> String {
+        let items: Vec<String> = (0..count).map(|i| format!("\"{prefix}{i}/**\"")).collect();
+        format!("[{}]", items.join(","))
+    }
+
+    #[test]
+    fn raven_toml_over_one_mib_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("raven.toml");
+        let padding = format!("# {}\n", "x".repeat(1024 * 1024));
+        std::fs::write(&path, format!("[linting]\nenabled = true\n{padding}")).unwrap();
+        assert!(load(&path).is_none());
+
+        std::fs::write(&path, "[linting]\nenabled = true\n").unwrap();
+        assert!(load(&path).is_some());
+    }
+
+    #[test]
+    fn workspace_exclude_keeps_first_1000_entries_and_warns() {
+        let text = format!("[workspace]\nexclude = {}\n", toml_string_list("d", 1_001));
+        let out = load_str(&text, "test").unwrap();
+        let exclude = out.settings["workspace"]["exclude"].as_array().unwrap();
+        assert_eq!(exclude.len(), 1_000);
+        assert_eq!(exclude[999], "d999/**");
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        assert!(out.warnings[0].contains("workspace.exclude"));
+        assert!(out.warnings[0].contains("1001"));
+        assert!(out.warnings[0].contains("1000"));
+    }
+
+    #[test]
+    fn root_exclude_alias_is_capped_too() {
+        let text = format!("exclude = {}\n", toml_string_list("d", 1_001));
+        let out = load_str(&text, "test").unwrap();
+        assert_eq!(
+            out.settings["workspace"]["exclude"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1_000
+        );
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn lint_override_globs_keep_first_2000_in_total_and_warn() {
+        let text = format!(
+            "[[linting.overrides]]\nfiles = {}\nenabled = false\n\
+             [[linting.overrides]]\nfiles = {}\nenabled = false\n\
+             [[linting.overrides]]\nfiles = [\"c/**\"]\nenabled = false\n",
+            toml_string_list("a", 1_500),
+            toml_string_list("b", 1_000),
+        );
+        let out = load_str(&text, "test").unwrap();
+        let overrides = out.settings["linting"]["overrides"].as_array().unwrap();
+        assert_eq!(overrides.len(), 2, "the third override has no globs left");
+        assert_eq!(overrides[0]["files"].as_array().unwrap().len(), 1_500);
+        assert_eq!(overrides[1]["files"].as_array().unwrap().len(), 500);
+        assert_eq!(overrides[1]["enabled"], false);
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        assert!(out.warnings[0].contains("linting.overrides"));
+        assert!(out.warnings[0].contains("2501"));
+        assert!(out.warnings[0].contains("2000"));
+    }
+
+    #[test]
+    fn ordinary_glob_lists_are_untouched() {
+        let text = format!(
+            "[workspace]\nexclude = {}\n[[linting.overrides]]\nfiles = {}\nlineLength = 120\n",
+            toml_string_list("d", 1_000),
+            toml_string_list("t", 2_000),
+        );
+        let out = load_str(&text, "test").unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(
+            out.settings["workspace"]["exclude"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1_000
+        );
+        assert_eq!(
+            out.settings["linting"]["overrides"][0]["files"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2_000
+        );
     }
 }

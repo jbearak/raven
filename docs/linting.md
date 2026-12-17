@@ -346,7 +346,7 @@ A `.lintr` `exclusions:` field that lists files and directories, such as `exclus
 | `"R/"` (trailing slash means directory) | `R/**` | every file under `R/` |
 | any other entry (`"R/foo.R"`, `"NAMESPACE"`, `"pkg.Rcheck"`, …) | `<entry>` **and** `<entry>/**` | the path itself if it's a file, or its contents if it's a directory |
 
-Raven resolves exclusions without touching the filesystem, so it can't tell whether a bare entry like `NAMESPACE` (a file) or `pkg.Rcheck` (a directory) is which, and a dot is no help. It emits both an exact and a recursive glob for every entry that doesn't end in `/`. The extra glob only affects a path that doesn't exist, so it is harmless. Add a trailing slash to match directories only.
+Raven resolves exclusions without touching the filesystem, so it can't tell whether a bare entry like `NAMESPACE` (a file) or `pkg.Rcheck` (a directory) is which, and a dot is no help. It emits both an exact and a recursive glob for every entry that doesn't end in `/`. The extra glob only affects a path that doesn't exist, so it is harmless. Add a trailing slash to match directories only. Raven reads the first 1,000 entries; see [Limits](configuration.md#limits).
 
 Not supported: the named line-range form `list("file.R" = 1:10)`, which excludes specific lines, has no Raven equivalent and is ignored with the combined warning. A `=` *inside* a quoted name (such as `"a=b.R"`) is an ordinary filename, not this form.
 

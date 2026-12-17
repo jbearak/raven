@@ -7292,7 +7292,7 @@ async fn complete_startup_without_workspace_scan(
 struct PackageSeedInputSnapshot {
     workspace_root: Option<std::path::PathBuf>,
     generation: u64,
-    exclusion_patterns: Vec<String>,
+    exclusion_patterns: std::sync::Arc<[String]>,
     discovery_revision: u64,
     respect_gitignore: bool,
     workspace_folders: Vec<Url>,
@@ -7308,7 +7308,7 @@ impl PackageSeedInputSnapshot {
         Self {
             workspace_root: state.package_inputs.workspace_root.clone(),
             generation: state.package_input_generation(),
-            exclusion_patterns: exclusions.patterns().to_vec(),
+            exclusion_patterns: exclusions.shared_patterns(),
             discovery_revision: exclusions.discovery_revision(),
             respect_gitignore: exclusions.respect_gitignore(),
             workspace_folders: state.workspace_folders.clone(),
@@ -7337,8 +7337,8 @@ impl PackageSeedInputSnapshot {
     ) -> bool {
         self.workspace_root.as_deref() == Some(root)
             && state.package_inputs.workspace_root == self.workspace_root
-            && state.workspace_exclusions.patterns() == self.exclusion_patterns.as_slice()
-            && exclusions.patterns() == self.exclusion_patterns.as_slice()
+            && state.workspace_exclusions.patterns() == &*self.exclusion_patterns
+            && exclusions.patterns() == &*self.exclusion_patterns
             && state.workspace_exclusions.discovery_revision() == self.discovery_revision
             && exclusions.discovery_revision() == self.discovery_revision
             && state.workspace_exclusions.respect_gitignore() == self.respect_gitignore

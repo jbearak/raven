@@ -1474,6 +1474,18 @@ reproduced against `raven check` before the fix).
   `fs::read` / `read_to_string`. Known limits: a source file over 64 MiB is
   not indexed (and `raven check` reports it as unreadable); an `R/sysdata.rda`
   over 64 MiB contributes no symbol names.
+- **Project config is bounded tighter.** `raven.toml` and `.lintr` are read
+  with a 1 MiB cap, and their glob lists are capped by count
+  (`config_file::MAX_WORKSPACE_EXCLUDE_PATTERNS`, `MAX_LINT_OVERRIDE_GLOBS`,
+  `MAX_LINTR_EXCLUSIONS`). The loaders truncate and return a warning; the
+  compile functions clamp again for other settings layers. Config globs are
+  compiled into shared `GlobSet`s (`config_file::glob_groups`), never one
+  `GlobMatcher` each: a matcher costs tens of KB once used, and
+  `Glob::compile_matcher` panics on a glob over globset's regex size limit.
+  The compiled exclusions and their pattern list are shared through `Arc`.
+  Per-document stamps and cross-file metadata keep
+  `CompiledWorkspaceExclusions::shared_patterns()`, never a copy: a copy per
+  file made 1,000 long globs on 3,000 files take 9 GB.
 - **Writes into the workspace publish by rename and stay inside it.**
   `raven packages fetch` / `freeze` resolve `--workspace` canonically, then
   `resolve_packages_output` (in `cli/packages.rs`) checks, before creating any

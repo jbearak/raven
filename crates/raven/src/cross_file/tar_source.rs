@@ -41,8 +41,9 @@ pub struct TarSourceExpansion {
     pub sources: Vec<ForwardSource>,
     /// Existing and potential membership roots, including symlink targets.
     pub watch_paths: Vec<PathBuf>,
-    /// Project exclusion patterns applied while selecting members.
-    pub exclusion_patterns: Vec<String>,
+    /// Project exclusion patterns applied while selecting members, shared
+    /// with the compiled exclusions.
+    pub exclusion_patterns: std::sync::Arc<[String]>,
     /// Filesystem-derived Shiny context for the enriched file.
     pub shiny_application: Option<ShinyApplicationMetadata>,
     /// Lexical Shiny application directory used for runtime path resolution.
@@ -480,7 +481,7 @@ fn expand_with_search_limit(
     };
     let mut result = TarSourceExpansion {
         watch_paths: shiny.watch_paths,
-        exclusion_patterns: exclusions.patterns().to_vec(),
+        exclusion_patterns: exclusions.shared_patterns(),
         shiny_application: shiny.metadata,
         application_working_directory: shiny.application_working_directory,
         selected_shiny_entry: shiny.selected_entry,
@@ -692,7 +693,7 @@ pub fn reuse_tar_source_expansion(
     workspace_root: Option<&Url>,
     exclusions: &CompiledWorkspaceExclusions,
 ) -> bool {
-    if previous.source_batch_exclusion_patterns.as_slice() != exclusions.patterns() {
+    if *previous.source_batch_exclusion_patterns != *exclusions.patterns() {
         return false;
     }
     if metadata.tar_source_requests != previous.tar_source_requests

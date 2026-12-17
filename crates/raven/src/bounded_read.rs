@@ -131,8 +131,18 @@ pub(crate) fn read_regular_to_string(path: &Path) -> io::Result<String> {
 /// Return metadata from the same handle as the text so permission checks
 /// cannot accidentally inspect a replacement file at the same path.
 pub(crate) fn read_regular_to_string_with_metadata(path: &Path) -> io::Result<(String, Metadata)> {
+    read_regular_to_string_with_metadata_capped(path, MAX_UNTRUSTED_FILE_BYTES)
+}
+
+/// [`read_regular_to_string_with_metadata`] with a cap below
+/// [`MAX_UNTRUSTED_FILE_BYTES`], for files that are never legitimately large
+/// (project config).
+pub(crate) fn read_regular_to_string_with_metadata_capped(
+    path: &Path,
+    cap: u64,
+) -> io::Result<(String, Metadata)> {
     let (file, metadata) = open_regular_file(path)?;
-    let bytes = read_capped(&file, metadata.len(), MAX_UNTRUSTED_FILE_BYTES)?;
+    let bytes = read_capped(&file, metadata.len(), cap)?;
     let text = String::from_utf8(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok((text, metadata))
