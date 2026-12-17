@@ -3348,17 +3348,18 @@ fn budget_check_20000_chained_default_parameters() {
 // ---------------------------------------------------------------------------
 
 /// 1,000 `library()` calls of packages that aren't installed, then 1,000
-/// uses of an undefined name. Each use asked every attached package whether
-/// an installation hidden by an active renv library exports the name, and
-/// each question looked the package up in every library path before checking
-/// whether there was a renv project at all, so `raven check` took two minutes
-/// at 8,000 of each. The question is now answered from memory, and the
-/// library paths are read only for a package the renv overlay lists. Every
-/// use must still be reported.
+/// uses of an undefined name, with eight library paths. Each use asked every
+/// attached package whether an installation hidden by an active renv library
+/// exports the name, and each question looked the package up in every library
+/// path before checking whether there was a renv project at all, so
+/// `raven check` took two minutes at 8,000 of each. The question is now
+/// answered from memory, and the library paths are read only when the renv
+/// overlay says the package exports the name. Every use must still be
+/// reported.
 #[test]
 fn budget_undefined_names_with_1000_attached_missing_packages() {
     const PACKAGES: usize = 1_000;
-    let library = tempfile::tempdir().unwrap();
+    let libraries: Vec<_> = (0..8).map(|_| tempfile::tempdir().unwrap()).collect();
     let workspace = tempfile::tempdir().unwrap();
     let root = Url::from_directory_path(workspace.path().canonicalize().unwrap()).unwrap();
     let mut code: String = (0..PACKAGES)
@@ -3373,7 +3374,12 @@ fn budget_undefined_names_with_1000_attached_missing_packages() {
     state.workspace_scan_complete = true;
     state.workspace_folders.push(root.clone());
     let mut package_library = raven::package_library::PackageLibrary::new_empty();
-    package_library.set_lib_paths(vec![library.path().to_path_buf()]);
+    package_library.set_lib_paths(
+        libraries
+            .iter()
+            .map(|library| library.path().to_path_buf())
+            .collect(),
+    );
     state.package_library = Arc::new(package_library);
     state.package_library_ready = true;
     let uri = root.join("a.R").unwrap();
@@ -3408,23 +3414,23 @@ fn r_on_path() -> bool {
     ok
 }
 
-/// 100 `library()` calls of distinct 7,900-character names. Each name was
+/// 400 `library()` calls of distinct 7,900-character names. Each name was
 /// queried through R, and a name that long fills a query batch alone, so
 /// every call started its own R process: `raven check` took two minutes at
 /// 800 calls. No package can have such a name, since a directory entry holds
 /// at most 255 bytes, so it is now rejected before R is asked. Needs R.
 #[test]
-fn budget_check_100_overlong_package_names() {
+fn budget_check_400_overlong_package_names() {
     if !r_on_path() {
         return;
     }
     let long = "a".repeat(7_900);
-    let code = (0..100)
+    let code = (0..400)
         .map(|i| format!("library({long}{i:04})\n"))
         .collect::<String>()
         + "z <- zz\n";
     let (status, report, elapsed) = check_with_config_and_deadline(
-        "check_100_overlong_package_names",
+        "check_400_overlong_package_names",
         "names.R",
         &code,
         "[packages]\nenabled = true\n",
@@ -3432,8 +3438,8 @@ fn budget_check_100_overlong_package_names() {
     );
     assert_eq!(status.code(), Some(1), "{report}");
     assert!(
-        report.contains("names.R:101:6 warning: zz is not defined"),
+        report.contains("names.R:401:6 warning: zz is not defined"),
         "{report}"
     );
-    assert_within_budget("check_100_overlong_package_names", elapsed, 5000);
+    assert_within_budget("check_400_overlong_package_names", elapsed, 5000);
 }
