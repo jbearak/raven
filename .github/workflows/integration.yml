@@ -334,8 +334,8 @@ jobs:
   # (it is `#![cfg(not(debug_assertions))]`) and is enforced by the
   # time-budgets job instead.
   #
-  # A typical run takes 10-12 minutes, but on busy runners the same commit has
-  # taken 15, so the timeout leaves room for that.
+  # A typical run takes 10-12 minutes, but on busy runners the same code has
+  # taken about 15, so the timeout leaves room for that.
   cargo:
     name: Cargo Tests
     runs-on: ubuntu-latest
