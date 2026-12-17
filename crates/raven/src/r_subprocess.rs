@@ -1045,8 +1045,8 @@ impl RSubprocess {
         &self,
         packages: &[String],
         build_code: fn(&str) -> String,
-        parse: fn(&str) -> Result<std::collections::HashMap<String, Vec<T>>>,
-    ) -> Result<std::collections::HashMap<String, Vec<T>>> {
+        parse: fn(&str) -> Result<PerPackage<T>>,
+    ) -> Result<PerPackage<T>> {
         validate_package_names(packages)?;
         let mut merged = std::collections::HashMap::new();
         for batch in package_name_batches(packages, build_code) {
@@ -1165,6 +1165,9 @@ impl RSubprocess {
         Ok(params)
     }
 }
+
+/// Per-package results of a batched query, keyed by package name.
+type PerPackage<T> = std::collections::HashMap<String, Vec<T>>;
 
 /// Longest `-e` argument R accepts, in bytes after its Unix launcher's
 /// escaping (see [`encoded_e_arg_len`]). Measured on R 4.6.2: 9,998 encoded
