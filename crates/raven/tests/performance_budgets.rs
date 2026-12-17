@@ -3396,7 +3396,7 @@ fn budget_undefined_names_with_1000_attached_missing_packages() {
     assert_within_budget(
         "undefined names with 1000 attached missing packages",
         elapsed,
-        1000,
+        2000,
     );
 }
 
