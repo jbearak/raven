@@ -333,10 +333,13 @@ jobs:
   # silently dropped. performance_budgets compiles to an empty binary in debug
   # (it is `#![cfg(not(debug_assertions))]`) and is enforced by the
   # time-budgets job instead.
+  #
+  # A typical run takes 10-12 minutes, but on busy runners the same code has
+  # taken about 15, so the timeout leaves room for that.
   cargo:
     name: Cargo Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
