@@ -21,9 +21,10 @@ use tower_lsp::lsp_types::{Diagnostic, Url};
 
 use crate::cli::shared::{
     ColorChoice, EXIT_LINT_FAILED, EXIT_OK, EXIT_OPERATOR_ERROR, OutputFormat, SeverityLevel,
-    absolute_path, collect_check_target_paths_with_exclusions, encoding_diagnostic, is_chunk_file,
-    is_jags_file, is_r_file, is_stan_file, parse_color_choice, parse_output_format,
-    parse_severity_level, render, resolve_color_from_env,
+    absolute_path, collect_check_target_paths_with_exclusions, encoding_diagnostic,
+    eprintln_escaped, escape_controls_in_block, is_chunk_file, is_jags_file, is_r_file,
+    is_stan_file, parse_color_choice, parse_output_format, parse_severity_level, render,
+    resolve_color_from_env,
 };
 use crate::handlers::MissingFileChecks;
 use crate::workspace_trust::WorkspaceTrust;
@@ -444,7 +445,7 @@ pub async fn run(args: CheckArgs, trust: WorkspaceTrust) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("raven check: cannot read current directory: {e}");
+            eprintln_escaped!("raven check: cannot read current directory: {e}");
             return EXIT_OPERATOR_ERROR;
         }
     };
@@ -486,7 +487,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
         Err(code) => return code,
     };
     for note in startup_notes {
-        eprintln!("{note}");
+        eprintln_escaped!("{note}");
     }
 
     // CI default: suppress generic missing-package diagnostics because CI
@@ -602,10 +603,10 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
                 // Lock + flush so the footer lands after the diagnostics already
                 // written by `render` and is fully drained before process exit.
                 let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{body}");
+                let _ = writeln!(out, "{}", escape_controls_in_block(&body));
                 let _ = out.flush();
             }
-            FooterStream::Stderr => eprintln!("{body}"),
+            FooterStream::Stderr => eprintln_escaped!("{body}"),
         }
     }
 
@@ -653,7 +654,7 @@ fn build_indexed_state(
         trace_graph: false,
     })?;
     for note in notes {
-        eprintln!("{note}");
+        eprintln_escaped!("{note}");
     }
     Ok(state)
 }
@@ -673,14 +674,14 @@ pub(crate) fn resolve_workspace_root(
     };
     let root = std::fs::canonicalize(&abs_workspace).unwrap_or(abs_workspace);
     if !root.is_dir() {
-        eprintln!(
+        eprintln_escaped!(
             "{command}: workspace is not a directory: {}",
             root.display()
         );
         return Err(EXIT_OPERATOR_ERROR);
     }
     let Ok(workspace_url) = Url::from_file_path(&root) else {
-        eprintln!("{command}: invalid workspace path: {}", root.display());
+        eprintln_escaped!("{command}: invalid workspace path: {}", root.display());
         return Err(EXIT_OPERATOR_ERROR);
     };
     Ok((root, workspace_url))
@@ -997,7 +998,7 @@ fn resolve_project_config_for(
     // settings with the config path they came from.
     let loaded = |warnings: Vec<String>, settings: serde_json::Value, path: PathBuf| {
         for w in warnings {
-            eprintln!("{w}");
+            eprintln_escaped!("{w}");
         }
         Ok((Some(settings), Some(path)))
     };
@@ -1008,7 +1009,7 @@ fn resolve_project_config_for(
         ) {
             Some((explicit_abs, l)) => loaded(l.warnings, l.settings, explicit_abs),
             None => {
-                eprintln!("{command}: failed to load --config {}", explicit.display());
+                eprintln_escaped!("{command}: failed to load --config {}", explicit.display());
                 Err(EXIT_OPERATOR_ERROR)
             }
         };
@@ -1023,7 +1024,7 @@ fn resolve_project_config_for(
             warnings,
         } => loaded(warnings, settings, path),
         crate::config_file::DiscoveredLoad::LoadFailed { path } => {
-            eprintln!("{command}: failed to load {}", path.display());
+            eprintln_escaped!("{command}: failed to load {}", path.display());
             Err(EXIT_OPERATOR_ERROR)
         }
         crate::config_file::DiscoveredLoad::None => Ok((None, None)),
@@ -1067,7 +1068,7 @@ async fn maybe_init_r(
 ) -> (crate::package_library::ShippedDbLoad, Vec<String>) {
     let (shipped_db_load, load_notes, degraded_note, _) = init_r(state, root).await;
     if let Some(note) = degraded_note {
-        eprintln!("raven check: {note}");
+        eprintln_escaped!("raven check: {note}");
     }
     (shipped_db_load, load_notes)
 }
@@ -2106,7 +2107,7 @@ async fn collect_target_diagnostics(
     // is preserved verbatim, so behavior for these is unchanged.
     for path in targets {
         let Ok(uri) = Url::from_file_path(path) else {
-            eprintln!(
+            eprintln_escaped!(
                 "raven check: cannot convert path to URL: {}",
                 path.display()
             );
@@ -2137,7 +2138,7 @@ async fn collect_target_diagnostics(
         let text = match crate::state::read_source(path) {
             Ok(t) => t,
             Err(crate::state::SourceReadError::Io(e)) => {
-                eprintln!("raven check: cannot read {}: {e}", path.display());
+                eprintln_escaped!("raven check: cannot read {}: {e}", path.display());
                 operator_error = true;
                 continue;
             }
@@ -2226,7 +2227,7 @@ fn collect_report_targets_with_exclusions(
                 }
                 // Other file types: silently ignored, matching lint's walk.
             } else {
-                eprintln!("raven check: path does not exist: {}", p.display());
+                eprintln_escaped!("raven check: path does not exist: {}", p.display());
                 *operator_error = true;
             }
         }

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::{fs::OpenOptions, io::Write};
 
-use crate::cli::shared::absolute_path;
+use crate::cli::shared::{absolute_path, eprintln_escaped};
 use crate::package_db::binary_db::{ShippedDb, ShippedDbProvenance, write_shipped_db};
 use crate::package_db::json_db::{
     REPO_DB_SCHEMA_VERSION, RepoDb, RepoDbProvenance, read_repo_db_file,
@@ -603,7 +603,7 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
 
     // Step 7: inform
     if !to_fetch.is_empty() {
-        eprintln!(
+        eprintln_escaped!(
             "Fetching {} package(s) from r-universe: {}",
             to_fetch.len(),
             to_fetch.join(", ")
@@ -664,7 +664,7 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
     // Step 10: renv version-skew warnings
     let pinned = read_renv_lock_package_versions(&root.join("renv.lock")).unwrap_or_default();
     for w in renv_skew_warnings(&fetched_records, &pinned) {
-        eprintln!("{w}");
+        eprintln_escaped!("{w}");
     }
 
     // Step 11: resolved-nowhere warnings
@@ -675,7 +675,7 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
         .collect();
     resolved_nowhere.sort();
     for p in &resolved_nowhere {
-        eprintln!(
+        eprintln_escaped!(
             "warning: package '{p}' could not be resolved from r-universe; it may be \
              GitHub-only, internal, not yet on r-universe, a typo, or the host was unreachable"
         );
@@ -690,7 +690,7 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
     existing_sorted.sort_by(|a, b| a.name.cmp(&b.name));
 
     if merged == existing_sorted {
-        eprintln!("no changes; left {} untouched", out.display());
+        eprintln_escaped!("no changes; left {} untouched", out.display());
     } else {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -712,7 +712,7 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
             packages: merged,
         };
         write_repo_db_file_atomic(&out, &db)?;
-        eprintln!("Wrote {} packages to {}", db.packages.len(), out.display());
+        eprintln_escaped!("Wrote {} packages to {}", db.packages.len(), out.display());
     }
 
     // Step 13: fail-on-missing exit
@@ -822,7 +822,7 @@ pub async fn run_freeze(args: FreezeArgs, trust: WorkspaceTrust) -> Result<(), S
     if let Ok(existing) = read_repo_db_file(&out)
         && existing.packages == records
     {
-        eprintln!("no changes; left {} untouched", out.display());
+        eprintln_escaped!("no changes; left {} untouched", out.display());
         return Ok(());
     }
 
@@ -844,7 +844,7 @@ pub async fn run_freeze(args: FreezeArgs, trust: WorkspaceTrust) -> Result<(), S
         packages: records,
     };
     write_repo_db_file_atomic(&out, &db)?;
-    eprintln!("Wrote {} packages to {}", db.packages.len(), out.display());
+    eprintln_escaped!("Wrote {} packages to {}", db.packages.len(), out.display());
     Ok(())
 }
 
@@ -1211,7 +1211,7 @@ pub async fn run_build_shipped_db(args: BuildShippedDbArgs) -> Result<(), String
         raven_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     write_shipped_db(&args.output, &merged, provenance).map_err(|e| e.to_string())?;
-    eprintln!(
+    eprintln_escaped!(
         "Wrote {} packages to {}",
         merged.len(),
         args.output.display()
@@ -1232,7 +1232,7 @@ pub fn run_validate_shipped_db(args: ValidateShippedDbArgs) -> Result<(), String
             expected
         ));
     }
-    eprintln!(
+    eprintln_escaped!(
         "Validated {}: {} packages; source: {}; snapshot: {}; built by Raven {}",
         args.path.display(),
         records.len(),
@@ -1269,11 +1269,11 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
     let names_bytes = download_asset(&args.base_url, "names.db", MAX_ASSET_BYTES).await?;
     verify_sha256(&names_bytes, &expected)?;
     let installed = install_downloaded_sidecars(&dest_dir, names_bytes)?;
-    eprintln!(
+    eprintln_escaped!(
         "Installed names.db to {}",
         installed.names_db_path.display()
     );
-    eprintln!(
+    eprintln_escaped!(
         "names.db source: {}; snapshot: {}; packages: {}",
         installed.names_db_provenance.source,
         installed.names_db_provenance.snapshot_date,
@@ -1973,7 +1973,7 @@ pub async fn run_build_embedded_base(args: BuildEmbeddedBaseArgs) -> Result<(), 
     pkgs.sort_by(|a, b| a.0.cmp(&b.0));
     let src = emit_embedded_base_source(&pkgs, &r_version);
     std::fs::write(&args.output, src).map_err(|e| e.to_string())?;
-    eprintln!("Wrote embedded base table to {}", args.output.display());
+    eprintln_escaped!("Wrote embedded base table to {}", args.output.display());
     Ok(())
 }
 
