@@ -234,13 +234,14 @@ pub fn namespace_completion_items(
     let replace_range = *replace_range;
     exports
         .into_iter()
-        .map(move |symbol| {
+        .filter_map(move |symbol| {
             // A package can export non-syntactic names (operators like `%>%`,
             // exported S3 methods). Accepting `pkg::%>%` would be invalid R, so
             // the inserted text is backtick-quoted (`pkg::`%>%``) via the shared
-            // completion rule; a syntactic name inserts verbatim.
-            let new_text = crate::handlers::accessor_member_insert_text(&symbol);
-            CompletionItem {
+            // completion rule; a syntactic name inserts verbatim. A name the
+            // rule can't spell safely isn't offered.
+            let new_text = crate::handlers::accessor_member_insert_text(&symbol)?;
+            Some(CompletionItem {
                 label: symbol.clone(),
                 // FUNCTION for every export — the same kind the bare-identifier
                 // package-export path uses. The export set mixes functions,
@@ -264,7 +265,7 @@ pub fn namespace_completion_items(
                     "package": package.clone(),
                 })),
                 ..Default::default()
-            }
+            })
         })
         .collect()
 }
@@ -622,6 +623,33 @@ mod tests {
             }))
         );
         assert_eq!(plain.insert_text, None);
+    }
+
+    #[tokio::test]
+    async fn exports_that_could_inject_code_are_not_offered() {
+        use crate::package_library::PackageInfo;
+        let library = PackageLibrary::new_empty();
+        library
+            .insert_package(PackageInfo::new(
+                "zzpkg".to_string(),
+                std::collections::HashSet::from([
+                    "a;system('p');`b".to_string(),
+                    "`ok b`".to_string(),
+                    "`a`b`".to_string(),
+                    "a\nb".to_string(),
+                    "a\\".to_string(),
+                ]),
+            ))
+            .await;
+        let range = Range::new(Position::new(0, 7), Position::new(0, 7));
+        let ctx = NamespaceCompletionContext::Member {
+            package: "zzpkg".to_string(),
+            internal: false,
+            replace_range: range,
+        };
+        let items = namespace_completion_items(&ctx, &library);
+        let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["`ok b`"], "{items:?}");
     }
 
     #[test]

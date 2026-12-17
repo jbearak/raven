@@ -1008,7 +1008,11 @@ pub fn file_path_completions(
         .as_deref()
         .and_then(|workspace| workspace.canonicalize().ok());
 
-    // 4. List, filter, and merge entries in base-precedence order. Index names
+    // 4. Extract the directory prefix from partial_path (everything up to and
+    // including the last /). It is prepended to completion items.
+    let dir_prefix = extract_directory_component(partial_path);
+
+    // 5. List, filter, and merge entries in base-precedence order. Index names
     // before workspace and spelling filtering: a higher-precedence external
     // symlink, or a name the insert syntax can't spell, must still shadow a
     // lower entry because resolution would select it.
@@ -1035,15 +1039,14 @@ pub fn file_path_completions(
                 continue;
             }
             let shadowed = entry_index.is_shadowed_or_record(&entry.name, base_index, &base_dirs);
-            if !shadowed && entry.is_within_workspace && syntax.can_spell_name(&entry.name) {
+            if !shadowed
+                && entry.is_within_workspace
+                && syntax.can_spell_name(&dir_prefix, &entry.name)
+            {
                 filtered_entries.push((entry.name, entry.is_directory));
             }
         }
     }
-
-    // 5. Extract the directory prefix from partial_path (everything up to and including last /)
-    // This prefix will be prepended to completion items
-    let dir_prefix = extract_directory_component(partial_path);
 
     // 6. Create completion items for each entry
     filtered_entries
@@ -1228,20 +1231,22 @@ enum PathInsertSyntax {
 }
 
 impl PathInsertSyntax {
-    /// Whether a directory entry named `name` can be inserted in this syntax
-    /// and read back unchanged. A control character (newline included) is
-    /// never offered: in a directive it would end the comment line, and no
-    /// ordinary R file name contains one.
-    fn can_spell_name(self, name: &str) -> bool {
+    /// Whether a directory entry named `name`, inserted after `dir_prefix`, can
+    /// be spelled in this syntax and read back unchanged. A control character
+    /// (newline included) is never offered: in a directive it would end the
+    /// comment line, and no ordinary R file name contains one.
+    fn can_spell_name(self, dir_prefix: &str, name: &str) -> bool {
         if name.chars().any(char::is_control) {
             return false;
         }
         match self {
             Self::RString { .. } => true,
             Self::Directive { quote: Some(quote) } => !name.contains(quote),
-            // A leading quote would make the directive parser read a quoted path.
+            // A quote at the start of the path would make the directive parser
+            // read a quoted path.
             Self::Directive { quote: None } => {
-                !name.contains(char::is_whitespace) && !name.starts_with(['"', '\''])
+                let opens_quoted_path = dir_prefix.is_empty() && name.starts_with(['"', '\'']);
+                !name.contains(char::is_whitespace) && !opens_quoted_path
             }
         }
     }
@@ -1291,7 +1296,7 @@ fn escape_string_content(s: &str, quote: char) -> String {
 /// * `is_directory` - Whether this is a directory
 /// * `dir_prefix` - The directory prefix from the partial path (e.g., "../" or "subdir/")
 /// * `syntax` - Where the path is inserted; the caller has already checked
-///   `syntax.can_spell_name(name)`
+///   `syntax.can_spell_name(dir_prefix, name)`
 /// * `path_start` - The position where the path starts (for text_edit range)
 /// * `cursor_position` - The cursor position (end of text_edit range)
 ///
@@ -1512,23 +1517,12 @@ fn extract_file_path_at_position(
     if let Some((full_path, content_start, is_sys_source)) =
         extract_full_source_call_path(tree, content, position)
     {
-        // A computed (folded) argument has no single delimiter; navigation
-        // never spells an insert, so `"` stands in for it.
-        let quote = content
-            .lines()
-            .nth(content_start.line as usize)
-            .and_then(|line| {
-                line[..utf16_column_to_byte_offset(line, content_start.character)]
-                    .chars()
-                    .next_back()
-            })
-            .filter(|c| matches!(c, '"' | '\''))
-            .unwrap_or('"');
+        // Navigation never spells an insert, so the quote is a placeholder.
         let context = FilePathContext::SourceCall {
             partial_path: full_path.clone(),
             content_start,
             is_sys_source,
-            quote,
+            quote: '"',
         };
         return Some((full_path, context));
     }
@@ -1541,7 +1535,8 @@ fn extract_file_path_at_position(
             directive_type,
             partial_path: full_path.clone(),
             path_start,
-            quote: directive_path_at_cursor(content, position)?.quote,
+            // Navigation never spells an insert, so the quote is a placeholder.
+            quote: None,
         };
         return Some((full_path, context));
     }
@@ -2046,6 +2041,25 @@ mod tests {
                 assert_eq!(metadata.sources[0].path, item.label, "{completed}");
             }
         }
+    }
+
+    /// Only a quote at the start of an unquoted directive path opens a quoted
+    /// one, so a name with a leading quote is offered after a directory.
+    #[cfg(unix)]
+    #[test]
+    fn unquoted_directive_offers_a_leading_quote_name_after_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join("dir").join("'lead.R"), "").unwrap();
+
+        let code = "# raven: source dir/";
+        let items = completions_at_end(dir.path(), code);
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["'lead.R"]);
+        let completed = apply_ascii_completion_edit(code, &items[0]);
+        let metadata = crate::cross_file::extract_metadata(&completed);
+        assert_eq!(metadata.sources.len(), 1, "{completed}");
+        assert_eq!(metadata.sources[0].path, "dir/'lead.R", "{completed}");
     }
 
     #[test]

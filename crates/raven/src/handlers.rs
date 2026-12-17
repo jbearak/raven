@@ -27374,17 +27374,30 @@ pub(crate) fn is_r_identifier_continue_byte(byte: u8) -> bool {
     is_r_identifier_start_byte(byte) || byte.is_ascii_digit()
 }
 
-/// Completion insert text for a member name: the name verbatim when it is a
-/// syntactic R name (or already carries backticks), otherwise backtick-quoted so
-/// the accepted completion is valid R (`obj$`my var``, `pkg::`%>%``). Shared by
-/// the `$`/`@` member path and the `pkg::` namespace path (`namespace_completion`)
-/// so both quote non-syntactic names by the one [`crate::r_names`] rule.
-pub(crate) fn accessor_member_insert_text(name: &str) -> String {
-    if crate::r_names::is_syntactic_r_name(name) || name.contains('`') {
-        name.to_string()
-    } else {
-        format!("`{name}`")
+/// Completion insert text for a member name, or `None` when the name must not
+/// be offered: the name verbatim when it is a syntactic R name (or already one
+/// backtick-quoted token), otherwise backtick-quoted so the accepted completion
+/// is valid R (`obj$`my var``, `pkg::`%>%``). Shared by the `$`/`@` member path
+/// and the `pkg::` namespace path (`namespace_completion`) so both quote
+/// non-syntactic names by the one [`crate::r_names`] rule.
+///
+/// Member names come from workspace code (`x[["a;system('p');`b"]] <- 1`), so
+/// a name with a control character is dropped, and so is one that holds a
+/// backtick or a backslash anywhere but as the delimiters of one backtick
+/// token: R reads escapes inside backticks, so wrapping such a name would end
+/// the token early or name something else.
+pub(crate) fn accessor_member_insert_text(name: &str) -> Option<String> {
+    if name.chars().any(char::is_control) {
+        return None;
     }
+    if crate::r_names::is_syntactic_r_name(name) {
+        return Some(name.to_string());
+    }
+    let inner = unquote_backtick_name(name).unwrap_or(name);
+    if inner.contains(['`', '\\']) {
+        return None;
+    }
+    Some(format!("`{inner}`"))
 }
 
 /// Whether a scope symbol name is inserted at an identifier position as it is:
@@ -27403,16 +27416,23 @@ fn scope_symbol_inserts_bare(name: &str) -> bool {
 enum SymbolInsertContext {
     /// An ordinary identifier position.
     Code,
-    /// Right after a backtick that opens a quoted name (`` `zz| `` or
-    /// `` `zz|` ``).
-    OpenBacktick,
+    /// Inside a backtick-quoted name being typed (`` `my zz| `` or
+    /// `` `my zz|` ``). `replace` runs from the opening backtick to the cursor,
+    /// or past a closing backtick right after the cursor, so an accepted name
+    /// replaces the whole typed token.
+    OpenBacktick { replace: Range },
     /// Inside a string literal or a comment.
     StringOrComment,
 }
 
 impl SymbolInsertContext {
-    /// Classify the cursor using the syntax tree, so a backtick or quote on
-    /// an earlier line of a multi-line string isn't mistaken for code.
+    /// Classify the cursor. The syntax tree decides whether the cursor, or a
+    /// backtick before it on the line, is in a string or a comment, so a quote
+    /// on an earlier line of a multi-line string isn't mistaken for code. The
+    /// backticks left on the line before the cursor then pair up in order
+    /// (an escaped one inside a name doesn't count): an odd count means the
+    /// last one opens a name the cursor is inside. A backtick name that starts
+    /// on an earlier line isn't seen.
     fn at(tree: &tree_sitter::Tree, text: &str, position: Position) -> Self {
         let line_idx = position.line as usize;
         let Some(line) = text.lines().nth(line_idx) else {
@@ -27423,24 +27443,62 @@ impl SymbolInsertContext {
             return Self::StringOrComment;
         }
         let bytes = line.as_bytes();
-        let mut token_start = cursor_byte;
-        while token_start > 0 && is_r_identifier_continue_byte(bytes[token_start - 1]) {
-            token_start -= 1;
+        let mut open = None;
+        for index in 0..cursor_byte {
+            if bytes[index] != b'`'
+                || open.is_some() && index > 0 && bytes[index - 1] == b'\\'
+                // Inspects the byte before its argument: the backtick itself.
+                || position_in_string_or_comment(tree, line_idx, index + 1)
+            {
+                continue;
+            }
+            open = if open.is_some() { None } else { Some(index) };
         }
-        // `position_in_string_or_comment` inspects the byte before its
-        // argument, so this asks about the backtick itself.
-        if token_start > 0
-            && bytes[token_start - 1] == b'`'
-            && !position_in_string_or_comment(tree, line_idx, token_start)
-        {
-            Self::OpenBacktick
+        let Some(open) = open else {
+            return Self::Code;
+        };
+        let end = if bytes.get(cursor_byte) == Some(&b'`') {
+            cursor_byte + 1
         } else {
-            Self::Code
+            cursor_byte
+        };
+        let column = |byte: usize| line[..byte].encode_utf16().count() as u32;
+        Self::OpenBacktick {
+            replace: Range::new(
+                Position::new(position.line, column(open)),
+                Position::new(position.line, column(end)),
+            ),
         }
     }
 }
 
-/// Completion insert text for a scope symbol, or `None` when the symbol must
+/// How an offered symbol is spelled in the buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SymbolInsert {
+    /// The label, as it is.
+    Label,
+    /// This text instead of the label.
+    Text(String),
+    /// This edit, which replaces an opened backtick name.
+    Edit(TextEdit),
+}
+
+impl SymbolInsert {
+    fn apply(self, item: &mut CompletionItem) {
+        match self {
+            Self::Label => {}
+            Self::Text(text) => item.insert_text = Some(text),
+            Self::Edit(edit) => {
+                // The client filters on the text from the edit's start to the
+                // cursor, which includes the opening backtick.
+                item.filter_text = Some(edit.new_text.clone());
+                item.text_edit = Some(CompletionTextEdit::Edit(edit));
+            }
+        }
+    }
+}
+
+/// How a scope symbol or package export is inserted, or `None` when it must
 /// not be offered.
 ///
 /// Symbol names come from workspace files, so they are untrusted: the name of a
@@ -27450,29 +27508,34 @@ impl SymbolInsertContext {
 /// - A name with a control character (a newline, say) is dropped.
 /// - Inside a string or a comment only syntactic names are offered: there a
 ///   backtick doesn't quote, and a quote in the name could end the string.
-/// - A bare-insertable name ([`scope_symbol_inserts_bare`]) is inserted as it
-///   is: `Some(None)`, so the label is the insert text.
-/// - Any other name is backtick-quoted (`` `zz b` ``) unless the cursor is
-///   right after an opening backtick, where the bare name completes it.
-/// - A name that needs backticks but contains a backtick or a backslash is
-///   dropped. The scope keeps a backtick definition's raw inner text
-///   (`` `a\`b` `` stores ``a\`b``) but a string definition's decoded value
-///   (`assign("a`b", 1)` stores ``a`b``), so no single escaping is right for
-///   both, and neither spelling is worth guessing at.
-fn scope_symbol_insert_text(name: &str, context: SymbolInsertContext) -> Option<Option<String>> {
+/// - A name with a backtick or a backslash is dropped. The scope keeps a
+///   backtick definition's raw inner text (`` `a\`b` `` stores ``a\`b``) but a
+///   string definition's decoded value (`assign("a`b", 1)` stores ``a`b``), so
+///   no single escaping is right for both, and neither spelling is worth
+///   guessing at. This holds for `%op%` names too, which can be typed after a
+///   backtick.
+/// - After an opening backtick, the edit replaces the typed token with the
+///   backtick-quoted name (`` `my zz b` ``).
+/// - Otherwise a bare-insertable name ([`scope_symbol_inserts_bare`]) is
+///   inserted as it is, and any other name backtick-quoted.
+fn scope_symbol_insert_text(name: &str, context: SymbolInsertContext) -> Option<SymbolInsert> {
     if name.chars().any(char::is_control) {
         return None;
     }
     if context == SymbolInsertContext::StringOrComment {
-        return crate::r_names::is_syntactic_r_name(name).then_some(None);
-    }
-    if scope_symbol_inserts_bare(name) {
-        return Some(None);
+        return crate::r_names::is_syntactic_r_name(name).then_some(SymbolInsert::Label);
     }
     if name.contains(['`', '\\']) {
         return None;
     }
-    Some((context == SymbolInsertContext::Code).then(|| format!("`{name}`")))
+    Some(match context {
+        SymbolInsertContext::OpenBacktick { replace } => SymbolInsert::Edit(TextEdit {
+            range: replace,
+            new_text: format!("`{name}`"),
+        }),
+        _ if scope_symbol_inserts_bare(name) => SymbolInsert::Label,
+        _ => SymbolInsert::Text(format!("`{name}`")),
+    })
 }
 
 /// Render a container path for completion-item detail text, e.g.
@@ -27509,11 +27572,11 @@ fn dollar_member_completion_items(
         let label = unquote_backtick_name(&candidate.name).unwrap_or(&candidate.name);
         context.typed_prefix.is_empty() || label.starts_with(&context.typed_prefix)
     })
-    .map(|candidate| {
+    .filter_map(|candidate| {
         let label = unquote_backtick_name(&candidate.name)
             .unwrap_or(&candidate.name)
             .to_string();
-        let new_text = accessor_member_insert_text(&label);
+        let new_text = accessor_member_insert_text(&label)?;
         let detail = if candidate.uri == *uri {
             format!("member of {}", rendered_path)
         } else {
@@ -27521,7 +27584,7 @@ fn dollar_member_completion_items(
                 compute_relative_path(&candidate.uri, state.workspace_folders.first());
             format!("member of {} from {}", rendered_path, relative_path)
         };
-        CompletionItem {
+        Some(CompletionItem {
             label: label.clone(),
             kind: Some(CompletionItemKind::FIELD),
             detail: Some(detail),
@@ -27532,7 +27595,7 @@ fn dollar_member_completion_items(
                 new_text,
             })),
             ..Default::default()
-        }
+        })
     })
     .collect()
 }
@@ -27549,7 +27612,7 @@ fn push_scoped_symbol_completion(
     if seen_names.contains(name) {
         return;
     }
-    let Some(insert_text) = scope_symbol_insert_text(name, insert_context) else {
+    let Some(insert) = scope_symbol_insert_text(name, insert_context) else {
         return;
     };
 
@@ -27563,18 +27626,19 @@ fn push_scoped_symbol_completion(
     ) {
         let name_string = name.to_string();
         seen_names.insert(name_string.clone());
-        items.push(CompletionItem {
+        let mut item = CompletionItem {
             label: name_string.clone(),
             kind: Some(CompletionItemKind::FUNCTION),
             detail: Some(format!("{{{package}}}")),
-            insert_text,
             sort_text: Some(format!("{}{}", SORT_PREFIX_PACKAGE, name_string)),
             data: Some(serde_json::json!({
                 "topic": exported.as_ref(),
                 "package": package,
             })),
             ..Default::default()
-        });
+        };
+        insert.apply(&mut item);
+        items.push(item);
         return;
     }
 
@@ -27648,15 +27712,16 @@ fn push_scoped_symbol_completion(
         None
     };
 
-    items.push(CompletionItem {
+    let mut item = CompletionItem {
         label: name_string.clone(),
         kind: Some(kind),
         detail,
-        insert_text,
         sort_text: Some(format!("{}{}", sort_prefix, name_string)),
         data,
         ..Default::default()
-    });
+    };
+    insert.apply(&mut item);
+    items.push(item);
 }
 
 pub fn completion(
@@ -27901,6 +27966,11 @@ pub fn completion(
             if seen_names.contains(&export_name) {
                 continue; // Local definitions take precedence
             }
+            // Export names are untrusted too: a load_all() internal comes from
+            // the workspace's own R/ files.
+            let Some(insert) = scope_symbol_insert_text(&export_name, insert_context) else {
+                continue;
+            };
             seen_names.insert(export_name.clone());
 
             // Requirement 9.3: Show all packages that export this symbol
@@ -27919,17 +27989,19 @@ pub fn completion(
                             .package_name
                             .as_deref(),
                     );
-                    items.push(CompletionItem {
+                    let mut item = CompletionItem {
                         label: export_name.clone(),
                         kind: Some(CompletionItemKind::FUNCTION),
                         detail: Some(owner_display),
                         sort_text: Some(format!("{}{}", SORT_PREFIX_PACKAGE, export_name)),
                         ..Default::default()
-                    });
+                    };
+                    insert.clone().apply(&mut item);
+                    items.push(item);
                     continue;
                 }
                 // Requirement 9.2: Include package name in detail field (e.g., "{dplyr}")
-                items.push(CompletionItem {
+                let mut item = CompletionItem {
                     label: export_name.clone(),
                     kind: Some(CompletionItemKind::FUNCTION),
                     detail: Some(format!("{{{}}}", package_name)),
@@ -27940,7 +28012,9 @@ pub fn completion(
                         "package": package_name,
                     })),
                     ..Default::default()
-                });
+                };
+                insert.clone().apply(&mut item);
+                items.push(item);
             }
         }
     }
@@ -27998,15 +28072,8 @@ pub fn completion(
             crate::completion_context::detect_function_call_context(tree, &text, position);
         if let Some(ctx) = call_context {
             let token = get_token_at_cursor(&text, position);
-            let param_items = get_parameter_completions(
-                state,
-                uri,
-                &ctx.function_name,
-                ctx.namespace.as_deref(),
-                ctx.is_internal,
-                &token,
-                position,
-            );
+            let param_items =
+                get_parameter_completions(state, uri, &ctx, &token, position, insert_context);
             // Prepend parameter items so they appear first in the list
             items.splice(0..0, param_items);
         }
@@ -28070,22 +28137,27 @@ fn get_token_at_cursor(text: &str, position: Position) -> String {
 /// using case-insensitive substring matching against the current token, and formats
 /// each as a `CompletionItem` with appropriate sort prefix, kind, and metadata.
 ///
+/// A workspace function's parameter names are its source text, backticks
+/// included, so a name with a control character (a backtick name spanning
+/// lines) isn't offered. After an opening backtick (`` f(`my|`) ``) the item
+/// replaces the typed token, so the backticks aren't doubled.
+///
 /// Requirements: 2.2, 2.3, 2.6, 5.1-5.7, 6.1-6.6
 fn get_parameter_completions(
     state: &WorldState,
     uri: &Url,
-    function_name: &str,
-    namespace: Option<&str>,
-    is_internal: bool,
+    call: &crate::completion_context::FunctionCallContext,
     token: &str,
     position: Position,
+    insert_context: SymbolInsertContext,
 ) -> Vec<CompletionItem> {
+    let function_name = call.function_name.as_str();
     let signature = match crate::parameter_resolver::resolve(
         state,
         &state.signature_cache,
         function_name,
-        namespace,
-        is_internal,
+        call.namespace.as_deref(),
+        call.is_internal,
         uri,
         position,
     ) {
@@ -28113,13 +28185,23 @@ fn get_parameter_completions(
                 p.name.to_lowercase().contains(&token_lower)
             }
         })
-        .map(|(idx, p)| {
+        .filter(|(_, p)| !p.name.chars().any(char::is_control))
+        .filter_map(|(idx, p)| {
             // For `...`, insert as-is (no ` = `) since `... = value` is invalid R.
             // For all other params, append ` = ` for convenience.
-            let insert = if p.is_dots {
-                p.name.clone()
-            } else {
-                format!("{} = ", p.name)
+            let suffix = if p.is_dots { "" } else { " = " };
+            let insert = match insert_context {
+                SymbolInsertContext::OpenBacktick { replace } => {
+                    let bare = unquote_backtick_name(&p.name).unwrap_or(&p.name);
+                    if p.is_dots || bare.contains(['`', '\\']) {
+                        return None;
+                    }
+                    SymbolInsert::Edit(TextEdit {
+                        range: replace,
+                        new_text: format!("`{bare}`{suffix}"),
+                    })
+                }
+                _ => SymbolInsert::Text(format!("{}{suffix}", p.name)),
             };
 
             let detail = Some("parameter".to_string());
@@ -28127,17 +28209,18 @@ fn get_parameter_completions(
             // Build the data JSON for completionItem/resolve
             let data = build_parameter_data(&p.name, function_name, &signature.source);
 
-            CompletionItem {
+            let mut item = CompletionItem {
                 label: p.name.clone(),
                 kind: Some(CompletionItemKind::VARIABLE),
                 detail,
-                insert_text: Some(insert),
                 insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
                 // Sort by index (0-001, 0-002) to preserve definition order
                 sort_text: Some(format!("{}{:03}", SORT_PREFIX_PARAM, idx)),
                 data,
                 ..Default::default()
-            }
+            };
+            insert.apply(&mut item);
+            Some(item)
         })
         .collect()
 }
@@ -84962,6 +85045,42 @@ mod load_all_owner_display_tests {
             item.data
         );
     }
+
+    /// A load_all() internal's name comes from the workspace's own R/ files, so
+    /// completion quotes it, or drops it when no quoting is safe (L10-1).
+    #[tokio::test]
+    async fn completion_load_all_internal_names_are_quoted_or_dropped() {
+        use tower_lsp::lsp_types::CompletionResponse;
+
+        let mut state = state_with_named_pkg(
+            &["zz; system(\"x\")", "zz`; system(\"y\"); `", "zz_fn"],
+            "mypkg",
+        );
+        let caller = open_doc(
+            &mut state,
+            "file:///work/pkg/explore.R",
+            "pkgload::load_all()\nzz\n",
+        )
+        .await;
+        let Some(CompletionResponse::Array(items)) =
+            super::completion(&state, &caller, Position::new(1, 2), None)
+        else {
+            panic!("expected completion items");
+        };
+        let insert_text = |label: &str| {
+            let item = items
+                .iter()
+                .find(|item| item.label == label)
+                .unwrap_or_else(|| panic!("no completion labelled {label:?}"));
+            item.insert_text.clone()
+        };
+        assert_eq!(
+            insert_text("zz; system(\"x\")").as_deref(),
+            Some("`zz; system(\"x\")`")
+        );
+        assert_eq!(insert_text("zz_fn"), None);
+        assert!(items.iter().all(|item| !item.label.contains("\"y\"")));
+    }
 }
 
 #[cfg(test)]
@@ -85023,12 +85142,12 @@ mod scope_symbol_completion_quoting_tests {
     }
 
     #[test]
-    fn inside_an_opened_backtick_the_bare_name_is_inserted() {
-        let items = items_at_end("`zz3 b` <- 2\nx <- `zz");
-        assert_eq!(inserted(&items, "zz3 b"), "zz3 b");
+    fn inside_an_opened_backtick_the_typed_token_is_replaced() {
+        let code = "`zz3 b` <- 2\nx <- `zz";
+        assert_eq!(accept_label(code, 1, 8, "zz3 b"), "x <- `zz3 b`");
         // A backtick inside a string literal opens nothing.
-        let items = items_at_end("`zz3 b` <- 2\nx <- \"`\"; zz");
-        assert_eq!(inserted(&items, "zz3 b"), "`zz3 b`");
+        let code = "`zz3 b` <- 2\nx <- \"`\"; zz";
+        assert_eq!(accept_label(code, 1, 12, "zz3 b"), "x <- \"`\"; `zz3 b`");
     }
 
     #[test]
@@ -85037,9 +85156,23 @@ mod scope_symbol_completion_quoting_tests {
             let tree = crate::parser_pool::parse_r(code).unwrap();
             SymbolInsertContext::at(&tree, code, Position::new(line, column))
         };
-        assert_eq!(at("x <- `zz", 0, 8), SymbolInsertContext::OpenBacktick);
-        // Before the closing backtick of `zz`.
-        assert_eq!(at("x <- `zz`", 0, 8), SymbolInsertContext::OpenBacktick);
+        let open = |line: u32, start: u32, end: u32| SymbolInsertContext::OpenBacktick {
+            replace: Range::new(Position::new(line, start), Position::new(line, end)),
+        };
+        assert_eq!(at("x <- `zz", 0, 8), open(0, 5, 8));
+        // Before the closing backtick of `zz`, which the edit replaces too.
+        assert_eq!(at("x <- `zz`", 0, 8), open(0, 5, 9));
+        assert_eq!(at("x <- `my zz", 0, 11), open(0, 5, 11));
+        // Columns are UTF-16.
+        assert_eq!(at("`é` + `😀 zz", 0, 12), open(0, 6, 12));
+        // Quotes and `#` inside an opened name are part of it.
+        assert_eq!(at("x <- `it's # zz", 0, 15), open(0, 5, 15));
+        // A string before the name, holding a backtick.
+        assert_eq!(at("x <- \"`\"; `zz", 0, 13), open(0, 10, 13));
+        // An escaped backtick inside a name doesn't close it.
+        assert_eq!(at("x <- `a\\`b zz", 0, 13), open(0, 5, 13));
+        assert_eq!(at("x <- `a b`; zz", 0, 14), SymbolInsertContext::Code);
+        assert_eq!(at("x <- `a b`", 0, 10), SymbolInsertContext::Code);
         assert_eq!(at("x <- zz", 0, 7), SymbolInsertContext::Code);
         assert_eq!(at("x <- \"`\"; zz", 0, 12), SymbolInsertContext::Code);
         // A backtick on an earlier line of a multi-line string opens nothing.
@@ -85059,25 +85192,54 @@ mod scope_symbol_completion_quoting_tests {
 
     #[test]
     fn scope_symbol_insert_text_rules() {
-        use SymbolInsertContext::{Code, OpenBacktick, StringOrComment};
-        assert_eq!(scope_symbol_insert_text("zz", Code), Some(None));
-        assert_eq!(scope_symbol_insert_text("%in%", Code), Some(None));
+        use SymbolInsertContext::{Code, StringOrComment};
+        let text = |text: &str| Some(SymbolInsert::Text(text.to_string()));
         assert_eq!(
-            scope_symbol_insert_text("%x", Code),
-            Some(Some("`%x`".to_string()))
+            scope_symbol_insert_text("zz", Code),
+            Some(SymbolInsert::Label)
         );
         assert_eq!(
-            scope_symbol_insert_text(".2way", Code),
-            Some(Some("`.2way`".to_string()))
+            scope_symbol_insert_text("%in%", Code),
+            Some(SymbolInsert::Label)
         );
-        assert_eq!(scope_symbol_insert_text("zz b", OpenBacktick), Some(None));
+        assert_eq!(scope_symbol_insert_text("%x", Code), text("`%x`"));
+        assert_eq!(scope_symbol_insert_text(".2way", Code), text("`.2way`"));
+        let replace = Range::new(Position::new(0, 5), Position::new(0, 8));
+        let open = SymbolInsertContext::OpenBacktick { replace };
+        assert_eq!(
+            scope_symbol_insert_text("zz b", open),
+            Some(SymbolInsert::Edit(TextEdit {
+                range: replace,
+                new_text: "`zz b`".to_string(),
+            }))
+        );
+        assert_eq!(scope_symbol_insert_text("%ab`cd%", Code), None);
+        assert_eq!(scope_symbol_insert_text("%ab`cd%", open), None);
+        assert_eq!(scope_symbol_insert_text("%a\\%", Code), None);
         assert_eq!(scope_symbol_insert_text("a`b", Code), None);
         assert_eq!(scope_symbol_insert_text("a\\b", Code), None);
         assert_eq!(scope_symbol_insert_text("a\nb", Code), None);
         assert_eq!(scope_symbol_insert_text("%a\n%", Code), None);
-        assert_eq!(scope_symbol_insert_text("zz", StringOrComment), Some(None));
+        assert_eq!(
+            scope_symbol_insert_text("zz", StringOrComment),
+            Some(SymbolInsert::Label)
+        );
         assert_eq!(scope_symbol_insert_text("zz b", StringOrComment), None);
         assert_eq!(scope_symbol_insert_text("%\"%", StringOrComment), None);
+    }
+
+    #[test]
+    fn accessor_member_insert_text_rules() {
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(accessor_member_insert_text("zz"), some("zz"));
+        assert_eq!(accessor_member_insert_text("ok b"), some("`ok b`"));
+        assert_eq!(accessor_member_insert_text("`ok b`"), some("`ok b`"));
+        assert_eq!(accessor_member_insert_text("%>%"), some("`%>%`"));
+        assert_eq!(accessor_member_insert_text("a;system('p');`b"), None);
+        assert_eq!(accessor_member_insert_text("`a`b`"), None);
+        assert_eq!(accessor_member_insert_text("`"), None);
+        assert_eq!(accessor_member_insert_text("a\\"), None);
+        assert_eq!(accessor_member_insert_text("a\nb"), None);
     }
 
     #[test]
@@ -85097,6 +85259,164 @@ mod scope_symbol_completion_quoting_tests {
         assert_eq!(
             inserted(&items, "zz; system(\"p7\")"),
             "`zz; system(\"p7\")`"
+        );
+    }
+
+    /// Completion items with the cursor at (`line`, `column`) of `code`.
+    fn items_at(state: &mut WorldState, code: &str, line: u32, column: u32) -> Vec<CompletionItem> {
+        let uri = Url::parse("file:///test.R").unwrap();
+        state
+            .documents
+            .insert(uri.clone(), Document::new(code, None));
+        match completion(state, &uri, Position::new(line, column), None) {
+            Some(CompletionResponse::Array(items)) => items,
+            other => panic!("expected completion array, got {other:?}"),
+        }
+    }
+
+    /// Line `line` of `code` after accepting `item` with the cursor at
+    /// (`line`, `column`). Without a `text_edit`, the client replaces the word
+    /// before the cursor, by the R `wordPattern` in
+    /// `editors/vscode/language-configuration.json`.
+    fn accept(code: &str, line: u32, column: u32, item: &CompletionItem) -> String {
+        use tower_lsp::lsp_types::CompletionTextEdit;
+        let text = code.lines().nth(line as usize).unwrap();
+        let to_byte = |character: u32| utf16_column_to_byte_offset(text, character);
+        let (start, end, new_text) = match &item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => {
+                assert_eq!((edit.range.start.line, edit.range.end.line), (line, line));
+                assert!(edit.range.start.character <= column && column <= edit.range.end.character);
+                (
+                    to_byte(edit.range.start.character),
+                    to_byte(edit.range.end.character),
+                    edit.new_text.clone(),
+                )
+            }
+            Some(other) => panic!("unexpected edit {other:?}"),
+            None => {
+                let end = to_byte(column);
+                let start = text[..end]
+                    .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+                    .len();
+                let new_text = item
+                    .insert_text
+                    .clone()
+                    .unwrap_or_else(|| item.label.clone());
+                (start, end, new_text)
+            }
+        };
+        format!("{}{}{}", &text[..start], new_text, &text[end..])
+    }
+
+    fn find<'a>(items: &'a [CompletionItem], label: &str) -> &'a CompletionItem {
+        items
+            .iter()
+            .find(|item| item.label == label)
+            .unwrap_or_else(|| panic!("no completion labelled {label:?}"))
+    }
+
+    /// Line `line` after accepting `label` with the cursor at (`line`, `column`).
+    fn accept_label(code: &str, line: u32, column: u32, label: &str) -> String {
+        let items = items_at(&mut WorldState::new(), code, line, column);
+        accept(code, line, column, find(&items, label))
+    }
+
+    #[test]
+    fn an_opened_backtick_name_with_a_space_completes_to_one_quoted_name() {
+        let code = "`my zz b` <- 1\nzz_ok <- 2\nx <- `my zz";
+        assert_eq!(accept_label(code, 2, 11, "my zz b"), "x <- `my zz b`");
+        // The editor has already closed the backtick.
+        let code = "`my zz b` <- 1\nx <- `my zz`";
+        assert_eq!(accept_label(code, 1, 11, "my zz b"), "x <- `my zz b`");
+        // A non-ASCII name.
+        let code = "`é zz b` <- 1\nx <- `é zz";
+        assert_eq!(accept_label(code, 1, 10, "é zz b"), "x <- `é zz b`");
+        // A syntactic name typed after a backtick.
+        let code = "zz_ok <- 2\nx <- `zz";
+        assert_eq!(accept_label(code, 1, 8, "zz_ok"), "x <- `zz_ok`");
+    }
+
+    #[test]
+    fn plain_identifier_completion_is_unchanged() {
+        let code = "`zz3 b` <- 2\nzz_ok <- 1\nx <- `a b` + zz";
+        assert_eq!(accept_label(code, 2, 15, "zz_ok"), "x <- `a b` + zz_ok");
+        assert_eq!(accept_label(code, 2, 15, "zz3 b"), "x <- `a b` + `zz3 b`");
+    }
+
+    #[test]
+    fn a_closing_backtick_before_the_cursor_opens_nothing() {
+        let tree = crate::parser_pool::parse_r("x <- `a b`").unwrap();
+        assert_eq!(
+            SymbolInsertContext::at(&tree, "x <- `a b`", Position::new(0, 10)),
+            SymbolInsertContext::Code
+        );
+    }
+
+    #[test]
+    fn an_operator_name_with_a_backtick_is_not_offered() {
+        for (code, column) in [
+            ("assign(\"%ab`cd%\", 1)\nx <- `%a", 8),
+            ("assign(\"%ab`cd%\", 1)\nx <- %a", 7),
+        ] {
+            let items = items_at(&mut WorldState::new(), code, 1, column);
+            assert!(items.iter().all(|item| item.label != "%ab`cd%"), "{code:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn package_exports_are_quoted_or_dropped() {
+        use crate::package_library::PackageInfo;
+        let mut state = WorldState::new();
+        state.workspace_scan_complete = true;
+        state.cross_file_config.packages_enabled = true;
+        state
+            .package_library
+            .insert_package(PackageInfo::new(
+                "zzpkg".to_string(),
+                std::collections::HashSet::from([
+                    "zz b".to_string(),
+                    "zz_fn".to_string(),
+                    "%zz%".to_string(),
+                    "zz`; system('p'); `".to_string(),
+                ]),
+            ))
+            .await;
+        let code = "library(zzpkg)\nzz";
+        let items = items_at(&mut state, code, 1, 2);
+        assert_eq!(accept(code, 1, 2, find(&items, "zz b")), "`zz b`");
+        assert_eq!(accept(code, 1, 2, find(&items, "zz_fn")), "zz_fn");
+        assert_eq!(accept(code, 1, 2, find(&items, "%zz%")), "%zz%");
+        assert!(items.iter().all(|item| !item.label.contains("system")));
+    }
+
+    #[test]
+    fn dollar_members_that_could_inject_code_are_not_offered() {
+        let code = "x <- list()\nx[[\"a;system('p');`b\"]] <- 1\nx[[\"ok b\"]] <- 2\nx$";
+        let items = items_at(&mut WorldState::new(), code, 3, 2);
+        assert_eq!(accept(code, 3, 2, find(&items, "ok b")), "x$`ok b`");
+        assert!(
+            items.iter().all(|item| !item.label.contains("system")),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn parameter_names_after_an_opened_backtick_are_not_double_quoted() {
+        // Parameter completion needs the closing backtick to see the call.
+        let code = "f <- function(`my arg`, b) 1\nf(`my`)";
+        assert_eq!(accept_label(code, 1, 5, "`my arg`"), "f(`my arg` = )");
+        let code = "f <- function(`my arg`, b) 1\nf(";
+        assert_eq!(accept_label(code, 1, 2, "`my arg`"), "f(`my arg` = ");
+    }
+
+    #[test]
+    fn parameter_names_with_line_breaks_are_not_offered() {
+        let code = "f <- function(`a\nb`, ok) 1\nf(";
+        let items = items_at(&mut WorldState::new(), code, 2, 2);
+        assert!(items.iter().any(|item| item.label == "ok"));
+        assert!(
+            items.iter().all(|item| !item.label.contains('\n')),
+            "{items:?}"
         );
     }
 }
