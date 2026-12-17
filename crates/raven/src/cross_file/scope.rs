@@ -9208,8 +9208,12 @@ enum TarMemberInputs {
 /// the classification existed (it also turns off [`TarRevisitMemo`], which
 /// only `Revisit` members use). Members under a registered prefix that were
 /// classified below `Full`, and revisits served from the memo, are counted, so
-/// an equivalence test can show that the cheaper paths actually ran. Keyed by
-/// prefix so concurrent tests on other workspaces are unaffected.
+/// an equivalence test can show that the cheaper paths actually ran. A
+/// revisit the memo would serve is resolved again instead, and a result that
+/// differs from the memo's is counted as a mismatch: a wrong reuse can change
+/// only bindings that the enclosing merge then drops, which a comparison of
+/// final scopes would miss. Keyed by prefix so concurrent tests on other
+/// workspaces are unaffected.
 #[cfg(test)]
 pub(crate) mod tar_member_oracle {
     use std::sync::Mutex;
@@ -9219,6 +9223,7 @@ pub(crate) mod tar_member_oracle {
         force_full: bool,
         non_full: usize,
         revisit_reuses: usize,
+        revisit_mismatches: usize,
     }
 
     static ROOTS: Mutex<Vec<Root>> = Mutex::new(Vec::new());
@@ -9237,6 +9242,7 @@ pub(crate) mod tar_member_oracle {
             force_full: false,
             non_full: 0,
             revisit_reuses: 0,
+            revisit_mismatches: 0,
         });
     }
 
@@ -9259,6 +9265,15 @@ pub(crate) mod tar_member_oracle {
         with_entry(prefix, |root| root.revisit_reuses).unwrap_or(0)
     }
 
+    /// Reused revisits whose fresh resolution came out different.
+    pub(crate) fn revisit_mismatches(prefix: &str) -> usize {
+        with_entry(prefix, |root| root.revisit_mismatches).unwrap_or(0)
+    }
+
+    pub(super) fn is_registered(uri: &str) -> bool {
+        with_entry(uri, |_| ()).is_some()
+    }
+
     pub(super) fn force_full(uri: &str) -> bool {
         with_entry(uri, |root| root.force_full).unwrap_or(false)
     }
@@ -9269,6 +9284,12 @@ pub(crate) mod tar_member_oracle {
 
     pub(super) fn record_revisit_reuse(uri: &str) {
         with_entry(uri, |root| root.revisit_reuses += 1);
+    }
+
+    pub(super) fn record_revisit_check(uri: &str, matched: bool) {
+        if !matched {
+            with_entry(uri, |root| root.revisit_mismatches += 1);
+        }
     }
 }
 
@@ -9553,6 +9574,14 @@ where
             tar_member_oracle::record_revisit_reuse(child_uri.as_str());
             Some(scope.clone())
         });
+        // The oracle resolves a reused revisit again and compares the two.
+        #[cfg(test)]
+        let (reused_revisit, shadowed_revisit) = match reused_revisit {
+            Some(reused) if tar_member_oracle::is_registered(child_uri.as_str()) => {
+                (None, Some(reused))
+            }
+            reused => (reused, None),
+        };
         let (member_scope, origins) = if let Some(memoized) = memoized {
             (memoized, TarMemberOrigins::Omitted)
         } else if let Some(reused) = reused_revisit {
@@ -9678,6 +9707,13 @@ where
                 }
                 None => resolve(),
             };
+            #[cfg(test)]
+            if let Some(reused) = shadowed_revisit {
+                tar_member_oracle::record_revisit_check(
+                    child_uri.as_str(),
+                    reused.equivalence_fingerprint() == resolved.equivalence_fingerprint(),
+                );
+            }
             if inputs == TarMemberInputs::Shared && !is_cancelled() {
                 forward_child_memo
                     .borrow_mut()

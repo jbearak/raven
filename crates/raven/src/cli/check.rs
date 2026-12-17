@@ -6018,9 +6018,11 @@ infixContinuationStyle = "indented"
         let normal = tar_batch_observations(root);
         let cheaper = tar_member_oracle::non_full(&prefix);
         let reuses = tar_member_oracle::revisit_reuses(&prefix);
+        let mismatches = tar_member_oracle::revisit_mismatches(&prefix);
         tar_member_oracle::set_force_full(&prefix, true);
         let full = tar_batch_observations(root);
         tar_member_oracle::unregister(&prefix);
+        assert_eq!(mismatches, 0, "a reused revisit differs from a fresh one");
         assert_eq!(normal.0, full.0, "diagnostics differ from the full prefix");
         assert_eq!(normal.1.len(), full.1.len());
         for (normal, full) in normal.1.iter().zip(&full.1) {
