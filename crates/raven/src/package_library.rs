@@ -457,6 +457,41 @@ fn apply_enumeration_from(
 /// would re-`insert_package` an un-enumerated `PackageInfo` and silently drop
 /// the enumerated `data_aliases`/`lazy_data` (issue #429). First-seen order is
 /// preserved so the dependency-closure BFS frontier stays deterministic.
+/// Insert `info` into `cache`, keeping member authority monotonic.
+///
+/// A weaker entry never shadows a `Complete` exports set. Upgrades
+/// (Unknown/Partial -> Complete) and equal-or-stronger replacements are stored
+/// as-is; a weaker incoming entry keeps the existing `Complete` exports and
+/// completeness, and folds in (never drops) the existing positive-only data,
+/// so a re-insert can only add.
+fn merge_package_into_cache(cache: &mut PackageCache, mut info: PackageInfo) {
+    if info.exports_completeness != MemberCompleteness::Complete
+        && let Some(existing) = cache.get(&info.name)
+        && existing.exports_completeness == MemberCompleteness::Complete
+    {
+        info.exports = existing.exports.clone();
+        info.exports_completeness = existing.exports_completeness;
+        for d in &existing.lazy_data {
+            if !info.lazy_data.contains(d) {
+                info.lazy_data.push(d.clone());
+            }
+        }
+        // Union per stem (not `or_insert_with`, which would keep only the
+        // incoming list for a shared stem and drop the existing object
+        // names — a silent narrowing that could make a real dataset
+        // member falsely Absent). "Can only add" must hold per stem too.
+        for (stem, names) in &existing.data_aliases {
+            let merged = info.data_aliases.entry(stem.clone()).or_default();
+            for n in names {
+                if !merged.contains(n) {
+                    merged.push(n.clone());
+                }
+            }
+        }
+    }
+    cache.insert(info.name.clone(), Arc::new(info));
+}
+
 fn dedup_preserving_order(names: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     names
@@ -616,6 +651,17 @@ pub struct PackageLibrary {
     cache_operation_gate: tokio::sync::RwLock<()>,
     cache_operation_epoch: AtomicU64,
     retired: AtomicBool,
+    /// How many times each cache map has been published, for tests that
+    /// check a batch publishes once.
+    #[cfg(test)]
+    publication_counts: PublicationCounts,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct PublicationCounts {
+    packages: std::sync::atomic::AtomicUsize,
+    combined_entries: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct PackageCacheOperationLease<'a> {
@@ -650,6 +696,8 @@ impl PackageLibrary {
             cache_operation_gate: tokio::sync::RwLock::new(()),
             cache_operation_epoch: AtomicU64::new(0),
             retired: AtomicBool::new(false),
+            #[cfg(test)]
+            publication_counts: PublicationCounts::default(),
         }
     }
 
@@ -678,6 +726,8 @@ impl PackageLibrary {
             cache_operation_gate: tokio::sync::RwLock::new(()),
             cache_operation_epoch: AtomicU64::new(0),
             retired: AtomicBool::new(false),
+            #[cfg(test)]
+            publication_counts: PublicationCounts::default(),
         }
     }
 
@@ -787,6 +837,8 @@ impl PackageLibrary {
             cache_operation_gate: tokio::sync::RwLock::new(()),
             cache_operation_epoch: AtomicU64::new(0),
             retired: AtomicBool::new(false),
+            #[cfg(test)]
+            publication_counts: PublicationCounts::default(),
         }
     }
 
@@ -826,6 +878,10 @@ impl PackageLibrary {
 
     /// Publish a new per-package cache snapshot after applying `f` to a clone of
     /// the current map.
+    ///
+    /// Each call copies the whole map, so code that inserts many packages
+    /// must batch them into one call ([`Self::insert_packages_under_lease`]);
+    /// one call per package makes the inserts quadratic in the cache size.
     fn update_packages<R>(
         &self,
         _lease: &PackageCacheOperationLease<'_>,
@@ -835,11 +891,18 @@ impl PackageLibrary {
         let mut next = self.packages.load_full().as_ref().clone();
         let result = f(&mut next);
         self.packages.store(Arc::new(next));
+        #[cfg(test)]
+        self.publication_counts
+            .packages
+            .fetch_add(1, Ordering::Relaxed);
         result
     }
 
     /// Publish a new combined-entry cache snapshot after applying `f` to a clone
     /// of the current map.
+    ///
+    /// Each call copies the whole map; batch many entries into one call
+    /// ([`Self::publish_combined_entries`]), as for [`Self::update_packages`].
     fn update_combined_entries<R>(
         &self,
         _lease: &PackageCacheOperationLease<'_>,
@@ -849,6 +912,10 @@ impl PackageLibrary {
         let mut next = self.combined_entries.load_full().as_ref().clone();
         let result = f(&mut next);
         self.combined_entries.store(Arc::new(next));
+        #[cfg(test)]
+        self.publication_counts
+            .combined_entries
+            .fetch_add(1, Ordering::Relaxed);
         result
     }
 
@@ -1404,41 +1471,33 @@ impl PackageLibrary {
 
     fn insert_package_under_lease(
         &self,
-        mut info: PackageInfo,
+        info: PackageInfo,
         lease: &PackageCacheOperationLease<'_>,
     ) {
+        self.insert_packages_under_lease(std::iter::once(info), lease);
+    }
+
+    /// Insert several packages with one per-package cache publication.
+    ///
+    /// Each item is merged in order exactly as [`Self::insert_package_under_lease`]
+    /// would merge it (see [`merge_package_into_cache`]), so a batch leaves the
+    /// cache identical to the same inserts made one at a time, including a
+    /// name that appears twice. Readers see none of the batch until all of it
+    /// is published. Copying the map once per batch instead of once per
+    /// package is what keeps a prefetch of many packages linear.
+    fn insert_packages_under_lease(
+        &self,
+        infos: impl IntoIterator<Item = PackageInfo>,
+        lease: &PackageCacheOperationLease<'_>,
+    ) {
+        let mut infos = infos.into_iter().peekable();
+        if infos.peek().is_none() {
+            return;
+        }
         self.update_packages(lease, |cache| {
-            // Monotonic member authority: never let a weaker entry shadow a
-            // `Complete` exports set. Upgrades (Unknown/Partial -> Complete) and
-            // equal-or-stronger replacements publish as-is; a weaker incoming
-            // entry keeps the existing `Complete` exports + completeness, and we
-            // fold in (never drop) the existing positive-only data so a
-            // re-insert can only add.
-            if info.exports_completeness != MemberCompleteness::Complete
-                && let Some(existing) = cache.get(&info.name)
-                && existing.exports_completeness == MemberCompleteness::Complete
-            {
-                info.exports = existing.exports.clone();
-                info.exports_completeness = existing.exports_completeness;
-                for d in &existing.lazy_data {
-                    if !info.lazy_data.contains(d) {
-                        info.lazy_data.push(d.clone());
-                    }
-                }
-                // Union per stem (not `or_insert_with`, which would keep only the
-                // incoming list for a shared stem and drop the existing object
-                // names — a silent narrowing that could make a real dataset
-                // member falsely Absent). "Can only add" must hold per stem too.
-                for (stem, names) in &existing.data_aliases {
-                    let merged = info.data_aliases.entry(stem.clone()).or_default();
-                    for n in names {
-                        if !merged.contains(n) {
-                            merged.push(n.clone());
-                        }
-                    }
-                }
+            for info in infos {
+                merge_package_into_cache(cache, info);
             }
-            cache.insert(info.name.clone(), Arc::new(info));
         });
     }
 
@@ -1593,6 +1652,7 @@ impl PackageLibrary {
         datasets_map: &mut HashMap<String, Vec<crate::r_subprocess::DataObject>>,
         lease: &PackageCacheOperationLease<'_>,
     ) {
+        let mut loaded = Vec::new();
         for pkg_name in pattern_packages {
             if let Some(pkg_dir) = self.find_package_directory(pkg_name)
                 && let Some(parse_result) = self.parse_package_static(&pkg_dir)
@@ -1609,9 +1669,10 @@ impl PackageLibrary {
                 info.exports_completeness = MemberCompleteness::Partial;
                 // Preserve any pre-fetched dataset enumeration for this package.
                 apply_enumeration_from(datasets_map, pkg_name, &pkg_dir, &mut info);
-                self.insert_package_under_lease(info, lease);
+                loaded.push(info);
             }
         }
+        self.insert_packages_under_lease(loaded, lease);
     }
 
     /// Prefetch packages by loading their exports into cache
@@ -1712,9 +1773,22 @@ impl PackageLibrary {
         // Finally, populate the combined_entries cache for the requested
         // packages. Everything the recursive warm touches is already cached by
         // the level loop above, so this performs no further R subprocess spawns.
+        // The entries are published together: computing one reads only the
+        // per-package cache, never the combined cache, so deferring the
+        // publication leaves every entry the same, and one publication instead
+        // of one per package keeps a prefetch of many packages linear. A
+        // prefetch cancelled before this point publishes no combined entries;
+        // they are computed again on the next warm.
+        let mut entries = Vec::with_capacity(uncached_packages.len());
         for pkg_name in &uncached_packages {
-            let _ = self.warm_all_exports_under_lease(pkg_name, lease).await;
+            if self.combined_entries.load().contains_key(pkg_name) {
+                log::trace!("Using cached combined exports for package '{}'", pkg_name);
+                continue;
+            }
+            let entry = self.compute_combined_entry(pkg_name, lease).await;
+            entries.push((pkg_name.clone(), entry));
         }
+        self.publish_combined_entries(entries, lease);
     }
 
     /// Load one level of uncached packages into the per-package cache: parse the
@@ -1722,7 +1796,10 @@ impl PackageLibrary {
     /// (and those with no directory on disk) into one R export query, and
     /// enumerate every data-bearing package's `data()` objects in one batched
     /// query (issue #429). Each query is one R call unless its list must be
-    /// split to fit R's `-e` limit. Does NOT recurse
+    /// split to fit R's `-e` limit. The static packages are published in one
+    /// batch before the R export query and the queried packages in another
+    /// after it, so a level costs two copies of the per-package cache, not one
+    /// per package. Does NOT recurse
     /// into dependencies or populate `combined_entries` — [`Self::prefetch_packages`]
     /// drives the transitive closure and the combined warm-up.
     async fn prefetch_uncached_level(
@@ -1803,7 +1880,10 @@ impl PackageLibrary {
             }
         }
 
-        // Step 1: Load static packages immediately (no R subprocess needed)
+        // Step 1: Load static packages immediately (no R subprocess needed).
+        // Each step publishes its packages in one batch; this one publishes
+        // before step 2's R call so the static packages don't wait for it.
+        let mut static_infos = Vec::with_capacity(static_packages.len());
         for (name, pkg_dir, parse_result) in static_packages {
             let exports: HashSet<String> = parse_result.explicit_exports.into_iter().collect();
             let mut info =
@@ -1829,8 +1909,9 @@ impl PackageLibrary {
                 name
             );
 
-            self.insert_package_under_lease(info, lease);
+            static_infos.push(info);
         }
+        self.insert_packages_under_lease(static_infos, lease);
 
         // Step 2: Batch R subprocess call only for pattern packages
         if !pattern_packages.is_empty() {
@@ -1846,6 +1927,7 @@ impl PackageLibrary {
                 {
                     Ok(exports_map) => {
                         // Populate the per-package cache with the R subprocess results
+                        let mut pattern_infos = Vec::with_capacity(exports_map.len());
                         for (pkg_name, exports) in exports_map {
                             let exports_set: HashSet<String> = exports.into_iter().collect();
                             // Depends and datasets come from the on-disk dir: the
@@ -1913,8 +1995,9 @@ impl PackageLibrary {
                                 info.lazy_data.len(),
                                 pkg_name
                             );
-                            self.insert_package_under_lease(info, lease);
+                            pattern_infos.push(info);
                         }
+                        self.insert_packages_under_lease(pattern_infos, lease);
                     }
                     Err(e) => {
                         log::trace!(
@@ -3158,6 +3241,21 @@ impl PackageLibrary {
             }
         }
 
+        let entry = self.compute_combined_entry(name, lease).await;
+        let exports = Arc::clone(&entry.exports);
+        self.publish_combined_entries(vec![(name.to_string(), entry)], lease);
+        exports
+    }
+
+    /// Compute the combined entry for `name` (its exports and those of its
+    /// `depends`/attached packages, with owner attribution) without publishing
+    /// it. Reads only the per-package cache, loading misses through
+    /// [`Self::get_package_under_lease`].
+    async fn compute_combined_entry(
+        &self,
+        name: &str,
+        lease: &PackageCacheOperationLease<'_>,
+    ) -> Arc<CombinedEntry> {
         // Compute exports + owner attribution. `owners` records, for each
         // symbol, the package that actually contributed it (the documentation /
         // NSE-policy owner) so consumers can distinguish ownership from mere
@@ -3167,26 +3265,37 @@ impl PackageLibrary {
         let mut owners: HashMap<String, String> = HashMap::new();
         self.collect_exports_recursive(name, &mut visited, &mut all_exports, &mut owners, lease)
             .await;
+        Arc::new(CombinedEntry::new(all_exports, owners))
+    }
 
-        // Publish availability and owner attribution as one immutable entry, so
-        // hot-path readers can never observe a combined export without the
-        // matching owner attribution.
+    /// Publish combined entries in one combined-cache update, so a batch costs
+    /// one copy of the map rather than one per entry. Each entry carries its
+    /// availability and owner attribution together, so hot-path readers can
+    /// never observe a combined export without the matching owner attribution.
+    fn publish_combined_entries(
+        &self,
+        entries: Vec<(String, Arc<CombinedEntry>)>,
+        lease: &PackageCacheOperationLease<'_>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
         self.update_combined_entries(lease, |cache| {
-            let cached = Arc::new(CombinedEntry::new(all_exports, owners));
-            cache.insert(name.to_string(), Arc::clone(&cached));
-            log::trace!(
-                "Cached {} combined exports for package '{}'",
-                cached.exports.len(),
-                name
-            );
-            if cached.exports.is_empty() {
+            for (name, entry) in entries {
                 log::trace!(
-                    "No exports collected for package '{}' (may be missing or unreadable)",
+                    "Cached {} combined exports for package '{}'",
+                    entry.exports.len(),
                     name
                 );
+                if entry.exports.is_empty() {
+                    log::trace!(
+                        "No exports collected for package '{}' (may be missing or unreadable)",
+                        name
+                    );
+                }
+                cache.insert(name, entry);
             }
-            Arc::clone(&cached.exports)
-        })
+        });
     }
 
     /// Helper method to recursively collect exports from a package and its dependencies
@@ -6629,6 +6738,194 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(pkg_dir.join("NAMESPACE"), format!("export({export})\n")).unwrap();
+    }
+
+    /// Every observable field of a cached `PackageInfo`, in a comparable form.
+    type PackageFields = (
+        String,
+        std::collections::BTreeSet<String>,
+        Vec<String>,
+        bool,
+        Vec<String>,
+        Vec<String>,
+        std::collections::BTreeMap<String, Vec<String>>,
+        MemberCompleteness,
+    );
+
+    /// A combined entry's key, exports and owners, in a comparable form.
+    type CombinedFields = (
+        String,
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeMap<String, String>,
+    );
+
+    fn package_fields(info: &PackageInfo) -> PackageFields {
+        (
+            info.name.clone(),
+            info.exports.iter().cloned().collect(),
+            info.depends.clone(),
+            info.is_meta_package,
+            info.attached_packages.clone(),
+            info.lazy_data.clone(),
+            info.data_aliases.clone().into_iter().collect(),
+            info.exports_completeness,
+        )
+    }
+
+    /// Both cache maps of `lib`, in a comparable form, sorted by key.
+    fn cache_contents(lib: &PackageLibrary) -> (Vec<PackageFields>, Vec<CombinedFields>) {
+        let mut packages: Vec<_> = lib
+            .packages
+            .load()
+            .values()
+            .map(|info| package_fields(info))
+            .collect();
+        packages.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut combined: Vec<_> = lib
+            .combined_entries
+            .load()
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    entry.exports.iter().cloned().collect(),
+                    entry.owners.clone().into_iter().collect(),
+                )
+            })
+            .collect();
+        combined.sort_by(|a, b| a.0.cmp(&b.0));
+        (packages, combined)
+    }
+
+    #[tokio::test]
+    async fn batched_insert_matches_inserts_one_at_a_time() {
+        let complete = |name: &str, exports: &[&str], data: &[&str]| {
+            let mut info = PackageInfo::new(
+                name.to_string(),
+                exports.iter().map(|e| e.to_string()).collect(),
+            );
+            info.exports_completeness = MemberCompleteness::Complete;
+            info.lazy_data = data.iter().map(|d| d.to_string()).collect();
+            info.data_aliases = HashMap::from([(
+                "stem".to_string(),
+                data.iter().map(|d| d.to_string()).collect(),
+            )]);
+            info
+        };
+        let partial = |name: &str, exports: &[&str], data: &[&str]| {
+            let mut info = complete(name, exports, data);
+            info.exports_completeness = MemberCompleteness::Partial;
+            info
+        };
+        // `a` appears twice in the batch, the second time weaker, so the merge
+        // must see the batch's own first `a`. `b` is weaker than what the
+        // cache already holds. `c` upgrades a weaker cached entry.
+        let seed = || vec![complete("b", &["b1"], &["bd1"]), partial("c", &["c1"], &[])];
+        let batch = || {
+            vec![
+                complete("a", &["a1", "a2"], &["ad1"]),
+                partial("b", &["b2"], &["bd2"]),
+                partial("a", &["a3"], &["ad2"]),
+                complete("c", &["c2"], &[]),
+                partial("d", &["d1"], &[]),
+            ]
+        };
+
+        let one_at_a_time = PackageLibrary::new_empty();
+        let batched = PackageLibrary::new_empty();
+        for info in seed() {
+            one_at_a_time.insert_package(info.clone()).await;
+            batched.insert_package(info).await;
+        }
+        for info in batch() {
+            one_at_a_time.insert_package(info).await;
+        }
+        {
+            let lease = batched.begin_cache_operation().await.unwrap();
+            batched.insert_packages_under_lease(batch(), &lease);
+        }
+
+        assert_eq!(cache_contents(&batched), cache_contents(&one_at_a_time));
+        // The weaker second `a` kept the first one's exports and added its data.
+        let a = batched.get_cached_package("a").await.unwrap();
+        assert_eq!(a.exports_completeness, MemberCompleteness::Complete);
+        assert!(a.exports.contains("a1") && !a.exports.contains("a3"));
+        assert_eq!(a.lazy_data, vec!["ad2".to_string(), "ad1".to_string()]);
+        // Seed: two publications. Batch: one.
+        assert_eq!(
+            batched.publication_counts.packages.load(Ordering::Relaxed),
+            3
+        );
+    }
+
+    /// A prefetch publishes each cache map once per batch, not once per
+    /// package. Each publication copies the whole map, so one per package made
+    /// a prefetch of n packages cost O(n²): `raven check` on 20,000 uninstalled
+    /// packages took 16 to 25 seconds.
+    #[tokio::test]
+    async fn prefetch_publishes_each_cache_once_per_level() {
+        let lib_root = tempfile::tempdir().unwrap();
+        let root = lib_root.path();
+        // Level 1: 30 installed packages that each depend on `base0`, and 20
+        // packages that aren't installed. Level 2: `base0`.
+        let mut requested = Vec::new();
+        for i in 0..30 {
+            let name = format!("inst{i}");
+            write_static_pkg(root, &name, &format!("f{i}"), &["base0"]);
+            requested.push(name);
+        }
+        write_static_pkg(root, "base0", "g", &[]);
+        for i in 0..20 {
+            requested.push(format!("missing{i}"));
+        }
+        let mut lib = PackageLibrary::with_subprocess(None);
+        lib.set_lib_paths(vec![root.to_path_buf()]);
+
+        assert!(lib.prefetch_packages(&requested).await);
+
+        // One per-package publication per level (the uninstalled packages
+        // have nothing to publish without R), and one combined publication.
+        assert_eq!(lib.publication_counts.packages.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            lib.publication_counts
+                .combined_entries
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(lib.packages.load().len(), 31);
+        assert_eq!(lib.combined_entries.load().len(), 50);
+        assert!(lib.is_symbol_from_loaded_packages("g", &["inst7".to_string()]));
+    }
+
+    /// Batching a prefetch's publications leaves both caches exactly as
+    /// warming each requested package on its own does.
+    #[tokio::test]
+    async fn prefetch_caches_match_warming_one_package_at_a_time() {
+        let lib_root = tempfile::tempdir().unwrap();
+        let root = lib_root.path();
+        write_static_pkg(root, "pkgA", "funcA", &["pkgB"]);
+        write_static_pkg(root, "pkgB", "funcB", &["pkgC", "pkgA"]);
+        write_static_pkg(root, "pkgC", "funcC", &[]);
+        write_static_pkg(root, "pkgD", "funcB", &["pkgC"]);
+        let requested: Vec<String> = ["pkgA", "missing1", "pkgD", "pkgA", "missing2", "pkgC"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+
+        let make = || {
+            let mut lib = PackageLibrary::with_subprocess(None);
+            lib.set_lib_paths(vec![root.to_path_buf()]);
+            lib
+        };
+        let prefetched = make();
+        assert!(prefetched.prefetch_packages(&requested).await);
+        let warmed = make();
+        for name in &requested {
+            warmed.get_all_exports(name).await;
+        }
+
+        assert_eq!(cache_contents(&prefetched), cache_contents(&warmed));
+        assert_eq!(prefetched.combined_entries.load().len(), 5);
     }
 
     #[tokio::test]
