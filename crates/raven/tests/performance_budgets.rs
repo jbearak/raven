@@ -516,6 +516,24 @@ fn budget_raw_string_prescan_8mb_many_unterminated_kinds() {
     assert_within_budget("raw_string_prescan_8mb_unterminated", elapsed, 1000);
 }
 
+/// `rТШ` repeated, 1.6 MB. `Т` (U+0422) and `Ш` (U+0428) are letters, and
+/// also open a raw string, as the scanner keeps only their low byte, so every
+/// `r` is an opener. Each walked back over the letters before it to the start
+/// of the file to read the word it ends: 400 KB took 16 seconds to pre-scan.
+/// The walk now stops after 256 characters and counts the opener.
+#[test]
+fn budget_raw_string_prescan_long_non_ascii_word() {
+    let code = "r\u{422}\u{428}".repeat(320_000);
+    assert_eq!(code.len(), 1_600_000);
+
+    let elapsed = median_of_3(|| {
+        let document = Document::new_with_file_type(&code, None, FileType::R);
+        assert!(document.tree.is_none(), "the file should be refused");
+    });
+
+    assert_within_budget("raw_string_prescan_long_non_ascii_word", elapsed, 1000);
+}
+
 // ---------------------------------------------------------------------------
 // Metadata extraction budget
 // Requirements: 2.1 — single file < 2ms

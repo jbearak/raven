@@ -435,13 +435,25 @@ fn last_terminators(bytes: &[u8]) -> std::collections::HashMap<(u8, u8, usize), 
 /// this does not trust, so it may start inside an identifier. That
 /// identifier then runs on through the word, `r` included, so reading the
 /// word from where it starts here errs only toward counting.
+///
+/// The walk back to the word's start stops after [`MAX_WORD_CHARS`]
+/// characters, and an `r` after a longer word is counted. Many trusted
+/// letters, as `Т` and `Ш`, also open a raw string, so in `rТШ` repeated
+/// every `r` is an opener, and walking each back to the start of the text
+/// made the count quadratic: 400 KB took 16 seconds. Reading the word from
+/// partway through instead could start inside a number, as at `e5` in
+/// `12345e5`, read an identifier, and miss the opener.
 fn may_start_token(text: &str, at: usize) -> bool {
-    let start = text[..at]
-        .char_indices()
-        .rev()
-        .take_while(|&(_, character)| identifier_char(character))
-        .last()
-        .map_or(at, |(start, _)| start);
+    let mut start = at;
+    for (walked, (index, character)) in text[..at].char_indices().rev().enumerate() {
+        if !identifier_char(character) {
+            break;
+        }
+        if walked == MAX_WORD_CHARS {
+            return true;
+        }
+        start = index;
+    }
     let word = &text[start..at];
     let exponent_digits = word.bytes().take_while(u8::is_ascii_digit).count();
     tokens_reach_the_end(word, 0)
@@ -449,6 +461,10 @@ fn may_start_token(text: &str, at: usize) -> bool {
             && matches!(text.as_bytes()[start - 1], b'+' | b'-')
             && tokens_reach_the_end(word, exponent_digits))
 }
+
+/// The longest word before an `r` that [`may_start_token`] reads; an `r`
+/// after a longer one is counted.
+const MAX_WORD_CHARS: usize = 256;
 
 /// Whether `word`, read from `at` as numbers and `else`s, ends a token
 /// exactly at its end, so an `r` after it starts one.
@@ -1620,6 +1636,17 @@ mod tests {
             .collect();
         assert_eq!(reread(&generated), 0);
         assert!(parse_r(&generated).is_ok());
+    }
+
+    /// The walk back over the word before an `r` stops after
+    /// [`MAX_WORD_CHARS`] characters, and the opener after a longer word is
+    /// counted, although the lexer reads the whole word as an identifier.
+    #[test]
+    fn an_opener_after_a_word_too_long_to_read_is_counted() {
+        let after = |chars: usize| reread(&format!("{}r\"(x", "x".repeat(chars)));
+        assert_eq!(after(MAX_WORD_CHARS), 0);
+        assert!(after(MAX_WORD_CHARS + 1) > 0);
+        assert!(after(1000) > 0);
     }
 
     /// Every character [`identifier_start`] and [`identifier_char`] take
