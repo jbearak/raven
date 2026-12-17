@@ -11269,10 +11269,12 @@ fn is_destructuring_assignment_target_in(identifier: Lineage, text: &str) -> boo
 
     // Climb from the identifier through nested `c(...)` argument positions to
     // the binary operator. Only unnamed argument values count: `c(a = x)`
-    // names a list element, it does not bind `a`.
+    // names a list element, it does not bind `a`. Each step reads the next
+    // ancestors from one iterator: `current` is always the last node read.
+    let mut ancestors = identifier.ancestors();
     let mut current = node;
     loop {
-        let Some(parent) = identifier.parent_of(current) else {
+        let Some(parent) = ancestors.next() else {
             return false;
         };
         match parent.kind() {
@@ -11298,13 +11300,10 @@ fn is_destructuring_assignment_target_in(identifier: Lineage, text: &str) -> boo
                 {
                     return false;
                 }
-                let Some(args) = identifier
-                    .parent_of(parent)
-                    .filter(|p| p.kind() == "arguments")
-                else {
+                let Some(_arguments) = ancestors.next().filter(|p| p.kind() == "arguments") else {
                     return false;
                 };
-                let Some(call) = identifier.parent_of(args).filter(|p| p.kind() == "call") else {
+                let Some(call) = ancestors.next().filter(|p| p.kind() == "call") else {
                     return false;
                 };
                 if call
@@ -11670,6 +11669,8 @@ fn default_of_defused_formal(identifier: Lineage, parameter: Node, text: &str) -
     };
     let fn_def = match identifier.of(parameter) {
         Some(parameter) => containing_function_definition_in(parameter),
+        // Not reached: callers pass the parameter found on the identifier's
+        // own chain. Kept so a caller that does not still gets the answer.
         None => containing_function_definition(parameter),
     };
     let Some(fn_def) = fn_def else {
@@ -24210,32 +24211,39 @@ fn collect_call_usages<'a>(
     used: &mut Vec<(String, Node<'a>)>,
 ) {
     // The checks below ask about the call's parent and enclosing function; they
-    // share one chain of ancestors (see `parser_pool::Lineage`).
-    let chain = lineage_chain(node);
-    let call = Lineage::new(&chain);
-    let internal_routine_call = call_is_internal_routine_argument(call, text);
-    let policy = if internal_routine_call {
-        crate::nse::ArgPolicy::Standard
-    } else if context.suppressed || !analysis.call_args_enabled {
-        crate::nse::ArgPolicy::WholeCall
-    } else {
-        resolve_call_arg_policy(call, text, analysis)
+    // share one chain of ancestors (see `parser_pool::Lineage`). The chain is
+    // as long as the call is deep, so it is dropped at the end of this block,
+    // before the callee and arguments are visited: holding it across the
+    // recursion would keep one chain per nesting level, quadratic in depth on
+    // a chain of calls like `f()()()`.
+    let (internal_routine_call, policy, pipe_fed, head_policy) = {
+        let chain = lineage_chain(node);
+        let call = Lineage::new(&chain);
+        let internal_routine_call = call_is_internal_routine_argument(call, text);
+        let policy = if internal_routine_call {
+            crate::nse::ArgPolicy::Standard
+        } else if context.suppressed || !analysis.call_args_enabled {
+            crate::nse::ArgPolicy::WholeCall
+        } else {
+            resolve_call_arg_policy(call, text, analysis)
+        };
+        // A pipe (`df %>% f(...)` / `df |> f(...)`) supplies the first formal,
+        // so the syntactic positional arguments bind starting one formal later.
+        let pipe_fed = call_is_pipe_fed_in(call, text);
+        // Inside a head-checked mask, the call's own policy decides which
+        // arguments it evaluates, and so which keep their heads checked.
+        let head_policy = (context.suppressed
+            && context.check_call_heads
+            && analysis.call_args_enabled
+            && !internal_routine_call)
+            .then(|| resolve_call_arg_policy(call, text, analysis));
+        (internal_routine_call, policy, pipe_fed, head_policy)
     };
-    // A pipe (`df %>% f(...)` / `df |> f(...)`) supplies the first formal, so
-    // the syntactic positional arguments bind starting one formal later.
-    let pipe_fed = call_is_pipe_fed_in(call, text);
     if let Some(func) = node.child_by_field_name("function")
         && !internal_routine_call
     {
         collect_usages_with_analysis(func, text, analysis, context, used);
     }
-    // Inside a head-checked mask, the call's own policy decides which
-    // arguments it evaluates, and so which keep their heads checked.
-    let head_policy = (context.suppressed
-        && context.check_call_heads
-        && analysis.call_args_enabled
-        && !internal_routine_call)
-        .then(|| resolve_call_arg_policy(call, text, analysis));
     if let Some(args) = node.child_by_field_name("arguments") {
         apply_arg_policy(
             args,
@@ -33694,6 +33702,50 @@ mod tests {
             &[],
         );
         collect_usages_with_analysis(root, text, &analysis, &UsageContext::default(), used);
+    }
+
+    /// The collector holds chains of ancestors only while it checks a node,
+    /// never across the visit to a node's children: on a chain of calls
+    /// (`f()()()`, or calls nested as arguments), keeping each call's chain
+    /// while visiting its callee or arguments held one chain per level, which
+    /// is quadratic in depth (about 1 GiB at 8,000 levels).
+    #[test]
+    fn usage_collection_holds_ancestor_chains_linear_in_depth() {
+        // Each nested `c(` adds three tree levels (call, arguments, argument),
+        // so this keeps both trees within the nesting limit analysis accepts
+        // (and below tree-sitter-r's 1,024 open brackets).
+        let depth = (crate::analysis_stack::nesting_limit() / 4).min(300);
+        for code in [
+            format!("x{}\n", "()".repeat(depth)),
+            // `c` evaluates its arguments, so the collector visits them.
+            format!("{}x{}\n", "c(".repeat(depth), ")".repeat(depth)),
+        ] {
+            // A tree this deep needs the stack analysis threads get.
+            let peak = std::thread::Builder::new()
+                .stack_size(crate::analysis_stack::stack_size())
+                .spawn(move || {
+                    let tree = parse_r_code(&code);
+                    let mut used = Vec::new();
+                    crate::parser_pool::lineage_census::reset();
+                    collect_with_flags(tree.root_node(), &code, true, true, &mut used);
+                    let peak = crate::parser_pool::lineage_census::peak();
+                    let (_, x) = used
+                        .iter()
+                        .find(|(name, _)| name == "x")
+                        .expect("x is a usage");
+                    // `x` is the deepest node: its chain is the longest one.
+                    (peak, crate::parser_pool::ancestors(*x).count() + 1)
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            let (peak, longest_chain) = peak;
+            assert!(
+                peak <= 2 * longest_chain,
+                "collecting usages held {peak} ancestor-chain nodes at once; \
+                 the longest chain has {longest_chain}"
+            );
+        }
     }
 
     /// True iff `name` was collected as a usage candidate.

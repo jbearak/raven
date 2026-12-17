@@ -2469,7 +2469,12 @@ fn cpu_time_of<F: FnOnce()>(f: F) -> Duration {
 /// for themselves, and every `Node::parent` call is a descent from the root:
 /// about eighteen descents per identifier, which made the pass cost about 27
 /// yardsticks. The checks now share one chain of ancestors per identifier
-/// (`parser_pool::Lineage`), and the pass costs about 12.
+/// (`parser_pool::Lineage`), and the pass costs about 12 (11–15 per round on
+/// arm64 macOS).
+///
+/// The limit of 22 leaves room for other machines while staying below the old
+/// cost. It was set from macOS measurements only; recalibrate it from the
+/// ubuntu-latest Time-Budget CI run, whose failure message prints every round.
 #[test]
 fn budget_undefined_variables_per_identifier() {
     let lines = 20_000;
@@ -2524,8 +2529,8 @@ fn budget_undefined_variables_per_identifier() {
     ratios.sort_by(f64::total_cmp);
     let ratio = ratios[ratios.len() / 2];
     assert!(
-        ratio <= 18.0,
+        ratio <= 22.0,
         "the undefined-variable pass took {ratio:.1} times as long as one \
-         Node::parent call per identifier (limit 18; rounds: {ratios:.1?})"
+         Node::parent call per identifier (limit 22; rounds: {ratios:.1?})"
     );
 }

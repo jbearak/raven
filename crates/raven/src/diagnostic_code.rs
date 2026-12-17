@@ -245,7 +245,7 @@ pub const UNDEFINED_VARIABLE_POSITION_VARIANT: &str = "undefined-variable/positi
 
 /// The structured NSE-discoverability hint carried by an undefined-variable
 /// diagnostic whose flagged identifier sits inside a call argument that *might*
-/// be captured by non-standard evaluation (see `nse_hint_for_usage` in
+/// be captured by non-standard evaluation (see `nse_hint_for_usage_in` in
 /// `handlers.rs`). The emitter stores the structured fields here and **never**
 /// appends them to the diagnostic message: the editor and `--format json/sarif`
 /// carry no NSE prose (their message stays the bare "`x` is not defined"), and
