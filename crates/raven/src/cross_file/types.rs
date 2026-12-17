@@ -57,13 +57,22 @@ impl LineSuppression {
 
     /// Merge another suppression into this one. `All` is absorbing; otherwise
     /// the code lists are concatenated, keeping the first occurrence of each
-    /// code. Linear in the two lists' lengths, so merging long code lists
-    /// isn't quadratic.
+    /// code. A short incoming list is checked against the existing one
+    /// directly; a long one through a set, so merging two long lists isn't
+    /// quadratic.
     pub fn merge(&mut self, other: LineSuppression) {
         match (&mut *self, other) {
             (LineSuppression::All, _) => {}
             (slot, LineSuppression::All) => *slot = LineSuppression::All,
             (LineSuppression::Codes(existing), LineSuppression::Codes(more)) => {
+                if more.len() <= 8 {
+                    for c in more {
+                        if !existing.contains(&c) {
+                            existing.push(c);
+                        }
+                    }
+                    return;
+                }
                 let mut seen: HashSet<&str> = existing.iter().map(String::as_str).collect();
                 let keep: Vec<bool> = more.iter().map(|c| seen.insert(c.as_str())).collect();
                 existing.extend(
@@ -1099,6 +1108,13 @@ mod tests {
         assert_eq!(s, LineSuppression::All);
         s.merge(codes(&["e"]));
         assert_eq!(s, LineSuppression::All);
+
+        // A long incoming list takes the set path; same answer.
+        let mut s = codes(&["a", "b"]);
+        s.merge(codes(&[
+            "b", "c", "a", "c", "d", "e", "f", "g", "h", "i", "d",
+        ]));
+        assert_eq!(s, codes(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]));
     }
 
     /// Two long code lists merge in linear time; a membership scan per code
