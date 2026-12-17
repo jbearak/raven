@@ -469,6 +469,71 @@ fn budget_tree_sitter_parse_100kb() {
     assert_within_budget("tree_sitter_parse_100kb", elapsed, 250);
 }
 
+/// 1,000 closed raw strings, each with its own number of dashes, then 40
+/// with no terminator, then 7.4 MB of `)`: 8.4 MB in all. The raw-string
+/// pre-scan used to search backwards from the end once for each kind of
+/// terminator, so every `)` was tried 1,000 times, and refusing the file
+/// took 13 seconds. It is linear now. The file is refused, so this times the
+/// pre-scans, with nothing parsed.
+#[test]
+fn budget_raw_string_prescan_8mb_many_terminator_kinds() {
+    let mut code = String::new();
+    for dashes in 0..1000 {
+        let dashes = "-".repeat(dashes);
+        writeln!(code, "r\"{dashes}(x){dashes}\"").unwrap();
+    }
+    code.push_str(&"r\"{\n".repeat(40));
+    code.push_str(&")".repeat(7_400_000));
+    assert!(code.len() > 8_000_000, "{}", code.len());
+
+    let elapsed = median_of_3(|| {
+        let document = Document::new_with_file_type(&code, None, FileType::R);
+        assert!(document.tree.is_none(), "the file should be refused");
+    });
+
+    assert_within_budget("raw_string_prescan_8mb", elapsed, 1000);
+}
+
+/// 1,000 raw strings with no terminator, each with its own number of
+/// dashes, then 7.4 MB of `)`. The bracket pre-scan used to search from each
+/// to the end once per kind of terminator, so every `)` was tried 1,000
+/// times. It now looks up where each kind last starts, so the file is
+/// refused in one pass over it.
+#[test]
+fn budget_raw_string_prescan_8mb_many_unterminated_kinds() {
+    let mut code = String::new();
+    for dashes in 0..1000 {
+        writeln!(code, "r\"{}(\"", "-".repeat(dashes)).unwrap();
+    }
+    code.push_str(&")".repeat(7_400_000));
+    assert!(code.len() > 7_900_000, "{}", code.len());
+
+    let elapsed = median_of_3(|| {
+        let document = Document::new_with_file_type(&code, None, FileType::R);
+        assert!(document.tree.is_none(), "the file should be refused");
+    });
+
+    assert_within_budget("raw_string_prescan_8mb_unterminated", elapsed, 1000);
+}
+
+/// `rТШ` repeated, 1.6 MB. `Т` (U+0422) and `Ш` (U+0428) are letters, and
+/// also open a raw string, as the scanner keeps only their low byte, so every
+/// `r` is an opener. Each walked back over the letters before it to the start
+/// of the file to read the word it ends: 400 KB took 16 seconds to pre-scan.
+/// The walk now stops after 256 characters and counts the opener.
+#[test]
+fn budget_raw_string_prescan_long_non_ascii_word() {
+    let code = "r\u{422}\u{428}".repeat(320_000);
+    assert_eq!(code.len(), 1_600_000);
+
+    let elapsed = median_of_3(|| {
+        let document = Document::new_with_file_type(&code, None, FileType::R);
+        assert!(document.tree.is_none(), "the file should be refused");
+    });
+
+    assert_within_budget("raw_string_prescan_long_non_ascii_word", elapsed, 1000);
+}
+
 // ---------------------------------------------------------------------------
 // Metadata extraction budget
 // Requirements: 2.1 — single file < 2ms
