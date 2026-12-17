@@ -1002,6 +1002,8 @@ raven packages update --base-url https://mirror.example.internal/raven
 - `json`: an array of `{ path, diagnostic }` objects, where `diagnostic` is an LSP `Diagnostic` as the editor receives it.
 - `sarif`: a SARIF 2.1.0 document with tool name `raven` and `ruleId` taken from the diagnostic code.
 
+Text meant for a terminal never carries a control character from your files. In `text` output, `raven graph` text output, and the notes and warnings on stderr, each control character other than tab in a file name, message, path, or config value is written as a visible escape: ESC as `\u{1b}`, BEL as `\u{7}`, a C1 control such as U+009B as `\u{9b}`, and a newline or carriage return inside a message as `\u{a}` or `\u{d}`. So a backquoted R name like `` `a<ESC>[2Jb` `` can't clear your screen or set the window title. `json` and `sarif` keep the exact string; their encoding escapes ESC and BEL itself.
+
 <!-- example: check-json -->
 ```console
 $ raven check --format json .
