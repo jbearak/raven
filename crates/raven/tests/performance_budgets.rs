@@ -2061,6 +2061,65 @@ fn budget_check_40000_library_calls() {
     assert_within_budget("check_40000_library_calls", elapsed, 8000);
 }
 
+/// True when `R` is on `PATH`; otherwise says why the test is skipped.
+fn r_available() -> bool {
+    let available = std::process::Command::new("R")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !available {
+        eprintln!("skipping: no R on PATH");
+    }
+    available
+}
+
+/// A package whose NAMESPACE imports 20,000 packages that aren't installed,
+/// with package loading on. The prefetch caches an entry for each package,
+/// and each insert copied the whole per-package cache and then the whole
+/// combined cache, so `raven check` took 14 seconds (30 at 30,000). A
+/// prefetch now publishes each cache once per dependency level, and the
+/// check takes about 5 seconds, nearly all of it in R. The imports are in
+/// NAMESPACE rather than `library()` calls because many attached packages
+/// also slow the per-call diagnostics, which this test isn't about.
+#[test]
+fn budget_check_20000_uninstalled_imported_packages() {
+    if !r_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("DESCRIPTION"), "Package: foo\nVersion: 1.0\n").unwrap();
+    let namespace: String = (0..20_000).map(|i| format!("import(pkg{i})\n")).collect();
+    std::fs::write(root.join("NAMESPACE"), namespace).unwrap();
+    std::fs::create_dir(root.join("R")).unwrap();
+    std::fs::write(
+        root.join("R/a.R"),
+        "library(notinstalledzz)\nf <- function() zz\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("raven.toml"), "[packages]\nenabled = true\n").unwrap();
+    let start = Instant::now();
+    let output = std::process::Command::new(raven_bin())
+        .current_dir(root)
+        .args(["check", "--no-color", "R/a.R"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+    let report =
+        String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap();
+    assert!(
+        report.contains("R/a.R:2:17 warning: zz is not defined"),
+        "{report}"
+    );
+    // Package loading was on: the attached package was looked up.
+    assert!(
+        report.contains("couldn't load exported symbols for notinstalledzz."),
+        "{report}"
+    );
+    assert_within_budget("check_20000_uninstalled_imported_packages", elapsed, 10000);
+}
+
 /// `c0,c1,…` — a suppression code list of `n` codes that match no rule.
 fn long_code_list(n: usize) -> String {
     (0..n)
