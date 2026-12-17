@@ -448,15 +448,6 @@ fn apply_enumeration_from(
     }
 }
 
-/// De-duplicate `names` keeping first-seen order.
-///
-/// Used by [`PackageLibrary::prefetch_packages`] on the requested set. A
-/// duplicated package name must be loaded exactly once: `prefetch_uncached_level`
-/// applies each package's `data()` enumeration via [`apply_enumeration_from`],
-/// which *consumes* the enumeration entry, so a second pass over the same name
-/// would re-`insert_package` an un-enumerated `PackageInfo` and silently drop
-/// the enumerated `data_aliases`/`lazy_data` (issue #429). First-seen order is
-/// preserved so the dependency-closure BFS frontier stays deterministic.
 /// Insert `info` into `cache`, keeping member authority monotonic.
 ///
 /// A weaker entry never shadows a `Complete` exports set. Upgrades
@@ -492,6 +483,15 @@ fn merge_package_into_cache(cache: &mut PackageCache, mut info: PackageInfo) {
     cache.insert(info.name.clone(), Arc::new(info));
 }
 
+/// De-duplicate `names` keeping first-seen order.
+///
+/// Used by [`PackageLibrary::prefetch_packages`] on the requested set. A
+/// duplicated package name must be loaded exactly once: `prefetch_uncached_level`
+/// applies each package's `data()` enumeration via [`apply_enumeration_from`],
+/// which *consumes* the enumeration entry, so a second pass over the same name
+/// would re-`insert_package` an un-enumerated `PackageInfo` and silently drop
+/// the enumerated `data_aliases`/`lazy_data` (issue #429). First-seen order is
+/// preserved so the dependency-closure BFS frontier stays deterministic.
 fn dedup_preserving_order(names: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     names
@@ -1635,9 +1635,12 @@ impl PackageLibrary {
     }
 
     /// Load pattern packages via the INDEX + explicit-exports fallback and
-    /// cache them. Shared by the two `prefetch_packages` branches that need it
-    /// — no R subprocess available, and a batched R query that failed — which
-    /// otherwise do byte-identical per-package work.
+    /// cache them, in one batch. Shared by the two `prefetch_packages`
+    /// branches that need it — no R subprocess available, and a batched R
+    /// query that failed — which otherwise do byte-identical per-package
+    /// work. A package with no
+    /// directory on disk is cached from the first metadata provider that knows
+    /// it, as [`Self::get_package`] does, and left uncached if none does.
     ///
     /// `datasets_map` carries any dataset enumeration already fetched up front
     /// (issue #429). When the batched export query fails *after* a successful
@@ -1654,9 +1657,17 @@ impl PackageLibrary {
     ) {
         let mut loaded = Vec::new();
         for pkg_name in pattern_packages {
-            if let Some(pkg_dir) = self.find_package_directory(pkg_name)
-                && let Some(parse_result) = self.parse_package_static(&pkg_dir)
-            {
+            let Some(pkg_dir) = self.find_package_directory(pkg_name) else {
+                // No directory on disk: cache what a metadata provider knows,
+                // as `get_package` would. Leaving it to that lazy load would
+                // publish the per-package cache once per provider-backed
+                // package during the combined warm-up.
+                if let Some(info) = self.resolve_from_providers(pkg_name) {
+                    loaded.push(info);
+                }
+                continue;
+            };
+            if let Some(parse_result) = self.parse_package_static(&pkg_dir) {
                 let exports = self.load_with_index_fallback(&pkg_dir, &parse_result).await;
                 let mut info = package_info_from_dir(
                     pkg_name.clone(),
@@ -1708,9 +1719,9 @@ impl PackageLibrary {
         packages: &[String],
         lease: &PackageCacheOperationLease<'_>,
     ) {
-        // Filter out packages we've already cached, and de-duplicate the
-        // request. De-duplication is REQUIRED for correctness, not just
-        // efficiency: a package appearing twice (e.g. two `library(dplyr)`
+        // Filter out packages that already have a combined entry, and
+        // de-duplicate the request. De-duplication is REQUIRED for
+        // correctness, not just efficiency: a package appearing twice (e.g. two `library(dplyr)`
         // lines, which the warm-set builders pass through un-deduped) would be
         // processed twice by `prefetch_uncached_level`, and because
         // `apply_enumeration_from` *consumes* its `data()` enumeration entry
@@ -1718,18 +1729,31 @@ impl PackageLibrary {
         // the first with an un-enumerated `PackageInfo` — silently dropping the
         // enumerated `data_aliases`/`lazy_data` (issue #429 regression). Keep
         // first-seen order so the dependency-closure BFS stays deterministic.
-        let uncached_packages: Vec<String> = {
+        //
+        // A requested package needs a combined entry whenever it has none, even
+        // when it is already in the per-package cache: a prefetch cancelled
+        // after loading its packages, or a `get_package` call, leaves it there
+        // without one. Only the packages missing from the per-package cache are
+        // loaded.
+        let (needs_combined, uncached_packages): (Vec<String>, Vec<String>) = {
             let combined_cache = self.combined_entries.load();
             let packages_cache = self.packages.load();
-            let filtered: Vec<String> = packages
+            let needs_combined: Vec<String> = dedup_preserving_order(
+                packages
+                    .iter()
+                    .filter(|p| !combined_cache.contains_key(*p))
+                    .cloned()
+                    .collect(),
+            );
+            let uncached = needs_combined
                 .iter()
-                .filter(|p| !combined_cache.contains_key(*p) && !packages_cache.contains_key(*p))
+                .filter(|p| !packages_cache.contains_key(*p))
                 .cloned()
                 .collect();
-            dedup_preserving_order(filtered)
+            (needs_combined, uncached)
         };
 
-        if uncached_packages.is_empty() {
+        if needs_combined.is_empty() {
             log::trace!("All {} packages already cached", packages.len());
             return;
         }
@@ -1743,31 +1767,15 @@ impl PackageLibrary {
         // (75-350ms each, serially) on this synchronous did_open path. Discovery reads the just-cached
         // packages' `depends` (plus meta-package `attached_packages`), mirroring
         // `collect_exports_recursive`'s traversal, and skips anything already
-        // scheduled or cached so cycles terminate.
-        let mut scheduled: HashSet<String> = uncached_packages.iter().cloned().collect();
-        let mut frontier: Vec<String> = uncached_packages.clone();
+        // scheduled or cached so cycles terminate. The requested packages that
+        // were already cached are not loaded again, but their uncached
+        // dependencies join the first level.
+        let mut scheduled: HashSet<String> = needs_combined.iter().cloned().collect();
+        let mut frontier = uncached_packages;
+        frontier.extend(self.uncached_dependencies(&needs_combined, &mut scheduled));
         while !frontier.is_empty() {
             self.prefetch_uncached_level(&frontier, lease).await;
-
-            let mut next: Vec<String> = Vec::new();
-            {
-                let cache = self.packages.load();
-                for pkg_name in &frontier {
-                    if let Some(info) = cache.get(pkg_name) {
-                        let mut deps: Vec<String> = info.depends.clone();
-                        if info.is_meta_package {
-                            deps.extend(info.attached_packages.iter().cloned());
-                        }
-                        for dep in deps {
-                            if !scheduled.contains(&dep) && !cache.contains_key(&dep) {
-                                scheduled.insert(dep.clone());
-                                next.push(dep);
-                            }
-                        }
-                    }
-                }
-            }
-            frontier = next;
+            frontier = self.uncached_dependencies(&frontier, &mut scheduled);
         }
 
         // Finally, populate the combined_entries cache for the requested
@@ -1778,9 +1786,11 @@ impl PackageLibrary {
         // publication leaves every entry the same, and one publication instead
         // of one per package keeps a prefetch of many packages linear. A
         // prefetch cancelled before this point publishes no combined entries;
-        // they are computed again on the next warm.
-        let mut entries = Vec::with_capacity(uncached_packages.len());
-        for pkg_name in &uncached_packages {
+        // the next prefetch computes them, because it selects the requested
+        // packages that lack a combined entry, not those that lack a
+        // per-package entry.
+        let mut entries = Vec::with_capacity(needs_combined.len());
+        for pkg_name in &needs_combined {
             if self.combined_entries.load().contains_key(pkg_name) {
                 log::trace!("Using cached combined exports for package '{}'", pkg_name);
                 continue;
@@ -1789,6 +1799,37 @@ impl PackageLibrary {
             entries.push((pkg_name.clone(), entry));
         }
         self.publish_combined_entries(entries, lease);
+    }
+
+    /// The dependencies of `packages` that are neither in the per-package
+    /// cache nor in `scheduled`, in first-seen order; each one returned is
+    /// added to `scheduled`. A package's dependencies are its `depends` plus,
+    /// for a meta-package, its `attached_packages`, mirroring
+    /// [`Self::collect_exports_recursive`]. Packages missing from the
+    /// per-package cache contribute nothing.
+    fn uncached_dependencies(
+        &self,
+        packages: &[String],
+        scheduled: &mut HashSet<String>,
+    ) -> Vec<String> {
+        let cache = self.packages.load();
+        let mut next = Vec::new();
+        for pkg_name in packages {
+            if let Some(info) = cache.get(pkg_name) {
+                let attached = if info.is_meta_package {
+                    info.attached_packages.as_slice()
+                } else {
+                    &[]
+                };
+                for dep in info.depends.iter().chain(attached) {
+                    if !scheduled.contains(dep) && !cache.contains_key(dep) {
+                        scheduled.insert(dep.clone());
+                        next.push(dep.clone());
+                    }
+                }
+            }
+        }
+        next
     }
 
     /// Load one level of uncached packages into the per-package cache: parse the
@@ -6858,16 +6899,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// A metadata provider that knows `prov0`, `prov1`, …: `provN` exports
+    /// `pfN`, and `prov0` depends on `base0`.
+    struct NumberedProviders;
+    impl crate::package_db::PackageMetadataProvider for NumberedProviders {
+        fn lookup(&self, name: &str) -> Option<PackageInfo> {
+            let n = name.strip_prefix("prov")?;
+            let depends = if n == "0" {
+                vec!["base0".to_string()]
+            } else {
+                Vec::new()
+            };
+            Some(PackageInfo::with_details(
+                name.to_string(),
+                HashSet::from([format!("pf{n}")]),
+                depends,
+                Vec::new(),
+            ))
+        }
+    }
+
     /// A prefetch publishes each cache map once per batch, not once per
     /// package. Each publication copies the whole map, so one per package made
     /// a prefetch of n packages cost O(n²): `raven check` on 20,000 uninstalled
     /// packages took 16 to 25 seconds.
     #[tokio::test]
-    async fn prefetch_publishes_each_cache_once_per_level() {
+    async fn prefetch_publishes_each_cache_once_per_batch() {
         let lib_root = tempfile::tempdir().unwrap();
         let root = lib_root.path();
-        // Level 1: 30 installed packages that each depend on `base0`, and 20
-        // packages that aren't installed. Level 2: `base0`.
+        // Level 1: 30 installed packages that each depend on `base0`, 10
+        // packages only a metadata provider knows, and 20 packages that
+        // nothing knows. Level 2: `base0`.
         let mut requested = Vec::new();
         for i in 0..30 {
             let name = format!("inst{i}");
@@ -6875,26 +6937,33 @@ pub(crate) mod tests {
             requested.push(name);
         }
         write_static_pkg(root, "base0", "g", &[]);
+        for i in 0..10 {
+            requested.push(format!("prov{i}"));
+        }
         for i in 0..20 {
             requested.push(format!("missing{i}"));
         }
         let mut lib = PackageLibrary::with_subprocess(None);
         lib.set_lib_paths(vec![root.to_path_buf()]);
+        lib.set_providers(vec![Box::new(NumberedProviders)]);
 
         assert!(lib.prefetch_packages(&requested).await);
 
-        // One per-package publication per level (the uninstalled packages
-        // have nothing to publish without R), and one combined publication.
-        assert_eq!(lib.publication_counts.packages.load(Ordering::Relaxed), 2);
+        // Level 1 publishes the installed packages, then the provider-backed
+        // ones (the INDEX fallback that stands in for R); level 2 publishes
+        // `base0`. The combined map is published once.
+        assert_eq!(lib.publication_counts.packages.load(Ordering::Relaxed), 3);
         assert_eq!(
             lib.publication_counts
                 .combined_entries
                 .load(Ordering::Relaxed),
             1
         );
-        assert_eq!(lib.packages.load().len(), 31);
-        assert_eq!(lib.combined_entries.load().len(), 50);
+        assert_eq!(lib.packages.load().len(), 41);
+        assert_eq!(lib.combined_entries.load().len(), 60);
         assert!(lib.is_symbol_from_loaded_packages("g", &["inst7".to_string()]));
+        assert!(lib.is_symbol_from_loaded_packages("pf3", &["prov3".to_string()]));
+        assert!(lib.is_symbol_from_loaded_packages("g", &["prov0".to_string()]));
     }
 
     /// Batching a prefetch's publications leaves both caches exactly as
@@ -6907,14 +6976,18 @@ pub(crate) mod tests {
         write_static_pkg(root, "pkgB", "funcB", &["pkgC", "pkgA"]);
         write_static_pkg(root, "pkgC", "funcC", &[]);
         write_static_pkg(root, "pkgD", "funcB", &["pkgC"]);
-        let requested: Vec<String> = ["pkgA", "missing1", "pkgD", "pkgA", "missing2", "pkgC"]
-            .iter()
-            .map(|p| p.to_string())
-            .collect();
+        write_static_pkg(root, "base0", "g", &[]);
+        let requested: Vec<String> = [
+            "pkgA", "missing1", "pkgD", "prov0", "pkgA", "missing2", "pkgC", "prov1",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
 
         let make = || {
             let mut lib = PackageLibrary::with_subprocess(None);
             lib.set_lib_paths(vec![root.to_path_buf()]);
+            lib.set_providers(vec![Box::new(NumberedProviders)]);
             lib
         };
         let prefetched = make();
@@ -6925,7 +6998,82 @@ pub(crate) mod tests {
         }
 
         assert_eq!(cache_contents(&prefetched), cache_contents(&warmed));
-        assert_eq!(prefetched.combined_entries.load().len(), 5);
+        assert_eq!(prefetched.combined_entries.load().len(), 7);
+        assert!(prefetched.is_symbol_from_loaded_packages("g", &["prov0".to_string()]));
+    }
+
+    /// A prefetch cancelled while computing its combined entries leaves the
+    /// requested packages in the per-package cache without combined entries.
+    /// The next prefetch must still compute those entries; skipping every
+    /// package it finds in the per-package cache would leave the exports of
+    /// their dependencies unavailable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prefetch_after_cancelled_prefetch_computes_combined_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let lib_root = tempfile::tempdir().unwrap();
+        let root = lib_root.path();
+        // `pkgA` -> `pkgB` -> `pkgC`. `pkgB` is already cached, so the
+        // prefetch's dependency levels never reach `pkgC`; the combined entry
+        // for `pkgA` loads it, and `pkgC`'s `data/` directory makes that load
+        // ask R for its datasets.
+        write_static_pkg(root, "pkgP", "funcP", &[]);
+        write_static_pkg(root, "pkgA", "funcA", &["pkgB"]);
+        write_static_pkg(root, "pkgB", "funcB", &["pkgC"]);
+        write_static_pkg(root, "pkgC", "funcC", &[]);
+        std::fs::create_dir(root.join("pkgC").join("data")).unwrap();
+        // A stand-in R that hangs on its first call, until the prefetch is
+        // cancelled, and fails at once after that.
+        let tools = tempfile::tempdir().unwrap();
+        let started = tools.path().join("started");
+        let fake_r = tools.path().join("fake-R");
+        std::fs::write(
+            &fake_r,
+            format!(
+                "#!/bin/sh\n[ -e '{0}' ] && exit 1\ntouch '{0}'\nexec sleep 30\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_r, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut lib = PackageLibrary::with_subprocess(Some(RSubprocess::new_for_test(fake_r)));
+        lib.set_lib_paths(vec![root.to_path_buf()]);
+        let lib = Arc::new(lib);
+        assert!(lib.get_package("pkgB").await.is_some());
+        assert!(!started.exists(), "loading pkgB doesn't call R");
+        let requested = vec!["pkgP".to_string(), "pkgA".to_string()];
+
+        let prefetch = tokio::spawn({
+            let lib = Arc::clone(&lib);
+            let requested = requested.clone();
+            async move { lib.prefetch_packages(&requested).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the prefetch reaches pkgC's dataset query");
+        prefetch.abort();
+        assert!(prefetch.await.unwrap_err().is_cancelled());
+        for name in &requested {
+            assert!(lib.packages.load().contains_key(name), "{name}");
+            assert!(!lib.combined_entries.load().contains_key(name), "{name}");
+        }
+        assert!(!lib.packages.load().contains_key("pkgC"));
+
+        assert!(lib.prefetch_packages(&requested).await);
+
+        for name in &requested {
+            assert!(lib.combined_entries.load().contains_key(name), "{name}");
+        }
+        // Only `pkgC` exports `funcC`, so finding it through `pkgA` takes
+        // `pkgA`'s combined entry.
+        assert!(lib.is_symbol_from_loaded_packages("funcC", &["pkgA".to_string()]));
+        assert!(lib.is_symbol_from_loaded_packages("funcP", &["pkgP".to_string()]));
     }
 
     #[tokio::test]
