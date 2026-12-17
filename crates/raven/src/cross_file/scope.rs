@@ -9222,7 +9222,10 @@ where
 /// `ForwardChildMemo::tar_members`, the only cache a member uses. A member
 /// that may read bindings (a top-level `source()`, nested batch, `data()`,
 /// declaration or selective import, or any member once a named search path is
-/// attached) still gets the full prefix and stays quadratic per batch.
+/// attached) still gets the full prefix and costs what it always did: a batch
+/// of such members is quadratic per query. Members that each `source()` one
+/// shared helper cost far more, because resolving the helper walks its parents
+/// (every such member) back into this batch.
 #[allow(clippy::too_many_arguments)]
 fn resolve_tar_batch_contribution<F, G>(
     parent_uri: &Url,
