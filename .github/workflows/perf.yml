@@ -49,7 +49,7 @@ jobs:
         run: cargo --version
 
       - name: Set up sccache
-        uses: mozilla-actions/sccache-action@9e326ebed976843c9932b3aa0e021c6f50310eb4 # v0.0.9
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.9
 
       - name: Cache cargo registry
         id: cargo-cache
