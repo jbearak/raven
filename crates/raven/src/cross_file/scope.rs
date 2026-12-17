@@ -8627,12 +8627,19 @@ where
     }
     let mut parent_edge_indices: HashMap<ParentInvocationKey, usize> = HashMap::new();
     let mut parent_edges: Vec<&super::dependency::DependencyEdge> = Vec::new();
+    // First-directive rank of each parent the child's backward directives name;
+    // see the sort below.
+    let mut directive_rank: HashMap<&Url, usize> = HashMap::new();
     for edge in graph.get_dependents(uri) {
         // A selective `box::use()` module edge never lends parent prefix/scope
         // (issue #662); `lends_scope()` folds that in with the `non_lending`
         // exclusion so both stay in lockstep.
         if !parent_edge_lends_scope(edge, child_metadata.as_deref(), backward_dep_mode) {
             continue;
+        }
+        if edge.is_backward_directive {
+            let rank = directive_rank.len();
+            directive_rank.entry(&edge.from).or_insert(rank);
         }
 
         let inheritance_class = edge.uses_declared_only_parent_inheritance();
@@ -8697,22 +8704,38 @@ where
     // so a later call visited first (a replacement keeps the replaced call's
     // slot) would hide an earlier `local()` block call.
     //
-    // Parents go in URI order, not the order of `get_dependents`. That order
-    // follows graph insertion, and a workspace scan inserts files in hash
-    // order. The parents share `visited` and the cyclic work budget, so the
-    // order shapes the walk: in a dense cycle it changed the units one query
-    // charged, and with them which conditional package probes fit the budget.
+    // Parents named by the child's own backward directives go first, in the
+    // order of their first directive. The child's update appends those edges
+    // together in document order, so that order never depends on which file
+    // the graph saw first. Every other parent goes after them in URI order.
+    // Their edges arrive with each parent's own update, so their order in
+    // `get_dependents` follows graph insertion, and a workspace scan inserts
+    // files in hash order. The parents share `visited` and the cyclic work
+    // budget, so the order shapes the walk: in a dense cycle it changed the
+    // units one query charged, and with them which conditional package probes
+    // fit the budget. Only backward-directive edges lend once the child has
+    // a backward directive (`parent_edge_lends_scope`), so the two groups mix
+    // only when the child's metadata here is missing or older than its edges.
     parent_edges.sort_by(|a, b| {
-        a.from.cmp(&b.from).then_with(|| {
-            (
-                a.call_site_line.unwrap_or(u32::MAX),
-                a.call_site_column.unwrap_or(u32::MAX),
-            )
-                .cmp(&(
-                    b.call_site_line.unwrap_or(u32::MAX),
-                    b.call_site_column.unwrap_or(u32::MAX),
-                ))
-        })
+        let rank = |edge: &super::dependency::DependencyEdge| {
+            directive_rank
+                .get(&edge.from)
+                .copied()
+                .unwrap_or(usize::MAX)
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.from.cmp(&b.from))
+            .then_with(|| {
+                (
+                    a.call_site_line.unwrap_or(u32::MAX),
+                    a.call_site_column.unwrap_or(u32::MAX),
+                )
+                    .cmp(&(
+                        b.call_site_line.unwrap_or(u32::MAX),
+                        b.call_site_column.unwrap_or(u32::MAX),
+                    ))
+            })
     });
 
     for edge in parent_edges {
@@ -28649,10 +28672,121 @@ sapply(libs, library, character.only = TRUE)
         );
     }
 
+    /// Every insertion order of `n` files (Heap's algorithm).
+    fn insertion_orders(n: usize) -> Vec<Vec<usize>> {
+        fn heap(k: usize, order: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if k <= 1 {
+                out.push(order.clone());
+                return;
+            }
+            for i in 0..k {
+                heap(k - 1, order, out);
+                order.swap(if k.is_multiple_of(2) { i } else { 0 }, k - 1);
+            }
+        }
+        let mut out = Vec::new();
+        heap(n, &mut (0..n).collect(), &mut out);
+        out
+    }
+
+    /// Symbols (with their files) and packages of a scope, sorted so two
+    /// scopes compare equal when they hold the same bindings.
+    fn scope_summary(scope: &ScopeAtPosition) -> Vec<String> {
+        let mut summary: Vec<String> = scope
+            .symbols
+            .values()
+            .map(|symbol| format!("symbol {} from {}", symbol.name, symbol.source_uri))
+            .collect();
+        for (label, packages) in [
+            ("inherited", &scope.inherited_packages),
+            ("loaded", &scope.loaded_packages),
+            ("attached", &scope.attached_packages),
+        ] {
+            summary.extend(packages.iter().map(|package| format!("{label} {package}")));
+        }
+        summary.sort();
+        summary
+    }
+
+    /// A child's backward directives fix the order its parents are visited
+    /// in. Here `z.R` lends `config.R`'s binding and package at its call, and
+    /// `a.R` is reached from `z.R` only through a `local = new.env()` barrier
+    /// at a later line. Visiting `a.R` first (as URI order would) records
+    /// `z.R` at that later position, so the direct visit to `z.R` is refused
+    /// and `x` and `pacman` are lost.
+    #[test]
+    fn backward_directive_parents_are_visited_in_directive_order() {
+        let root = Url::parse("file:///project/").unwrap();
+        let child = root.join("child.R").unwrap();
+        let config = root.join("config.R").unwrap();
+        let files: Vec<(Url, &str)> = vec![
+            (config.clone(), "library(pacman)\nx <- 1\n"),
+            (
+                root.join("z.R").unwrap(),
+                "source(\"config.R\")\nsource(\"child.R\")\nsource(\"a.R\", local = new.env())\n",
+            ),
+            (root.join("a.R").unwrap(), "source(\"child.R\")\n"),
+            (
+                child.clone(),
+                "# raven: sourced-by z.R\n# raven: sourced-by a.R\ny <- x\n",
+            ),
+        ];
+        let contents: HashMap<Url, String> = files
+            .iter()
+            .map(|(uri, code)| (uri.clone(), code.to_string()))
+            .collect();
+        for order in insertion_orders(files.len()) {
+            let mut artifacts: CacheArtifacts = HashMap::new();
+            let mut metas: CacheMetas = HashMap::new();
+            let mut graph = crate::cross_file::dependency::DependencyGraph::new();
+            for &i in &order {
+                let (uri, code) = &files[i];
+                let tree = parse_r(code);
+                artifacts.insert(uri.clone(), Arc::new(compute_artifacts(uri, &tree, code)));
+                let meta = Arc::new(crate::cross_file::extract_metadata_with_tree(
+                    code,
+                    Some(&tree),
+                ));
+                // Content-backed, so each directive finds its call site.
+                graph.update_file(uri, &meta, Some(&root), |parent| {
+                    contents.get(parent).cloned()
+                });
+                metas.insert(uri.clone(), meta);
+            }
+            let scope = scope_at_position_with_graph(
+                &child,
+                2,
+                0,
+                &|u| artifacts.get(u).cloned(),
+                &|u| metas.get(u).cloned(),
+                &graph,
+                Some(&root),
+                10,
+                &HashSet::new(),
+                true,
+                super::super::config::BackwardDependencyMode::Auto,
+                &|| false,
+                None,
+                None,
+            );
+            assert_eq!(
+                scope.symbols.get("x").map(|symbol| &symbol.source_uri),
+                Some(&config),
+                "insertion order {order:?}"
+            );
+            assert!(
+                scope.inherited_packages.contains("pacman"),
+                "insertion order {order:?}: {:?}",
+                scope.inherited_packages
+            );
+        }
+    }
+
     /// The budget is a work counter, so one query must charge the same units
     /// however the graph was built. A workspace scan inserts files in hash
     /// order, and at the 6-file size about 1 in 40 orders let one more
-    /// package probe under the limit than the rest.
+    /// package probe under the limit than the rest. The scope must not
+    /// depend on the order either.
     #[test]
     fn cyclic_budget_charge_is_independent_of_graph_insertion_order() {
         let root = Url::parse("file:///project/").unwrap();
@@ -28667,21 +28801,9 @@ sapply(libs, library, character.only = TRUE)
             .collect();
         let main = root.join("main.R").unwrap();
         files.push((main.clone(), "source(\"f0.R\")\nx <- 1\n".to_owned()));
-        // Heap's algorithm: every insertion order of the five files.
-        fn orders(k: usize, order: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
-            if k <= 1 {
-                out.push(order.clone());
-                return;
-            }
-            for i in 0..k {
-                orders(k - 1, order, out);
-                order.swap(if k.is_multiple_of(2) { i } else { 0 }, k - 1);
-            }
-        }
-        let mut all = Vec::new();
-        orders(files.len(), &mut (0..files.len()).collect(), &mut all);
+        let all = insertion_orders(files.len());
         assert_eq!(all.len(), 120);
-        let charges: std::collections::BTreeMap<usize, Vec<usize>> = all
+        let outcomes: std::collections::BTreeMap<(usize, Vec<String>), Vec<usize>> = all
             .into_iter()
             .map(|order| {
                 let ordered: Vec<(Url, &str)> = order
@@ -28691,7 +28813,7 @@ sapply(libs, library, character.only = TRUE)
                 let (arts, metas, graph) = build_cache_scenario(&root, &ordered);
                 let mut cache = ParentPrefixCache::new();
                 cache.start_diagnostic_pass();
-                scope_at_position_with_graph_budgeted(
+                let scope = scope_at_position_with_graph_budgeted(
                     &main,
                     1,
                     0,
@@ -28716,13 +28838,13 @@ sapply(libs, library, character.only = TRUE)
                     .unwrap()
                     .0
                     .load(Ordering::Relaxed);
-                (used, order)
+                ((used, scope_summary(&scope)), order)
             })
             .collect();
         assert_eq!(
-            charges.len(),
+            outcomes.len(),
             1,
-            "units charged by insertion order (one example each): {charges:?}"
+            "units charged and scope by insertion order (one example each): {outcomes:?}"
         );
     }
 
