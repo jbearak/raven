@@ -3118,3 +3118,62 @@ fn budget_workspace_exclusions_1000_large_rules_3000_paths() {
     });
     assert_within_budget("1,000 large exclusion rules x 3,000 paths", measured, 300);
 }
+
+// ---------------------------------------------------------------------------
+// Per-call and per-identifier scans of lists that grow with the file
+// ---------------------------------------------------------------------------
+
+/// 80,000 `library()` calls of distinct packages, then a dplyr verb. Every
+/// bare call looked its callee up in each attached package's NSE policy
+/// tables in turn, so each `library()` call scanned every package attached so
+/// far: `raven check` took 5 seconds at 20,000 packages, 14 at 40,000, and
+/// over 30 at this size. Only the attached packages that have a policy table
+/// are scanned now, and it takes about 4 seconds. dplyr, attached last, must
+/// still mask `masked_col`.
+#[test]
+fn budget_check_80000_distinct_library_calls() {
+    const PACKAGES: usize = 80_000;
+    let code = (0..PACKAGES)
+        .map(|i| format!("library(pkg{i})\n"))
+        .collect::<String>()
+        + "library(dplyr)\nd <- data.frame()\nfilter(d, masked_col > 1)\nz <- zz\n";
+    let (_, report, elapsed) =
+        check_with_deadline("check_80000_distinct_library_calls", "libraries.R", &code);
+    assert!(!report.contains("masked_col"), "{report}");
+    assert!(
+        report.contains(&format!(
+            "libraries.R:{}:6 warning: zz is not defined",
+            PACKAGES + 4
+        )),
+        "{report}"
+    );
+    assert_within_budget("check_80000_distinct_library_calls", elapsed, 10_000);
+}
+
+/// One function with 20,000 formals, each defaulting to the one before it
+/// (`a1 = a0`, `a2 = a1`, …). Each default's identifier was checked against
+/// the function's formals by scanning the parameter list, so `raven check`
+/// took 44 seconds. The formals are now looked up in a set built once per
+/// parameter list, and it takes under a second. A default naming a formal is
+/// still not a free variable, and one naming nothing is still reported.
+#[test]
+fn budget_check_20000_chained_default_parameters() {
+    const FORMALS: usize = 20_000;
+    let formals = (1..FORMALS)
+        .map(|i| format!(", a{i} = a{}", i - 1))
+        .collect::<String>();
+    let code = format!("f <- function(a0 = 1{formals}, b = missing_default) NULL\nz <- zz\n");
+    let (_, report, elapsed) = check_with_deadline(
+        "check_20000_chained_default_parameters",
+        "defaults.R",
+        &code,
+    );
+    let undefined: Vec<&str> = report
+        .lines()
+        .filter(|line| line.contains("is not defined"))
+        .collect();
+    assert_eq!(undefined.len(), 2, "{report}");
+    assert!(undefined[0].ends_with("missing_default is not defined [undefined-variable]"));
+    assert!(undefined[1].ends_with("zz is not defined [undefined-variable]"));
+    assert_within_budget("check_20000_chained_default_parameters", elapsed, 8000);
+}

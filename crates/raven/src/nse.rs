@@ -260,6 +260,45 @@ fn builtin_nse_home(name: &str) -> &'static str {
     }
 }
 
+/// Whether [`package_policy`] has a table for `package`, i.e. whether it can
+/// return a policy for any of the package's names. The resolver in
+/// `handlers.rs` uses this to skip, once per file, the attached packages that
+/// have no table, rather than asking each of them about every call.
+///
+/// `package_policy` returns `None` for a package not listed here, so a new
+/// package arm left out of this list is dead and its own tests fail.
+pub(crate) fn has_package_policy_table(package: &str) -> bool {
+    matches!(
+        package,
+        "base"
+            | "utils"
+            | "graphics"
+            | "stats"
+            | "methods"
+            | "dplyr"
+            | "tidyr"
+            | "tibble"
+            | "ggplot2"
+            | "rlang"
+            | "data.table"
+            | "haven"
+            | "pacman"
+            | "targets"
+            | "tarchetypes"
+            | "gt"
+            | "gtsummary"
+            | "recipes"
+            | "htmltools"
+            | "grid"
+            | "dbplyr"
+            | "survival"
+            | "tidytext"
+            | "modelr"
+            | "drake"
+            | "plyr"
+    )
+}
+
 /// Built-in NSE policy for a `package::name` callee, or `None` when that
 /// package's function (as far as the v1 table knows) evaluates its arguments
 /// normally.
@@ -268,7 +307,13 @@ fn builtin_nse_home(name: &str) -> &'static str {
 /// `filter <- function(...)` or `stats::filter` is classified differently from
 /// `dplyr::filter` (see the resolver in `handlers.rs`). Coverage is a curated
 /// subset of the common data-masking / tidy-select / capture surface.
+///
+/// A package with an arm here must also be listed in
+/// [`has_package_policy_table`]; the arm is unreachable until it is.
 pub(crate) fn package_policy(package: &str, name: &str) -> Option<ArgPolicy> {
+    if !has_package_policy_table(package) {
+        return None;
+    }
     let policy = match package {
         // Builtin NSE helpers are attached by default but live in different
         // packages (`data`/`help` in utils, `curve` in graphics, `lm`/`glm` in

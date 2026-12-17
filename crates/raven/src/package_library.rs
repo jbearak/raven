@@ -2029,6 +2029,34 @@ impl PackageLibrary {
             .and_then(|info| info.nse_declarations.policies.get(name).cloned())
     }
 
+    /// The packages among `packages` for which [`Self::declared_nse_policy`]
+    /// returns `None` for every name and will keep doing so for this library's
+    /// lifetime: those cached without a `[[function]]` policy in
+    /// `raven/nse.toml`, and, when the library has no library paths, every
+    /// uncached one too. A declared policy is read only from a package
+    /// directory under the library paths, so with none (packages disabled, or
+    /// no library found) no package can ever gain one.
+    ///
+    /// An uncached package is not in this set while the library has paths: a
+    /// prefetch may cache it, with its policies, at any moment. Reads the
+    /// cache once, so a caller that asks about many names can skip these
+    /// packages without a cache read per package per name.
+    pub(crate) fn packages_without_nse_policies<'p>(
+        &self,
+        packages: impl IntoIterator<Item = &'p String>,
+    ) -> HashSet<&'p str> {
+        let cache = self.packages.load();
+        let nothing_loads = self.lib_paths.is_empty();
+        packages
+            .into_iter()
+            .filter(|package| match cache.get(package.as_str()) {
+                Some(info) => info.nse_declarations.policies.is_empty(),
+                None => nothing_loads,
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
     /// The `[[function]]` policies an installed package that is **not** in
     /// the cache declares in `raven/nse.toml`, read from disk without loading
     /// the package. `None` for a cached package (its cache entry is the
