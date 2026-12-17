@@ -8696,17 +8696,23 @@ where
     // `visited` map admits a parent again only at a strictly later position,
     // so a later call visited first (a replacement keeps the replaced call's
     // slot) would hide an earlier `local()` block call.
-    let mut parent_rank: HashMap<&Url, usize> = HashMap::new();
-    for edge in &parent_edges {
-        let rank = parent_rank.len();
-        parent_rank.entry(&edge.from).or_insert(rank);
-    }
-    parent_edges.sort_by_key(|edge| {
-        (
-            parent_rank[&edge.from],
-            edge.call_site_line.unwrap_or(u32::MAX),
-            edge.call_site_column.unwrap_or(u32::MAX),
-        )
+    //
+    // Parents go in URI order, not the order of `get_dependents`. That order
+    // follows graph insertion, and a workspace scan inserts files in hash
+    // order. The parents share `visited` and the cyclic work budget, so the
+    // order shapes the walk: in a dense cycle it changed the units one query
+    // charged, and with them which conditional package probes fit the budget.
+    parent_edges.sort_by(|a, b| {
+        a.from.cmp(&b.from).then_with(|| {
+            (
+                a.call_site_line.unwrap_or(u32::MAX),
+                a.call_site_column.unwrap_or(u32::MAX),
+            )
+                .cmp(&(
+                    b.call_site_line.unwrap_or(u32::MAX),
+                    b.call_site_column.unwrap_or(u32::MAX),
+                ))
+        })
     });
 
     for edge in parent_edges {
@@ -28640,6 +28646,83 @@ sapply(libs, library, character.only = TRUE)
         assert!(
             off > on,
             "expected the un-memoized path to re-resolve more often: off={off}, on={on}"
+        );
+    }
+
+    /// The budget is a work counter, so one query must charge the same units
+    /// however the graph was built. A workspace scan inserts files in hash
+    /// order, and at the 6-file size about 1 in 40 orders let one more
+    /// package probe under the limit than the rest.
+    #[test]
+    fn cyclic_budget_charge_is_independent_of_graph_insertion_order() {
+        let root = Url::parse("file:///project/").unwrap();
+        let mut files: Vec<(Url, String)> = (0..4)
+            .map(|i| {
+                let code: String = (0..4)
+                    .filter(|&j| i != j)
+                    .map(|j| format!("source(\"f{j}.R\")\n"))
+                    .collect();
+                (root.join(&format!("f{i}.R")).unwrap(), code)
+            })
+            .collect();
+        let main = root.join("main.R").unwrap();
+        files.push((main.clone(), "source(\"f0.R\")\nx <- 1\n".to_owned()));
+        // Heap's algorithm: every insertion order of the five files.
+        fn orders(k: usize, order: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if k <= 1 {
+                out.push(order.clone());
+                return;
+            }
+            for i in 0..k {
+                orders(k - 1, order, out);
+                order.swap(if k.is_multiple_of(2) { i } else { 0 }, k - 1);
+            }
+        }
+        let mut all = Vec::new();
+        orders(files.len(), &mut (0..files.len()).collect(), &mut all);
+        assert_eq!(all.len(), 120);
+        let charges: std::collections::BTreeMap<usize, Vec<usize>> = all
+            .into_iter()
+            .map(|order| {
+                let ordered: Vec<(Url, &str)> = order
+                    .iter()
+                    .map(|&i| (files[i].0.clone(), files[i].1.as_str()))
+                    .collect();
+                let (arts, metas, graph) = build_cache_scenario(&root, &ordered);
+                let mut cache = ParentPrefixCache::new();
+                cache.start_diagnostic_pass();
+                scope_at_position_with_graph_budgeted(
+                    &main,
+                    1,
+                    0,
+                    &|u| arts.get(u).cloned(),
+                    &|u| metas.get(u).cloned(),
+                    &graph,
+                    Some(&root),
+                    10,
+                    &HashSet::new(),
+                    true,
+                    super::super::config::BackwardDependencyMode::Auto,
+                    &|| false,
+                    &cache,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let used = cache
+                    .diagnostic_budget
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .load(Ordering::Relaxed);
+                (used, order)
+            })
+            .collect();
+        assert_eq!(
+            charges.len(),
+            1,
+            "units charged by insertion order (one example each): {charges:?}"
         );
     }
 
