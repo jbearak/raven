@@ -22,29 +22,30 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
 use crate::linting::rules::object_name::{
     binding_call_literal_name, collect_declared_s3_generics, is_known_s3_generic,
     leftmost_extract_object, strip_name,
 };
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     max_length: u32,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let declared_generics = collect_declared_s3_generics(root, text);
     let cx = CheckContext {
         declared_generics: &declared_generics,
         severity,
         suppressions,
     };
-    visit(root, text, max_length, &cx, out);
+    visit(root, src, max_length, &cx, out);
 }
 
 /// Immutable per-run inputs threaded through the AST walk.
@@ -58,30 +59,31 @@ struct CheckContext<'a> {
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     max_length: u32,
     cx: &CheckContext<'_>,
     out: &mut Vec<Diagnostic>,
 ) {
     match node.kind() {
-        "binary_operator" => check_assignment(node, text, max_length, cx, out),
-        "function_definition" => check_parameters(node, text, max_length, cx, out),
-        "call" => check_binding_call(node, text, max_length, cx, out),
+        "binary_operator" => check_assignment(node, src, max_length, cx, out),
+        "function_definition" => check_parameters(node, src, max_length, cx, out),
+        "call" => check_binding_call(node, src, max_length, cx, out),
         _ => {}
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, max_length, cx, out);
+        visit(child, src, max_length, cx, out);
     }
 }
 
 fn check_assignment(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     max_length: u32,
     cx: &CheckContext<'_>,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let Some(op) = node.child_by_field_name("operator") else {
         return;
     };
@@ -107,18 +109,19 @@ fn check_assignment(
     let name = text
         .get(target.start_byte()..target.end_byte())
         .unwrap_or("");
-    check_name(target, name, max_length, text, cx, out);
+    check_name(target, name, max_length, src, cx, out);
 }
 
 /// Measure the literal binding name of `assign("name", …)` /
 /// `setGeneric("name", …)`, which lintr's object_length also lints.
 fn check_binding_call(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     max_length: u32,
     cx: &CheckContext<'_>,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let Some(function) = node.child_by_field_name("function") else {
         return;
     };
@@ -138,16 +141,17 @@ fn check_binding_call(
     let name = text
         .get(name_node.start_byte()..name_node.end_byte())
         .unwrap_or("");
-    check_name(name_node, name, max_length, text, cx, out);
+    check_name(name_node, name, max_length, src, cx, out);
 }
 
 fn check_parameters(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     max_length: u32,
     cx: &CheckContext<'_>,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let Some(params) = node.child_by_field_name("parameters") else {
         return;
     };
@@ -166,7 +170,7 @@ fn check_parameters(
             continue;
         }
         let name = text.get(ident.start_byte()..ident.end_byte()).unwrap_or("");
-        check_name(ident, name, max_length, text, cx, out);
+        check_name(ident, name, max_length, src, cx, out);
     }
 }
 
@@ -174,7 +178,7 @@ fn check_name(
     name_node: Node<'_>,
     name: &str,
     max_length: u32,
-    text: &str,
+    src: &LintText<'_>,
     cx: &CheckContext<'_>,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -195,17 +199,10 @@ fn check_name(
     if suppressions.is_suppressed_code(line_no, rule_ids::OBJECT_LENGTH) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, name_node.start_position().column);
+    let start_col = src.column(name_node.start_byte(), name_node.start_position().column);
     // The node can span lines (a multi-line string target), so the end
     // column must be converted against the *end* line's text.
-    let end_line_no = name_node.end_position().row as u32;
-    let end_line_text = if end_line_no == line_no {
-        line_text
-    } else {
-        text.lines().nth(end_line_no as usize).unwrap_or("")
-    };
-    let end_col = byte_offset_to_utf16_column(end_line_text, name_node.end_position().column);
+    let end_col = src.column(name_node.end_byte(), name_node.end_position().column);
     out.push(Diagnostic {
         range: Range {
             start: Position::new(line_no, start_col),

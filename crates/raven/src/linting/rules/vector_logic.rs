@@ -27,31 +27,32 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
-    visit(root, text, severity, suppressions, out);
+    visit(root, src, severity, suppressions, out);
 }
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     if matches!(node.kind(), "if_statement" | "while_statement")
         && let Some(cond) = node.child_by_field_name("condition")
     {
-        scan_condition(cond, text, severity, suppressions, out);
+        scan_condition(cond, src, severity, suppressions, out);
     }
     if node.kind() == "call" {
         match callee_name(node, text) {
@@ -65,7 +66,7 @@ fn visit(
                         if child.kind() == "argument"
                             && let Some(value) = child.child_by_field_name("value")
                         {
-                            scan_condition(value, text, severity, suppressions, out);
+                            scan_condition(value, src, severity, suppressions, out);
                         }
                     }
                 }
@@ -74,7 +75,7 @@ fn visit(
             // is linear filtering, not subsetting — lintr exempts it too.
             Some("filter") | Some("subset") if !is_stats_qualified(node, text) => {
                 if let Some(args) = node.child_by_field_name("arguments") {
-                    scan_subset_args(args, text, severity, suppressions, out);
+                    scan_subset_args(args, src, severity, suppressions, out);
                 }
             }
             _ => {}
@@ -82,7 +83,7 @@ fn visit(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, severity, suppressions, out);
+        visit(child, src, severity, suppressions, out);
     }
 }
 
@@ -117,11 +118,12 @@ fn is_stats_qualified(call: Node<'_>, text: &str) -> bool {
 /// body is its own scope, not part of the subsetting expression).
 fn scan_subset_args(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     if node.kind() == "function_definition" {
         return;
     }
@@ -151,22 +153,23 @@ fn scan_subset_args(
             let message = format!(
                 "Use `{preferred}` in subsetting expressions; `{op_text}` is the scalar form."
             );
-            emit(op, &message, text, severity, suppressions, out);
+            emit(op, &message, src, severity, suppressions, out);
         }
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        scan_subset_args(child, text, severity, suppressions, out);
+        scan_subset_args(child, src, severity, suppressions, out);
     }
 }
 
 fn scan_condition(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     // Stop at call boundaries — the operands of a call are evaluated as a
     // vector context independently of the surrounding scalar condition. A
     // nested `if`/`while` is its own condition and is scanned when the outer
@@ -186,12 +189,12 @@ fn scan_condition(
             let message = format!(
                 "Use `{preferred}` in `if` / `while` conditions; `{op_text}` is the vectorised form."
             );
-            emit(op, &message, text, severity, suppressions, out);
+            emit(op, &message, src, severity, suppressions, out);
         }
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        scan_condition(child, text, severity, suppressions, out);
+        scan_condition(child, src, severity, suppressions, out);
     }
 }
 
@@ -214,7 +217,7 @@ fn has_bitwise_operand(binop: Node<'_>, text: &str) -> bool {
 fn emit(
     op: Node<'_>,
     message: &str,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
@@ -223,9 +226,8 @@ fn emit(
     if suppressions.is_suppressed_code(line_no, rule_ids::VECTOR_LOGIC) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, op.start_position().column);
-    let end_col = byte_offset_to_utf16_column(line_text, op.end_position().column);
+    let start_col = src.column(op.start_byte(), op.start_position().column);
+    let end_col = src.column(op.start_byte(), op.end_position().column);
     out.push(Diagnostic {
         range: Range {
             start: Position::new(line_no, start_col),

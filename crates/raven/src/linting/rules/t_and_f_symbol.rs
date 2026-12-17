@@ -29,27 +29,28 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
-    visit(root, text, severity, suppressions, out);
+    visit(root, src, severity, suppressions, out);
 }
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     if node.kind() == "identifier" {
         let name = text.get(node.start_byte()..node.end_byte()).unwrap_or("");
         if name == "T" || name == "F" {
@@ -62,7 +63,7 @@ fn visit(
                     node,
                     name,
                     AnchorKind::VariableName(target_op),
-                    text,
+                    src,
                     severity,
                     suppressions,
                     out,
@@ -72,7 +73,7 @@ fn visit(
                     node,
                     name,
                     AnchorKind::Read,
-                    text,
+                    src,
                     severity,
                     suppressions,
                     out,
@@ -82,7 +83,7 @@ fn visit(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, severity, suppressions, out);
+        visit(child, src, severity, suppressions, out);
     }
 }
 
@@ -200,7 +201,7 @@ fn emit(
     node: Node<'_>,
     name: &str,
     kind: AnchorKind,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
@@ -209,9 +210,8 @@ fn emit(
     if suppressions.is_suppressed_code(line_no, rule_ids::T_AND_F_SYMBOL) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, node.start_position().column);
-    let end_col = byte_offset_to_utf16_column(line_text, node.end_position().column);
+    let start_col = src.column(node.start_byte(), node.start_position().column);
+    let end_col = src.column(node.start_byte(), node.end_position().column);
     let preferred = if name == "T" { "TRUE" } else { "FALSE" };
     let message = match kind {
         AnchorKind::Read => format!("Use `{preferred}` instead of the symbol `{name}`."),

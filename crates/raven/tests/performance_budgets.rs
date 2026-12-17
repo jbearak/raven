@@ -2324,17 +2324,31 @@ fn check_with_deadline(
     file: &str,
     contents: &str,
 ) -> (std::process::ExitStatus, String, Duration) {
+    check_with_config_and_deadline(
+        label,
+        file,
+        contents,
+        "[packages]\nenabled = false\n",
+        Duration::from_secs(20),
+    )
+}
+
+/// [`check_with_deadline`] with `config` as the `raven.toml` and the child
+/// killed after `deadline × ci_factor()`.
+fn check_with_config_and_deadline(
+    label: &str,
+    file: &str,
+    contents: &str,
+    config: &str,
+    deadline: Duration,
+) -> (std::process::ExitStatus, String, Duration) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(file), contents).unwrap();
-    std::fs::write(
-        dir.path().join("raven.toml"),
-        "[packages]\nenabled = false\n",
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("raven.toml"), config).unwrap();
     let report_path = dir.path().join("report.txt");
-    let deadline = Duration::from_secs_f64(20.0 * ci_factor());
+    let deadline = deadline.mul_f64(ci_factor());
     let start = Instant::now();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_raven"))
+    let mut child = std::process::Command::new(raven_bin())
         .current_dir(dir.path())
         .args([
             "check",
@@ -2425,6 +2439,39 @@ fn budget_check_one_long_line_of_syntax_errors() {
         "the last error is at its UTF-16 column"
     );
     assert_within_budget("check_one_long_line_of_syntax_errors", elapsed, 10_000);
+}
+
+// ---------------------------------------------------------------------------
+// Lint findings
+// ---------------------------------------------------------------------------
+
+/// 80,000 lines of `c(1 ,2)`, two `commas` findings per line, with linting
+/// turned on by `raven.toml` as a committed project config would. Each lint
+/// finding looked its line up with `lines().nth(row)`, so lint time was
+/// findings × file length: `raven check` took about 100 seconds. The rules
+/// now share one line lookup per pass (`linting::lint_text`) and it takes
+/// about 8, of which about 6 is analysis that runs with linting off. Every
+/// finding must still be reported, at its column.
+#[test]
+fn budget_check_lint_80000_comma_lines() {
+    const LINES: usize = 80_000;
+    let (status, report, elapsed) = check_with_config_and_deadline(
+        "check_lint_80000_comma_lines",
+        "commas.R",
+        &"c(1 ,2)\n".repeat(LINES),
+        "[packages]\nenabled = false\n[linting]\nenabled = true\n",
+        Duration::from_secs(60),
+    );
+    assert!(matches!(status.code(), Some(0 | 1)), "{status:?}");
+    let commas = report.lines().filter(|l| l.ends_with("[commas]")).count();
+    assert_eq!(commas, 2 * LINES, "two comma findings per line");
+    assert!(
+        report.contains(&format!(
+            "commas.R:{LINES}:5 info: Missing space after `,`. [commas]"
+        )),
+        "the last line's finding is on its own row"
+    );
+    assert_within_budget("check_lint_80000_comma_lines", elapsed, 30_000);
 }
 
 // ---------------------------------------------------------------------------

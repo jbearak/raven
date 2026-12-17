@@ -13,48 +13,49 @@ use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
 use crate::linting::config::StringDelimiter;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     delimiter: StringDelimiter,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
-    visit(root, text, delimiter, severity, suppressions, out);
+    visit(root, src, delimiter, severity, suppressions, out);
 }
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     delimiter: StringDelimiter,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
     if node.kind() == "string" {
-        check_string(node, text, delimiter, severity, suppressions, out);
+        check_string(node, src, delimiter, severity, suppressions, out);
         // Strings have no relevant descendants for this rule.
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, delimiter, severity, suppressions, out);
+        visit(child, src, delimiter, severity, suppressions, out);
     }
 }
 
 fn check_string(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     delimiter: StringDelimiter,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let lit = match text.get(node.start_byte()..node.end_byte()) {
         Some(s) => s,
         None => return,
@@ -84,14 +85,12 @@ fn check_string(
     if suppressions.is_suppressed_code(line_no, rule_ids::QUOTES) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, node.start_position().column);
+    let start_col = src.column(node.start_byte(), node.start_position().column);
     // End column is on the start line only if the string is single-line; for
     // multi-line strings the end position spans rows, which the LSP supports
     // natively via `Range::end.line`.
     let end_line = node.end_position().row as u32;
-    let end_line_text = text.lines().nth(end_line as usize).unwrap_or("");
-    let end_col = byte_offset_to_utf16_column(end_line_text, node.end_position().column);
+    let end_col = src.column(node.end_byte(), node.end_position().column);
     out.push(Diagnostic {
         range: Range {
             start: Position::new(line_no, start_col),

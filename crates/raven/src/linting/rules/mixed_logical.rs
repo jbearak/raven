@@ -20,27 +20,28 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
-    visit(root, text, severity, suppressions, out);
+    visit(root, src, severity, suppressions, out);
 }
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     // Stop at call/subset boundaries — vectorized data-mask patterns like
     // `dplyr::filter(df, a | b & c)` are intentional.
     if matches!(node.kind(), "call" | "subset" | "subset2") {
@@ -61,13 +62,13 @@ fn visit(
                     .child_by_field_name("operator")
                     .and_then(|n| text.get(n.start_byte()..n.end_byte()))
                     .unwrap_or("&");
-                emit(op, op_text, and_op_text, text, severity, suppressions, out);
+                emit(op, op_text, and_op_text, src, severity, suppressions, out);
             }
         }
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, severity, suppressions, out);
+        visit(child, src, severity, suppressions, out);
     }
 }
 
@@ -89,7 +90,7 @@ fn emit(
     op: Node<'_>,
     op_text: &str,
     and_op: &str,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
@@ -98,9 +99,8 @@ fn emit(
     if suppressions.is_suppressed_code(line_no, rule_ids::MIXED_LOGICAL) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, op.start_position().column);
-    let end_col = byte_offset_to_utf16_column(line_text, op.end_position().column);
+    let start_col = src.column(op.start_byte(), op.start_position().column);
+    let end_col = src.column(op.start_byte(), op.end_position().column);
     out.push(Diagnostic {
         range: Range {
             start: Position::new(line_no, start_col),

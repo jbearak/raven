@@ -91,6 +91,7 @@
 //! full pipeline and limits.
 
 pub mod config;
+mod lint_text;
 pub(crate) mod nolint;
 mod parse_gate;
 
@@ -187,6 +188,7 @@ fn run_lints_with(
     producer_policy: Option<IndentationProducerPolicy>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    let src = lint_text::LintText::new(text);
 
     if let Some(sev) = config.line_length_severity {
         rules::line_length::collect(text, config.line_length, sev, &suppressions, &mut out);
@@ -202,7 +204,7 @@ fn run_lints_with(
     }
     if let Some(sev) = config.assignment_operator_severity {
         rules::assignment_operator::collect(
-            text,
+            &src,
             tree_root,
             config.assignment_operator_style,
             sev,
@@ -212,7 +214,7 @@ fn run_lints_with(
     }
     if let Some(sev) = config.object_name_severity {
         rules::object_name::collect(
-            text,
+            &src,
             tree_root,
             rules::object_name::ObjectNameStyles {
                 function: rules::object_name::KindPatterns {
@@ -234,14 +236,14 @@ fn run_lints_with(
         );
     }
     if let Some(sev) = config.infix_spaces_severity {
-        rules::infix_spaces::collect(text, tree_root, sev, &suppressions, &mut out);
+        rules::infix_spaces::collect(&src, tree_root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = config.commented_code_severity {
         rules::commented_code::collect(text, tree_root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = config.quotes_severity {
         rules::quotes::collect(
-            text,
+            &src,
             tree_root,
             config.string_delimiter,
             sev,
@@ -250,20 +252,20 @@ fn run_lints_with(
         );
     }
     if let Some(sev) = config.commas_severity {
-        rules::commas::collect(text, tree_root, sev, &suppressions, &mut out);
+        rules::commas::collect(&src, tree_root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = config.t_and_f_symbol_severity {
-        rules::t_and_f_symbol::collect(text, tree_root, sev, &suppressions, &mut out);
+        rules::t_and_f_symbol::collect(&src, tree_root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = config.semicolon_severity {
-        rules::semicolon::collect(text, tree_root, sev, &suppressions, &mut out);
+        rules::semicolon::collect(&src, tree_root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = config.equals_na_severity {
-        rules::equals_na::collect(text, tree_root, sev, &suppressions, &mut out);
+        rules::equals_na::collect(&src, tree_root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = config.object_length_severity {
         rules::object_length::collect(
-            text,
+            &src,
             tree_root,
             config.object_length,
             sev,
@@ -272,13 +274,13 @@ fn run_lints_with(
         );
     }
     if let Some(sev) = config.vector_logic_severity {
-        rules::vector_logic::collect(text, tree_root, sev, &suppressions, &mut out);
+        rules::vector_logic::collect(&src, tree_root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = config.function_left_parentheses_severity {
-        rules::function_left_parentheses::collect(text, tree_root, sev, &suppressions, &mut out);
+        rules::function_left_parentheses::collect(&src, tree_root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = config.spaces_inside_severity {
-        rules::spaces_inside::collect(text, tree_root, sev, &suppressions, &mut out);
+        rules::spaces_inside::collect(&src, tree_root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = config.indentation_severity {
         rules::indentation::collect(
@@ -351,11 +353,12 @@ fn run_semantic_checks_with(
     suppressions: nolint::Suppressions,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    let src = lint_text::LintText::new(text);
     if let Some(sev) = mixed_logical_severity {
-        rules::mixed_logical::collect(text, root, sev, &suppressions, &mut out);
+        rules::mixed_logical::collect(&src, root, sev, &suppressions, &mut out);
     }
     if let Some(sev) = condition_assignment_severity {
-        rules::condition_assignment::collect(text, root, sev, &suppressions, &mut out);
+        rules::condition_assignment::collect(&src, root, sev, &suppressions, &mut out);
     }
     out
 }

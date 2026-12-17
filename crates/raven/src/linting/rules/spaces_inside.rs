@@ -27,23 +27,23 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 use tree_sitter::Node;
 
 use crate::linting::LINT_SOURCE;
+use crate::linting::lint_text::LintText;
 use crate::linting::nolint::Suppressions;
 use crate::linting::rule_ids;
-use crate::utf16::byte_offset_to_utf16_column;
 
 pub(crate) fn collect(
-    text: &str,
+    src: &LintText<'_>,
     root: Node<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
-    visit(root, text, severity, suppressions, out);
+    visit(root, src, severity, suppressions, out);
 }
 
 fn visit(
     node: Node<'_>,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
@@ -51,41 +51,42 @@ fn visit(
     match node.kind() {
         "call" => {
             if let Some(args) = node.child_by_field_name("arguments") {
-                check_bracketed(args, false, text, severity, suppressions, out);
+                check_bracketed(args, false, src, severity, suppressions, out);
             }
         }
         "subset" | "subset2" => {
             if let Some(args) = node.child_by_field_name("arguments") {
-                check_bracketed(args, true, text, severity, suppressions, out);
+                check_bracketed(args, true, src, severity, suppressions, out);
             }
         }
         "parenthesized_expression" => {
-            check_bracketed(node, false, text, severity, suppressions, out);
+            check_bracketed(node, false, src, severity, suppressions, out);
         }
         "function_definition" => {
             if let Some(params) = node.child_by_field_name("parameters") {
-                check_bracketed(params, false, text, severity, suppressions, out);
+                check_bracketed(params, false, src, severity, suppressions, out);
             }
         }
         "if_statement" | "while_statement" | "for_statement" => {
-            check_bracketed(node, false, text, severity, suppressions, out);
+            check_bracketed(node, false, src, severity, suppressions, out);
         }
         _ => {}
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, text, severity, suppressions, out);
+        visit(child, src, severity, suppressions, out);
     }
 }
 
 fn check_bracketed(
     node: Node<'_>,
     is_subset: bool,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
 ) {
+    let text = src.text();
     let Some(open) = node.child_by_field_name("open") else {
         return;
     };
@@ -110,7 +111,7 @@ fn check_bracketed(
                 open,
                 open_text,
                 interior.len(),
-                text,
+                src,
                 severity,
                 suppressions,
                 out,
@@ -120,7 +121,7 @@ fn check_bracketed(
                 close,
                 close_text,
                 interior.len(),
-                text,
+                src,
                 severity,
                 suppressions,
                 out,
@@ -154,7 +155,7 @@ fn check_bracketed(
                 open,
                 open_text,
                 after_open.len(),
-                text,
+                src,
                 severity,
                 suppressions,
                 out,
@@ -188,7 +189,7 @@ fn check_bracketed(
                 close,
                 close_text,
                 before_close.len(),
-                text,
+                src,
                 severity,
                 suppressions,
                 out,
@@ -201,7 +202,7 @@ fn emit_after_open(
     open: Node<'_>,
     open_text: &str,
     ws_len: usize,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
@@ -210,9 +211,8 @@ fn emit_after_open(
     if suppressions.is_suppressed_code(line_no, rule_ids::SPACES_INSIDE) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
-    let start_col = byte_offset_to_utf16_column(line_text, open.end_position().column);
-    let end_col = byte_offset_to_utf16_column(line_text, open.end_position().column + ws_len);
+    let start_col = src.column(open.end_byte(), open.end_position().column);
+    let end_col = src.column(open.end_byte(), open.end_position().column + ws_len);
     out.push(Diagnostic {
         range: Range {
             start: Position::new(line_no, start_col),
@@ -230,7 +230,7 @@ fn emit_before_close(
     close: Node<'_>,
     close_text: &str,
     ws_len: usize,
-    text: &str,
+    src: &LintText<'_>,
     severity: DiagnosticSeverity,
     suppressions: &Suppressions,
     out: &mut Vec<Diagnostic>,
@@ -239,11 +239,10 @@ fn emit_before_close(
     if suppressions.is_suppressed_code(line_no, rule_ids::SPACES_INSIDE) {
         return;
     }
-    let line_text = text.lines().nth(line_no as usize).unwrap_or("");
     let close_col = close.start_position().column;
     let start_col_bytes = close_col.saturating_sub(ws_len);
-    let start_col = byte_offset_to_utf16_column(line_text, start_col_bytes);
-    let end_col = byte_offset_to_utf16_column(line_text, close_col);
+    let start_col = src.column(close.start_byte(), start_col_bytes);
+    let end_col = src.column(close.start_byte(), close_col);
     out.push(Diagnostic {
         range: Range {
             start: Position::new(line_no, start_col),
