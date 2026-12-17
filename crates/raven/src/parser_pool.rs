@@ -975,6 +975,147 @@ pub(crate) fn ancestors<'tree>(
     chain.into_iter().rev()
 }
 
+/// `node` followed by its ancestors, nearest first, from a single root descent:
+/// the chain a [`Lineage`] views.
+pub(crate) fn lineage_chain<'tree>(node: tree_sitter::Node<'tree>) -> LineageChain<'tree> {
+    LineageChain::new(std::iter::once(node).chain(ancestors(node)).collect())
+}
+
+/// The nodes a [`Lineage`] views, as [`lineage_chain`] returns them.
+///
+/// A chain is as long as its node is deep. A recursive walk that keeps a chain
+/// alive while it visits the node's children holds one chain per level, which
+/// is quadratic in depth, so drop the chain before recursing. Unit tests check
+/// this through `lineage_census`.
+pub(crate) struct LineageChain<'tree> {
+    nodes: Vec<tree_sitter::Node<'tree>>,
+}
+
+impl<'tree> LineageChain<'tree> {
+    fn new(nodes: Vec<tree_sitter::Node<'tree>>) -> Self {
+        #[cfg(test)]
+        lineage_census::add(nodes.len());
+        Self { nodes }
+    }
+}
+
+impl<'tree> std::ops::Deref for LineageChain<'tree> {
+    type Target = [tree_sitter::Node<'tree>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.nodes
+    }
+}
+
+#[cfg(test)]
+impl Drop for LineageChain<'_> {
+    fn drop(&mut self) {
+        lineage_census::remove(self.nodes.len());
+    }
+}
+
+/// Test-only count of the nodes held by live [`LineageChain`]s on the current
+/// thread, and the most held at once since the last [`lineage_census::reset`].
+#[cfg(test)]
+pub(crate) mod lineage_census {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn add(nodes: usize) {
+        let live = LIVE.get() + nodes;
+        LIVE.set(live);
+        PEAK.set(PEAK.get().max(live));
+    }
+
+    pub(super) fn remove(nodes: usize) {
+        LIVE.set(LIVE.get() - nodes);
+    }
+
+    /// Start a new peak from the nodes live now.
+    pub(crate) fn reset() {
+        PEAK.set(LIVE.get());
+    }
+
+    /// The most nodes held at once since the last [`reset`].
+    pub(crate) fn peak() -> usize {
+        PEAK.get()
+    }
+}
+
+/// A node and all of its ancestors, gathered once, so that a group of checks on
+/// the same node can ask for its parent or climb to an enclosing construct
+/// without each paying its own root descent (see [`ancestors`]).
+///
+/// The undefined-variable usage collector runs about twenty structural checks
+/// per identifier, and each used to call `Node::parent` or [`ancestors`] for
+/// itself. On a wide file that is twenty root descents per identifier; with a
+/// lineage it is one.
+///
+/// Every query answers exactly what the `Node` method it replaces would. A
+/// node that is not on the chain falls back to that method. That includes a
+/// node from another tree: node ids are shared between a tree and its clones
+/// (and with unchanged subtrees an incremental reparse reuses), so a node
+/// counts as on the chain only when it also belongs to the chain's tree.
+#[derive(Clone, Copy)]
+pub(crate) struct Lineage<'s, 'tree> {
+    /// The node itself, then its parent, and so on up to the root.
+    chain: &'s [tree_sitter::Node<'tree>],
+}
+
+impl<'s, 'tree> Lineage<'s, 'tree> {
+    /// View `chain`, which must come from [`lineage_chain`] (or be a suffix of
+    /// one).
+    pub(crate) fn new(chain: &'s [tree_sitter::Node<'tree>]) -> Self {
+        debug_assert!(!chain.is_empty(), "a lineage starts at its node");
+        Self { chain }
+    }
+
+    /// The node this lineage belongs to.
+    pub(crate) fn node(self) -> tree_sitter::Node<'tree> {
+        self.chain[0]
+    }
+
+    /// `self.node().parent()`.
+    pub(crate) fn parent(self) -> Option<tree_sitter::Node<'tree>> {
+        self.chain.get(1).copied()
+    }
+
+    /// `ancestors(self.node())`: the parent, then the grandparent, up to the
+    /// root.
+    pub(crate) fn ancestors(self) -> impl Iterator<Item = tree_sitter::Node<'tree>> + 's {
+        self.chain[1..].iter().copied()
+    }
+
+    /// The lineage of `node` when it is this node or one of its ancestors in
+    /// the same tree.
+    pub(crate) fn of(self, node: tree_sitter::Node<'tree>) -> Option<Self> {
+        // Every node on the chain carries the tree pointer of the node the
+        // chain was built from (see `ancestors`).
+        if node.into_raw().tree != self.node().into_raw().tree {
+            return None;
+        }
+        let index = self.chain.iter().position(|n| n.id() == node.id())?;
+        Some(Self {
+            chain: &self.chain[index..],
+        })
+    }
+
+    /// `node.parent()`, read from the chain when `node` is on it.
+    pub(crate) fn parent_of(
+        self,
+        node: tree_sitter::Node<'tree>,
+    ) -> Option<tree_sitter::Node<'tree>> {
+        match self.of(node) {
+            Some(lineage) => lineage.parent(),
+            None => node.parent(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1832,6 +1973,56 @@ mod tests {
                 "ancestors of {} node at bytes {:?} in {code:?}",
                 node.kind(),
                 node.byte_range()
+            );
+
+            // A lineage answers what the `Node` methods would, for the node
+            // and for each of its ancestors.
+            let chain = lineage_chain(node);
+            let lineage = Lineage::new(&chain);
+            let id = |n: tree_sitter::Node| n.id();
+            assert_eq!(lineage.node().id(), node.id());
+            assert_eq!(lineage.ancestors().map(id).collect::<Vec<_>>(), expected);
+            for step in std::iter::once(node).chain(ancestors(node)) {
+                assert_eq!(
+                    lineage.parent_of(step).map(id),
+                    step.parent().map(id),
+                    "parent of {} node at bytes {:?} in {code:?}",
+                    step.kind(),
+                    step.byte_range()
+                );
+                let of = lineage.of(step).expect("an ancestor is on the chain");
+                assert_eq!(of.node().id(), step.id());
+                assert_eq!(of.parent().map(id), step.parent().map(id));
+            }
+        }
+    }
+
+    /// A tree's clone shares its node ids, but its nodes are not on a lineage
+    /// built in the original: `of` says so, and `parent_of` answers from the
+    /// clone's own tree.
+    #[test]
+    fn lineage_does_not_claim_a_node_from_another_tree() {
+        let code = "fun(gun(x))\n";
+        let tree = with_parser(|parser| parser.parse(code, None)).expect("parse should succeed");
+        let copy = tree.clone();
+        // The only identifier spanning one byte.
+        fn x(tree: &tree_sitter::Tree) -> tree_sitter::Node<'_> {
+            all_nodes(tree)
+                .into_iter()
+                .find(|node| node.kind() == "identifier" && node.byte_range().len() == 1)
+                .expect("x is in the tree")
+        }
+        let chain = lineage_chain(x(&tree));
+        let lineage = Lineage::new(&chain);
+        for foreign in std::iter::once(x(&copy)).chain(ancestors(x(&copy))) {
+            assert!(
+                lineage.of(foreign).is_none(),
+                "{} node from a clone counted as on the chain",
+                foreign.kind()
+            );
+            assert_eq!(
+                lineage.parent_of(foreign).map(|n| n.id()),
+                foreign.parent().map(|n| n.id())
             );
         }
     }
