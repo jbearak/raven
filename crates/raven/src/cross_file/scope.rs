@@ -28792,10 +28792,13 @@ sapply(libs, library, character.only = TRUE)
         let root = Url::parse("file:///project/").unwrap();
         let mut files: Vec<(Url, String)> = (0..4)
             .map(|i| {
-                let code: String = (0..4)
+                let mut code: String = (0..4)
                     .filter(|&j| i != j)
                     .map(|j| format!("source(\"f{j}.R\")\n"))
                     .collect();
+                // A binding and a package per file, so a lost one shows in
+                // the scope summary below.
+                code.push_str(&format!("v{i} <- {i}\nlibrary(pkg{i})\n"));
                 (root.join(&format!("f{i}.R")).unwrap(), code)
             })
             .collect();
@@ -28846,6 +28849,19 @@ sapply(libs, library, character.only = TRUE)
             1,
             "units charged and scope by insertion order (one example each): {outcomes:?}"
         );
+        let ((_, summary), _) = outcomes.iter().next().unwrap();
+        for i in 0..4 {
+            assert!(
+                summary.iter().any(|entry| entry.contains(&format!("v{i}"))),
+                "v{i} must reach main.R: {summary:?}"
+            );
+            assert!(
+                summary
+                    .iter()
+                    .any(|entry| entry.contains(&format!("pkg{i}"))),
+                "pkg{i} must reach main.R: {summary:?}"
+            );
+        }
     }
 
     #[test]
