@@ -28270,8 +28270,10 @@ fn resolve_parameter_documentation(
         data.get("uri").and_then(|v| v.as_str()),
         data.get("func_line").and_then(|v| v.as_u64()),
     ) {
-        // User-defined function parameter: extract from roxygen comments
+        // User-defined function parameter: extract from roxygen comments.
+        // Workspace text, so shown literally (see `resolve_user_param_doc`).
         resolve_user_param_doc(document_contents, uri_str, func_line as u32, &param_name)
+            .map(|doc| escape_markdown(&doc))
     } else {
         None
     };
@@ -28301,6 +28303,11 @@ fn resolve_package_param_doc(
 }
 
 /// Resolve parameter documentation for a user-defined function using roxygen comments.
+///
+/// Returns the raw `@param` text; the caller escapes it with
+/// [`escape_markdown`] before sending it as Markdown, as hover does
+/// ([`parameter_hover`]), so workspace text cannot add an image, a command
+/// link, or HTML to the completion documentation.
 fn resolve_user_param_doc(
     document_contents: &HashMap<Url, String>,
     uri_str: &str,
@@ -28315,6 +28322,11 @@ fn resolve_user_param_doc(
 ///
 /// Extracts title/description from roxygen comments above the function definition.
 /// Clears the data field after resolving (R-LS parity).
+///
+/// The roxygen text and the source file name are workspace text, so they go
+/// through [`escape_markdown`] / [`markdown_label`] and show literally: roxygen
+/// Markdown such as `` `code` `` keeps its backticks, and the text cannot add
+/// an image, a command link, or HTML to the completion documentation.
 fn resolve_user_function_documentation(
     item: CompletionItem,
     data: &serde_json::Value,
@@ -28326,12 +28338,16 @@ fn resolve_user_function_documentation(
     ) {
         let text = read_file_content(document_contents, uri_str);
         text.and_then(|t| crate::roxygen::user_function_doc(&t, func_line as u32))
+            .map(|doc| escape_markdown(&doc))
     } else {
         None
     };
 
     // Build documentation: optional file location header + optional roxygen docs
-    let relative_path = data.get("relative_path").and_then(|v| v.as_str());
+    let relative_path = data
+        .get("relative_path")
+        .and_then(|v| v.as_str())
+        .map(markdown_label);
     let doc_value = match (relative_path, documentation) {
         (Some(path), Some(doc)) => Some(format!("*from {}*\n\n{}", path, doc)),
         (Some(path), None) => Some(format!("*from {}*", path)),
@@ -29866,7 +29882,7 @@ async fn try_build_package_signature(
         label: format!("{}(...)", display_name),
         documentation: Some(Documentation::MarkupContent(MarkupContent {
             kind: MarkupKind::Markdown,
-            value: format!("from `{}`", package_name),
+            value: format!("from {}", markdown_code_span(package_name)),
         })),
         parameters: None,
         active_parameter: None,
@@ -29905,6 +29921,11 @@ fn parse_single_param(param_str: &str) -> crate::parameter_resolver::ParameterIn
 ///
 /// Extracts parameters from AST, gets roxygen documentation,
 /// and builds SignatureInformation.
+///
+/// The roxygen title/description and `@param` text are workspace text, so
+/// they go through [`escape_markdown`] and show literally, as in hover and
+/// completion. Package signatures ([`build_parameter_information`] callers
+/// with installed Rd text) are not escaped here.
 ///
 /// # Arguments
 /// * `state` - WorldState reference
@@ -29957,7 +29978,7 @@ fn try_build_user_signature(
         crate::roxygen::get_function_doc(block).map(|doc_text| {
             Documentation::MarkupContent(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: doc_text,
+                value: escape_markdown(&doc_text),
             })
         })
     });
@@ -29969,7 +29990,8 @@ fn try_build_user_signature(
             // Use get_param_doc() for each parameter's documentation
             let param_doc = roxygen_block
                 .as_ref()
-                .and_then(|block| crate::roxygen::get_param_doc(block, &param.name));
+                .and_then(|block| crate::roxygen::get_param_doc(block, &param.name))
+                .map(|doc| escape_markdown(&doc));
             build_parameter_information(param, param_doc.as_deref())
         })
         .collect();
@@ -30278,14 +30300,14 @@ fn build_fallback_signature(
         {
             Some(Documentation::MarkupContent(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: format!("from `{}`", pkg),
+                value: format!("from {}", markdown_code_span(pkg)),
             }))
         } else if symbol.source_uri != *uri {
             let workspace_root = state.workspace_folders.first();
             let relative_path = compute_relative_path(&symbol.source_uri, workspace_root);
             Some(Documentation::MarkupContent(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: format!("defined in `{}`", relative_path),
+                value: format!("defined in {}", markdown_code_span(&relative_path)),
             }))
         } else {
             Some(Documentation::MarkupContent(MarkupContent {
@@ -30327,7 +30349,7 @@ fn build_load_all_signature(
     );
     sig.documentation = Some(Documentation::MarkupContent(MarkupContent {
         kind: MarkupKind::Markdown,
-        value: format!("from {}", owner_display),
+        value: format!("from {}", markdown_label(&owner_display)),
     }));
     sig
 }
@@ -32311,13 +32333,17 @@ fn compute_relative_path(target_uri: &Url, workspace_root: Option<&Url>) -> Stri
 
 /// Escape Markdown special characters (`* _ ~ [ ] ( ) < > & # ` \`) in free text.
 /// Used for workspace and package text rendered *outside* a code block in
-/// hover: a package's DESCRIPTION Title/Description
-/// ([`package_metadata_hover`]), roxygen `@param` prose ([`parameter_hover`]),
+/// hover, completion documentation, and signature help: a package's
+/// DESCRIPTION Title/Description ([`package_metadata_hover`]), roxygen
+/// `@param` prose ([`parameter_hover`], [`completion_item_resolve`],
+/// [`try_build_user_signature`]), roxygen title and description
+/// ([`resolve_user_function_documentation`], [`try_build_user_signature`]),
 /// and package names and file paths in attributions ([`markdown_label`]).
 ///
 /// Escaping `[`/`]` rules out links, images, and reference definitions, and
 /// `<`/`>` rules out autolinks (`<command:…>`) and raw HTML, so such text
-/// cannot add a command link or an image to a hover. It is not a full
+/// cannot add a command link, a remote image, or HTML to the rendered
+/// Markdown. It is not a full
 /// plain-text renderer: line-start block markers such as `-` or `>` still
 /// shape the layout, and GFM still links a bare `https://…` or `www.` URL
 /// (an ordinary web link, never a command). Text inside a code block goes
@@ -38693,6 +38719,103 @@ process_data <- function(data, threshold = 0) {
             resolved.data.is_none(),
             "data field should be cleared after resolve (R-LS parity)"
         );
+    }
+
+    /// A roxygen block whose title, description, and `@param` carry a remote
+    /// image, a `command:` link, and raw HTML. Shared by the completion-resolve
+    /// and signature-help escaping tests (audit L9-2).
+    const HOSTILE_ROXYGEN: &str = "\
+#' Title ![pix](https://evil.example/p.png) [cmd](command:workbench.action.reloadWindow) <img src=\"https://evil.example/i.png\">
+#'
+#' Body ![b](https://evil.example/b.png)
+#' @param x ![p](https://evil.example/param.png) [c](command:workbench.action.reloadWindow) <img src=x>
+f <- function(x) x
+";
+
+    /// The `@param x` text of [`HOSTILE_ROXYGEN`], escaped.
+    const HOSTILE_PARAM_ESCAPED: &str = "!\\[p\\]\\(https://evil.example/param.png\\) \\[c\\]\\(command:workbench.action.reloadWindow\\) \\<img src=x\\>";
+
+    /// Panic unless every Markdown link, image, or HTML delimiter in `value`
+    /// is backslash-escaped, so the text renders literally.
+    fn assert_markdown_inert(value: &str) {
+        let mut prev = None;
+        for c in value.chars() {
+            if matches!(c, '[' | ']' | '(' | ')' | '<' | '>') {
+                assert_eq!(
+                    prev,
+                    Some('\\'),
+                    "unescaped {c:?} in workspace text: {value}"
+                );
+            }
+            prev = Some(c);
+        }
+    }
+
+    /// Workspace roxygen and the source file name reach a user function's
+    /// completion documentation escaped, as hover's `@param` text is (L9-2).
+    #[test]
+    fn test_completion_resolve_user_function_escapes_roxygen_markdown() {
+        let cache = crate::help::HelpCache::new();
+        let uri = Url::parse("file:///test/file.R").unwrap();
+        let mut document_contents = std::collections::HashMap::new();
+        document_contents.insert(uri, HOSTILE_ROXYGEN.to_string());
+
+        let item = CompletionItem {
+            label: "f".to_string(),
+            kind: Some(CompletionItemKind::FUNCTION),
+            data: Some(serde_json::json!({
+                "type": "user_function",
+                "function_name": "f",
+                "uri": "file:///test/file.R",
+                "func_line": 4,
+                "relative_path": "x](command:evil).R"
+            })),
+            ..Default::default()
+        };
+
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
+        let resolved = super::completion_item_resolve(item, &cache, &document_contents, dummy_r);
+        let Some(Documentation::MarkupContent(content)) = resolved.documentation else {
+            panic!("expected Markdown documentation");
+        };
+        assert_eq!(content.kind, MarkupKind::Markdown);
+        assert_eq!(
+            content.value,
+            "*from x\\]\\(command:evil\\).R*\n\n\
+             Title !\\[pix\\]\\(https://evil.example/p.png\\) \\[cmd\\]\\(command:workbench.action.reloadWindow\\) \\<img src=\"https://evil.example/i.png\"\\>\n\n\
+             Body !\\[b\\]\\(https://evil.example/b.png\\)"
+        );
+        assert_markdown_inert(&content.value);
+    }
+
+    /// A user function's `@param` text reaches parameter completion
+    /// documentation escaped (L9-2).
+    #[test]
+    fn test_completion_resolve_user_param_escapes_roxygen_markdown() {
+        let cache = crate::help::HelpCache::new();
+        let uri = Url::parse("file:///test/file.R").unwrap();
+        let mut document_contents = std::collections::HashMap::new();
+        document_contents.insert(uri, HOSTILE_ROXYGEN.to_string());
+
+        let item = CompletionItem {
+            label: "x".to_string(),
+            kind: Some(CompletionItemKind::VARIABLE),
+            data: Some(serde_json::json!({
+                "type": "parameter",
+                "param_name": "x",
+                "function_name": "f",
+                "uri": "file:///test/file.R",
+                "func_line": 4
+            })),
+            ..Default::default()
+        };
+
+        let dummy_r = &crate::help::HelpRuntime::trusted("R");
+        let resolved = super::completion_item_resolve(item, &cache, &document_contents, dummy_r);
+        let Some(Documentation::MarkupContent(content)) = resolved.documentation else {
+            panic!("expected Markdown documentation");
+        };
+        assert_eq!(content.value, HOSTILE_PARAM_ESCAPED);
     }
 
     /// Test that completion_item_resolve returns item without documentation for user-defined
@@ -54049,6 +54172,90 @@ add <- function(x, y) { x + y }
         assert!(params[0].documentation.is_some());
         assert_eq!(params[1].label, ParameterLabel::Simple("y".to_string()));
         assert!(params[1].documentation.is_some());
+    }
+
+    /// Workspace roxygen reaches user-function signature help escaped, in the
+    /// function documentation and in each parameter's (L9-2).
+    #[test]
+    fn test_user_signature_escapes_roxygen_markdown() {
+        let uri = Url::parse("file:///test.R").unwrap();
+        let mut state = WorldState::new();
+        state.open_document(uri.clone(), HOSTILE_ROXYGEN, None);
+
+        let sig = try_build_user_signature(&state, "f", &uri, Position::new(5, 0))
+            .expect("signature for f");
+        let Some(Documentation::MarkupContent(doc)) = &sig.documentation else {
+            panic!("expected Markdown function documentation");
+        };
+        assert!(doc.value.starts_with("Title !\\[pix\\]"), "{}", doc.value);
+        assert_markdown_inert(&doc.value);
+
+        let params = sig.parameters.expect("parameters");
+        let Some(Documentation::MarkupContent(param_doc)) = &params[0].documentation else {
+            panic!("expected Markdown parameter documentation");
+        };
+        assert_eq!(param_doc.value, HOSTILE_PARAM_ESCAPED);
+    }
+
+    /// The fallback signature's "defined in" path is a code span that a
+    /// backtick in the file name cannot close early (L9-2).
+    #[test]
+    fn test_fallback_signature_path_is_a_safe_code_span() {
+        let mut state = WorldState::new();
+        state.workspace_folders = vec![Url::parse("file:///ws/").unwrap()];
+        let uri = Url::parse("file:///ws/main.R").unwrap();
+        let other = Url::parse("file:///ws/a%60%20%5Bx%5D(command:evil)%60.R").unwrap();
+        let mut scope = scope::ScopeAtPosition::default();
+        scope.symbols.insert(
+            Arc::from("f"),
+            crate::cross_file::scope::ScopedSymbol {
+                name: Arc::from("f"),
+                kind: crate::cross_file::scope::SymbolKind::Function,
+                source_uri: other,
+                defined_line: 0,
+                defined_column: 0,
+                defined_end_column: crate::handlers::scoped_symbol_default_end(0, "f"),
+                signature: None,
+                is_declared: false,
+            },
+        );
+
+        let sig = build_fallback_signature("f", &scope, &uri, &state);
+        let Some(Documentation::MarkupContent(doc)) = sig.documentation else {
+            panic!("expected Markdown documentation");
+        };
+        assert_eq!(doc.value, "defined in ``a` [x](command:evil)`.R``");
+    }
+
+    #[test]
+    fn test_fallback_signature_package_name_is_a_safe_code_span() {
+        let state = WorldState::new();
+        let uri = Url::parse("file:///ws/main.R").unwrap();
+        let pkg_uri = Url::parse("package:a` [x](command:evil)`").unwrap();
+        assert_eq!(
+            crate::cross_file::scope::package_name_from_uri(&pkg_uri),
+            Some("a` [x](command:evil)`")
+        );
+        let mut scope = scope::ScopeAtPosition::default();
+        scope.symbols.insert(
+            Arc::from("f"),
+            crate::cross_file::scope::ScopedSymbol {
+                name: Arc::from("f"),
+                kind: crate::cross_file::scope::SymbolKind::Function,
+                source_uri: pkg_uri,
+                defined_line: 0,
+                defined_column: 0,
+                defined_end_column: crate::handlers::scoped_symbol_default_end(0, "f"),
+                signature: None,
+                is_declared: false,
+            },
+        );
+
+        let sig = build_fallback_signature("f", &scope, &uri, &state);
+        let Some(Documentation::MarkupContent(doc)) = sig.documentation else {
+            panic!("expected Markdown documentation");
+        };
+        assert_eq!(doc.value, "from `` a` [x](command:evil)` ``");
     }
 
     /// Test try_build_user_signature with plain comments (fallback)
@@ -84507,6 +84714,35 @@ mod load_all_owner_display_tests {
         assert!(
             !value.contains("openHelpPanel"),
             "sentinel hover must not build an R help panel link: {value}"
+        );
+    }
+
+    /// Signature help for a load_all() internal shows the dev-package label with
+    /// the DESCRIPTION `Package:` name escaped, so a hostile name renders
+    /// literally rather than as a link (L9-2).
+    #[tokio::test]
+    async fn signature_load_all_internal_escapes_package_name() {
+        let mut state = state_with_named_pkg(&["helper"], "x](command:evil)");
+        let caller = open_doc(
+            &mut state,
+            "file:///work/pkg/explore.R",
+            "pkgload::load_all()\nhelper()\n",
+        )
+        .await;
+
+        let prepared = super::prepare_signature_help(&state, &caller, Position::new(1, 7))
+            .expect("signature help for the load_all internal");
+        let help = super::resolve_signature_help(prepared)
+            .await
+            .expect("signature help result");
+        let Some(tower_lsp::lsp_types::Documentation::MarkupContent(doc)) =
+            &help.signatures[0].documentation
+        else {
+            panic!("expected Markdown documentation");
+        };
+        assert_eq!(
+            doc.value,
+            "from package under development \\(x\\]\\(command:evil\\)\\)"
         );
     }
 

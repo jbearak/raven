@@ -202,6 +202,10 @@ See [Settings reference](settings-reference.md) for every setting and its `raven
 4. Inside function bodies: global definitions are hoisted, so all of them are visible regardless of position.
 5. `rm()` and `remove()` calls: removed symbols are excluded from completions.
 
+### Documentation for your own functions
+
+When a completion for a function you wrote is selected, its details show the roxygen title and description. An argument completion shows that argument's `@param` text, and signature help shows both. As in [hover](hover.md#limits), inline Markdown in this text is escaped: roxygen Markdown such as `` `code` `` or `[text](url)` shows as you typed it, so comments in a repository can't add images, command links, or HTML to the editor. Line-level Markdown can still render, so a line starting with `- ` shows as a list item, and a bare `https://` URL can show as a link.
+
 <details markdown="1">
 <summary>Where the JAGS and Stan built-in catalogs come from</summary>
 
