@@ -299,6 +299,9 @@ fn walk_static_source_closure_with_limits_and_initial_attached<P: StaticSourceCl
     initial_attached: BTreeSet<String>,
     policy: &mut P,
 ) -> StaticSourceClosureResult {
+    // The walk resolves every `source()` in the closure; read each target
+    // directory once.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     let mut result = StaticSourceClosureResult::default();
     let mut visited = BTreeSet::from([preamble::canonicalize_for_routing(root_path)]);
     struct ExecutionFrame {

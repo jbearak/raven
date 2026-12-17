@@ -7460,6 +7460,7 @@ impl WorldState {
             return (Cow::Borrowed(meta), removed);
         }
 
+        let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
         let forward_ctx =
             crate::cross_file::path_resolve::PathContext::from_metadata(uri, meta, workspace_root);
         let backward_ctx = crate::cross_file::path_resolve::PathContext::new(uri, workspace_root);
@@ -12813,6 +12814,9 @@ pub(crate) fn enrich_open_metadata_with_inherited_wd(
     if metadata.working_directory.is_some() {
         return;
     }
+    // One listing cache for every parent's `parent_wd_proposals` below, so
+    // parents sourcing into one folder read it once, not once each.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     let is_root = |candidate: &Url| candidate == uri || forward_parents.roots.contains(candidate);
     if forward_parents.direct.is_empty() {
         // Nothing sources the document; only its backward directives (which
@@ -13020,6 +13024,8 @@ fn parent_wd_proposals(
         return Vec::new();
     };
     let cd_in_effect = path_context.cd_in_effect();
+    // Under a `cd`, every call resolves; read each target directory once.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     parent_metadata
         .sources
         .iter()
@@ -13195,6 +13201,8 @@ fn forward_wd_proposals(
     workspace_root: Option<&Url>,
     unstable: &HashSet<Url>,
 ) -> HashMap<Url, String> {
+    // One listing cache across parents (see `parent_wd_proposals`).
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     let mut proposals: HashMap<Url, std::collections::BTreeSet<String>> = HashMap::new();
     for (parent_uri, parent_metadata) in parents {
         for (child_uri, inherited) in
