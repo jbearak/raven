@@ -199,7 +199,7 @@ fn same_slice(a: &str, b: &str) -> bool {
 /// [`line_at_byte`] and [`byte_offset_to_utf16_column`] each scan the line
 /// from its first byte, so a pass that calls them once per error is
 /// quadratic when the errors share one long line: a 400 KB line of
-/// mis-decoded text took 96 seconds. The cursor keeps the bounds of the last
+/// mis-decoded text took 78 seconds. The cursor keeps the bounds of the last
 /// line it looked up and the column of the last offset it converted, so a
 /// conversion costs the distance from the previous one on the same line.
 ///

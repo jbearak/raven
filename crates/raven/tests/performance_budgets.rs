@@ -2142,7 +2142,7 @@ fn budget_check_500000_stray_closers() {
 /// and saved again) 44,444 times, which R parses as two syntax errors and
 /// two undefined names per copy. Each error's UTF-16 column used to be
 /// counted from the start of the line, so the line's errors were quadratic:
-/// `raven check` took 96 seconds. Every error must still be reported, at its
+/// `raven check` took 78 seconds. Every error must still be reported, at its
 /// UTF-16 column.
 #[test]
 fn budget_check_one_long_line_of_syntax_errors() {
