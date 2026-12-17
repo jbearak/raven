@@ -34,6 +34,10 @@ You can also set `RAVEN_UNTRUSTED` to `1`, `true`, or `yes` to enable restricted
 
 In restricted mode, Raven can still query R for package metadata in a private directory. It ignores the project's `packages.rPath` and `packages.additionalLibraryPaths`, skips `renv/activate.R`, and never asks R to load `R/sysdata.rda`. The console refuses to start.
 
+Restricted mode also reads no file that a link leads to outside the workspace. A repository can commit a link such as `leak.R -> ../../.aws/credentials`, and diagnostics quote the code they read, so following the link could print that file in a public CI log. Raven skips a file link, or a folder link on the way to a file, whose target is outside the workspace. A path you name on the command line is skipped the same way when it resolves outside the workspace. One note on standard error names each skipped link but not its target, and the exit code doesn't change.
+
+`raven check`, `raven lint`, `raven parse`, and the language server's workspace scan all skip these links. For `raven lint`, the workspace is the folder of the config file, or the current folder without one. A trusted run follows every link, so a layout such as `shared.R -> ../shared/helpers.R` works as before.
+
 For the language server, use `raven --stdio --untrusted` or set `RAVEN_UNTRUSTED=1`. Your [editor](editor-integrations.md) can also request restricted mode with `initializationOptions.workspaceTrusted=false`. It can't override a restriction set at startup.
 
 ## Ubuntu installation

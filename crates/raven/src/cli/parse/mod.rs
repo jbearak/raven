@@ -37,7 +37,7 @@ use crate::cli::check::{
 use crate::cli::graph::{display_fs_path, display_path};
 use crate::cli::shared::{
     EXIT_OK, EXIT_OPERATOR_ERROR, absolute_path, eprintln_escaped, is_r_file, output_failed,
-    stdout_writer,
+    stdout_writer, untrusted_refused_note,
 };
 use crate::workspace_trust::WorkspaceTrust;
 
@@ -163,11 +163,24 @@ pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
     // scanned file's: a requested file resolves names through what its callers
     // attach.
     maybe_load_sysdata_fallback(&mut prepared.state).await;
-    let (requests, unlisted) = requests(&args.files, &root, &prepared);
+    let mut containment = crate::workspace_walk::LinkContainment::for_trust(trust, [root.clone()]);
+    let (requests, unlisted) = requests(&args.files, &root, &prepared, containment.as_mut());
+    if let Some(note) = untrusted_refused_note(
+        "raven parse",
+        prepared
+            .scan
+            .refused
+            .iter()
+            .cloned()
+            .chain(containment.into_iter().flat_map(|c| c.into_refused())),
+        &root,
+    ) {
+        eprintln!("{note}");
+    }
     let mut warm: Vec<PathBuf> = prepared.scan.discovered.clone();
     warm.extend(requests.iter().filter_map(|request| match &request.target {
         Target::RFile(path) => Some(path.clone()),
-        Target::Unsupported => None,
+        Target::Unsupported | Target::OutsideWorkspace => None,
     }));
     prefetch_reported_packages(&prepared.state, &warm).await;
 
@@ -183,6 +196,10 @@ pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
             Target::Unsupported => document::error_document(
                 request.path,
                 "only .R and .r files are supported".to_string(),
+            ),
+            Target::OutsideWorkspace => document::error_document(
+                request.path,
+                "resolves outside the workspace, which untrusted mode doesn't read".to_string(),
             ),
         };
         let line = serde_json::to_string(&document).expect("parse document serializes");
@@ -229,6 +246,9 @@ enum Target {
     RFile(PathBuf),
     /// A file that isn't an R script (`.Rmd`, `.qmd`, `.stan`, ...).
     Unsupported,
+    /// `--untrusted` only: a file that resolves outside the workspace, through
+    /// a link or as named. See [`crate::workspace_walk::LinkContainment`].
+    OutsideWorkspace,
 }
 
 /// A file's printed path: the graph's path for the file's URI.
@@ -245,8 +265,16 @@ fn printed_path(path: &Path, root: &Path) -> String {
 /// own file list isn't used: it also holds files admitted only to resolve
 /// names (an `import::from()` module outside the root), which aren't
 /// requested. Otherwise each FILE in order; a directory stands for its R files
-/// (discovery walk, with exclusions), sorted by printed path.
-fn requests(files: &[PathBuf], root: &Path, prepared: &PreparedWorkspace) -> (Vec<Request>, bool) {
+/// (discovery walk, with exclusions), sorted by printed path. With
+/// `containment` (`--untrusted`), the walk skips what resolves outside the
+/// workspace and records it there; such a FILE becomes
+/// [`Target::OutsideWorkspace`].
+fn requests(
+    files: &[PathBuf],
+    root: &Path,
+    prepared: &PreparedWorkspace,
+    mut containment: Option<&mut crate::workspace_walk::LinkContainment>,
+) -> (Vec<Request>, bool) {
     let workspace = [root.to_path_buf()];
     let files = if files.is_empty() {
         &workspace[..]
@@ -268,6 +296,7 @@ fn requests(files: &[PathBuf], root: &Path, prepared: &PreparedWorkspace) -> (Ve
                 &mut walked,
                 is_r_file,
                 &exclusions,
+                containment.as_deref_mut(),
             );
             for (dir, error) in errors {
                 eprintln_escaped!("raven parse: cannot read dir {}: {error}", dir.display());
@@ -283,9 +312,15 @@ fn requests(files: &[PathBuf], root: &Path, prepared: &PreparedWorkspace) -> (Ve
             found.sort_by(|a, b| a.path.cmp(&b.path));
             out.extend(found);
         } else {
+            let outside = containment.as_deref().is_some_and(|containment| {
+                path.canonicalize()
+                    .is_ok_and(|canonical| !containment.contains(&canonical))
+            });
             out.push(Request {
                 path: printed_path(&path, root),
-                target: if is_r_file(&path) {
+                target: if outside {
+                    Target::OutsideWorkspace
+                } else if is_r_file(&path) {
                     Target::RFile(path)
                 } else {
                     Target::Unsupported

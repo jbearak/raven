@@ -16,7 +16,9 @@
 //! `raven --stdio`: the client cannot lift a startup restriction.
 //!
 //! In [`WorkspaceTrust::Restricted`] mode Raven must not execute
-//! workspace-controlled code. Each site that could do so checks the mode:
+//! workspace-controlled code, and its workspace walks must not read files
+//! outside the workspace (below). Each site that could execute code checks
+//! the mode:
 //!
 //! - Project-layer `packages.rPath` and `packages.additionalLibraryPaths` are
 //!   dropped before the merge (`config_file::merged_settings`), so a repository
@@ -35,8 +37,28 @@
 //! - The `R/sysdata.rda` fallback, which asks R to deserialize a workspace
 //!   file, is skipped (`backend::sysdata_r_fallback_needed`).
 //!
-//! Static analysis is unaffected: Raven still parses the workspace, `.lintr`,
-//! `.Rprofile`, and `.raven/packages.json` without running them.
+//! Static analysis still parses the workspace, `.lintr`, `.Rprofile`, and
+//! `.raven/packages.json` without running them, but a restricted walk reads
+//! nothing a link leads to outside the workspace. A repository can commit
+//! `leak.R -> ../../.aws/credentials`, and diagnostics quote the names they
+//! parse, so a CI log would print the file. Each walk takes a
+//! `workspace_walk::LinkContainment`, which skips any file or directory
+//! whose canonical path is outside the roots, whether a file link or a
+//! directory link on its path led there:
+//!
+//! - The workspace scan (`state::scan_workspace_reporting`), shared by the
+//!   language server's startup scan and the CLI's index. Its roots are the
+//!   workspace folders, so links between folders stay readable.
+//! - `raven check`'s report walk and named paths
+//!   (`cli::check::collect_report_targets_with_exclusions`), `raven lint`'s walk
+//!   and named paths (rooted at the config's directory, else the working
+//!   directory), and `raven parse`'s requested files. A named path that
+//!   resolves outside the workspace is skipped too, link or not. The CLI names
+//!   each skipped path, never its target, in one stderr note.
+//!
+//! Files reached through `source()` and `# raven: source` are still read: only
+//! the names they define reach another file's diagnostics, never their text.
+//! Trusted walks follow every link, as monorepo layouts need.
 
 /// Whether the workspace is trusted to influence code Raven executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

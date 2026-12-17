@@ -13816,6 +13816,7 @@ pub(crate) fn collect_files_matching(
             entry_types: false,
             found: Vec::new(),
         },
+        None,
     );
 }
 
@@ -13836,16 +13837,21 @@ pub(crate) fn collect_files_matching_with_exclusions(
             entry_types: false,
             found: Vec::new(),
         },
+        None,
     );
 }
 
+/// The discovery walk. With `containment` (Restricted Mode), files and
+/// directories that resolve outside its roots are skipped and recorded there.
 pub(crate) fn collect_files_matching_for_discovery(
     dir: &Path,
     out: &mut Vec<PathBuf>,
     accept: fn(&Path) -> bool,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+    containment: Option<&mut crate::workspace_walk::LinkContainment>,
 ) {
-    let _ = collect_files_matching_for_discovery_with_errors(dir, out, accept, exclusions);
+    let _ =
+        collect_files_matching_for_discovery_with_errors(dir, out, accept, exclusions, containment);
 }
 
 /// The discovery walk, also returning each directory it couldn't list or
@@ -13855,8 +13861,9 @@ pub(crate) fn collect_files_matching_for_discovery_with_errors(
     out: &mut Vec<PathBuf>,
     accept: fn(&Path) -> bool,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+    containment: Option<&mut crate::workspace_walk::LinkContainment>,
 ) -> Vec<(PathBuf, std::io::Error)> {
-    collect_for_discovery(dir, out, accept, exclusions, false)
+    collect_for_discovery(dir, out, accept, exclusions, false, containment)
 }
 
 /// [`collect_files_matching_for_discovery_with_errors`], also reporting each
@@ -13873,8 +13880,9 @@ pub(crate) fn collect_files_matching_for_discovery_with_entry_errors(
     out: &mut Vec<PathBuf>,
     accept: fn(&Path) -> bool,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+    containment: Option<&mut crate::workspace_walk::LinkContainment>,
 ) -> Vec<(PathBuf, std::io::Error)> {
-    collect_for_discovery(dir, out, accept, exclusions, true)
+    collect_for_discovery(dir, out, accept, exclusions, true, containment)
 }
 
 fn collect_for_discovery(
@@ -13883,13 +13891,22 @@ fn collect_for_discovery(
     accept: fn(&Path) -> bool,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
     entry_types: bool,
+    containment: Option<&mut crate::workspace_walk::LinkContainment>,
 ) -> Vec<(PathBuf, std::io::Error)> {
     let mut errors = WalkErrors {
         entry_types,
         found: Vec::new(),
     };
     if !exclusions.is_gitignored(dir, true) {
-        collect_files_matching_impl(dir, out, accept, Some(exclusions), true, &mut errors);
+        collect_files_matching_impl(
+            dir,
+            out,
+            accept,
+            Some(exclusions),
+            true,
+            &mut errors,
+            containment,
+        );
     }
     errors.found
 }
@@ -13910,6 +13927,7 @@ fn collect_files_matching_impl(
     exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
     discovery: bool,
     errors: &mut WalkErrors,
+    mut containment: Option<&mut crate::workspace_walk::LinkContainment>,
 ) {
     let root = match crate::workspace_walk::scan_root(dir) {
         Ok(root) => root,
@@ -13918,9 +13936,17 @@ fn collect_files_matching_impl(
             return;
         }
     };
+    // A start that resolves outside the roots is refused whole.
+    if let Some(containment) = containment.as_deref_mut()
+        && !containment.contains(root.path())
+    {
+        containment.refuse(dir);
+        return;
+    }
     let mut directories = WalkDirectories {
         visited: HashSet::from([root.path().to_owned()]),
         root,
+        containment,
     };
     collect_files_matching_inner(
         dir,
@@ -13933,15 +13959,17 @@ fn collect_files_matching_impl(
     );
 }
 
-struct WalkDirectories {
+struct WalkDirectories<'a> {
     root: crate::workspace_walk::ScanRoot,
     visited: HashSet<PathBuf>,
+    /// Restricted Mode only: see [`crate::workspace_walk::LinkContainment`].
+    containment: Option<&'a mut crate::workspace_walk::LinkContainment>,
 }
 
 fn collect_files_matching_inner(
     dir: &Path,
     out: &mut Vec<PathBuf>,
-    directories: &mut WalkDirectories,
+    directories: &mut WalkDirectories<'_>,
     accept: fn(&Path) -> bool,
     exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
     discovery: bool,
@@ -14050,6 +14078,12 @@ fn collect_files_matching_inner(
                 );
                 continue;
             }
+            if let Some(containment) = directories.containment.as_deref_mut()
+                && !containment.contains(&canonical)
+            {
+                containment.refuse(&path);
+                continue;
+            }
             if !directories.visited.insert(canonical) {
                 log::trace!("Skipping symlink cycle: {}", path.display());
                 continue;
@@ -14068,6 +14102,13 @@ fn collect_files_matching_inner(
             && !exclusions.is_some_and(|exclusions| exclusions.is_excluded_path(&path))
             && !(discovery
                 && exclusions.is_some_and(|exclusions| exclusions.is_gitignored(&path, false)))
+            // A file link is the only way a file in a contained directory can
+            // resolve outside it, so only links pay for `canonicalize`.
+            && !(entry.file_type().is_ok_and(|kind| kind.is_symlink())
+                && directories
+                    .containment
+                    .as_deref_mut()
+                    .is_some_and(|containment| !containment.admit(&path)))
         {
             out.push(path);
         }
@@ -14324,17 +14365,36 @@ pub fn scan_workspace_with_exclusions(
         &Default::default(),
         profile,
     );
-    scan_workspace_with_box_context(folders, max_chain_depth, exclusions, &context)
+    scan_workspace_with_box_context(
+        folders,
+        max_chain_depth,
+        exclusions,
+        &context,
+        crate::workspace_trust::WorkspaceTrust::Trusted,
+    )
 }
 
 /// Workspace ingestion with the exact captured configuration and startup inputs.
+/// A [`crate::workspace_trust::WorkspaceTrust::Restricted`] scan reads no file
+/// that resolves outside `folders` (see
+/// [`crate::workspace_walk::LinkContainment`]).
 pub(crate) fn scan_workspace_with_box_context(
     folders: &[Url],
     max_chain_depth: usize,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
     box_context: &crate::box_use::search_path::SearchPathContext,
+    trust: crate::workspace_trust::WorkspaceTrust,
 ) -> WorkspaceScanResult {
-    scan_workspace_reporting(folders, max_chain_depth, exclusions, box_context).0
+    let (entries, report) =
+        scan_workspace_reporting(folders, max_chain_depth, exclusions, box_context, trust);
+    if !report.refused.is_empty() {
+        log::info!(
+            "Restricted Mode: skipped {} path(s) that resolve outside the workspace: {:?}",
+            report.refused.len(),
+            report.refused
+        );
+    }
+    entries
 }
 
 /// What a workspace scan saw beyond the entries it indexed, for `raven graph`'s
@@ -14352,6 +14412,9 @@ pub(crate) struct WorkspaceScanReport {
     /// Directories the walk couldn't list (or an entry it couldn't read),
     /// with the error, so files under them may be missing from `discovered`.
     pub(crate) unlisted: Vec<(PathBuf, String)>,
+    /// Restricted Mode only: files and directories the walk did not read
+    /// because they resolve outside the workspace folders, as reached.
+    pub(crate) refused: Vec<PathBuf>,
 }
 
 /// [`scan_workspace_with_box_context`], also reporting the discovered files,
@@ -14361,6 +14424,7 @@ pub(crate) fn scan_workspace_reporting(
     max_chain_depth: usize,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
     box_context: &crate::box_use::search_path::SearchPathContext,
+    trust: crate::workspace_trust::WorkspaceTrust,
 ) -> (WorkspaceScanResult, WorkspaceScanReport) {
     use rayon::prelude::*;
 
@@ -14371,6 +14435,13 @@ pub(crate) fn scan_workspace_reporting(
     // Phase 1: Collect file paths (serial directory walk — fast, I/O-bound)
     let mut file_paths: Vec<PathBuf> = Vec::new();
     let mut unlisted = Vec::new();
+    // Links between folders stay readable: each folder is a root.
+    let mut containment = crate::workspace_walk::LinkContainment::for_trust(
+        trust,
+        folders
+            .iter()
+            .filter_map(|folder| folder.to_file_path().ok()),
+    );
     for folder in folders {
         log::info!("Scanning folder: {}", folder);
         if let Ok(path) = folder.to_file_path() {
@@ -14379,6 +14450,7 @@ pub(crate) fn scan_workspace_reporting(
                 &mut file_paths,
                 is_stat_model_extension,
                 exclusions,
+                containment.as_mut(),
             );
             unlisted.extend(
                 errors
@@ -14560,6 +14632,7 @@ pub(crate) fn scan_workspace_reporting(
         unprocessed,
         failed_source_batches,
         unlisted,
+        refused: containment.map(|c| c.into_refused()).unwrap_or_default(),
     };
     (entries, report)
 }
@@ -17884,6 +17957,78 @@ tarchetypes::tar_render(nested, "nested.Rmd")
         assert!(!state.is_bulk_discovery_pruned_uri(&under(".claude/worktrees/w1/R/a.R")));
         assert!(state.is_bulk_discovery_pruned_uri(&under(".claude/worktrees/w2/R/a.R")));
         assert!(state.is_bulk_discovery_pruned_uri(&under(".claude/worktrees/w1/.git/a.R")));
+    }
+
+    /// The Restricted Mode scan (the language server's, under VS Code's
+    /// Restricted Mode) reads nothing a link leads to outside the workspace
+    /// folders; links between folders and inside one stay readable, and a
+    /// trusted scan follows every link.
+    #[cfg(unix)]
+    #[test]
+    fn restricted_scan_skips_links_out_of_the_workspace_folders() {
+        use crate::workspace_trust::WorkspaceTrust;
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (ws, other, outside) = (base.join("ws"), base.join("other"), base.join("outside"));
+        for dir in [ws.join("R"), other.clone(), outside.join("dir")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(outside.join("secret.R"), "secret <- 1\n").unwrap();
+        std::fs::write(outside.join("dir/inner.R"), "inner <- 1\n").unwrap();
+        std::fs::write(other.join("shared.R"), "shared <- 1\n").unwrap();
+        std::fs::write(ws.join("R/local.R"), "local <- 1\n").unwrap();
+        symlink(outside.join("secret.R"), ws.join("leak.R")).unwrap();
+        symlink(outside.join("dir"), ws.join("ext")).unwrap();
+        symlink(other.join("shared.R"), ws.join("shared.R")).unwrap();
+        symlink(ws.join("R/local.R"), ws.join("alias.R")).unwrap();
+        let folders = [
+            Url::from_file_path(&ws).unwrap(),
+            Url::from_file_path(&other).unwrap(),
+        ];
+        let exclusions = crate::config_file::CompiledWorkspaceExclusions::default();
+        let context = crate::box_use::search_path::SearchPathContext::new(
+            &Default::default(),
+            &Default::default(),
+            None,
+        );
+        let scanned = |trust| {
+            let mut names: Vec<_> =
+                scan_workspace_with_box_context(&folders, 20, &exclusions, &context, trust)
+                    .into_keys()
+                    .map(|uri| uri.to_file_path().unwrap())
+                    .map(|path| path.strip_prefix(&base).unwrap().to_owned())
+                    .collect();
+            names.sort();
+            names
+        };
+        let restricted = scanned(WorkspaceTrust::Restricted);
+        assert_eq!(
+            restricted,
+            [
+                "other/shared.R",
+                "ws/R/local.R",
+                "ws/alias.R",
+                "ws/shared.R"
+            ]
+            .map(PathBuf::from),
+        );
+        let (_, report) = scan_workspace_reporting(
+            &folders,
+            20,
+            &exclusions,
+            &context,
+            WorkspaceTrust::Restricted,
+        );
+        let mut refused = report.refused;
+        refused.sort();
+        assert_eq!(refused, [ws.join("ext"), ws.join("leak.R")]);
+        let trusted = scanned(WorkspaceTrust::Trusted);
+        assert!(trusted.contains(&PathBuf::from("ws/leak.R")), "{trusted:?}");
+        assert!(
+            trusted.contains(&PathBuf::from("ws/ext/inner.R")),
+            "{trusted:?}"
+        );
     }
 
     #[test]

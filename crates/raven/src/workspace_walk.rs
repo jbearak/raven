@@ -148,6 +148,75 @@ impl ScanRoot {
     }
 }
 
+/// Restricted Mode keeps discovery inside the workspace: a walk reads no file
+/// whose canonical path lies outside every root, whether a file link or a
+/// directory link on its path led there. A repository can commit a link such
+/// as `leak.R -> ../../.aws/credentials`, and diagnostics quote what they
+/// parse, so following it would print a file the repository does not own.
+/// Trusted walks follow such links (a monorepo `shared.R -> ../shared/x.R`).
+///
+/// Roots and targets are compared canonically, so `/var` and `/private/var`
+/// spellings of one root agree. Each refused path is recorded, as reached
+/// rather than as resolved, for the caller's note.
+#[derive(Debug, Default)]
+pub(crate) struct LinkContainment {
+    roots: Vec<PathBuf>,
+    refused: Vec<PathBuf>,
+}
+
+impl LinkContainment {
+    /// Containment for a [`WorkspaceTrust::Restricted`] walk of `roots`;
+    /// `None` when trusted. A root that can't be canonicalized is kept as its
+    /// normalized absolute path.
+    ///
+    /// [`WorkspaceTrust::Restricted`]: crate::workspace_trust::WorkspaceTrust::Restricted
+    pub(crate) fn for_trust(
+        trust: crate::workspace_trust::WorkspaceTrust,
+        roots: impl IntoIterator<Item = PathBuf>,
+    ) -> Option<Self> {
+        (!trust.is_trusted()).then(|| Self {
+            roots: roots
+                .into_iter()
+                .filter_map(|root| {
+                    root.canonicalize()
+                        .or_else(|_| normalized_absolute(&root))
+                        .ok()
+                })
+                .collect(),
+            refused: Vec::new(),
+        })
+    }
+
+    /// Whether a canonical path lies inside a root.
+    pub(crate) fn contains(&self, canonical: &Path) -> bool {
+        self.roots.iter().any(|root| canonical.starts_with(root))
+    }
+
+    /// Whether `path` may be read, recording it when it resolves outside the
+    /// roots. A path that can't be resolved (a dangling link) is refused
+    /// without a record: there is nothing to read.
+    pub(crate) fn admit(&mut self, path: &Path) -> bool {
+        match path.canonicalize() {
+            Ok(canonical) if self.contains(&canonical) => true,
+            Ok(_) => {
+                self.refuse(path);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Record `path` as refused.
+    pub(crate) fn refuse(&mut self, path: &Path) {
+        self.refused.push(path.to_owned());
+    }
+
+    /// The refused paths, in walk order.
+    pub(crate) fn into_refused(self) -> Vec<PathBuf> {
+        self.refused
+    }
+}
+
 pub(crate) fn scan_root(dir: &Path) -> std::io::Result<ScanRoot> {
     ScanRoot::resolve(dir, dir.canonicalize())
 }

@@ -135,3 +135,166 @@ fn untrusted_rejects_values_before_dispatch() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("--untrusted"));
     }
 }
+
+/// Tokens that live only in files outside the workspace.
+const OUTSIDE_TOKENS: [&str; 3] = ["AKIAIOSFODNN7EXAMPLE", "SECRETDIRTOKEN", "EXPLICITTOKEN"];
+
+/// A repository whose committed links lead out of it: a file link
+/// (`leak.R`), a directory link (`sub/ext`), and a file link that is also
+/// passed as an explicit path (`explicit.R`). Returns `(tempdir, workspace)`.
+fn linked_out_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(outside.join("dir")).unwrap();
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(
+        outside.join("credentials"),
+        "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\n",
+    )
+    .unwrap();
+    fs::write(outside.join("dir/inner.R"), "y = SECRETDIRTOKEN\n").unwrap();
+    fs::write(outside.join("explicit.R"), "w = EXPLICITTOKEN\n").unwrap();
+    symlink("../outside/credentials", repo.join("leak.R")).unwrap();
+    symlink("../../outside/dir", repo.join("sub/ext")).unwrap();
+    symlink("../outside/explicit.R", repo.join("explicit.R")).unwrap();
+    fs::write(repo.join("main.R"), "x <- 1\n").unwrap();
+    (temp, repo)
+}
+
+fn run_in(dir: &std::path::Path, args: &[&str]) -> (String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_raven"))
+        .current_dir(dir)
+        .args(args)
+        .env_remove("RAVEN_UNTRUSTED")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(2), "{args:?}: {output:?}");
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Asserts that no outside token reached either stream and that one note
+/// names each refused link (and none of their targets).
+fn assert_links_refused(args: &[&str], stdout: &str, stderr: &str, links: &[&str]) {
+    for token in OUTSIDE_TOKENS {
+        assert!(
+            !stdout.contains(token) && !stderr.contains(token),
+            "{args:?} leaked {token}:\n{stdout}\n{stderr}"
+        );
+    }
+    assert!(
+        !stdout.contains("outside the workspace"),
+        "{args:?}: {stdout}"
+    );
+    assert_eq!(
+        stderr.matches("outside the workspace").count(),
+        1,
+        "{args:?}: {stderr}"
+    );
+    for link in links {
+        assert!(
+            stderr.contains(link),
+            "{args:?} should name {link}: {stderr}"
+        );
+    }
+    assert!(!stderr.contains("credentials"), "{args:?}: {stderr}");
+}
+
+#[test]
+fn untrusted_check_skips_links_out_of_workspace() {
+    let (_temp, repo) = linked_out_workspace();
+    for format in ["text", "json", "sarif"] {
+        let args = ["--untrusted", "check", "--no-config", "--format", format];
+        let (stdout, stderr) = run_in(&repo, &args);
+        assert_links_refused(
+            &args,
+            &stdout,
+            &stderr,
+            &["leak.R", "sub/ext", "explicit.R"],
+        );
+        assert!(!stdout.contains("leak.R"), "{format}: {stdout}");
+    }
+    // Explicit paths are contained too, file and directory alike.
+    let args = [
+        "--untrusted",
+        "check",
+        "--no-config",
+        "explicit.R",
+        "sub/ext",
+        "main.R",
+    ];
+    let (stdout, stderr) = run_in(&repo, &args);
+    assert_links_refused(&args, &stdout, &stderr, &["explicit.R", "sub/ext"]);
+}
+
+#[test]
+fn trusted_check_follows_links_out_of_workspace() {
+    let (_temp, repo) = linked_out_workspace();
+    let (stdout, stderr) = run_in(&repo, &["check", "--no-config"]);
+    for token in OUTSIDE_TOKENS {
+        assert!(stdout.contains(token), "{token}: {stdout}");
+    }
+    assert!(!stderr.contains("outside the workspace"), "{stderr}");
+}
+
+#[test]
+fn untrusted_lint_skips_links_out_of_workspace() {
+    let (_temp, repo) = linked_out_workspace();
+    // Every outside file uses `=` assignment, which `raven lint` reports.
+    let args = ["--untrusted", "lint", "--no-config", "."];
+    let (stdout, stderr) = run_in(&repo, &args);
+    assert_links_refused(
+        &args,
+        &stdout,
+        &stderr,
+        &["leak.R", "sub/ext", "explicit.R"],
+    );
+    assert!(stdout.contains("0 issues"), "{stdout}");
+
+    let args = [
+        "--untrusted",
+        "lint",
+        "--no-config",
+        "explicit.R",
+        "sub/ext",
+    ];
+    let (stdout, stderr) = run_in(&repo, &args);
+    assert_links_refused(&args, &stdout, &stderr, &["explicit.R", "sub/ext"]);
+
+    let (stdout, _) = run_in(&repo, &["lint", "--no-config", "."]);
+    for file in ["leak.R", "explicit.R", "sub/ext/inner.R"] {
+        assert!(stdout.contains(file), "{file}: {stdout}");
+    }
+}
+
+#[test]
+fn untrusted_parse_skips_links_out_of_workspace() {
+    let (_temp, repo) = linked_out_workspace();
+    let args = ["--untrusted", "parse", "--no-config"];
+    let (stdout, stderr) = run_in(&repo, &args);
+    assert_links_refused(
+        &args,
+        &stdout,
+        &stderr,
+        &["leak.R", "sub/ext", "explicit.R"],
+    );
+    assert!(stdout.contains("\"path\":\"main.R\""), "{stdout}");
+
+    // A named file still gets its document, an error one, so the output
+    // lines up with the request.
+    let output = Command::new(env!("CARGO_BIN_EXE_raven"))
+        .current_dir(&repo)
+        .args(["--untrusted", "parse", "--no-config", "explicit.R"])
+        .env_remove("RAVEN_UNTRUSTED")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(!stdout.contains("EXPLICITTOKEN"), "{stdout}");
+    assert!(stdout.contains("outside the workspace"), "{stdout}");
+}

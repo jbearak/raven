@@ -9,7 +9,9 @@ use crate::cli::shared::{
     ColorChoice, EXIT_LINT_FAILED, EXIT_OK, EXIT_OPERATOR_ERROR, OutputFormat, SeverityLevel,
     absolute_path, encoding_diagnostic, eprintln_escaped, is_chunk_file, is_r_file,
     parse_color_choice, parse_output_format, parse_severity_level, render, resolve_color_from_env,
+    untrusted_refused_note,
 };
+use crate::workspace_trust::WorkspaceTrust;
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct LintArgs {
@@ -224,7 +226,7 @@ fn resolve_lint_config_with_options(
     }
 }
 
-pub fn run(args: LintArgs) -> i32 {
+pub fn run(args: LintArgs, trust: WorkspaceTrust) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
         Err(e) => {
@@ -232,17 +234,32 @@ pub fn run(args: LintArgs) -> i32 {
             return EXIT_OPERATOR_ERROR;
         }
     };
-    run_with_cwd(args, &cwd)
+    run_with_cwd_and_options(
+        args,
+        &cwd,
+        &crate::config_file::DiscoveryOptions::default(),
+        trust,
+    )
 }
 
+#[cfg(test)]
 fn run_with_cwd(args: LintArgs, cwd: &Path) -> i32 {
-    run_with_cwd_and_options(args, cwd, &crate::config_file::DiscoveryOptions::default())
+    run_with_cwd_and_options(
+        args,
+        cwd,
+        &crate::config_file::DiscoveryOptions::default(),
+        WorkspaceTrust::Trusted,
+    )
 }
 
+/// Under [`WorkspaceTrust::Restricted`], the lint root (the config's
+/// directory, else `cwd`) bounds what is read: a walked or named path that
+/// resolves outside it is skipped and named in one stderr note.
 fn run_with_cwd_and_options(
     args: LintArgs,
     cwd: &Path,
     discovery_options: &crate::config_file::DiscoveryOptions,
+    trust: WorkspaceTrust,
 ) -> i32 {
     // Resolve project root + project settings + lintr-discovered signal.
     let (root, project_settings, lintr_discovered) =
@@ -267,6 +284,7 @@ fn run_with_cwd_and_options(
 
     let mut diagnostics: Vec<(PathBuf, Diagnostic)> = Vec::new();
     let mut operator_error = false;
+    let mut containment = crate::workspace_walk::LinkContainment::for_trust(trust, [root.clone()]);
     for p in args.paths.iter().map(|p| {
         if p.is_absolute() {
             p.clone()
@@ -274,6 +292,12 @@ fn run_with_cwd_and_options(
             cwd.join(p)
         }
     }) {
+        if let Some(containment) = containment.as_mut()
+            && p.exists()
+            && !containment.admit(&p)
+        {
+            continue;
+        }
         let mut targets = Vec::new();
         if p.is_dir() {
             let p = p.canonicalize().unwrap_or(p);
@@ -283,6 +307,7 @@ fn run_with_cwd_and_options(
                 &mut targets,
                 |path| is_r_file(path) || is_chunk_file(path),
                 &exclusions,
+                containment.as_mut(),
             );
             for (path, error) in errors {
                 eprintln_escaped!("raven lint: cannot read dir {}: {error}", path.display());
@@ -302,6 +327,13 @@ fn run_with_cwd_and_options(
                 &mut operator_error,
             );
         }
+    }
+    if let Some(note) = untrusted_refused_note(
+        "raven lint",
+        containment.into_iter().flat_map(|c| c.into_refused()),
+        &root,
+    ) {
+        eprintln!("{note}");
     }
     if operator_error {
         return EXIT_OPERATOR_ERROR;
@@ -896,7 +928,7 @@ mod tests {
         // Redirect stdout to a buffer is non-trivial; instead just call run() and
         // assert the exit code. Stdout assertions live in the integration test
         // suite that runs the binary.
-        let code = run(args);
+        let code = run(args, WorkspaceTrust::Trusted);
         assert_eq!(code, EXIT_LINT_FAILED); // warning > info default
     }
 
@@ -1063,7 +1095,7 @@ mod tests {
             color: ColorChoice::Never,
         };
 
-        assert_eq!(run(args), EXIT_LINT_FAILED);
+        assert_eq!(run(args, WorkspaceTrust::Trusted), EXIT_LINT_FAILED);
     }
 
     #[test]
@@ -1098,7 +1130,12 @@ mod tests {
             crate::config_file::DiscoveryOptions::default().with_home_dir(home.path());
 
         assert_eq!(
-            run_with_cwd_and_options(args, &workspace, &discovery_options),
+            run_with_cwd_and_options(
+                args,
+                &workspace,
+                &discovery_options,
+                WorkspaceTrust::Trusted
+            ),
             EXIT_LINT_FAILED
         );
     }
@@ -1215,7 +1252,7 @@ mod tests {
         };
         // Before this migration a non-UTF-8 file set operator_error → exit 2.
         // Now it is an ERROR finding (parity with `raven check`) → exit 1.
-        assert_eq!(run(args), EXIT_LINT_FAILED);
+        assert_eq!(run(args, WorkspaceTrust::Trusted), EXIT_LINT_FAILED);
     }
 
     /// Settings that enable linting with the `assignment_operator` rule set to
