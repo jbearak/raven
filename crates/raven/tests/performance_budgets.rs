@@ -469,6 +469,31 @@ fn budget_tree_sitter_parse_100kb() {
     assert_within_budget("tree_sitter_parse_100kb", elapsed, 250);
 }
 
+/// 1,000 closed raw strings, each with its own number of dashes, then 40
+/// with no terminator, then 7.4 MB of `)`: 8.4 MB in all. The raw-string
+/// pre-scan used to search backwards from the end once for each kind of
+/// terminator, so every `)` was tried 1,000 times, and refusing the file
+/// took 13 seconds. It is linear now. The file is refused, so this times the
+/// pre-scans, with nothing parsed.
+#[test]
+fn budget_raw_string_prescan_8mb_many_terminator_kinds() {
+    let mut code = String::new();
+    for dashes in 0..1000 {
+        let dashes = "-".repeat(dashes);
+        writeln!(code, "r\"{dashes}(x){dashes}\"").unwrap();
+    }
+    code.push_str(&"r\"{\n".repeat(40));
+    code.push_str(&")".repeat(7_400_000));
+    assert!(code.len() > 8_000_000, "{}", code.len());
+
+    let elapsed = median_of_3(|| {
+        let document = Document::new_with_file_type(&code, None, FileType::R);
+        assert!(document.tree.is_none(), "the file should be refused");
+    });
+
+    assert_within_budget("raw_string_prescan_8mb", elapsed, 1000);
+}
+
 // ---------------------------------------------------------------------------
 // Metadata extraction budget
 // Requirements: 2.1 — single file < 2ms

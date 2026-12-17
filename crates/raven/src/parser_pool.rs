@@ -329,57 +329,185 @@ pub(crate) fn check_brackets(text: &str) -> Result<(), NestingError> {
 /// Where the parser tries a raw string depends on context that no pre-scan
 /// models exactly: in a formal list `r` is a parameter name, after a number
 /// `r` starts a new token, and a misread quote swaps strings and code. So
-/// every `r` or `R` before a quote, dashes, and an opening bracket is
-/// counted, wherever it is, including inside strings, comments, and closed
-/// raw strings. That over-counts only openers with no terminator anywhere
-/// after them, which ordinary code does not hold in numbers that matter.
+/// openers are counted wherever they are, inside strings, comments, and
+/// closed raw strings too, except where the lexer reads the `r` as part of
+/// an identifier ([`may_start_token`]). That over-counts only openers with no
+/// terminator anywhere after them, which ordinary code does not hold in
+/// numbers that matter.
 pub(crate) fn check_raw_strings(text: &str) -> Result<(), NestingError> {
-    if unterminated_raw_string_reread(text.as_bytes()) > raw_string_budget(text.len()) {
+    if unterminated_raw_string_reread(text) > raw_string_budget(text.len()) {
         return Err(NestingError::Work { bytes: text.len() });
     }
     Ok(())
 }
 
-/// The bytes after every raw-string opener in `bytes` that has no
-/// terminator after it, wherever the opener is.
+/// The bytes after every raw-string opener in `text` that has no terminator
+/// after it, wherever the opener is, unless its `r` is inside an identifier.
 ///
 /// An opener has a terminator after it exactly when the last terminator of
-/// its kind (quote, closing bracket, and dash count) lies after its body.
-/// Each kind's last terminator is found once, searching backwards from the
-/// end of the text and stopping at the first opener of that kind, since
-/// later openers lie further on. Every opener spends its dashes plus four
-/// bytes, so `n` bytes of text hold `O(sqrt(n))` kinds, and these searches
-/// cost `O(n sqrt(n))` at worst. In practice a file has a handful of kinds,
-/// and text with no `r` or `R` before a quote costs one pass over its quotes.
-fn unterminated_raw_string_reread(bytes: &[u8]) -> u64 {
-    let mut last_terminator = std::collections::HashMap::new();
+/// its kind (quote, closing bracket, and dash count) starts at or after its
+/// body. One pass over the quotes finds each kind's last terminator
+/// ([`last_terminators`]), and one more over the quotes finds the openers,
+/// so the count is linear in the length of the text. Text with no opener
+/// skips the first pass.
+///
+/// [`Opener::scanned`] takes any character whose code point ends in the byte
+/// of `"` or `'` as the quote. Its UTF-8 encoding then ends in `0xA2` or
+/// `0xA7`, so the openers are found at those bytes too, when they end a
+/// character. Starting from the quotes, rather than from every `r`, took a
+/// third of the time on mgcv's sources.
+fn unterminated_raw_string_reread(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let before_ascii_quotes =
+        memchr::memchr2_iter(b'"', b'\'', bytes).map(|quote| quote.checked_sub(1));
+    let before_other_quotes = memchr::memchr2_iter(0xA2, 0xA7, bytes)
+        .filter(|&last| bytes.get(last + 1).is_none_or(|&next| next & 0xC0 != 0x80))
+        .map(|last| {
+            let lead = (0..last)
+                .rev()
+                .take(3)
+                .find(|&at| bytes[at] & 0xC0 != 0x80)?;
+            lead.checked_sub(1)
+        });
+    let mut last = None;
     let mut reread = 0u64;
-    for quote in memchr::memchr2_iter(b'"', b'\'', bytes) {
-        if quote == 0 || !matches!(bytes[quote - 1], b'r' | b'R') {
+    for start in before_ascii_quotes.chain(before_other_quotes).flatten() {
+        if !matches!(bytes[start], b'r' | b'R') {
             continue;
         }
-        let Some(opener) = Opener::at(bytes, quote - 1) else {
+        let Some(opener) = Opener::scanned(text, start) else {
             continue;
         };
-        let last = *last_terminator.entry(opener.key).or_insert_with(|| {
-            let (_, closer, _) = opener.key;
-            let from = opener.body.min(bytes.len());
-            let mut end = bytes.len();
-            loop {
-                match memchr::memrchr(closer, &bytes[from..end]) {
-                    Some(offset) if terminator_at(bytes, from + offset, opener.key) => {
-                        break Some(from + offset);
-                    }
-                    Some(offset) => end = from + offset,
-                    None => break None,
-                }
-            }
-        });
-        if last.is_none_or(|last| last < opener.body) {
-            reread = reread.saturating_add(bytes.len().saturating_sub(opener.body) as u64);
+        if !may_start_token(bytes, start) {
+            continue;
+        }
+        let last = last.get_or_insert_with(|| last_terminators(bytes));
+        if last
+            .get(&opener.key)
+            .is_none_or(|&closer| closer < opener.body)
+        {
+            reread = reread.saturating_add((bytes.len() - opener.body) as u64);
         }
     }
     reread
+}
+
+/// Where the last terminator of each kind starts in `bytes`, by its
+/// `(quote, closing bracket, dashes)`.
+///
+/// A quote ends at most one kind of terminator: the closing bracket must sit
+/// right before the dashes that run back from the quote, all of them. Each
+/// quote walks back over its own run of dashes only, so this is one pass.
+fn last_terminators(bytes: &[u8]) -> std::collections::HashMap<(u8, u8, usize), usize> {
+    let mut last = std::collections::HashMap::new();
+    for quote in memchr::memchr2_iter(b'"', b'\'', bytes) {
+        let dashes = bytes[..quote]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'-')
+            .count();
+        let Some(closer) = quote.checked_sub(dashes + 1) else {
+            continue;
+        };
+        if matches!(bytes[closer], b')' | b']' | b'}') {
+            last.insert((bytes[quote], bytes[closer], dashes), closer);
+        }
+    }
+    last
+}
+
+/// Whether tree-sitter-r can start a token at the `r` at `at`, as it must for
+/// its scanner to try a raw string there.
+///
+/// An `r` right after a letter, digit, `.`, or `_` continues the word before
+/// it, and the lexer reads an identifier to the end of its word, `r`
+/// included. Two tokens end inside a word, though, and leave the `r` to start
+/// one. A number ends where its pattern does, so `1r`, `1e5r`, and `0x1Fr`
+/// split before the `r`, while `10yr` and `1Lr` read `yr` and `Lr` as
+/// identifiers. And the scanner reads `else` without looking past it, so
+/// after `if (a) b`, `elser` splits too. So the word is read as those tokens
+/// from its start ([`tokens_reach_the_end`]). A word after `+` or `-` may be
+/// the end of an exponent, as `5` is in `1e+5`, so it is also read with its
+/// leading digits skipped. An `r` right after a byte that is not ASCII
+/// counts, since that byte may end a token. A word after such a byte is read
+/// as here: the byte either starts an identifier that runs on through the
+/// word, or ends a token so that the word starts one.
+fn may_start_token(bytes: &[u8], at: usize) -> bool {
+    let start = bytes[..at]
+        .iter()
+        .rposition(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_'))
+        .map_or(0, |before| before + 1);
+    let word = &bytes[start..at];
+    let exponent_digits = word.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    tokens_reach_the_end(word, 0)
+        || (start > 0
+            && matches!(bytes[start - 1], b'+' | b'-')
+            && tokens_reach_the_end(word, exponent_digits))
+}
+
+/// Whether `word`, read from `at` as numbers and `else`s, ends a token
+/// exactly at its end. Any other token there is an identifier, which runs to
+/// the end of the word and past it.
+fn tokens_reach_the_end(word: &[u8], mut at: usize) -> bool {
+    while at < word.len() {
+        if word[at..].starts_with(b"else") {
+            at += 4;
+        } else if let Some(len) = number_len(&word[at..]) {
+            at += len;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// The length of the number tree-sitter-r's lexer reads at the start of
+/// `word`, if one starts there: `_hex_literal` or `_number_literal` in its
+/// grammar, without the exponent signs, which a word cannot hold.
+fn number_len(word: &[u8]) -> Option<usize> {
+    let run = |from: usize, hex: bool| {
+        word.get(from..).map_or(0, |rest| {
+            rest.iter()
+                .take_while(|byte| {
+                    if hex {
+                        byte.is_ascii_hexdigit()
+                    } else {
+                        byte.is_ascii_digit()
+                    }
+                })
+                .count()
+        })
+    };
+    if word.len() > 1 && word[0] == b'0' && matches!(word[1], b'x' | b'X') {
+        let whole = run(2, true);
+        let mut len = 2 + whole;
+        if word.get(len) == Some(&b'.') {
+            len += 1 + run(len + 1, true);
+        }
+        if len > 2 {
+            if matches!(word.get(len), Some(b'p' | b'P')) && run(len + 1, false) > 0 {
+                len += 1 + run(len + 1, false);
+            }
+            return Some(len);
+        }
+        // `0x` with nothing after it is the number `0` and the word `x…`.
+    }
+    let whole = run(0, false);
+    let mut len = if whole > 0 {
+        let mut len = whole;
+        if word.get(len) == Some(&b'.') {
+            len += 1 + run(len + 1, false);
+        }
+        len
+    } else if word.first() == Some(&b'.') && run(1, false) > 0 {
+        1 + run(1, false)
+    } else {
+        return None;
+    };
+    if matches!(word.get(len), Some(b'e' | b'E')) {
+        len += 1 + run(len + 1, false);
+    }
+    Some(len)
 }
 
 /// Bytes tree-sitter-r's scanner may reread at raw strings with no
@@ -616,6 +744,47 @@ struct Opener {
 }
 
 impl Opener {
+    /// The opener at `start` (on an `r` or `R` byte) as tree-sitter-r's
+    /// scanner reads it, if one is there.
+    ///
+    /// The scanner keeps the quote and the opening bracket in a C `char`,
+    /// which holds only the low byte of the character. So any character
+    /// whose code point ends in the byte of `"` or `'` serves as the quote,
+    /// as `Т` (U+0422) does, and one ending in the byte of `(`, `[`, or `{`
+    /// as the bracket, as `Ш` (U+0428) does. The terminator is compared in
+    /// full: it is ASCII, with the quote that byte names.
+    fn scanned(text: &str, start: usize) -> Option<Self> {
+        // `start` holds an ASCII byte, so a character starts right after it,
+        // and after the quote and each dash.
+        let low_byte = |at: usize| match *text.as_bytes().get(at)? {
+            ascii @ ..0x80 => Some((ascii, 1)),
+            _ => {
+                let character = text.get(at..)?.chars().next()?;
+                Some((character as u32 as u8, character.len_utf8()))
+            }
+        };
+        let (quote, quote_len) = low_byte(start + 1)?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        let dashes_at = start + 1 + quote_len;
+        let dashes = text.as_bytes()[dashes_at..]
+            .iter()
+            .take_while(|&&byte| byte == b'-')
+            .count();
+        let (bracket, bracket_len) = low_byte(dashes_at + dashes)?;
+        let closer = match bracket {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            _ => return None,
+        };
+        Some(Self {
+            key: (quote, closer, dashes),
+            body: dashes_at + dashes + bracket_len,
+        })
+    }
+
     /// The opener at `start` (on its `r` or `R`), if one is there.
     fn at(bytes: &[u8], start: usize) -> Option<Self> {
         let quote = *bytes.get(start + 1).filter(|&&q| q == b'"' || q == b'\'')?;
@@ -1180,7 +1349,7 @@ mod tests {
 
     /// The bytes [`check_raw_strings`] counts in `code`.
     fn reread(code: &str) -> u64 {
-        unterminated_raw_string_reread(code.as_bytes())
+        unterminated_raw_string_reread(code)
     }
 
     /// `r"("` on `lines` lines.
@@ -1209,8 +1378,8 @@ mod tests {
 
     /// Each opener with no terminator after it is charged the bytes after
     /// it, which the parser's scanner reads looking for one. Openers that are
-    /// closed cost nothing. Openers are counted wherever they are, inside
-    /// strings and comments and after a word too.
+    /// closed cost nothing. Openers are counted inside strings and comments
+    /// too, but not inside an identifier.
     #[test]
     fn unterminated_raw_strings_are_charged_the_bytes_after_them() {
         for (code, charged) in [
@@ -1225,10 +1394,53 @@ mod tests {
             // `)-"` does not close a raw string opened with no dashes, and
             // `]"` does not close `r"(`.
             ("r\"( )-\" ]\"", 7),
-            // Counted wherever they are.
+            // Counted inside strings and comments.
             ("x <- 'r\"(' # r\"(\n", 9),
-            ("bar\"(\"", 1),
+            // The scanner keeps only the low byte of the quote and the
+            // bracket, so `Т` (U+0422) is a quote and `Ш` (U+0428) an
+            // opening bracket. The terminator is ASCII.
+            ("r\u{422}( 12345", 6),
+            ("r\"\u{428} 12345", 6),
+            ("R'-\u{17b} 12345", 6),
+            ("r\u{422}( )\"", 0),
+            ("r\u{422}( )\u{422}", 4),
+            ("r\u{423}( 12345", 0),
+            // U+10022 and U+22022 end in the byte of `"`, in four bytes of
+            // UTF-8; the second also holds `0xA2` before its last byte.
+            ("r\u{10022}( 12345", 6),
+            ("r\u{22022}( 12345", 6),
+            ("r\u{a2}( 12345", 0),
+            // An identifier reads the `r` at its end, so no raw string opens
+            // there, whether the identifier stands in code or in a string.
+            ("bar\"(\"", 0),
+            ("data$\"year\"[i]", 0),
+            ("rates$\"10yr\"[i]", 0),
+            ("..1r\"(\"", 0),
+            ("_r\"(\"", 0),
+            ("1Lr\"(\"", 0),
+            ("1ir\"(\"", 0),
+            ("1elser\"(\"", 0),
+            ("0x1pr\"(\"", 0),
+            ("0xr\"(\"", 0),
+            // A number ends before the `r`, and so does `else`, which the
+            // scanner reads without looking past it.
             ("1r\"(\"", 1),
+            ("1e5r\"(\"", 1),
+            ("1er\"(\"", 1),
+            ("1.5.5r\"(\"", 1),
+            ("0x1Fr\"(\"", 1),
+            ("0x.r\"(\"", 1),
+            (".5r\"(\"", 1),
+            ("elser\"(\"", 1),
+            ("else1r\"(\"", 1),
+            ("else.5r\"(\"", 1),
+            ("1e5elser\"(\"", 1),
+            // After `+` or `-`, the word may end an exponent.
+            ("1e+5elser\"(\"", 1),
+            ("0x1p-5r\"(\"", 1),
+            // After a byte that is not ASCII, counted.
+            ("\u{e9}r\"(\"", 1),
+            ("\u{2192}r\"(\"", 1),
             // A later terminator closes only the openers before it.
             ("r\"( a )\" r\"( b", 2),
         ] {
@@ -1273,8 +1485,9 @@ mod tests {
     /// does not model. In a formal list `r` is a parameter name, so the
     /// parser tries no raw string at `function(r"(`, and tries each `r"[`
     /// after it. After a number, `r` starts a token. A quote inside a raw
-    /// string puts a reading without raw strings out of step. Each opener is
-    /// counted all the same.
+    /// string puts a reading without raw strings out of step. The scanner
+    /// reads `else` without looking past it, and keeps only the low byte of
+    /// the quote and the bracket. Each opener is counted all the same.
     #[test]
     fn unterminated_raw_strings_are_counted_whatever_their_context() {
         let lines = |line: &str| line.repeat(5000);
@@ -1285,6 +1498,11 @@ mod tests {
                 "function(r'(') {{\ny <- r\"{{\"}}\"\n{}# )'\n",
                 lines("r\"-()\"\n")
             ),
+            lines("if (TRUE) 1 elser\"(\"\n"),
+            lines("if (TRUE) 1 else1r\"(\"\n"),
+            lines("if (TRUE) 1e+5elser\"(\"\n"),
+            lines("r\u{422}()\n"),
+            lines("r\"\u{428}\"\n"),
         ] {
             assert!(check_brackets(&text).is_ok());
             assert_eq!(
@@ -1294,6 +1512,27 @@ mod tests {
                 &text[..40]
             );
         }
+    }
+
+    /// Code that holds an `r` before a quote and a bracket at the end of a
+    /// word, as quoted member access does, opens no raw string there, so it
+    /// is parsed however long it is. 2,000 lines of `data$"year"[i] <- 2026L`
+    /// used to count 53 MB against a 34 MB budget and be refused.
+    #[test]
+    fn identifiers_ending_in_r_before_a_quote_are_not_counted() {
+        let generated: String = (0..2000)
+            .map(|i| {
+                format!(
+                    "data$\"year\"[{i}] <- 2026L\n\
+                     obj$\"counter\"({i})\n\
+                     x{i} <- paste0(\"Number\", \"r\", {i}, \"year\")\n\
+                     path{i} <- \"C:\\\\Users\\\\r\"\n\
+                     ok{i} <- grepl(\"^[a-z]+r\", tbl$\"letter\"[[{i}]])\n"
+                )
+            })
+            .collect();
+        assert_eq!(reread(&generated), 0);
+        assert!(parse_r(&generated).is_ok());
     }
 
     /// A raw string typed into a large file, before its terminator, leaves

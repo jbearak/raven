@@ -370,6 +370,35 @@ fn unterminated_raw_strings_hidden_from_both_readings_are_refused_quickly() {
     assert_refused_quickly(source, &message);
 }
 
+/// The scanner keeps the quote and the opening bracket of a raw string in a
+/// C `char`, only the low byte of the character, so `Т` (U+0422) opens a raw
+/// string as `"` does and `Ш` (U+0428) as `(` does. A pre-scan that knew only
+/// ASCII quotes let 40,000 lines of `rТ()` through, and their parse took 24
+/// seconds.
+#[test]
+fn unterminated_raw_strings_with_non_ascii_delimiters_are_refused_quickly() {
+    for line in ["r\u{422}()\n", "r\"\u{428}\"\n"] {
+        let source = line.repeat(80_000);
+        let message = format!(
+            "File is too costly to parse (parse work over the limit for a file of {} bytes)",
+            source.len()
+        );
+        assert_refused_quickly(source, &message);
+    }
+}
+
+/// The scanner reads `else` without looking at the byte after it, so in
+/// `elser"(` the `r` starts a token although it follows a letter.
+#[test]
+fn unterminated_raw_strings_after_else_are_refused_quickly() {
+    let source = "if (TRUE) 1 elser\"(\"\n".repeat(40_000);
+    let message = format!(
+        "File is too costly to parse (parse work over the limit for a file of {} bytes)",
+        source.len()
+    );
+    assert_refused_quickly(source, &message);
+}
+
 /// `raven check` and the language server refuse `source`, nested 16,000
 /// brackets deep, within [`NESTED_CALLS_BUDGET`].
 fn assert_nested_calls_refused_quickly(source: String) {
