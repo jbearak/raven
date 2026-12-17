@@ -1512,3 +1512,160 @@ fn budget_lint_2100_step_pipeline() {
     });
     assert_within_budget("lint_2100_step_pipeline", elapsed, 5000);
 }
+
+/// `c0,c1,…` — a suppression code list of `n` codes that match no rule.
+fn long_code_list(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A block suppression with a long code list over many lines. Each line used
+/// to hold its own copy of the list, merged twice with a linear membership
+/// test, which is quadratic in the list length: 3000 codes over 20,000 lines
+/// took two minutes and 2.6 GB. Blocks are now stored once as ranges.
+#[test]
+fn budget_lint_long_suppression_code_lists() {
+    use raven::linting::{LintConfig, run_lints};
+
+    // The listed `trailing_whitespace` must still suppress inside the block,
+    // and the unlisted `assignment_operator` must still be reported, so a pass
+    // that dropped the marker or the lints is not fast for the wrong reason.
+    // (`line_length` covers the long marker line itself.)
+    let codes = long_code_list(2000) + ",trailing_whitespace,line_length";
+    let body = "x <- 1\n".repeat(10_000);
+    for (start, end) in [
+        (format!("# nolint start: {codes}"), "# nolint end"),
+        (
+            format!("# raven: ignore-start[{codes}]"),
+            "# raven: ignore-end",
+        ),
+    ] {
+        let source = format!("{start}\n{body}y = 2 \n{end}\nz = 3 \n");
+        let label = format!("lint_long_suppression_code_list ({end})");
+        let elapsed = on_analysis_stack(move || {
+            let tree = make_r_parser().parse(&source, None).unwrap();
+            let mut config = LintConfig::default();
+            config.enabled = true;
+            let start = Instant::now();
+            let found = run_lints(&source, tree.root_node(), &config);
+            let elapsed = start.elapsed();
+            let mut found: Vec<(u32, String)> = found
+                .iter()
+                .map(|d| {
+                    let code = match &d.code {
+                        Some(tower_lsp::lsp_types::NumberOrString::String(s)) => s.clone(),
+                        other => format!("{other:?}"),
+                    };
+                    (d.range.start.line, code)
+                })
+                .collect();
+            found.sort();
+            assert_eq!(
+                found,
+                [
+                    (10_001, "assignment_operator".to_string()),
+                    (10_003, "assignment_operator".to_string()),
+                    (10_003, "trailing_whitespace".to_string()),
+                ]
+            );
+            elapsed
+        });
+        assert_within_budget(&label, elapsed, 1000);
+    }
+}
+
+/// `raven check` reads lint suppressions even with linting off (for the
+/// unused-suppression sweep), so the same quadratic expansion slowed it too.
+/// Each analyzer finding is also tested against every listed code; that test
+/// allocated per code, so 20,000 findings under a 3000-code marker took 20 s.
+/// Many `ignore-file` markers used to be merged one at a time, each merge
+/// hashing every code accumulated so far: quadratic in the marker count.
+#[test]
+fn budget_check_long_suppression_code_list() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    let codes = long_code_list(3000);
+    let findings: String = (0..10_000).map(|i| format!("print(u{i})\n")).collect();
+    let cases = [
+        (
+            "a block over quiet lines",
+            format!(
+                "# raven: ignore-start[{codes},undefined-variable]\n{}print(missing_a)\n\
+                 # raven: ignore-end\nprint(missing_b)\n",
+                "x <- 1\n".repeat(10_000)
+            ),
+            1,
+            "missing_b",
+        ),
+        (
+            "a block over a finding per line",
+            format!("# raven: ignore-start[{codes}]\n{findings}# raven: ignore-end\n"),
+            10_000,
+            "",
+        ),
+        (
+            "a file marker over a finding per line",
+            format!("# raven: ignore-file[{codes},undefined-variable]\n{findings}print(u0)\n"),
+            0,
+            "",
+        ),
+        (
+            "many file markers",
+            // 20,000 markers of 9-20 distinct codes each: every merge takes
+            // the long-list path, and none lists `undefined-variable`.
+            (0..20_000)
+                .map(|i| {
+                    let codes: Vec<String> = (0..9 + i % 12).map(|k| format!("m{i}x{k}")).collect();
+                    format!("# raven: ignore-file[{}]\n", codes.join(","))
+                })
+                .collect::<String>()
+                + "print(missing_c)\n",
+            1,
+            "missing_c",
+        ),
+    ];
+    for (label, code, reported, missing) in cases {
+        std::fs::write(dir.path().join("long.R"), code).unwrap();
+        let start = Instant::now();
+        let output = std::process::Command::new(raven_bin())
+            .current_dir(dir.path())
+            .args(["check", "--no-color", "long.R"])
+            .output()
+            .unwrap();
+        assert_within_budget(
+            &format!("check_long_suppression_code_list ({label})"),
+            start.elapsed(),
+            2500,
+        );
+        // A crash prints nothing, which would pass a count of zero: check the
+        // exit status (1 when a warning is reported) and the summary line.
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(reported > 0)),
+            "{label}: {output:?}"
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let summary = format!("{reported} issues (0 errors, {reported} warnings,");
+        assert!(
+            stdout
+                .lines()
+                .last()
+                .is_some_and(|l| l.starts_with(&summary)),
+            "{label}: {stdout}"
+        );
+        let undefined: Vec<&str> = stdout
+            .lines()
+            .filter(|l| l.contains("is not defined"))
+            .collect();
+        assert_eq!(undefined.len(), reported, "{label}: {stdout}");
+        if reported == 1 {
+            assert!(undefined[0].contains(&format!("{missing} is")), "{stdout}");
+        }
+    }
+}

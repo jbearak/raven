@@ -162,6 +162,22 @@ pub fn normalize(input: &str) -> String {
     input.trim().to_ascii_lowercase().replace('_', "-")
 }
 
+/// Does `raw` normalize to `normalized` (an already-normalized code)? The same
+/// answer as `normalize(raw) == normalized`, without allocating, for loops
+/// over long code lists.
+pub fn normalizes_to(raw: &str, normalized: &str) -> bool {
+    let raw = raw.trim();
+    raw.len() == normalized.len()
+        && raw.bytes().zip(normalized.bytes()).all(|(r, n)| {
+            let r = if r == b'_' {
+                b'-'
+            } else {
+                r.to_ascii_lowercase()
+            };
+            r == n
+        })
+}
+
 /// Map a (kebab-case) suppression code to the `snake_case` lint rule identifier
 /// used by `.lintr`, `raven.toml`, the VS Code lint config, and the
 /// `Diagnostic.code` emitted by lint rules. Inverse of the kebab spelling.
@@ -398,6 +414,36 @@ pub fn diagnostic_has_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_to_agrees_with_normalize() {
+        let inputs = [
+            "line_length",
+            " Line-Length\t",
+            "LINE-LENGTH",
+            "line-length",
+            "line_lengths",
+            "",
+            "  ",
+            "_",
+            "-",
+            "A_b-C",
+            "é_X",
+            "É_x",
+            "syntax_error ",
+            "\u{a0}no_tab",
+        ];
+        for raw in inputs {
+            for other in inputs {
+                let norm = normalize(other);
+                assert_eq!(
+                    normalizes_to(raw, &norm),
+                    normalize(raw) == norm,
+                    "{raw:?} vs {norm:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn diagnostic_has_code_matches_only_the_string_code() {
