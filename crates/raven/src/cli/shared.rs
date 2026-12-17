@@ -299,10 +299,11 @@ pub(crate) fn collect_check_target_paths_with_exclusions(
 }
 
 /// The stderr note for paths an `--untrusted` run did not read because they
-/// resolve outside the workspace, each named as reached (relative to `root`
-/// when inside it), never by its target. `None` when nothing was refused.
-/// Deduplicated, so a link both the index and the report walk met is named
-/// once.
+/// resolve outside the workspace or link to a file the walk wouldn't read
+/// (see [`crate::workspace_walk::LinkContainment`]), each named as reached
+/// (relative to `root` when inside it), never by its target. `None` when
+/// nothing was refused. Deduplicated, so a link both the index and the report
+/// walk met is named once.
 pub(crate) fn untrusted_refused_note(
     command: &str,
     refused: impl IntoIterator<Item = PathBuf>,
@@ -322,7 +323,8 @@ pub(crate) fn untrusted_refused_note(
         })
         .collect();
     Some(format!(
-        "{command}: untrusted mode skipped {} path{} that resolve{} outside the workspace: {}",
+        "{command}: untrusted mode skipped {} path{} that lead{} outside the workspace or to a \
+         file Raven doesn't analyze: {}",
         names.len(),
         if names.len() == 1 { "" } else { "s" },
         if names.len() == 1 { "s" } else { "" },

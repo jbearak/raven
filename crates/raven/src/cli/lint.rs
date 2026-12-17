@@ -140,13 +140,21 @@ fn resolve_lint_config(
     cwd: &Path,
     args: &LintArgs,
 ) -> Result<(PathBuf, Option<serde_json::Value>, bool), i32> {
-    resolve_lint_config_with_options(cwd, args, &crate::config_file::DiscoveryOptions::default())
+    resolve_lint_config_with_options(
+        cwd,
+        args,
+        &crate::config_file::DiscoveryOptions::default(),
+        &mut Vec::new(),
+    )
 }
 
+/// `resolve_lint_config` with discovery options. A discovered config file
+/// the options skip (`--untrusted`) is pushed onto `refused`.
 fn resolve_lint_config_with_options(
     cwd: &Path,
     args: &LintArgs,
     discovery_options: &crate::config_file::DiscoveryOptions,
+    refused: &mut Vec<PathBuf>,
 ) -> Result<(PathBuf, Option<serde_json::Value>, bool), i32> {
     if args.no_config {
         return Ok((cwd.to_path_buf(), None, false));
@@ -202,7 +210,9 @@ fn resolve_lint_config_with_options(
         };
     }
 
-    match crate::config_file::discover_and_load_with_options(cwd, discovery_options) {
+    let (load, skipped) = crate::config_file::discover_and_load_reporting(cwd, discovery_options);
+    refused.extend(skipped);
+    match load {
         crate::config_file::DiscoveredLoad::Loaded {
             path,
             settings,
@@ -252,10 +262,11 @@ fn run_with_cwd(args: LintArgs, cwd: &Path) -> i32 {
     )
 }
 
-/// Under [`WorkspaceTrust::Restricted`], the lint root (the config's
-/// directory, else `cwd`) and `cwd` bound what is read: a walked or named path
-/// that resolves outside both is skipped and named in one stderr note. `cwd`
-/// is a root too, or `--config sub/raven.toml .` would refuse everything.
+/// Under [`WorkspaceTrust::Restricted`], `cwd` bounds what is read, and so
+/// does the folder of an explicit `--config` (or `--config sub/raven.toml .`
+/// would refuse everything): a walked or named path that resolves outside
+/// them, or a link to a file the walk wouldn't read, is skipped and named in
+/// one stderr note. A discovered config's folder is not a root.
 fn run_with_cwd_and_options(
     args: LintArgs,
     cwd: &Path,
@@ -263,11 +274,16 @@ fn run_with_cwd_and_options(
     trust: WorkspaceTrust,
 ) -> i32 {
     // Resolve project root + project settings + lintr-discovered signal.
-    let (root, project_settings, lintr_discovered) =
-        match resolve_lint_config_with_options(cwd, &args, discovery_options) {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
+    let mut refused_configs = Vec::new();
+    let (root, project_settings, lintr_discovered) = match resolve_lint_config_with_options(
+        cwd,
+        &args,
+        &discovery_options.clone().with_link_containment(trust),
+        &mut refused_configs,
+    ) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
 
     // Parse the base lint config from the (project-only) settings, since the
     // CLI has no LSP client. Merge with an empty client layer for correctness.
@@ -285,8 +301,15 @@ fn run_with_cwd_and_options(
 
     let mut diagnostics: Vec<(PathBuf, Diagnostic)> = Vec::new();
     let mut operator_error = false;
-    let mut containment =
-        crate::workspace_walk::LinkContainment::for_trust(trust, [root.clone(), cwd.to_owned()]);
+    // Only an explicit `--config` adds its folder: a discovered config can be
+    // in an ancestor nobody named, which would widen what is read above the
+    // checkout.
+    let roots = if args.config_path.is_some() {
+        vec![root.clone(), cwd.to_owned()]
+    } else {
+        vec![cwd.to_owned()]
+    };
+    let mut containment = crate::workspace_walk::LinkContainment::for_trust(trust, roots);
     for p in args.paths.iter().map(|p| {
         if p.is_absolute() {
             p.clone()
@@ -295,8 +318,7 @@ fn run_with_cwd_and_options(
         }
     }) {
         if let Some(containment) = containment.as_mut()
-            && p.exists()
-            && !containment.admit(&p)
+            && !containment.admit_named(&p, Some(&exclusions))
         {
             continue;
         }
@@ -332,10 +354,12 @@ fn run_with_cwd_and_options(
     }
     if let Some(note) = untrusted_refused_note(
         "raven lint",
-        containment.into_iter().flat_map(|c| c.into_refused()),
+        refused_configs
+            .into_iter()
+            .chain(containment.into_iter().flat_map(|c| c.into_refused())),
         &root,
     ) {
-        eprintln!("{note}");
+        eprintln_escaped!("{note}");
     }
     if operator_error {
         return EXIT_OPERATOR_ERROR;
@@ -642,9 +666,13 @@ mod tests {
         let discovery_options =
             crate::config_file::DiscoveryOptions::default().with_home_dir(home.path());
 
-        let (root, settings, lintr_discovered) =
-            resolve_lint_config_with_options(&workspace, &discovery_args(), &discovery_options)
-                .unwrap();
+        let (root, settings, lintr_discovered) = resolve_lint_config_with_options(
+            &workspace,
+            &discovery_args(),
+            &discovery_options,
+            &mut Vec::new(),
+        )
+        .unwrap();
 
         assert_eq!(root, workspace);
         assert!(
@@ -778,8 +806,13 @@ mod tests {
         let discovery_options =
             crate::config_file::DiscoveryOptions::default().with_home_dir(home.path());
 
-        let (root, settings, lintr_discovered) =
-            resolve_lint_config_with_options(&workspace, &args, &discovery_options).unwrap();
+        let (root, settings, lintr_discovered) = resolve_lint_config_with_options(
+            &workspace,
+            &args,
+            &discovery_options,
+            &mut Vec::new(),
+        )
+        .unwrap();
 
         assert_eq!(
             root, workspace,

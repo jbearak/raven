@@ -1425,8 +1425,10 @@ package-library build runs R discovery, probes, and queries in a private
 owner-only directory without renv activation, help runs R with `--vanilla` in a
 fresh private directory, and the `R/sysdata.rda` fallback is skipped. A
 restricted walk (the workspace scan, and `raven check`/`lint`/`parse` targets)
-also reads nothing a link leads to outside the workspace, through
-`workspace_walk::LinkContainment`. CLI
+also follows a link only to a file it would read on its own (inside the
+workspace, outside pruned directories, with a collected extension), through
+`workspace_walk::LinkContainment`; CLI config discovery applies the same rule
+to a linked `raven.toml`/`.lintr`. CLI
 workspace commands default to trusted. `--untrusted` or [`RAVEN_UNTRUSTED`](cli.md#untrusted-workspaces)
 applies the same restrictions and disables console startup. For `raven --stdio`,
 the client can tighten the startup restriction at initialization but cannot

@@ -115,8 +115,10 @@ Options:
 
 Exit codes:
   0   Every requested file has a parsed document (syntax errors included)
-  3   At least one file couldn't be read or decoded; its error document was
-      printed in its place and every other document was still printed
+  3   At least one file couldn't be read or decoded, or (--untrusted) leads
+      outside the workspace or to a file Raven doesn't analyze; its error
+      document was printed in its place and every other document was still
+      printed
   1   A usage error (unknown flag / bad option value)
   2   Operator error while running (config load failure, workspace not a
       directory, a directory that can't be listed, output that couldn't be
@@ -175,7 +177,7 @@ pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
             .chain(containment.into_iter().flat_map(|c| c.into_refused())),
         &root,
     ) {
-        eprintln!("{note}");
+        eprintln_escaped!("{note}");
     }
     let mut warm: Vec<PathBuf> = prepared.scan.discovered.clone();
     warm.extend(requests.iter().filter_map(|request| match &request.target {
@@ -199,7 +201,9 @@ pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
             ),
             Target::OutsideWorkspace => document::error_document(
                 request.path,
-                "resolves outside the workspace, which untrusted mode doesn't read".to_string(),
+                "untrusted mode doesn't read it: it leads outside the workspace or to a file \
+                 Raven doesn't analyze"
+                    .to_string(),
             ),
         };
         let line = serde_json::to_string(&document).expect("parse document serializes");
@@ -247,7 +251,8 @@ enum Target {
     /// A file that isn't an R script (`.Rmd`, `.qmd`, `.stan`, ...).
     Unsupported,
     /// `--untrusted` only: a file that resolves outside the workspace, through
-    /// a link or as named. See [`crate::workspace_walk::LinkContainment`].
+    /// a link or as named, or a link to a file the walk wouldn't read. See
+    /// [`crate::workspace_walk::LinkContainment::admit_named`].
     OutsideWorkspace,
 }
 
@@ -267,7 +272,8 @@ fn printed_path(path: &Path, root: &Path) -> String {
 /// requested. Otherwise each FILE in order; a directory stands for its R files
 /// (discovery walk, with exclusions), sorted by printed path. With
 /// `containment` (`--untrusted`), the walk skips what resolves outside the
-/// workspace and records it there; such a FILE becomes
+/// workspace, or links to a file the walk wouldn't read, and records it
+/// there; such a FILE is recorded too and becomes
 /// [`Target::OutsideWorkspace`].
 fn requests(
     files: &[PathBuf],
@@ -285,6 +291,19 @@ fn requests(
     let mut unlisted = false;
     for file in files {
         let path = requested_path(file, root);
+        if containment.as_deref_mut().is_some_and(|containment| {
+            !containment.admit_named(&path, Some(&prepared.state.workspace_exclusions))
+        }) {
+            // A refused FILE still gets its (error) document; a refused
+            // directory has no files to stand for.
+            if !path.is_dir() {
+                out.push(Request {
+                    path: printed_path(&path, root),
+                    target: Target::OutsideWorkspace,
+                });
+            }
+            continue;
+        }
         if path.is_dir() {
             let mut walked = Vec::new();
             let exclusions = prepared
@@ -312,15 +331,9 @@ fn requests(
             found.sort_by(|a, b| a.path.cmp(&b.path));
             out.extend(found);
         } else {
-            let outside = containment.as_deref().is_some_and(|containment| {
-                path.canonicalize()
-                    .is_ok_and(|canonical| !containment.contains(&canonical))
-            });
             out.push(Request {
                 path: printed_path(&path, root),
-                target: if outside {
-                    Target::OutsideWorkspace
-                } else if is_r_file(&path) {
+                target: if is_r_file(&path) {
                     Target::RFile(path)
                 } else {
                     Target::Unsupported

@@ -14078,11 +14078,20 @@ fn collect_files_matching_inner(
                 );
                 continue;
             }
-            if let Some(containment) = directories.containment.as_deref_mut()
-                && !containment.contains(&canonical)
-            {
-                containment.refuse(&path);
-                continue;
+            // A directory link must lead where the walk goes anyway: refusing
+            // `d -> .git` keeps the walk out of a directory it prunes by name.
+            if let Some(containment) = directories.containment.as_deref_mut() {
+                let admit = if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    containment.admit_link(&path, exclusions, discovery)
+                } else if containment.contains(&canonical) {
+                    true
+                } else {
+                    containment.refuse(&path);
+                    false
+                };
+                if !admit {
+                    continue;
+                }
             }
             if !directories.visited.insert(canonical) {
                 log::trace!("Skipping symlink cycle: {}", path.display());
@@ -14103,12 +14112,15 @@ fn collect_files_matching_inner(
             && !(discovery
                 && exclusions.is_some_and(|exclusions| exclusions.is_gitignored(&path, false)))
             // A file link is the only way a file in a contained directory can
-            // resolve outside it, so only links pay for `canonicalize`.
+            // lead somewhere the walk wouldn't go, so only links pay for
+            // `canonicalize`.
             && !(entry.file_type().is_ok_and(|kind| kind.is_symlink())
                 && directories
                     .containment
                     .as_deref_mut()
-                    .is_some_and(|containment| !containment.admit(&path)))
+                    .is_some_and(|containment| {
+                        !containment.admit_link(&path, exclusions, discovery)
+                    }))
         {
             out.push(path);
         }
@@ -14389,7 +14401,7 @@ pub(crate) fn scan_workspace_with_box_context(
         scan_workspace_reporting(folders, max_chain_depth, exclusions, box_context, trust);
     if !report.refused.is_empty() {
         log::info!(
-            "Restricted Mode: skipped {} path(s) that resolve outside the workspace: {:?}",
+            "Restricted Mode: skipped {} link(s) that lead outside the workspace or to files the walk skips: {:?}",
             report.refused.len(),
             report.refused
         );
@@ -14413,7 +14425,8 @@ pub(crate) struct WorkspaceScanReport {
     /// with the error, so files under them may be missing from `discovered`.
     pub(crate) unlisted: Vec<(PathBuf, String)>,
     /// Restricted Mode only: files and directories the walk did not read
-    /// because they resolve outside the workspace folders, as reached.
+    /// because they resolve outside the workspace folders or link to what the
+    /// walk skips, as reached (see [`crate::workspace_walk::LinkContainment`]).
     pub(crate) refused: Vec<PathBuf>,
 }
 
@@ -17961,8 +17974,8 @@ tarchetypes::tar_render(nested, "nested.Rmd")
 
     /// The Restricted Mode scan (the language server's, under VS Code's
     /// Restricted Mode) reads nothing a link leads to outside the workspace
-    /// folders; links between folders and inside one stay readable, and a
-    /// trusted scan follows every link.
+    /// folders, nor a link into `.git`; links between folders and to R files
+    /// inside one stay readable, and a trusted scan follows every link.
     #[cfg(unix)]
     #[test]
     fn restricted_scan_skips_links_out_of_the_workspace_folders() {
@@ -17978,6 +17991,9 @@ tarchetypes::tar_render(nested, "nested.Rmd")
         std::fs::write(outside.join("dir/inner.R"), "inner <- 1\n").unwrap();
         std::fs::write(other.join("shared.R"), "shared <- 1\n").unwrap();
         std::fs::write(ws.join("R/local.R"), "local <- 1\n").unwrap();
+        std::fs::create_dir(ws.join(".git")).unwrap();
+        std::fs::write(ws.join(".git/config"), "token <- 1\n").unwrap();
+        symlink(ws.join(".git/config"), ws.join("git.R")).unwrap();
         symlink(outside.join("secret.R"), ws.join("leak.R")).unwrap();
         symlink(outside.join("dir"), ws.join("ext")).unwrap();
         symlink(other.join("shared.R"), ws.join("shared.R")).unwrap();
@@ -18022,7 +18038,10 @@ tarchetypes::tar_render(nested, "nested.Rmd")
         );
         let mut refused = report.refused;
         refused.sort();
-        assert_eq!(refused, [ws.join("ext"), ws.join("leak.R")]);
+        assert_eq!(
+            refused,
+            [ws.join("ext"), ws.join("git.R"), ws.join("leak.R")]
+        );
         let trusted = scanned(WorkspaceTrust::Trusted);
         assert!(trusted.contains(&PathBuf::from("ws/leak.R")), "{trusted:?}");
         assert!(

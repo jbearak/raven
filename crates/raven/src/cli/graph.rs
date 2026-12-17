@@ -177,6 +177,13 @@ pub(crate) async fn build_graph_report(
     for note in &prepared.startup_notes {
         eprintln_escaped!("{note}");
     }
+    if let Some(note) = crate::cli::shared::untrusted_refused_note(
+        "raven graph",
+        prepared.scan.refused.iter().cloned(),
+        &root,
+    ) {
+        eprintln_escaped!("{note}");
+    }
     Ok(report_from_prepared(&prepared, &root))
 }
 

@@ -575,7 +575,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
             .chain(containment.into_iter().flat_map(|c| c.into_refused())),
         &root,
     ) {
-        eprintln!("{note}");
+        eprintln_escaped!("{note}");
     }
 
     // Warm the package-export cache before computing diagnostics, matching the
@@ -864,13 +864,15 @@ fn build_indexed_state_reporting(
 > {
     let root = setup.root;
     let workspace_url = setup.workspace_url;
+    let mut refused_configs = Vec::new();
     let (project_settings, project_config_path) = resolve_project_config_for(
         setup.command,
         setup.no_config,
         setup.config_path,
         root,
         setup.explicit_config_base,
-        &crate::config_file::DiscoveryOptions::default(),
+        &crate::config_file::DiscoveryOptions::default().with_link_containment(setup.trust),
+        &mut refused_configs,
     )?;
 
     let mut state = crate::state::WorldState::new();
@@ -914,6 +916,8 @@ fn build_indexed_state_reporting(
         &state.box_search_context(),
         setup.trust,
     );
+    // One note covers what the index walk and config discovery skipped.
+    scan.refused.extend(refused_configs);
     // The scan gives a file a working directory only through its own backward
     // directives. Derive the ones parents pass on (`# raven: cd`, `chdir =
     // TRUE`) as the editor's workspace scan does, so a sourced file resolves
@@ -1050,11 +1054,13 @@ fn resolve_project_config_with_options(
         search_start,
         explicit_config_base,
         discovery_options,
+        &mut Vec::new(),
     )
 }
 
 /// Resolve the project config (`raven.toml` / `.lintr`), naming `command` in
-/// its errors.
+/// its errors. A discovered config file that `discovery_options` skips
+/// (`--untrusted`) is pushed onto `refused`.
 fn resolve_project_config_for(
     command: &str,
     no_config: bool,
@@ -1062,6 +1068,7 @@ fn resolve_project_config_for(
     search_start: &Path,
     explicit_config_base: &Path,
     discovery_options: &crate::config_file::DiscoveryOptions,
+    refused: &mut Vec<PathBuf>,
 ) -> Result<(Option<serde_json::Value>, Option<PathBuf>), i32> {
     if no_config {
         return Ok((None, None));
@@ -1089,7 +1096,10 @@ fn resolve_project_config_for(
     // Discovery (raven.toml beats .lintr) and loading are shared with the LSP
     // server via `config_file::discover_and_load`, so the CLI and editor can't
     // drift on discovery precedence or which loader reads `.lintr`.
-    match crate::config_file::discover_and_load_with_options(search_start, discovery_options) {
+    let (load, skipped) =
+        crate::config_file::discover_and_load_reporting(search_start, discovery_options);
+    refused.extend(skipped);
+    match load {
         crate::config_file::DiscoveredLoad::Loaded {
             path,
             settings,
@@ -2311,9 +2321,11 @@ fn collect_report_targets(
     collect_report_targets_with_exclusions(paths, root, &exclusions, operator_error, None)
 }
 
-/// With `containment` (`--untrusted`), a named path counts like a walked
-/// one: if it resolves outside the workspace it is skipped and recorded,
-/// whether a link or a path the operator spelled outside the root.
+/// With `containment` (`--untrusted`), a named path that resolves outside
+/// the workspace is skipped and recorded, whether a link or a path the
+/// operator spelled outside the root, and so is a named link to a file the
+/// walk wouldn't read (see
+/// [`crate::workspace_walk::LinkContainment::admit_named`]).
 fn collect_report_targets_with_exclusions(
     paths: &[PathBuf],
     root: &Path,
@@ -2329,10 +2341,8 @@ fn collect_report_targets_with_exclusions(
             let named = absolute_path(root, p);
             let abs = std::fs::canonicalize(&named).unwrap_or_else(|_| named.clone());
             if let Some(containment) = containment.as_deref_mut()
-                && abs.exists()
-                && !containment.contains(&abs)
+                && !containment.admit_named(&named, Some(exclusions))
             {
-                containment.refuse(&named);
                 continue;
             }
             if abs.is_dir() {

@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{
-    ConfigFileKind, DiscoveredConfig, DiscoveryOptions, find_config_with_options, load_lintr,
-    strip_project_executable_paths, toml_loader,
+    ConfigFileKind, DiscoveredConfig, DiscoveryOptions, load_lintr, strip_project_executable_paths,
+    toml_loader,
 };
 
 /// Outcome of discovering and loading a project config from a directory.
@@ -130,7 +130,17 @@ pub fn discover_and_load_with_options(
     search_start: &Path,
     options: &DiscoveryOptions,
 ) -> DiscoveredLoad {
-    match find_config_with_options(search_start, options) {
+    discover_and_load_reporting(search_start, options).0
+}
+
+/// [`discover_and_load_with_options`], also returning each config file
+/// discovery skipped under [`DiscoveryOptions::with_link_containment`].
+pub(crate) fn discover_and_load_reporting(
+    search_start: &Path,
+    options: &DiscoveryOptions,
+) -> (DiscoveredLoad, Vec<PathBuf>) {
+    let (config, refused) = super::discovery::find_config_reporting(search_start, options);
+    let load = match config {
         DiscoveredConfig::RavenToml(path) | DiscoveredConfig::Lintr(path) => {
             match load_config_at_path(&path, Some(search_start)) {
                 Some(loaded) => DiscoveredLoad::Loaded {
@@ -142,7 +152,8 @@ pub fn discover_and_load_with_options(
             }
         }
         DiscoveredConfig::None => DiscoveredLoad::None,
-    }
+    };
+    (load, refused)
 }
 
 #[cfg(test)]

@@ -148,12 +148,15 @@ impl ScanRoot {
     }
 }
 
-/// Restricted Mode keeps discovery inside the workspace: a walk reads no file
-/// whose canonical path lies outside every root, whether a file link or a
-/// directory link on its path led there. A repository can commit a link such
-/// as `leak.R -> ../../.aws/credentials`, and diagnostics quote what they
-/// parse, so following it would print a file the repository does not own.
-/// Trusted walks follow such links (a monorepo `shared.R -> ../shared/x.R`).
+/// Restricted Mode keeps discovery to the files it would read anyway. A
+/// walk reads no file whose canonical path lies outside every root, whether
+/// a file link or a directory link on its path led there; and a link that
+/// stays inside a root is followed only to a target the walk would read
+/// itself. A repository can commit `leak.R -> ../../.aws/credentials`, or
+/// `leak.R -> .git/config` (which holds a CI checkout's token), and
+/// diagnostics quote what they parse, so following either would print a
+/// file the repository does not own. Trusted walks follow every link (a
+/// monorepo `shared.R -> ../shared/x.R`).
 ///
 /// Roots and targets are compared canonically, so `/var` and `/private/var`
 /// spellings of one root agree. Each refused path is recorded, as reached
@@ -174,7 +177,11 @@ impl LinkContainment {
         trust: crate::workspace_trust::WorkspaceTrust,
         roots: impl IntoIterator<Item = PathBuf>,
     ) -> Option<Self> {
-        (!trust.is_trusted()).then(|| Self {
+        (!trust.is_trusted()).then(|| Self::new(roots))
+    }
+
+    fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
             roots: roots
                 .into_iter()
                 .filter_map(|root| {
@@ -184,26 +191,135 @@ impl LinkContainment {
                 })
                 .collect(),
             refused: Vec::new(),
-        })
+        }
     }
 
-    /// Whether a canonical path lies inside a root.
+    /// Whether a canonical path lies inside a root. Enough for a path that
+    /// no link led to: a walk start, or a path the operator spelled.
     pub(crate) fn contains(&self, canonical: &Path) -> bool {
         self.roots.iter().any(|root| canonical.starts_with(root))
     }
 
-    /// Whether `path` may be read, recording it when it resolves outside the
-    /// roots. A path that can't be resolved (a dangling link) is refused
-    /// without a record: there is nothing to read.
-    pub(crate) fn admit(&mut self, path: &Path) -> bool {
-        match path.canonicalize() {
-            Ok(canonical) if self.contains(&canonical) => true,
-            Ok(_) => {
-                self.refuse(path);
-                false
-            }
-            Err(_) => false,
+    /// Whether a link's canonical target is one the walk reaches itself:
+    /// inside a root, under no directory it prunes by name (counted from that
+    /// root, so a hidden root such as a `.tmpXXXX` directory is fine), and,
+    /// for a file, with an extension some walk collects (R, R Markdown,
+    /// Quarto, Stan, JAGS). The walk's `.gitignore` and `[workspace].exclude`
+    /// filters are checked by [`Self::admit_link`] and [`Self::admit_named`],
+    /// which have the exclusions.
+    pub(crate) fn admits_link_target(&self, canonical: &Path) -> bool {
+        let is_dir = canonical.is_dir();
+        self.reaches(canonical, is_dir)
+            && (is_dir || {
+                use crate::cli::shared::{is_chunk_file, is_jags_file, is_r_file, is_stan_file};
+                is_r_file(canonical)
+                    || is_chunk_file(canonical)
+                    || is_jags_file(canonical)
+                    || is_stan_file(canonical)
+            })
+    }
+
+    /// Inside a root with no pruned directory on the way. `is_dir` counts the
+    /// last component as a directory too.
+    fn reaches(&self, canonical: &Path, is_dir: bool) -> bool {
+        self.roots.iter().any(|root| {
+            canonical.strip_prefix(root).is_ok_and(|relative| {
+                let directories = if is_dir {
+                    relative
+                } else {
+                    relative.parent().unwrap_or(Path::new(""))
+                };
+                !directories.components().any(|component| {
+                    component
+                        .as_os_str()
+                        .to_str()
+                        .is_some_and(crate::state::should_skip_directory)
+                })
+            })
+        })
+    }
+
+    /// Whether a link's target passes [`Self::admits_link_target`] and isn't
+    /// dropped by `exclusions` (`.gitignore` only when `gitignore`, as in a
+    /// discovery walk), so `leak.R -> private/s.R` and `d -> private` are
+    /// refused when `private/` is ignored.
+    fn admits_link_target_with(
+        &self,
+        canonical: &Path,
+        exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
+        gitignore: bool,
+    ) -> bool {
+        self.admits_link_target(canonical)
+            && !exclusions.is_some_and(|exclusions| {
+                if canonical.is_dir() {
+                    exclusions.can_prune_directory(canonical)
+                        || (gitignore && exclusions.is_gitignored(canonical, true))
+                } else {
+                    exclusions.is_excluded_path(canonical)
+                        || (gitignore && exclusions.is_gitignored(canonical, false))
+                }
+            })
+    }
+
+    /// A file or directory link a walk met: whether the walk may follow it
+    /// (see [`Self::admits_link_target_with`]), recording it when not. A link
+    /// that can't be resolved (a dangling link) is refused without a record:
+    /// there is nothing to read.
+    pub(crate) fn admit_link(
+        &mut self,
+        link: &Path,
+        exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
+        gitignore: bool,
+    ) -> bool {
+        let Ok(canonical) = link.canonicalize() else {
+            return false;
+        };
+        let admit = self.admits_link_target_with(&canonical, exclusions, gitignore);
+        if !admit {
+            self.refuse(link);
         }
+        admit
+    }
+
+    /// Whether a path named on the command line may be read, recording it
+    /// when not. It must resolve inside a root. When a link below a root is
+    /// on its way (`leak.R`, `gitdir/`, `gitdir/x.R`), its target must also be
+    /// one the walk would follow a link to; a path spelled into a hidden
+    /// directory with no link is the operator's choice. A path that doesn't
+    /// resolve is admitted, for the caller to report as missing.
+    pub(crate) fn admit_named(
+        &mut self,
+        named: &Path,
+        exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
+    ) -> bool {
+        // Dropping a trailing slash keeps `gitdir/` from reading as the
+        // directory the link leads to.
+        let spelled: PathBuf = named.components().collect();
+        let Ok(canonical) = spelled.canonicalize() else {
+            return true;
+        };
+        let admit = self.contains(&canonical)
+            && (!self.linked_below_root(&spelled)
+                || self.admits_link_target_with(&canonical, exclusions, true));
+        if !admit {
+            self.refuse(named);
+        }
+        admit
+    }
+
+    /// Whether some component of `path` is a link inside a root. A link above
+    /// the roots (macOS's `/var`, a linked home) is how the operator reaches
+    /// the workspace, not one the repository committed.
+    fn linked_below_root(&self, path: &Path) -> bool {
+        path.ancestors().any(|ancestor| {
+            ancestor
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                && ancestor
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .is_some_and(|parent| self.contains(&parent))
+        })
     }
 
     /// Record `path` as refused.
@@ -215,6 +331,26 @@ impl LinkContainment {
     pub(crate) fn into_refused(self) -> Vec<PathBuf> {
         self.refused
     }
+}
+
+/// Restricted Mode's rule for a discovered `raven.toml` or `.lintr`: one that
+/// is a link is read only when its target is itself named `raven.toml` or
+/// `.lintr`, lies inside the folder that holds the link, and is under no
+/// directory the walk prunes, so `.lintr -> .git/config`, `.lintr -> .env`,
+/// or `raven.toml -> ../../secrets` can't put the target's text into a
+/// warning.
+pub(crate) fn admits_config_file(path: &Path) -> bool {
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return true;
+    }
+    let (Some(folder), Ok(canonical)) = (path.parent(), path.canonicalize()) else {
+        return false;
+    };
+    crate::config_file::ConfigFileKind::from_path(&canonical).is_some()
+        && LinkContainment::new([folder.to_owned()]).reaches(&canonical, false)
 }
 
 pub(crate) fn scan_root(dir: &Path) -> std::io::Result<ScanRoot> {
@@ -394,6 +530,60 @@ fn walk_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link inside a root is admitted only to a target the walk reads
+    /// itself; components are counted from the root, so a hidden root (a
+    /// `.tmpXXXX` tempdir) doesn't refuse everything.
+    #[cfg(unix)]
+    #[test]
+    fn link_targets_must_be_files_the_walk_reads() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::Builder::new()
+            .prefix(".hidden")
+            .tempdir()
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for dir in [".git", "R", "node_modules"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        for file in [
+            ".git/config",
+            ".git/x.R",
+            "R/a.R",
+            "R/notes.txt",
+            "node_modules/m.R",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let containment = LinkContainment::new([root.clone()]);
+        assert!(containment.admits_link_target(&root.join("R/a.R")));
+        assert!(containment.admits_link_target(&root.join("R")));
+        for refused in [
+            ".git/config",
+            ".git/x.R",
+            ".git",
+            "R/notes.txt",
+            "node_modules/m.R",
+        ] {
+            assert!(
+                !containment.admits_link_target(&root.join(refused)),
+                "{refused}"
+            );
+        }
+
+        // A config link is held to its folder and the pruned directories,
+        // but not to an R extension.
+        std::fs::create_dir(root.join("conf")).unwrap();
+        std::fs::write(root.join("conf/raven.toml"), "").unwrap();
+        symlink("conf/raven.toml", root.join("raven.toml")).unwrap();
+        symlink(".git/config", root.join(".lintr")).unwrap();
+        symlink("../outside.toml", root.join("R/raven.toml")).unwrap();
+        std::fs::write(root.join("outside.toml"), "").unwrap();
+        assert!(admits_config_file(&root.join("raven.toml")));
+        assert!(!admits_config_file(&root.join(".lintr")));
+        assert!(!admits_config_file(&root.join("R/raven.toml")));
+        assert!(admits_config_file(&root.join("conf/raven.toml")));
+    }
 
     #[test]
     fn zero_directory_index_is_unavailable() {

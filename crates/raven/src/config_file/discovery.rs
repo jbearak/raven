@@ -51,6 +51,9 @@ pub(crate) const MAX_DEPTH: usize = 32;
 pub struct DiscoveryOptions {
     read_home_lintr: bool,
     home_dir: Option<PathBuf>,
+    /// `--untrusted`: skip a config file that is a link Restricted Mode
+    /// wouldn't follow (see [`crate::workspace_walk::admits_config_file`]).
+    contain_links: bool,
 }
 
 impl DiscoveryOptions {
@@ -58,6 +61,7 @@ impl DiscoveryOptions {
         Self {
             read_home_lintr,
             home_dir: default_home_dir().map(|home| normalize_config_identity_path(&home)),
+            contain_links: false,
         }
     }
 
@@ -72,6 +76,16 @@ impl DiscoveryOptions {
 
     pub fn with_home_dir(mut self, home_dir: &Path) -> Self {
         self.home_dir = Some(normalize_config_identity_path(home_dir));
+        self
+    }
+
+    /// Under [`WorkspaceTrust::Restricted`], skip a discovered config file
+    /// that is a link out of its folder or into a directory the workspace
+    /// walk prunes, as if it were absent. The CLI's `--untrusted` sets this.
+    ///
+    /// [`WorkspaceTrust::Restricted`]: crate::workspace_trust::WorkspaceTrust::Restricted
+    pub fn with_link_containment(mut self, trust: crate::workspace_trust::WorkspaceTrust) -> Self {
+        self.contain_links = !trust.is_trusted();
         self
     }
 
@@ -147,25 +161,43 @@ pub(crate) fn ancestor_dirs(start: &Path) -> impl Iterator<Item = &Path> {
 /// or root and has no group or world write bits. Windows has no ownership or
 /// mode check. Explicit configs bypass discovery.
 pub fn find_config_with_options(start: &Path, options: &DiscoveryOptions) -> DiscoveredConfig {
+    find_config_reporting(start, options).0
+}
+
+/// [`find_config_with_options`], also returning each config file it skipped
+/// under [`DiscoveryOptions::with_link_containment`], for the CLI's note.
+pub(crate) fn find_config_reporting(
+    start: &Path,
+    options: &DiscoveryOptions,
+) -> (DiscoveredConfig, Vec<PathBuf>) {
     let mut lintr_fallback: Option<PathBuf> = None;
+    let mut refused = Vec::new();
+    let mut admitted = |path: &Path| {
+        let admit = !options.contain_links || crate::workspace_walk::admits_config_file(path);
+        if !admit {
+            refused.push(path.to_owned());
+        }
+        admit
+    };
 
     for dir in ancestor_dirs(start) {
         let candidate = dir.join(ConfigFileKind::RavenToml.file_name());
-        if candidate.is_file() {
-            return DiscoveredConfig::RavenToml(candidate);
+        if candidate.is_file() && admitted(&candidate) {
+            return (DiscoveredConfig::RavenToml(candidate), refused);
         }
         if lintr_fallback.is_none() {
             let lintr = dir.join(ConfigFileKind::Lintr.file_name());
-            if lintr.is_file() && options.allows_lintr_path(&lintr) {
+            if lintr.is_file() && options.allows_lintr_path(&lintr) && admitted(&lintr) {
                 lintr_fallback = Some(lintr);
             }
         }
     }
 
-    match lintr_fallback {
+    let config = match lintr_fallback {
         Some(p) => DiscoveredConfig::Lintr(p),
         None => DiscoveredConfig::None,
-    }
+    };
+    (config, refused)
 }
 
 #[cfg(test)]
