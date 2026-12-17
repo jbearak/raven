@@ -2179,7 +2179,9 @@ async fn collect_target_diagnostics(
     //
     // Read the directory listings each open needs for all fallback targets
     // first, under one pass (see `PreparedDiskOpen`). The pass must end before
-    // the loop below awaits.
+    // the loop below awaits. The opens then see the listings as of this pass:
+    // the same results as reading per open as long as the files don't change
+    // on disk while `raven check` runs.
     let mut prepared_opens: std::collections::HashMap<Url, PreparedDiskOpen> = {
         let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
         targets
@@ -2357,12 +2359,15 @@ mod tests {
         fs::write(root.join("Sub/File.R"), "x <- 1\n").unwrap();
         fs::write(root.join("R/h.R"), "h <- 1\n").unwrap();
         fs::write(root.join("app.R"), "a <- 1\n").unwrap();
-        let mut targets = vec!["Sub/File.R", "sub/file.r", "R/h.R"];
         #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(root.join("Sub/File.R"), root.join("link.R")).unwrap();
-            targets.push("link.R");
-        }
+        std::os::unix::fs::symlink(root.join("Sub/File.R"), root.join("link.R")).unwrap();
+        let targets = [
+            "Sub/File.R",
+            "sub/file.r",
+            "R/h.R",
+            #[cfg(unix)]
+            "link.R",
+        ];
         let folders = vec![Url::from_directory_path(root).unwrap()];
         let uris: Vec<Url> = targets
             .iter()
