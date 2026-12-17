@@ -6007,8 +6007,9 @@ infixContinuationStyle = "indented"
     /// Check `root` with every batch member forced to the full rolling prefix
     /// (how members resolved before `TarMemberInputs`) and normally; the two
     /// must agree on every diagnostic and every scope field. Returns how many
-    /// members took a cheaper path, so a caller can show the oracle ran.
-    fn assert_tar_batch_paths_match_full_prefix(root: &Path) -> usize {
+    /// members took a cheaper path and how many revisits were reused, so a
+    /// caller can show the oracle ran.
+    fn assert_tar_batch_paths_match_full_prefix(root: &Path) -> (usize, usize) {
         use crate::cross_file::scope::tar_member_oracle;
         let prefix = Url::from_directory_path(fs::canonicalize(root).unwrap())
             .unwrap()
@@ -6016,6 +6017,7 @@ infixContinuationStyle = "indented"
         tar_member_oracle::register(&prefix);
         let normal = tar_batch_observations(root);
         let cheaper = tar_member_oracle::non_full(&prefix);
+        let reuses = tar_member_oracle::revisit_reuses(&prefix);
         tar_member_oracle::set_force_full(&prefix, true);
         let full = tar_batch_observations(root);
         tar_member_oracle::unregister(&prefix);
@@ -6024,7 +6026,7 @@ infixContinuationStyle = "indented"
         for (normal, full) in normal.1.iter().zip(&full.1) {
             assert_eq!(normal, full, "scope differs from the full prefix");
         }
-        cheaper
+        (cheaper, reuses)
     }
 
     #[test]
@@ -6103,7 +6105,7 @@ infixContinuationStyle = "indented"
         for (path, code) in files {
             fs::write(root.join(path), code).unwrap();
         }
-        let cheaper = assert_tar_batch_paths_match_full_prefix(root);
+        let (cheaper, _) = assert_tar_batch_paths_match_full_prefix(root);
         assert!(cheaper > 0, "no member took a cheaper path");
     }
 
@@ -6148,7 +6150,71 @@ infixContinuationStyle = "indented"
         for (path, code) in files {
             fs::write(root.join(path), code).unwrap();
         }
-        let cheaper = assert_tar_batch_paths_match_full_prefix(root);
+        let (cheaper, _) = assert_tar_batch_paths_match_full_prefix(root);
         assert!(cheaper > 0, "no member took a cheaper path");
+    }
+
+    /// Scripts under `R/` that each `source()` one helper, run by
+    /// `tar_source()`. `call` is the helper call each script makes.
+    fn write_shared_helper_project(root: &Path, call: &str, helper: &str, scripts: usize) {
+        fs::create_dir_all(root.join("R")).unwrap();
+        fs::write(root.join("R/utils.R"), helper).unwrap();
+        fs::write(root.join("R/other.R"), "other <- function() 1\n").unwrap();
+        for i in 1..=scripts {
+            let mut code = format!(
+                "{call}\nf{i} <- function(x) helper(x) + f{}(x)\n",
+                i.max(2) - 1
+            );
+            match i {
+                2 => code.push_str("library(tools)\nlate <- toTitleCase(\"a\")\n"),
+                3 => code.push_str("rm(f1)\nuses_removed <- f1\n"),
+                4 => code.push_str("helper <- function(x) x\n"),
+                5 => code.insert_str(0, "# raven: sourced-by ../_targets.R\n"),
+                _ => {}
+            }
+            if i == scripts / 2 {
+                code.push_str("bad <- undefined_thing\nearly <- f99()\n");
+            }
+            fs::write(root.join(format!("R/s{i:02}.R")), code).unwrap();
+        }
+        fs::write(
+            root.join("_targets.R"),
+            "library(targets)\ntar_source()\nlist(tar_target(a, f1(1) + late))\n",
+        )
+        .unwrap();
+    }
+
+    // Each script's `source()` of the helper walks the helper's parents, every
+    // script, back into the batch, where all earlier scripts are revisits.
+    // Reusing those revisits must not change any diagnostic or scope.
+    #[test]
+    fn tar_batch_shared_helper_revisits_match_full_prefix() {
+        for (call, helper) in [
+            (
+                "source(\"R/utils.R\")",
+                "helper <- function(x) x + 1\nhelper2 <- function(x) helper(x)\n",
+            ),
+            (
+                "source(file.path(\"R\", \"utils.R\"))",
+                "helper <- function(x) x + 1\n",
+            ),
+            (
+                "source(\"R/utils.R\")",
+                "library(stats)\nlibrary(utils)\nhelper <- function(x) median(x)\n",
+            ),
+            // The first helper's walk reaches revisits whose second helper is
+            // not yet on the path; the second helper's walk reaches the same
+            // revisits with it there.
+            (
+                "source(\"R/other.R\")\nsource(\"R/utils.R\")",
+                "helper <- function(x) x + 1\n",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            write_shared_helper_project(tmp.path(), call, helper, 8);
+            let (cheaper, reuses) = assert_tar_batch_paths_match_full_prefix(tmp.path());
+            assert!(cheaper > 0, "{call}: no member took a cheaper path");
+            assert!(reuses > 0, "{call}: no revisit was reused");
+        }
     }
 }

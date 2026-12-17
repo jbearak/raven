@@ -1019,6 +1019,80 @@ fn budget_tar_source_400_scripts_20_drivers() {
     assert!(stdout.contains("1 issues"), "{stdout}");
 }
 
+/// A targets project whose `R/` holds `scripts` files that each `source()`
+/// one helper, `R/utils.R`, before defining a function that uses it. The
+/// middle script reads an undefined name. `helper` is the helper's code.
+fn shared_helper_project(scripts: usize, helper: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("R")).unwrap();
+    std::fs::write(root.join("R/utils.R"), helper).unwrap();
+    for i in 1..=scripts {
+        let mut code = format!("source(\"R/utils.R\")\nf{i} <- function(x) helper(x)\n");
+        if i == scripts / 2 {
+            code.push_str("bad <- undefined_thing\n");
+        }
+        std::fs::write(root.join(format!("R/s{i:04}.R")), code).unwrap();
+    }
+    std::fs::write(root.join("_targets.R"), "targets::tar_source()\n").unwrap();
+    std::fs::write(root.join("raven.toml"), "[packages]\nenabled = false\n").unwrap();
+    dir
+}
+
+const SHARED_HELPER: &str = "helper <- function(x) x + 1\n";
+
+// Each script's `source()` re-resolved the helper, whose parent walk re-ran
+// the batch up to every script, re-resolving each earlier script and listing
+// R/ for every `source()` path. 100 seconds before.
+#[test]
+fn budget_tar_source_50_scripts_sourcing_one_helper() {
+    let dir = shared_helper_project(50, SHARED_HELPER);
+    let stdout = check_tar_source_project(
+        dir.path(),
+        ".",
+        "50 tar_source() scripts sourcing one helper",
+        8000,
+    );
+    assert!(
+        stdout.contains("R/s0025.R:3:8 warning: undefined_thing is not defined"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("1 issues"), "{stdout}");
+}
+
+// The same with a helper that attaches packages. 100 seconds before.
+#[test]
+fn budget_tar_source_50_scripts_sourcing_one_package_helper() {
+    let dir = shared_helper_project(
+        50,
+        "library(stats)\nlibrary(utils)\nhelper <- function(x) median(x)\n",
+    );
+    let stdout = check_tar_source_project(
+        dir.path(),
+        ".",
+        "50 tar_source() scripts sourcing one package helper",
+        8000,
+    );
+    assert!(
+        stdout.contains("R/s0025.R:3:8 warning: undefined_thing is not defined"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("1 issues"), "{stdout}");
+}
+
+// Opening the last of 100 such scripts took 70 seconds.
+#[test]
+fn budget_tar_source_100_scripts_sourcing_one_helper_last_member() {
+    let dir = shared_helper_project(100, SHARED_HELPER);
+    let stdout = check_tar_source_project(
+        dir.path(),
+        "R/s0100.R",
+        "last of 100 tar_source() scripts sourcing one helper",
+        6000,
+    );
+    assert!(stdout.contains("0 issues"), "{stdout}");
+}
+
 // Every step sources one shared config, and an unrelated cycle sits beside
 // them. Parent walks reach each step with a different visited map, so
 // none of these repeats hit the memo, but main still finishes quickly.

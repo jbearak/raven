@@ -1851,6 +1851,131 @@ pub(crate) struct ForwardChildMemo {
     /// every driver, so one query resolves it once however many incoming tar
     /// edges reach it.
     tar_members: HashMap<Url, [Option<Arc<ScopeAtPosition>>; 4]>,
+    /// Lexical `source()` path resolutions, keyed by the typed path and the
+    /// context it resolves against. Resolution reads the filesystem (each
+    /// component's directory, for its on-disk case), so a batch member, which
+    /// re-resolves its sources against its supplied context on every
+    /// execution, would otherwise list the member directory once per source
+    /// per execution. Shared with every [`Self::isolated`] memo of the query.
+    source_paths: SourcePathCache,
+    /// EOF scopes of `tar_source()` batch members classified
+    /// [`TarMemberInputs::Revisit`], with the ancestor visits each one read.
+    /// Shared with every [`Self::isolated`] memo of the query. See
+    /// [`TarRevisitMemo`].
+    tar_revisits: TarRevisitMemo,
+}
+
+/// See [`ForwardChildMemo::source_paths`].
+type SourcePathCache =
+    Arc<std::sync::Mutex<HashMap<(String, super::path_resolve::PathContext), Option<Url>>>>;
+
+/// Inputs of a [`TarMemberInputs::Revisit`] member's resolution other than
+/// the ancestor path. A revisit reads no prefix, so the rolling batch state is
+/// not among them. Base exports, artifacts and metadata are fixed for a query,
+/// and the memo is used only with [`SourceBindingMerge::Ordinary`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TarRevisitKey {
+    member: Url,
+    chdir: bool,
+    /// [`path_context_fingerprint`] of the batch parent's context.
+    parent_path_fp: u64,
+    depth: usize,
+    max_depth: usize,
+    hoist_globals: bool,
+    backward_dep_mode: super::config::BackwardDependencyMode,
+    provider_fp: usize,
+}
+
+/// One resolution of a revisited member: every ancestor-path entry it read
+/// (`None` when absent) and the scope it produced.
+type TarRevisitEntry = (Vec<(Url, Option<(u32, u32)>)>, Arc<ScopeAtPosition>);
+
+/// Resolutions of revisited `tar_source()` batch members, reused across
+/// batch executions of one query.
+///
+/// A helper that every member of a batch `source()`s has every member as a
+/// parent. Each member's execution resolves the helper, whose parent walk
+/// visits each member at its `source()` call and so re-runs the batch up to
+/// that member, where every earlier member is a revisit. A query therefore
+/// re-resolves the same revisits a number of times quadratic in the batch.
+///
+/// The resolution is a deterministic function of the key, the analysis inputs
+/// fixed for the query, and the ancestor `visited` map. It reads that map only
+/// through [`note_visited_read`] (or [`note_visited_map_read`], which disables
+/// reuse), whether directly or through copies derived from it. If the map has
+/// the same entry for every key a resolution read, the same events run in the
+/// same order and every read returns what it returned before, so the result
+/// is the same. Entries are therefore reused only when every recorded key
+/// still has the recorded entry, and never in a graph with a cycle, where the
+/// cyclic frame budget is shared state.
+type TarRevisitMemo = Arc<std::sync::Mutex<HashMap<TarRevisitKey, Vec<TarRevisitEntry>>>>;
+
+/// Ancestor-path keys read by one resolution in progress. See
+/// [`TarRevisitMemo`].
+#[derive(Default)]
+struct VisitedReadFrame {
+    keys: Vec<Url>,
+    /// Something read the whole map, so no key set describes the reads.
+    whole_map: bool,
+}
+
+thread_local! {
+    /// Open [`VisitedReadFrame`]s, innermost last. A resolution runs on one
+    /// thread, so every read it makes lands in its own frames.
+    static VISITED_READS: std::cell::RefCell<Vec<VisitedReadFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record that a resolution consulted `visited` for `uri`. Every read of a
+/// `visited` map (or a copy of one) in the resolver goes through this or
+/// [`note_visited_map_read`].
+fn note_visited_read(uri: &Url) {
+    VISITED_READS.with_borrow_mut(|frames| {
+        if let Some(frame) = frames.last_mut() {
+            frame.keys.push(uri.clone());
+        }
+    });
+}
+
+/// Record a read of a whole `visited` map.
+fn note_visited_map_read() {
+    VISITED_READS.with_borrow_mut(|frames| {
+        if let Some(frame) = frames.last_mut() {
+            frame.whole_map = true;
+        }
+    });
+}
+
+/// Run `resolve`, returning what it returned and the distinct `visited` keys
+/// it read, or `None` when it read a whole map. An enclosing recording sees
+/// the same reads.
+fn record_visited_reads<T>(resolve: impl FnOnce() -> T) -> (T, Option<Vec<Url>>) {
+    struct Frame;
+    impl Drop for Frame {
+        fn drop(&mut self) {
+            VISITED_READS.with_borrow_mut(|frames| {
+                if let Some(frame) = frames.pop()
+                    && let Some(parent) = frames.last_mut()
+                {
+                    parent.whole_map |= frame.whole_map;
+                    parent.keys.extend(frame.keys);
+                }
+            });
+        }
+    }
+    VISITED_READS.with_borrow_mut(|frames| frames.push(VisitedReadFrame::default()));
+    let frame = Frame;
+    let result = resolve();
+    let (keys, whole_map) = VISITED_READS.with_borrow_mut(|frames| {
+        let frame = frames.last_mut().expect("recording frame");
+        let mut keys = frame.keys.clone();
+        keys.sort_unstable();
+        keys.dedup();
+        frame.keys.clone_from(&keys);
+        (keys, frame.whole_map)
+    });
+    drop(frame);
+    (result, (!whole_map).then_some(keys))
 }
 
 /// Cyclic paths depend on the full visited map, including the position
@@ -1975,8 +2100,11 @@ impl ScopeFrameBudget {
 impl ForwardChildMemo {
     /// A separate cache for a different resolution context in this query.
     fn isolated(owner: &std::cell::RefCell<Self>) -> std::cell::RefCell<Self> {
+        let owner = owner.borrow();
         std::cell::RefCell::new(Self {
-            frames: owner.borrow().frames.clone(),
+            frames: owner.frames.clone(),
+            source_paths: owner.source_paths.clone(),
+            tar_revisits: owner.tar_revisits.clone(),
             ..Self::default()
         })
     }
@@ -2333,6 +2461,7 @@ fn forward_child_cycle_fingerprint(
     if !graph.contains_cycle() {
         return Some(0);
     }
+    note_visited_map_read();
     if graph.scope_cyclic_files().contains(child_uri) || visited.contains_key(child_uri) {
         return None;
     }
@@ -8598,7 +8727,12 @@ where
         }
 
         let empty_packages = HashSet::new();
-        let batch_visited_base = visited.clone();
+        // Only a tar edge's lazy batch below reads this snapshot.
+        let batch_visited_base = if edge.tar_source_ordinal.is_some() {
+            visited.clone()
+        } else {
+            HashMap::new()
+        };
         let mut parent_scope = scope_at_position_with_graph_recursive(
             &edge.from,
             parent_query_line,
@@ -9061,57 +9195,80 @@ enum TarMemberInputs {
     /// Prefix packages it would otherwise carry are already in the rolling
     /// state, so the batch loop treats them as no-ops either way.
     Shared,
+    /// The member is already on the ancestor path. Its visit is a revisit at
+    /// a wider position, or is rejected, and either way skips STEP 1, so it
+    /// reads no prefix at all. This is how a helper's parent walk reaches a
+    /// batch whose members all `source()` that helper: every member of that
+    /// nested batch was walked as a parent first.
+    Revisit,
 }
 
 /// Test-only oracle for [`TarMemberInputs`]. Members under a registered URI
 /// prefix can be forced to `Full`, which is how every member resolved before
-/// the classification existed, and members under a registered prefix that
-/// were classified below `Full` are counted, so an equivalence test can show
-/// that the cheaper paths actually ran. Keyed by prefix so concurrent tests on
-/// other workspaces are unaffected.
+/// the classification existed (it also turns off [`TarRevisitMemo`], which
+/// only `Revisit` members use). Members under a registered prefix that were
+/// classified below `Full`, and revisits served from the memo, are counted, so
+/// an equivalence test can show that the cheaper paths actually ran. Keyed by
+/// prefix so concurrent tests on other workspaces are unaffected.
 #[cfg(test)]
 pub(crate) mod tar_member_oracle {
     use std::sync::Mutex;
 
-    /// `(URI prefix, force every member to Full, members classified below Full)`.
-    static ROOTS: Mutex<Vec<(String, bool, usize)>> = Mutex::new(Vec::new());
+    struct Root {
+        prefix: String,
+        force_full: bool,
+        non_full: usize,
+        revisit_reuses: usize,
+    }
 
-    fn with_entry<T>(uri: &str, f: impl FnOnce(&mut (String, bool, usize)) -> T) -> Option<T> {
+    static ROOTS: Mutex<Vec<Root>> = Mutex::new(Vec::new());
+
+    fn with_entry<T>(uri: &str, f: impl FnOnce(&mut Root) -> T) -> Option<T> {
         let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
         roots
             .iter_mut()
-            .find(|(prefix, _, _)| uri.starts_with(prefix.as_str()))
+            .find(|root| uri.starts_with(root.prefix.as_str()))
             .map(f)
     }
 
     pub(crate) fn register(prefix: &str) {
-        ROOTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((prefix.to_owned(), false, 0));
+        ROOTS.lock().unwrap_or_else(|e| e.into_inner()).push(Root {
+            prefix: prefix.to_owned(),
+            force_full: false,
+            non_full: 0,
+            revisit_reuses: 0,
+        });
     }
 
     pub(crate) fn unregister(prefix: &str) {
         ROOTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(registered, _, _)| registered != prefix);
+            .retain(|root| root.prefix != prefix);
     }
 
     pub(crate) fn set_force_full(prefix: &str, force: bool) {
-        with_entry(prefix, |entry| entry.1 = force);
+        with_entry(prefix, |root| root.force_full = force);
     }
 
     pub(crate) fn non_full(prefix: &str) -> usize {
-        with_entry(prefix, |entry| entry.2).unwrap_or(0)
+        with_entry(prefix, |root| root.non_full).unwrap_or(0)
+    }
+
+    pub(crate) fn revisit_reuses(prefix: &str) -> usize {
+        with_entry(prefix, |root| root.revisit_reuses).unwrap_or(0)
     }
 
     pub(super) fn force_full(uri: &str) -> bool {
-        with_entry(uri, |entry| entry.1).unwrap_or(false)
+        with_entry(uri, |root| root.force_full).unwrap_or(false)
     }
 
     pub(super) fn record_non_full(uri: &str) {
-        with_entry(uri, |entry| entry.2 += 1);
+        with_entry(uri, |root| root.non_full += 1);
+    }
+
+    pub(super) fn record_revisit_reuse(uri: &str) {
+        with_entry(uri, |root| root.revisit_reuses += 1);
     }
 }
 
@@ -9173,6 +9330,10 @@ where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
     G: Fn(&Url) -> Option<std::sync::Arc<super::types::CrossFileMetadata>>,
 {
+    note_visited_read(child_uri);
+    if ancestor_visited.contains_key(child_uri) {
+        return TarMemberInputs::Revisit;
+    }
     if !rolling_named_search_path.is_empty() {
         return TarMemberInputs::Full;
     }
@@ -9191,7 +9352,6 @@ where
     }
     if loads_packages
         || !artifacts.conditional_shiny_deferred_scopes.is_empty()
-        || ancestor_visited.contains_key(child_uri)
         || get_metadata(child_uri).is_some_and(|m| !m.targets_pipeline_packages.is_empty())
         || graph.scope_cyclic_files().contains(child_uri)
     {
@@ -9225,9 +9385,18 @@ where
 /// that may read bindings (a top-level `source()`, nested batch, `data()`,
 /// declaration or selective import, or any member once a named search path is
 /// attached) still gets the full prefix and costs what it always did: a batch
-/// of such members is quadratic per query. Members that each `source()` one
-/// shared helper cost far more, because resolving the helper walks its parents
-/// (every such member) back into this batch.
+/// of such members is quadratic per query.
+///
+/// Members that each `source()` one shared helper cost more: each member's
+/// execution resolves the helper, whose parent walk visits every member and
+/// re-runs this batch up to it. In those nested batches every member is on
+/// the ancestor path ([`TarMemberInputs::Revisit`]), so a query reuses their
+/// resolutions through [`TarRevisitMemo`]. Folding them is still linear in the
+/// batch, once per helper parent per executed member, so such a batch costs
+/// time cubic in its size per query (the queried member's ordinal times the
+/// batch size squared). The walks of different members differ: each has the
+/// executing member on its path, and their chain order, package origins and
+/// visible positions reach the result.
 #[allow(clippy::too_many_arguments)]
 fn resolve_tar_batch_contribution<F, G>(
     parent_uri: &Url,
@@ -9281,6 +9450,7 @@ where
     let mut rolling_origins = initial_scope.package_origins.clone();
     // Packages whose contribution origins already include every rolling one.
     let mut origins_synced: HashSet<String> = HashSet::new();
+    let mut parent_path_fp: Option<u64> = None;
 
     for source in members {
         if is_cancelled() {
@@ -9323,20 +9493,71 @@ where
         // hit needs only the two conditions that vary between calls.
         let memo_slot =
             usize::from(hoist_globals) * 2 + usize::from(merge_policy.is_execution_order());
-        let memoized =
-            if rolling_named_search_path.is_empty() && !ancestor_visited.contains_key(&child_uri) {
-                forward_child_memo
-                    .borrow()
-                    .tar_members
-                    .get(&child_uri)
-                    .and_then(|slots| slots[memo_slot].clone())
-            } else {
-                None
-            };
+        note_visited_read(&child_uri);
+        let on_ancestor_path = ancestor_visited.contains_key(&child_uri);
+        let memoized = if rolling_named_search_path.is_empty() && !on_ancestor_path {
+            forward_child_memo
+                .borrow()
+                .tar_members
+                .get(&child_uri)
+                .and_then(|slots| slots[memo_slot].clone())
+        } else {
+            None
+        };
+        let child_is_standalone =
+            memoized.is_none() && get_metadata(&child_uri).is_some_and(|m| m.standalone);
+        let inputs = if memoized.is_some() {
+            TarMemberInputs::Shared
+        } else if child_is_standalone {
+            TarMemberInputs::Full
+        } else {
+            tar_member_inputs(
+                &child_uri,
+                get_artifacts,
+                get_metadata,
+                graph,
+                ancestor_visited,
+                &rolling_named_search_path,
+            )
+        };
+        // See `TarRevisitMemo` for why reuse is exact and when it is allowed.
+        let revisit_key = (inputs == TarMemberInputs::Revisit
+            && !merge_policy.is_execution_order()
+            && !graph.contains_cycle())
+        .then(|| TarRevisitKey {
+            member: child_uri.clone(),
+            chdir: source.chdir,
+            parent_path_fp: *parent_path_fp
+                .get_or_insert_with(|| path_context_fingerprint(parent_path_ctx)),
+            depth: current_depth,
+            max_depth,
+            hoist_globals,
+            backward_dep_mode,
+            provider_fp: combine_provider_fps(
+                data_alias_provider_fp(data_alias_provider),
+                selective_import_provider_fp(selective_import_provider),
+            ),
+        });
+        let reused_revisit = revisit_key.as_ref().and_then(|key| {
+            let memo = forward_child_memo.borrow().tar_revisits.clone();
+            let memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+            let (reads, scope) = memo.get(key)?.iter().find(|(reads, _)| {
+                reads
+                    .iter()
+                    .all(|(uri, entry)| ancestor_visited.get(uri) == entry.as_ref())
+            })?;
+            for (uri, _) in reads {
+                note_visited_read(uri);
+            }
+            #[cfg(test)]
+            tar_member_oracle::record_revisit_reuse(child_uri.as_str());
+            Some(scope.clone())
+        });
         let (member_scope, origins) = if let Some(memoized) = memoized {
             (memoized, TarMemberOrigins::Omitted)
+        } else if let Some(reused) = reused_revisit {
+            (reused, TarMemberOrigins::Own)
         } else {
-            let child_is_standalone = get_metadata(&child_uri).is_some_and(|m| m.standalone);
             let child_ctx = build_forward_child_path_context(
                 &child_uri,
                 child_is_standalone,
@@ -9345,24 +9566,15 @@ where
                 workspace_root,
                 get_metadata,
             );
-            let inputs = if child_is_standalone {
-                TarMemberInputs::Full
-            } else {
-                tar_member_inputs(
-                    &child_uri,
-                    get_artifacts,
-                    get_metadata,
-                    graph,
-                    ancestor_visited,
-                    &rolling_named_search_path,
-                )
-            };
             // A standalone member never inherits the batch's state. A member
             // classified below `Full` cannot read the rolling symbols, so it
-            // runs without them; a `Shared` one reads no rolling state at all.
+            // runs without them; a `Shared` or `Revisit` one reads no rolling
+            // state at all.
             let member_prefix = match inputs {
                 _ if child_is_standalone => Arc::new(ParentPrefix::default()),
-                TarMemberInputs::Shared => Arc::new(ParentPrefix::default()),
+                TarMemberInputs::Shared | TarMemberInputs::Revisit => {
+                    Arc::new(ParentPrefix::default())
+                }
                 TarMemberInputs::PackagesOnly | TarMemberInputs::Full => Arc::new(ParentPrefix {
                     symbols: if inputs == TarMemberInputs::Full {
                         rolling_symbols.clone()
@@ -9408,36 +9620,64 @@ where
             // ordinary descendant off ForwardChildMemo for this batch execution.
             let member_forward_memo = ForwardChildMemo::isolated(forward_child_memo);
             let empty_packages = HashSet::new();
-            let resolved = Arc::new(scope_at_position_with_graph_recursive(
-                &child_uri,
-                u32::MAX,
-                u32::MAX,
-                get_artifacts,
-                get_metadata,
-                graph,
-                workspace_root,
-                child_ctx,
-                max_depth,
-                current_depth + 1,
-                &mut member_visited,
-                &empty_packages,
-                &empty_packages,
-                false,
-                base_exports,
-                hoist_globals,
-                backward_dep_mode,
-                is_cancelled,
-                false,
-                Some(&member_prefix),
-                None,
-                None,
-                child_provider,
-                child_selective_provider,
-                true,
-                None,
-                &member_forward_memo,
-                merge_policy,
-            ));
+            let resolve = || {
+                Arc::new(scope_at_position_with_graph_recursive(
+                    &child_uri,
+                    u32::MAX,
+                    u32::MAX,
+                    get_artifacts,
+                    get_metadata,
+                    graph,
+                    workspace_root,
+                    child_ctx,
+                    max_depth,
+                    current_depth + 1,
+                    &mut member_visited,
+                    &empty_packages,
+                    &empty_packages,
+                    false,
+                    base_exports,
+                    hoist_globals,
+                    backward_dep_mode,
+                    is_cancelled,
+                    false,
+                    Some(&member_prefix),
+                    None,
+                    None,
+                    child_provider,
+                    child_selective_provider,
+                    true,
+                    None,
+                    &member_forward_memo,
+                    merge_policy,
+                ))
+            };
+            let resolved = match revisit_key {
+                Some(key) => {
+                    let (resolved, reads) = record_visited_reads(resolve);
+                    if let Some(reads) = reads
+                        && !is_cancelled()
+                    {
+                        let reads = reads
+                            .into_iter()
+                            .map(|uri| {
+                                let entry = ancestor_visited.get(&uri).copied();
+                                (uri, entry)
+                            })
+                            .collect();
+                        forward_child_memo
+                            .borrow()
+                            .tar_revisits
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .entry(key)
+                            .or_default()
+                            .push((reads, resolved.clone()));
+                    }
+                    resolved
+                }
+                None => resolve(),
+            };
             if inputs == TarMemberInputs::Shared && !is_cancelled() {
                 forward_child_memo
                     .borrow_mut()
@@ -9448,7 +9688,7 @@ where
             // A member already on the ancestor path is a revisit at a wider
             // position (or a rejected one), which skips STEP 1, so it never
             // receives the prefix and echoes no rolling origin.
-            let origins = if child_is_standalone || ancestor_visited.contains_key(&child_uri) {
+            let origins = if child_is_standalone || on_ancestor_path {
                 TarMemberOrigins::Own
             } else if inputs == TarMemberInputs::Full {
                 TarMemberOrigins::Echoed
@@ -9760,7 +10000,10 @@ where
                 // package-dropping truncation actually happens, so some sound
                 // entries are skipped (a perf cost, never a correctness one). A
                 // precise, package-contribution-aware replacement is tracked in #488.
-                if members.iter().any(|m| visited.contains_key(m)) {
+                if members.iter().any(|m| {
+                    note_visited_read(m);
+                    visited.contains_key(m)
+                }) {
                     None
                 } else {
                     let key = super::standalone_cache::StandaloneScopeKey {
@@ -9832,6 +10075,7 @@ where
     // Allow re-visiting a file at a strictly wider position. This handles the case where
     // a file is first visited as a parent (backward edge) at a partial position, and later
     // needs to be visited as a forward source() target at (MAX, MAX).
+    note_visited_read(uri);
     let is_revisit = if let Some(&(prev_line, prev_col)) = visited.get(uri) {
         if (line, column) <= (prev_line, prev_col) {
             return scope;
@@ -10193,11 +10437,20 @@ where
     let source_edges = std::cell::OnceCell::new();
     let forward_child_uri = |src_line: u32, src_col: u32, source: &ForwardSource| {
         let resolve_lexically = || {
-            path_ctx.as_ref().and_then(|ctx| {
-                let resolved =
-                    super::path_resolve::resolve_path_with_workspace_fallback(&source.path, ctx)?;
-                super::path_resolve::path_to_uri(&resolved)
-            })
+            let ctx = path_ctx.as_ref()?;
+            let paths = forward_child_memo.borrow().source_paths.clone();
+            let key = (source.path.clone(), ctx.clone());
+            if let Some(resolved) = paths.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                return resolved.clone();
+            }
+            let resolved =
+                super::path_resolve::resolve_path_with_workspace_fallback(&source.path, ctx)
+                    .and_then(|path| super::path_resolve::path_to_uri(&path));
+            paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, resolved.clone());
+            resolved
         };
         let graph_uri = || {
             super::dependency::ordinary_source_edge_at(
