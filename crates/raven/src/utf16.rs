@@ -143,6 +143,187 @@ pub fn line_start_at_byte(text: &str, byte: usize) -> usize {
     memchr::memrchr(b'\n', before).map_or(0, |i| i + 1)
 }
 
+/// The UTF-16 column of a char boundary on a line. A later conversion on the
+/// same line counts only the bytes between the two offsets, in either
+/// direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColumnAnchor {
+    byte: usize,
+    column: u32,
+}
+
+impl ColumnAnchor {
+    /// `byte_offset_to_utf16_column(line, byte_offset)`, counted from
+    /// `self`, which must be an anchor on `line` (the default anchor, at byte
+    /// 0, is on every line). Returns the anchor at the answer.
+    ///
+    /// An offset inside a char rounds up to the char's end, because
+    /// `byte_offset_to_utf16_column` counts every char that starts before
+    /// the offset; an offset past the end is clamped to `line.len()`.
+    pub(crate) fn seek(self, line: &str, byte_offset: usize) -> ColumnAnchor {
+        let target = line.ceil_char_boundary(byte_offset.min(line.len()));
+        let column = if target >= self.byte {
+            self.column + span_utf16_len(&line[self.byte..target])
+        } else {
+            self.column - span_utf16_len(&line[target..self.byte])
+        };
+        ColumnAnchor {
+            byte: target,
+            column,
+        }
+    }
+
+    /// The UTF-16 column of this anchor.
+    pub(crate) fn column(self) -> u32 {
+        self.column
+    }
+}
+
+/// [`utf16_len`] with a fast path for ASCII.
+fn span_utf16_len(s: &str) -> u32 {
+    if s.is_ascii() {
+        s.len() as u32
+    } else {
+        utf16_len(s)
+    }
+}
+
+/// Whether `a` and `b` are the same slice of memory, not just equal text.
+fn same_slice(a: &str, b: &str) -> bool {
+    std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()
+}
+
+/// Byte-offset-to-UTF-16 conversions over one text, for a pass that makes
+/// many of them in roughly source order, such as one per syntax error.
+///
+/// [`line_at_byte`] and [`byte_offset_to_utf16_column`] each scan the line
+/// from its first byte, so a pass that calls them once per error is
+/// quadratic when the errors share one long line: a 400 KB line of
+/// mis-decoded text took 78 seconds. The cursor keeps the bounds of the last
+/// line it looked up and the column of the last offset it converted, so a
+/// conversion costs the distance from the previous one on the same line.
+///
+/// Every method returns exactly what the free function of the same name
+/// returns. Lines are matched by address, so `column` and `width` take only
+/// slices that live as long as the cursor.
+#[derive(Debug)]
+pub(crate) struct Utf16Cursor<'a> {
+    text: &'a str,
+    /// The first byte of the last line looked up and the end of its content:
+    /// its `\n`, or `text.len()` for an unterminated last line. Offsets from
+    /// the first byte through the end are on that line.
+    bounds: Option<(usize, usize)>,
+    /// The line `anchor` is on.
+    anchor_line: &'a str,
+    anchor: ColumnAnchor,
+    /// The line whose full UTF-16 width is `width`.
+    width_line: &'a str,
+    width: u32,
+}
+
+impl<'a> Utf16Cursor<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        Utf16Cursor {
+            text,
+            bounds: None,
+            anchor_line: "",
+            anchor: ColumnAnchor::default(),
+            width_line: "",
+            width: 0,
+        }
+    }
+
+    /// The text this cursor converts offsets in.
+    pub(crate) fn text(&self) -> &'a str {
+        self.text
+    }
+
+    /// The first byte and the end of the line holding `byte`, as described
+    /// on `bounds`; `None` where [`line_at_byte`] returns `None`.
+    fn bounds(&mut self, byte: usize) -> Option<(usize, usize)> {
+        if let Some((start, end)) = self.bounds
+            && start <= byte
+            && byte <= end
+        {
+            return self.bounds;
+        }
+        let bytes = self.text.as_bytes();
+        let before = bytes.get(..byte)?;
+        let start = memchr::memrchr(b'\n', before).map_or(0, |i| i + 1);
+        let end = match memchr::memchr(b'\n', &bytes[byte..]) {
+            Some(offset) => byte + offset,
+            None if start == bytes.len() => return None,
+            None => bytes.len(),
+        };
+        self.bounds = Some((start, end));
+        self.bounds
+    }
+
+    /// [`line_at_byte`] for this cursor's text.
+    pub(crate) fn line_at_byte(&mut self, byte: usize) -> Option<&'a str> {
+        let (start, end) = self.bounds(byte)?;
+        let line = &self.text[start..end];
+        // Only a line ending in `\n` loses a final `\r`, as in `lines()`.
+        Some(if end < self.text.len() {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        })
+    }
+
+    /// [`line_start_at_byte`] for this cursor's text.
+    pub(crate) fn line_start_at_byte(&mut self, byte: usize) -> usize {
+        match self.bounds(byte) {
+            Some((start, _)) => start,
+            None => line_start_at_byte(self.text, byte),
+        }
+    }
+
+    /// The line holding `byte` up to, but not including, its `\n`: unlike
+    /// [`Self::line_at_byte`], a `\r` before the `\n` is kept. Empty where
+    /// `line_at_byte` returns `None`.
+    pub(crate) fn raw_line_at_byte(&mut self, byte: usize) -> &'a str {
+        match self.bounds(byte) {
+            Some((start, end)) => &self.text[start..end],
+            None => "",
+        }
+    }
+
+    /// [`byte_offset_to_utf16_column`] for a slice of text that lives as
+    /// long as the cursor.
+    pub(crate) fn column(&mut self, line: &'a str, byte_offset: usize) -> u32 {
+        if !same_slice(line, self.anchor_line) {
+            self.anchor_line = line;
+            self.anchor = ColumnAnchor::default();
+        }
+        self.anchor = self.anchor.seek(line, byte_offset);
+        self.anchor.column()
+    }
+
+    /// The UTF-16 column of `byte` on its line:
+    /// `byte_offset_to_utf16_column(line_at_byte(text, byte).unwrap_or(""),
+    /// byte - line_start_at_byte(text, byte))`.
+    pub(crate) fn column_at_byte(&mut self, byte: usize) -> u32 {
+        let Some((start, _)) = self.bounds(byte) else {
+            return 0;
+        };
+        match self.line_at_byte(byte) {
+            Some(line) => self.column(line, byte - start),
+            None => 0,
+        }
+    }
+
+    /// [`utf16_len`] of a slice of text that lives as long as the cursor,
+    /// computed once per slice.
+    pub(crate) fn width(&mut self, line: &'a str) -> u32 {
+        if !same_slice(line, self.width_line) {
+            self.width_line = line;
+            self.width = utf16_len(line);
+        }
+        self.width
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +456,58 @@ mod tests {
     fn lines_for_column0_scan_handles_empty_and_bomless_input() {
         assert_eq!(lines_for_column0_scan(""), Vec::<&str>::new());
         assert_eq!(lines_for_column0_scan("a\nb"), vec!["a", "b"]);
+    }
+
+    /// Exhaustive oracle: on every short text over LF, CR, ASCII, a two-byte
+    /// char, and an astral char (two UTF-16 units), every pair of successive
+    /// queries to one cursor (forward, backward, inside a char, past the end,
+    /// on another line) answers as the free functions do.
+    #[test]
+    fn utf16_cursor_matches_free_functions_for_every_query_pair() {
+        for text in all_strings(&['a', 'é', '\u{1F600}', '\r', '\n'], 5) {
+            let text = text.as_str();
+            let offsets = 0..=text.len() + 1;
+            for first in offsets.clone() {
+                for second in offsets.clone() {
+                    let mut cursor = Utf16Cursor::new(text);
+                    for byte in [first, second] {
+                        let line = line_at_byte(text, byte);
+                        assert_eq!(cursor.line_at_byte(byte), line, "{text:?} {byte}");
+                        assert_eq!(
+                            cursor.line_start_at_byte(byte),
+                            line_start_at_byte(text, byte)
+                        );
+                        if byte <= text.len() {
+                            let start = line_start_at_byte(text, byte);
+                            let raw_end =
+                                text[start..].find('\n').map_or(text.len(), |i| start + i);
+                            assert_eq!(cursor.raw_line_at_byte(byte), &text[start..raw_end]);
+                            assert_eq!(
+                                cursor.column_at_byte(byte),
+                                byte_offset_to_utf16_column(line.unwrap_or(""), byte - start),
+                                "{text:?} {first} {second}"
+                            );
+                        }
+                    }
+                }
+            }
+            for line in text.split('\n') {
+                let mut cursor = Utf16Cursor::new(text);
+                for first in 0..=line.len() + 1 {
+                    for second in 0..=line.len() + 1 {
+                        assert_eq!(
+                            cursor.column(line, first),
+                            byte_offset_to_utf16_column(line, first)
+                        );
+                        assert_eq!(
+                            cursor.column(line, second),
+                            byte_offset_to_utf16_column(line, second),
+                            "{line:?} {first} {second}"
+                        );
+                        assert_eq!(cursor.width(line), utf16_len(line));
+                    }
+                }
+            }
+        }
     }
 }

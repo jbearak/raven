@@ -2050,3 +2050,122 @@ fn budget_source_5000_case_mismatched_files_in_one_directory_under_cd() {
         .count();
     assert_eq!(mismatches, 5000, "{stdout}");
 }
+
+// ---------------------------------------------------------------------------
+// Many syntax errors
+// ---------------------------------------------------------------------------
+
+/// Runs `raven check` on `contents`, saved as `file` in a fresh directory
+/// with package loading off (so the time does not depend on whether R is
+/// installed), and returns the exit status, the report, and the time taken.
+///
+/// `raven check` runs as a child that is killed after `20 s × ci_factor()`,
+/// so a regression fails within the budget rather than holding CI for
+/// minutes.
+fn check_with_deadline(
+    label: &str,
+    file: &str,
+    contents: &str,
+) -> (std::process::ExitStatus, String, Duration) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(file), contents).unwrap();
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    let report_path = dir.path().join("report.txt");
+    let deadline = Duration::from_secs_f64(20.0 * ci_factor());
+    let start = Instant::now();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_raven"))
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "--config",
+            "raven.toml",
+            "--color",
+            "never",
+            "--quiet",
+            file,
+        ])
+        .stdout(std::fs::File::create(&report_path).unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("Time budget exceeded for {label}: still running after {deadline:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let elapsed = start.elapsed();
+    (
+        status,
+        std::fs::read_to_string(&report_path).unwrap(),
+        elapsed,
+    )
+}
+
+/// 1 MB of `)\n`: 500,000 lines, each a stray closer and so a syntax error.
+/// The root has one child per line, so any per-error step that walks the
+/// file or the root's children makes the pass quadratic in the number of
+/// errors. Before the byte-offset line lookups, `raven check` took 4 seconds
+/// at 20,000 lines and 40 at 80,000; at this size it would take about 25
+/// minutes. Every error must still be reported.
+#[test]
+fn budget_check_500000_stray_closers() {
+    const LINES: usize = 500_000;
+    let (status, report, elapsed) = check_with_deadline(
+        "check_500000_stray_closers",
+        "closers.R",
+        &")\n".repeat(LINES),
+    );
+    assert_eq!(status.code(), Some(1), "syntax errors fail the check");
+    let stray = report
+        .lines()
+        .filter(|line| line.ends_with("error: Missing opening `(` [syntax-error]"))
+        .count();
+    assert_eq!(stray, LINES, "one diagnostic per line");
+    assert!(
+        report.contains("closers.R:500000:1 error: Missing opening `(` [syntax-error]"),
+        "the last line's error is on its own row"
+    );
+    assert_within_budget("check_500000_stray_closers", elapsed, 10_000);
+}
+
+/// 400 KB of mis-decoded text on one line: `rÐ¢Ð¨` (UTF-8 read as Latin-1
+/// and saved again) 44,444 times, which R parses as two syntax errors and
+/// two undefined names per copy. Each error's UTF-16 column used to be
+/// counted from the start of the line, so the line's errors were quadratic:
+/// `raven check` took 78 seconds. Every error must still be reported, at its
+/// UTF-16 column.
+#[test]
+fn budget_check_one_long_line_of_syntax_errors() {
+    const COPIES: usize = 44_444;
+    let (status, report, elapsed) = check_with_deadline(
+        "check_one_long_line_of_syntax_errors",
+        "mojibake.R",
+        &("rÐ¢Ð¨".repeat(COPIES) + "\n"),
+    );
+    assert_eq!(status.code(), Some(1), "syntax errors fail the check");
+    let errors = report
+        .lines()
+        .filter(|line| line.ends_with("error: R code could not be parsed here [syntax-error]"))
+        .count();
+    assert_eq!(errors, 2 * COPIES, "two syntax errors per copy");
+    // The last error is the last copy's `¨`, at 0-based UTF-16 column
+    // 5 × 44,443 + 4; the report counts from 1.
+    assert!(
+        report.contains(&format!(
+            "mojibake.R:1:{} error: R code could not be parsed here [syntax-error]",
+            5 * (COPIES - 1) + 5
+        )),
+        "the last error is at its UTF-16 column"
+    );
+    assert_within_budget("check_one_long_line_of_syntax_errors", elapsed, 10_000);
+}
