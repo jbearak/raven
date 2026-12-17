@@ -3025,13 +3025,13 @@ fn budget_raven_check_50k_lintr_exclusions() {
 
 /// At the cap, the pattern list used to be copied into every file's
 /// cross-file metadata: 1,000 short globs and 3,000 files took 265 MB more
-/// than no config. The trailing `!` rule sends every path through the
-/// last-match search.
+/// than no config. The trailing `!` rule, entry 1,000 and so within the
+/// cap, sends every path through the last-match search.
 #[cfg(unix)]
 #[test]
 fn budget_raven_check_1000_excludes_3000_files() {
     let toml = workspace_exclude_toml(
-        (0..1_000)
+        (0..999)
             .map(|i| format!("d{i}/*.R"))
             .chain(["!keep.R".to_string()]),
     );

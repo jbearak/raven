@@ -49,8 +49,12 @@ pub fn compile_lint_overrides(merged: &Value, root: &Path) -> Vec<CompiledLintOv
     };
     let mut out = Vec::new();
     let mut glob_budget = super::MAX_LINT_OVERRIDE_GLOBS;
+    let mut warned_cap = false;
     for (idx, entry) in arr.iter().enumerate() {
         if glob_budget == 0 {
+            if warned_cap {
+                break;
+            }
             log::warn!(
                 "[[linting.overrides]] lists more than {} `files` globs in total; ignoring entry #{idx} and later",
                 super::MAX_LINT_OVERRIDE_GLOBS
@@ -72,6 +76,7 @@ pub fn compile_lint_overrides(merged: &Value, root: &Path) -> Vec<CompiledLintOv
             continue;
         };
         if files.len() > glob_budget {
+            warned_cap = true;
             log::warn!(
                 "[[linting.overrides]] lists more than {} `files` globs in total; ignoring the rest",
                 super::MAX_LINT_OVERRIDE_GLOBS
