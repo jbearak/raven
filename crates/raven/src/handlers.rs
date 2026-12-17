@@ -2677,8 +2677,8 @@ fn diagnostics_from_snapshot_counting(
         let close = &cycle.closing_edge;
         let line = out.call_site_line.unwrap_or(0);
         let col = out.call_site_column.unwrap_or(0);
-        let max_line = snapshot.text.lines().count().saturating_sub(1) as u32;
-        let (line, col) = call_site_report_position(line, col, max_line);
+        let bounds = call_site_report_bounds(&snapshot.text);
+        let (line, col) = call_site_report_position(line, col, bounds);
 
         let closing_file = close
             .from
@@ -8233,15 +8233,28 @@ mod source_path_finding_tests {
 // Snapshot-based diagnostic collectors
 // ============================================================================
 
+/// The bounds [`call_site_report_position`] needs for `text`: the last
+/// document line (counted in `\n` bytes, so the empty line after a final
+/// newline counts, as a `line=N` directive may name it) and the last line
+/// `str::lines` sees, where an end-of-file diagnostic reads best.
+fn call_site_report_bounds(text: &str) -> (u32, u32) {
+    let max_line = text.bytes().filter(|&b| b == b'\n').count() as u32;
+    let eof_line = text.lines().count().saturating_sub(1) as u32;
+    (max_line, eof_line)
+}
+
 /// Where a diagnostic anchored on an edge's call site goes, given the file's
-/// last line `max_line`.
+/// bounds from [`call_site_report_bounds`].
 ///
 /// Edge call sites carry sentinels that are not document positions: a
 /// `line=eof` directive's line is `u32::MAX`, and a backward `line=N`
 /// directive's column is `u32::MAX` (end of line). A sentinel line moves to
-/// the start of the last line; a sentinel column to the start of its line.
-fn call_site_report_position(line: u32, col: u32, max_line: u32) -> (u32, u32) {
-    if line > max_line {
+/// the start of the last line with text, any other line past the document to
+/// the start of its last line, and a sentinel column to the start of its line.
+fn call_site_report_position(line: u32, col: u32, (max_line, eof_line): (u32, u32)) -> (u32, u32) {
+    if line == u32::MAX {
+        (eof_line, 0)
+    } else if line > max_line {
         (max_line, 0)
     } else if col >= LSP_EOL_CHARACTER {
         (line, 0)
@@ -8311,10 +8324,10 @@ fn collect_max_depth_diagnostics_from_snapshot(
     );
 
     {
-        let max_line = snapshot.text.lines().count().saturating_sub(1) as u32;
+        let bounds = call_site_report_bounds(&snapshot.text);
         for &(ref exceeded_uri, line, col) in &scope_result.depth_exceeded {
             if exceeded_uri == uri {
-                let (line, col) = call_site_report_position(line, col, max_line);
+                let (line, col) = call_site_report_position(line, col, bounds);
                 diagnostics.push(Diagnostic {
                     range: Range {
                         start: Position::new(line, col),
@@ -65713,7 +65726,7 @@ pacman::p_load(__qualified_missing_package__)";
         }
         let main_uri = Url::from_file_path(dir.path().join(main)).unwrap();
         let main_code = files.iter().find(|(name, _)| *name == main).unwrap().1;
-        let lines = main_code.lines().count().max(1) as u32;
+        let lines = main_code.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
         let diagnostics = diagnostics_via_snapshot(&state, &main_uri, &DiagCancelToken::never());
         for d in &diagnostics {
             for position in [d.range.start, d.range.end] {

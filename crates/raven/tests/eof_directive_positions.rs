@@ -65,8 +65,10 @@ fn check(root: &Path) -> Vec<Row> {
             let line = diagnostic["range"]["start"]["line"].as_u64().unwrap();
             let lines = std::fs::read_to_string(root.join(&path))
                 .unwrap()
-                .lines()
-                .count() as u64;
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count() as u64
+                + 1;
             let character = diagnostic["range"]["start"]["character"].as_u64().unwrap();
             assert!(
                 line < lines.max(1) && character < 1000,
@@ -313,4 +315,19 @@ fn depth_limit_at_an_eof_directive() {
             "main: {main:?}: {rows:?}"
         );
     }
+}
+
+/// A `line=N` directive may name the empty line after a final newline. The
+/// cycle it closes is reported on that line, not one line earlier.
+#[test]
+fn cycle_at_the_line_after_a_final_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.R", "# raven: source b.R line=3\nx <- 1\n");
+    write(dir.path(), "b.R", "source(\"a.R\")\n");
+    let rows = check(dir.path());
+    assert!(
+        rows.iter()
+            .any(|(p, line, m)| p == "a.R" && *line == 2 && m.starts_with("Circular dependency")),
+        "{rows:?}"
+    );
 }
