@@ -6066,12 +6066,24 @@ infixContinuationStyle = "indented"
                 "v02 <- f01(2)\nearly <- f99()\nseen_driver <- shadow\n",
             ),
             ("R/03_lib.R", "library(stats)\nv03 <- median(c(1, 2))\n"),
+            (
+                "R/03a_standalone.R",
+                "# raven: standalone\nlibrary(tools)\nlibrary(stats)\nsa <- 1\n",
+            ),
+            (
+                "R/03b_tools.R",
+                "library(tools)\nv03b <- toTitleCase(\"a\")\n",
+            ),
+            (
+                "R/12_stats_again.R",
+                "library(stats)\nlibrary(tools)\nv12 <- sd(1)\n",
+            ),
             ("R/04_rm.R", "tmp <- 1\nrm(tmp)\nrm(v01)\nafter_rm <- tmp\n"),
             ("R/05_src.R", "source(\"R/helpers/h.R\")\nv05 <- h1()\n"),
             ("R/helpers/h.R", "h1 <- function() v03\n"),
             (
                 "R/06_decl.R",
-                "# raven: var declared_thing\nv06 <- declared_thing\n",
+                "# raven: var declared_thing\n# raven: var v03\nv06 <- declared_thing\n",
             ),
             (
                 "R/07_fn_lib.R",

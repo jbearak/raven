@@ -9047,7 +9047,10 @@ enum TarMemberInputs {
     /// removals and package loads, none of which consult existing bindings
     /// (`Def` and parameters overwrite, `rm()` records the name either way),
     /// and no named search path is attached, so no fallback projection can
-    /// depend on which names the prefix held.
+    /// depend on which names the prefix held. It also runs without the rolling
+    /// package origins, which only feed leak filters at `source()` merges and
+    /// parent walks; the batch loop adds back the ones it would have echoed
+    /// (see [`TarMemberOrigins`]).
     PackagesOnly,
     /// As `PackagesOnly`, and the member reads no package state, no ancestor
     /// path and no cyclic work budget either: it has no package load, no
@@ -9110,6 +9113,18 @@ pub(crate) mod tar_member_oracle {
     pub(super) fn record_non_full(uri: &str) {
         with_entry(uri, |entry| entry.2 += 1);
     }
+}
+
+/// Which package origins a batch member's resolved scope carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TarMemberOrigins {
+    /// The rolling origins it received, plus its own (a `Full` member).
+    Echoed,
+    /// Only its own, though resolving it with the full prefix would have
+    /// echoed the rolling ones (a `PackagesOnly` or `Shared` member).
+    Omitted,
+    /// Only its own, exactly as with the full prefix (a standalone member).
+    Own,
 }
 
 /// Classify a non-standalone batch member. See [`TarMemberInputs`].
@@ -9191,20 +9206,23 @@ where
 /// the batch. Each member receives that environment plus every preceding
 /// member's effects. A member runs with an explicit pre-computed prefix, which
 /// skips STEP 1 and prevents its incoming tar edge from recursing into the
-/// parent batch. Batch members deliberately bypass both forward-child and
-/// standalone caches: sibling symbols/removals are real inputs that those
-/// URI-keyed caches do not encode. Each member gets its own fork of the same
-/// ancestor `visited` snapshot; member-local visits never suppress a later
-/// sibling.
+/// parent batch. Batch members bypass the forward-child and standalone caches:
+/// sibling symbols/removals are real inputs that those URI-keyed caches do not
+/// encode. Each member that reads the ancestor path gets its own fork of the
+/// same ancestor `visited` snapshot; member-local visits never suppress a
+/// later sibling.
 ///
 /// Cost: every member query re-runs the batch up to its own ordinal, once per
-/// incoming tar edge, so a member that copied the whole rolling prefix made
-/// checking a batch of `n` scripts cubic in `n`. [`TarMemberInputs`] lets a
-/// member that cannot read earlier siblings' bindings skip that copy, and
-/// lets one that reads no rolling state at all be resolved once per query.
-/// A member that may read bindings (a top-level `source()`, nested batch,
-/// `data()`, declaration or selective import, or any member once a named
-/// search path is attached) still gets the full prefix.
+/// incoming tar edge (the stream's `tar_batch_contributions` cache is keyed
+/// by a call site in the queried file, and this backward path has none), so a
+/// member that copied the whole rolling prefix made checking a batch of `n`
+/// scripts cubic in `n`. [`TarMemberInputs`] lets a member that cannot read
+/// earlier siblings' bindings skip that copy, and lets one that reads no
+/// rolling state at all be resolved once per query through
+/// `ForwardChildMemo::tar_members`, the only cache a member uses. A member
+/// that may read bindings (a top-level `source()`, nested batch, `data()`,
+/// declaration or selective import, or any member once a named search path is
+/// attached) still gets the full prefix and stays quadratic per batch.
 #[allow(clippy::too_many_arguments)]
 fn resolve_tar_batch_contribution<F, G>(
     parent_uri: &Url,
@@ -9256,6 +9274,8 @@ where
     let mut rolling_targets_only_loaded = initial_scope.targets_only_loaded_packages.clone();
     let mut rolling_targets_only_attached = initial_scope.targets_only_attached_packages.clone();
     let mut rolling_origins = initial_scope.package_origins.clone();
+    // Packages whose contribution origins already include every rolling one.
+    let mut origins_synced: HashSet<String> = HashSet::new();
 
     for source in members {
         if is_cancelled() {
@@ -9308,8 +9328,8 @@ where
             } else {
                 None
             };
-        let member_scope = if let Some(memoized) = memoized {
-            memoized
+        let (member_scope, origins) = if let Some(memoized) = memoized {
+            (memoized, TarMemberOrigins::Omitted)
         } else {
             let child_is_standalone = get_metadata(&child_uri).is_some_and(|m| m.standalone);
             let child_ctx = build_forward_child_path_context(
@@ -9349,7 +9369,14 @@ where
                     attached_packages: rolling_attached_packages.clone(),
                     targets_only_loaded_packages: rolling_targets_only_loaded.clone(),
                     targets_only_attached_packages: rolling_targets_only_attached.clone(),
-                    package_origins: rolling_origins.clone(),
+                    // Origins only feed leak filters at `source()` merges and
+                    // parent walks, which a `PackagesOnly` member never runs.
+                    // The loop below restores what the member would echo back.
+                    package_origins: if inputs == TarMemberInputs::Full {
+                        rolling_origins.clone()
+                    } else {
+                        HashMap::new()
+                    },
                     ..ParentPrefix::default()
                 }),
             };
@@ -9413,7 +9440,14 @@ where
                     .entry(child_uri.clone())
                     .or_default()[memo_slot] = Some(resolved.clone());
             }
-            resolved
+            let origins = if child_is_standalone {
+                TarMemberOrigins::Own
+            } else if inputs == TarMemberInputs::Full {
+                TarMemberOrigins::Echoed
+            } else {
+                TarMemberOrigins::Omitted
+            };
+            (resolved, origins)
         };
 
         extend_visible_positions(
@@ -9475,6 +9509,24 @@ where
             rolling_targets_only_loaded.remove(package);
             rolling_packages.insert(package.clone());
             contribution.packages.insert(package.clone());
+            // A member given the rolling origins echoes them back with its
+            // own, so the contribution then holds every rolling origin of the
+            // package. Every later load adds the same origins to both sets, so
+            // that stays true. A member resolved without them would have
+            // echoed them too: copy them once, unless they are already there.
+            if origins == TarMemberOrigins::Omitted
+                && origins_synced.insert(package.clone())
+                && let Some(before) = rolling_origins.get(package)
+            {
+                contribution
+                    .package_origins
+                    .entry(package.clone())
+                    .or_default()
+                    .extend(before.iter().cloned());
+            }
+            if origins == TarMemberOrigins::Echoed {
+                origins_synced.insert(package.clone());
+            }
             propagate_package_origins(&member_scope.package_origins, package, &mut rolling_origins);
             propagate_package_origins(
                 &member_scope.package_origins,
@@ -11090,6 +11142,43 @@ pub(crate) struct ChildSourceContribution {
     pub chain: Vec<Url>,
     pub visible_positions: HashMap<Url, (u32, u32)>,
     pub depth_exceeded: Vec<(Url, u32, u32)>,
+}
+
+#[cfg(test)]
+impl ChildSourceContribution {
+    /// Every field rendered in a fixed order, for equivalence oracles.
+    pub(crate) fn equivalence_fingerprint(&self) -> String {
+        fn sorted<T: std::fmt::Debug>(items: impl IntoIterator<Item = T>) -> Vec<String> {
+            let mut rendered: Vec<String> = items.into_iter().map(|i| format!("{i:?}")).collect();
+            rendered.sort();
+            rendered
+        }
+        let environments: Vec<_> = self
+            .named_search_path
+            .environments
+            .iter()
+            .map(|(name, bindings)| (name, sorted(bindings)))
+            .collect();
+        format!(
+            "symbols={:?}\nnamed_search_path={:?} projected={:?}\nremoved={:?}\n\
+             packages={:?}\nattached={:?}\norigins={:?}\nchain={:?}\nvisible={:?}\n\
+             depth={:?}",
+            sorted(&self.symbols),
+            environments,
+            sorted(&self.named_search_path.projected_names),
+            sorted(&self.removed_names),
+            sorted(&self.packages),
+            sorted(&self.attached_packages),
+            sorted(
+                self.package_origins
+                    .iter()
+                    .map(|(package, origins)| (package, sorted(origins)))
+            ),
+            self.chain,
+            sorted(&self.visible_positions),
+            self.depth_exceeded,
+        )
+    }
 }
 
 /// Ordinary sources are first-wins in both strict and late frames.
@@ -39618,6 +39707,145 @@ mod package_contribution_tests {
                 "member {ordinal} must be classified and resolved exactly once"
             );
         }
+    }
+
+    #[test]
+    fn tar_batch_contribution_matches_full_prefix_with_interleaved_package_loads() {
+        // Pre-batch origins, a standalone load, cheaper-path loads before and
+        // after a full-prefix member, a first load of a package only the
+        // initial scope had, and removals of inherited and member bindings.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("R")).unwrap();
+        let root_uri = Url::from_directory_path(root).unwrap();
+        let mut metadata: HashMap<Url, Arc<super::super::types::CrossFileMetadata>> =
+            HashMap::new();
+        let mut artifacts: HashMap<Url, Arc<ScopeArtifacts>> = HashMap::new();
+        let members = [
+            ("01.R", "f01 <- function() init_sym\n"),
+            ("02.R", "# raven: standalone\nlibrary(tools)\ns02 <- 1\n"),
+            ("03.R", "library(tools)\nlibrary(stats)\nrm(init_sym)\n"),
+            ("04.R", "x04 <- f01()\nrm(f01)\n"),
+            (
+                "05.R",
+                "# raven: var d05\n# raven: var x04\nlibrary(tools)\nf01 <- 5\n",
+            ),
+            ("06.R", "library(stats)\nlibrary(tools)\n"),
+            (
+                "07.R",
+                "g07 <- function() { library(utils) }\nlibrary(utils)\n",
+            ),
+            ("08.R", "x08 <- d05\n"),
+        ];
+        for (name, code) in members {
+            let path = root.join("R").join(name);
+            std::fs::write(&path, code).unwrap();
+            let uri = Url::from_file_path(path).unwrap();
+            let member_metadata = crate::cross_file::extract_metadata(code);
+            artifacts.insert(
+                uri.clone(),
+                Arc::new(compute_artifacts_with_metadata(
+                    &uri,
+                    &parse_r(code),
+                    code,
+                    Some(&member_metadata),
+                )),
+            );
+            metadata.insert(uri, Arc::new(member_metadata));
+        }
+        let parent_path = root.join("_targets.R");
+        let parent_code = "targets::tar_source(\"R\")\n";
+        std::fs::write(&parent_path, parent_code).unwrap();
+        let parent_uri = Url::from_file_path(&parent_path).unwrap();
+        let mut parent_metadata = crate::cross_file::extract_metadata(parent_code);
+        crate::cross_file::tar_source::finalize_tar_source_requests(
+            &mut parent_metadata,
+            &parent_uri,
+            Some(&root_uri),
+        );
+        let parent_artifacts = compute_artifacts_with_metadata(
+            &parent_uri,
+            &parse_r(parent_code),
+            parent_code,
+            Some(&parent_metadata),
+        );
+        let batch = parent_artifacts
+            .timeline
+            .iter()
+            .find_map(|event| match event {
+                ScopeEvent::SourceBatch { members, .. } => Some(members.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(batch.len(), members.len());
+        let mut graph = super::super::dependency::DependencyGraph::new();
+        graph.update_file(&parent_uri, &parent_metadata, Some(&root_uri), |_| None);
+        artifacts.insert(parent_uri.clone(), Arc::new(parent_artifacts));
+        metadata.insert(parent_uri.clone(), Arc::new(parent_metadata));
+
+        let pre_uri = Arc::new(Url::parse("file:///pre.R").unwrap());
+        let mut initial = ScopeAtPosition::default();
+        let init_sym: Arc<str> = Arc::from("init_sym");
+        initial.symbols.insert(
+            init_sym.clone(),
+            ScopedSymbol {
+                name: init_sym,
+                kind: SymbolKind::Variable,
+                source_uri: (*pre_uri).clone(),
+                defined_line: 0,
+                defined_column: 0,
+                defined_end_column: 8,
+                signature: None,
+                is_declared: false,
+            },
+        );
+        for package in ["tools", "utils"] {
+            initial.loaded_packages.insert(package.to_owned());
+            initial
+                .package_origins
+                .entry(package.to_owned())
+                .or_default()
+                .insert(pre_uri.clone());
+        }
+        let get_artifacts = |uri: &Url| artifacts.get(uri).cloned();
+        let get_metadata = |uri: &Url| metadata.get(uri).cloned();
+        let visited: HashMap<Url, (u32, u32)> = [(parent_uri.clone(), (u32::MAX, u32::MAX))]
+            .into_iter()
+            .collect();
+        let resolve = || {
+            let memo = std::cell::RefCell::new(ForwardChildMemo::default());
+            resolve_tar_batch_contribution(
+                &parent_uri,
+                &batch,
+                &initial,
+                &get_artifacts,
+                &get_metadata,
+                &graph,
+                Some(&root_uri),
+                None,
+                10,
+                0,
+                &visited,
+                &HashSet::new(),
+                false,
+                super::super::config::BackwardDependencyMode::Auto,
+                &|| false,
+                None,
+                None,
+                &memo,
+                SourceBindingMerge::Ordinary,
+            )
+            .equivalence_fingerprint()
+        };
+        super::tar_member_oracle::register(root_uri.as_str());
+        let normal = resolve();
+        let cheaper = super::tar_member_oracle::non_full(root_uri.as_str());
+        super::tar_member_oracle::set_force_full(root_uri.as_str(), true);
+        let full = resolve();
+        super::tar_member_oracle::unregister(root_uri.as_str());
+        assert!(cheaper >= 5, "only {cheaper} members took a cheaper path");
+        assert_eq!(normal, full);
+        assert!(normal.contains("/pre.R"), "{normal}");
     }
 
     #[test]
