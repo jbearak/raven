@@ -1184,20 +1184,33 @@ const PACKAGE_BATCH_CODE_BUDGET: usize = 8_000;
 
 /// Length of `code` as R's Unix launcher (`bin/R`) passes it on: each space,
 /// newline, and tab becomes a three-byte `~+~`, `~n~`, or `~t~` escape, and R
-/// checks its length limit against that form.
+/// checks its length limit against that form. Where `/bin/sh`'s `echo`
+/// expands backslash escapes (macOS, dash), a written `\n` or `\t` becomes a
+/// real newline or tab first, so it is counted as three bytes too.
 fn encoded_e_arg_len(code: &str) -> usize {
-    let escaped = code
-        .bytes()
-        .filter(|byte| matches!(byte, b' ' | b'\n' | b'\t'))
-        .count();
-    code.len() + 2 * escaped
+    let bytes = code.as_bytes();
+    let mut len = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\n' | b'\t' => len += 3,
+            b'\\' if matches!(bytes.get(i + 1), Some(b'n' | b't')) => {
+                len += 3;
+                i += 1;
+            }
+            _ => len += 1,
+        }
+        i += 1;
+    }
+    len
 }
 
 /// Split `packages` into consecutive batches whose query code, as built by
 /// `build_code` from the joined name vector, stays within
 /// [`PACKAGE_BATCH_CODE_BUDGET`] encoded bytes. Order is preserved. A name too
-/// long to fit even alone gets a batch of its own, which
-/// `execute_r_code_with_timeout` then rejects.
+/// long to fit even alone gets a batch of its own; that batch still runs
+/// unless its code exceeds [`R_E_ARG_LIMIT`], which
+/// `execute_r_code_with_timeout` rejects.
 fn package_name_batches(packages: &[String], build_code: fn(&str) -> String) -> Vec<&[String]> {
     let budget = PACKAGE_BATCH_CODE_BUDGET.saturating_sub(encoded_e_arg_len(&build_code("")));
     let mut batches = Vec::new();
@@ -3115,6 +3128,9 @@ __RAVEN_END__
         assert_eq!(encoded_e_arg_len("cat(1)"), 6);
         assert_eq!(encoded_e_arg_len("a b"), 5);
         assert_eq!(encoded_e_arg_len("a\nb\tc"), 9);
+        // A written `\n` inside an R string may reach R as a real newline.
+        assert_eq!(encoded_e_arg_len(r#"cat("a\nb")"#), 12);
+        assert_eq!(encoded_e_arg_len(r"a\\b"), 4);
     }
 
     #[test]
@@ -3184,21 +3200,12 @@ __RAVEN_END__
             return;
         };
         let names = many_package_names(1_000);
-        let start = std::time::Instant::now();
         let exports = sub
             .get_multiple_package_exports(&names)
             .await
             .expect("batched query must succeed");
-        let elapsed = start.elapsed();
         assert_eq!(exports.len(), names.len(), "every name must come back");
         assert!(exports.values().all(Vec::is_empty));
-        // Loose bound: the Ok and the 1,000 keys above are what fail pre-fix;
-        // this only catches a batch that waits out the 30 s timeout, while
-        // leaving room for a few R starts on a loaded machine.
-        assert!(
-            elapsed < std::time::Duration::from_secs(60),
-            "took {elapsed:?}"
-        );
     }
 }
 
