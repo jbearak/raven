@@ -73,8 +73,13 @@
 //!
 //! Files reached through `source()`, `# raven: source`, `import::from()`, and
 //! `box::use()` are still read: only the names they define reach another
-//! file's diagnostics, never their text. Trusted walks follow every link, as
-//! monorepo layouts need.
+//! file's diagnostics, never their text. `raven graph` leaves out the rows
+//! whose call site or directive is in a file `admit_named` would refuse, so a
+//! path an outside module spells isn't printed (`cli::graph::Quotable`); a
+//! `# raven: cd` in such a file still reaches the resolved paths of a
+//! workspace file that names it with `# raven: sourced-by`. A
+//! named path is admitted as spelled, before `raven parse` collapses its
+//! `..`. Trusted walks follow every link, as monorepo layouts need.
 
 /// Whether the workspace is trusted to influence code Raven executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

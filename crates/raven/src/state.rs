@@ -14057,6 +14057,24 @@ fn collect_files_matching_inner(
                     continue;
                 }
             };
+            // A directory link must lead where the walk goes anyway: refusing
+            // `d -> .git` keeps the walk out of a directory it prunes by name.
+            // Decided before the checks below, which skip some refused links
+            // silently (`deps -> node_modules`, `up -> ..`), so the note
+            // names every link that leads outside or to a pruned directory.
+            if let Some(containment) = directories.containment.as_deref_mut() {
+                let admit = if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    containment.admit_link(&path, exclusions, discovery)
+                } else if containment.contains(&canonical) {
+                    true
+                } else {
+                    containment.refuse(&path);
+                    false
+                };
+                if !admit {
+                    continue;
+                }
+            }
             if !directories.root.allows_child(&entry, &canonical, metadata) {
                 continue;
             }
@@ -14077,21 +14095,6 @@ fn collect_files_matching_inner(
                     canonical.display()
                 );
                 continue;
-            }
-            // A directory link must lead where the walk goes anyway: refusing
-            // `d -> .git` keeps the walk out of a directory it prunes by name.
-            if let Some(containment) = directories.containment.as_deref_mut() {
-                let admit = if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
-                    containment.admit_link(&path, exclusions, discovery)
-                } else if containment.contains(&canonical) {
-                    true
-                } else {
-                    containment.refuse(&path);
-                    false
-                };
-                if !admit {
-                    continue;
-                }
             }
             if !directories.visited.insert(canonical) {
                 log::trace!("Skipping symlink cycle: {}", path.display());
@@ -18042,11 +18045,14 @@ tarchetypes::tar_render(nested, "nested.Rmd")
             refused,
             [ws.join("ext"), ws.join("git.R"), ws.join("leak.R")]
         );
-        let trusted = scanned(WorkspaceTrust::Trusted);
-        assert!(trusted.contains(&PathBuf::from("ws/leak.R")), "{trusted:?}");
+        let followed = scanned(WorkspaceTrust::Trusted);
         assert!(
-            trusted.contains(&PathBuf::from("ws/ext/inner.R")),
-            "{trusted:?}"
+            followed.contains(&PathBuf::from("ws/leak.R")),
+            "{followed:?}"
+        );
+        assert!(
+            followed.contains(&PathBuf::from("ws/ext/inner.R")),
+            "{followed:?}"
         );
     }
 

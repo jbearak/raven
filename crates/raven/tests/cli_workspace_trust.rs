@@ -661,3 +661,127 @@ fn untrusted_note_escapes_control_characters_in_link_names() {
         assert!(!stderr.contains('\u{1b}'), "{args:?}: {stderr:?}");
     }
 }
+
+/// A `..` after a link is resolved through the link: with
+/// `hop -> .git/nested`, `hop/../secret.R` opens `.git/secret.R`, a file the
+/// operator reached by way of a committed link. Admission must see the link
+/// before the `..` is collapsed. Naming `.git/secret.R` directly, with no link
+/// on the way, is still the operator's choice.
+#[test]
+fn untrusted_runs_refuse_a_dot_dot_past_a_link() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    fs::create_dir_all(repo.join(".git/nested")).unwrap();
+    fs::write(repo.join(".git/secret.R"), "s <- DOTDOTSECRET\n").unwrap();
+    fs::write(repo.join("main.R"), "x <- 1\n").unwrap();
+    symlink(".git/nested", repo.join("hop")).unwrap();
+    for args in [
+        &["--untrusted", "parse", "--no-config", "hop/../secret.R"][..],
+        &["--untrusted", "parse", "--no-config", "hop/.."],
+        &["--untrusted", "check", "--no-config", "hop/../secret.R"],
+        &["--untrusted", "check", "--no-config", "hop/.."],
+        &["--untrusted", "lint", "--no-config", "hop/../secret.R"],
+    ] {
+        let (stdout, stderr) = run_in(repo, args);
+        assert!(
+            !stdout.contains("DOTDOTSECRET") && !stderr.contains("DOTDOTSECRET"),
+            "{args:?} leaked:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stderr.contains("untrusted mode skipped") && stderr.contains("hop/.."),
+            "{args:?}: {stderr}"
+        );
+    }
+    let (stdout, _) = run_in(
+        repo,
+        &["--untrusted", "parse", "--no-config", ".git/secret.R"],
+    );
+    assert!(stdout.contains("DOTDOTSECRET"), "{stdout}");
+}
+
+/// A directory link to a folder the walk prunes (`deps -> node_modules`) or
+/// to the workspace's parent (`up -> ..`) is refused by containment, so the
+/// note names it, rather than being dropped silently by the walk's other
+/// checks.
+#[test]
+fn untrusted_note_names_links_to_pruned_and_ancestor_directories() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("node_modules")).unwrap();
+    fs::write(repo.join("node_modules/m.R"), "m <- 1\n").unwrap();
+    fs::write(repo.join("main.R"), "x <- 1\n").unwrap();
+    symlink("node_modules", repo.join("deps")).unwrap();
+    symlink("..", repo.join("up")).unwrap();
+    for command in ["check", "parse", "graph"] {
+        let args = ["--untrusted", command, "--no-config"];
+        let (_, stderr) = run_in(&repo, &args);
+        assert_eq!(
+            stderr.matches("untrusted mode skipped").count(),
+            1,
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("skipped 2 paths") && stderr.contains(": deps, up"),
+            "{args:?} should name deps and up: {stderr}"
+        );
+    }
+}
+
+/// An `import::from()` module outside the workspace, reached by a relative
+/// path, an absolute path, or a committed link, is read to resolve names, but
+/// its own `source()` calls are its text: `raven graph` must not print their
+/// paths in either format.
+#[test]
+fn untrusted_graph_leaves_out_what_an_outside_module_sources() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    for (module, marker) in [
+        ("relative.R", "SECRETPATHREL"),
+        ("absolute.R", "SECRETPATHABS"),
+        ("linked.R", "SECRETPATHLINK"),
+    ] {
+        fs::write(
+            outside.join(module),
+            format!(
+                "# raven: cd {marker}DIR\nsource(\"{marker}.R\")\n# raven: sourced-by {marker}BY.R\nf_{} <- function() 1\n",
+                module.trim_end_matches(".R")
+            ),
+        )
+        .unwrap();
+    }
+    symlink("../outside/linked.R", repo.join("linked.R")).unwrap();
+    fs::write(
+        repo.join("main.R"),
+        format!(
+            "import::from(\"../outside/relative.R\", f_relative)\n\
+             import::from(\"{}\", f_absolute)\n\
+             import::from(\"linked.R\", f_linked)\n",
+            outside.join("absolute.R").display()
+        ),
+    )
+    .unwrap();
+    let markers = ["SECRETPATHREL", "SECRETPATHABS", "SECRETPATHLINK"];
+    for format in ["text", "json"] {
+        let args = ["--untrusted", "graph", "--no-config", "--format", format];
+        let (stdout, stderr) = run_in(&repo, &args);
+        for marker in markers {
+            assert!(
+                !stdout.contains(marker) && !stderr.contains(marker),
+                "{args:?} leaked {marker}:\n{stdout}\n{stderr}"
+            );
+        }
+        // The workspace's own import edges stay.
+        assert!(stdout.contains("relative.R"), "{args:?}: {stdout}");
+    }
+    // The fixture is meaningful: a trusted graph prints each module's calls.
+    let (stdout, _) = run_in(&repo, &["graph", "--no-config", "--format", "json"]);
+    for marker in markers {
+        assert!(stdout.contains(marker), "{marker}: {stdout}");
+    }
+}

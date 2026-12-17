@@ -292,19 +292,28 @@ impl LinkContainment {
         named: &Path,
         exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
     ) -> bool {
+        let admit = self.admits_named(named, exclusions);
+        if !admit {
+            self.refuse(named);
+        }
+        admit
+    }
+
+    /// [`Self::admit_named`] without the record.
+    pub(crate) fn admits_named(
+        &self,
+        named: &Path,
+        exclusions: Option<&crate::config_file::CompiledWorkspaceExclusions>,
+    ) -> bool {
         // Dropping a trailing slash keeps `gitdir/` from reading as the
         // directory the link leads to.
         let spelled: PathBuf = named.components().collect();
         let Ok(canonical) = spelled.canonicalize() else {
             return true;
         };
-        let admit = self.contains(&canonical)
+        self.contains(&canonical)
             && (!self.linked_below_root(&spelled)
-                || self.admits_link_target_with(&canonical, exclusions, true));
-        if !admit {
-            self.refuse(named);
-        }
-        admit
+                || self.admits_link_target_with(&canonical, exclusions, true))
     }
 
     /// Whether some component of `path` is a link inside a root. A link above

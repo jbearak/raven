@@ -290,20 +290,24 @@ fn requests(
     let mut out = Vec::new();
     let mut unlisted = false;
     for file in files {
-        let path = requested_path(file, root);
+        // Admission sees the path as spelled: `requested_path` collapses a
+        // `..` that follows a link (`hop/../secret.R`), and the collapsed
+        // path no longer passes through the link it was reached by.
+        let spelled = absolute_path(root, file);
         if containment.as_deref_mut().is_some_and(|containment| {
-            !containment.admit_named(&path, Some(&prepared.state.workspace_exclusions))
+            !containment.admit_named(&spelled, Some(&prepared.state.workspace_exclusions))
         }) {
-            // A refused FILE still gets its (error) document; a refused
-            // directory has no files to stand for.
-            if !path.is_dir() {
+            // A refused FILE still gets its (error) document, under the name
+            // it was given; a refused directory has no files to stand for.
+            if !spelled.is_dir() {
                 out.push(Request {
-                    path: printed_path(&path, root),
+                    path: printed_path(&spelled, root),
                     target: Target::OutsideWorkspace,
                 });
             }
             continue;
         }
+        let path = requested_path(file, root);
         if path.is_dir() {
             let mut walked = Vec::new();
             let exclusions = prepared
