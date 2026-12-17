@@ -1121,6 +1121,51 @@ pub struct ScopeAtPosition {
     pub namespace_import_aliases: HashMap<Arc<str>, NamespaceImportAlias>,
 }
 
+#[cfg(test)]
+impl ScopeAtPosition {
+    /// Every field rendered in a fixed order, for equivalence oracles that
+    /// compare two resolutions of the same position.
+    pub(crate) fn equivalence_fingerprint(&self) -> String {
+        fn sorted<T: std::fmt::Debug>(items: impl IntoIterator<Item = T>) -> Vec<String> {
+            let mut rendered: Vec<String> = items.into_iter().map(|i| format!("{i:?}")).collect();
+            rendered.sort();
+            rendered
+        }
+        let environments: Vec<_> = self
+            .named_search_path
+            .environments
+            .iter()
+            .map(|(name, bindings)| (name, sorted(bindings)))
+            .collect();
+        format!(
+            "symbols={:?}\nnamed_search_path={:?} projected={:?}\nremoved={:?}\nchain={:?}\n\
+             prefix_names={:?}\nvisible={:?}\ndepth={:?}\ninherited={:?}\nloaded={:?}\n\
+             attached={:?}\ntargets_loaded={:?}\ntargets_attached={:?}\norigins={:?}\n\
+             aliases={:?}\ndeferred={}",
+            sorted(&self.symbols),
+            environments,
+            sorted(&self.named_search_path.projected_names),
+            sorted(&self.removed_names),
+            self.chain,
+            sorted(&self.parent_prefix_symbol_names),
+            sorted(&self.visible_positions),
+            self.depth_exceeded,
+            sorted(&self.inherited_packages),
+            sorted(&self.loaded_packages),
+            sorted(&self.attached_packages),
+            sorted(&self.targets_only_loaded_packages),
+            sorted(&self.targets_only_attached_packages),
+            sorted(
+                self.package_origins
+                    .iter()
+                    .map(|(package, origins)| (package, sorted(origins)))
+            ),
+            sorted(&self.namespace_import_aliases),
+            self.contributions_deferred,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct NamedSearchPath {
     /// Search order, closest environment first.
@@ -1175,6 +1220,11 @@ impl NamedSearchPath {
 
     fn is_projected(&self, name: &str) -> bool {
         self.projected_names.contains(name)
+    }
+
+    /// No attached environment and no projected fallback names.
+    fn is_empty(&self) -> bool {
+        self.environments.is_empty() && self.projected_names.is_empty()
     }
 
     fn project_fallbacks(&mut self, symbols: &mut HashMap<Arc<str>, ScopedSymbol>) {
@@ -1794,6 +1844,13 @@ pub(crate) struct ForwardChildMemo {
     /// re-walking the contributing set on every consult. The member list is used
     /// to gate the cache on visited-contamination (see the EOF hook).
     standalone_closures: HashMap<Url, (u64, std::sync::Arc<Vec<Url>>)>,
+    /// EOF scopes of `tar_source()` batch members that read nothing from the
+    /// batch's rolling state, keyed by member and then by slot
+    /// `2 * hoist_globals + execution_order`. See [`TarMemberInputs::Shared`]:
+    /// such a member's effect is the same at every ordinal cutoff and under
+    /// every driver, so one query resolves it once however many incoming tar
+    /// edges reach it.
+    tar_members: HashMap<Url, [Option<Arc<ScopeAtPosition>>; 4]>,
 }
 
 /// Cyclic paths depend on the full visited map, including the position
@@ -8973,6 +9030,160 @@ impl SourceBindingMerge<'_> {
     }
 }
 
+/// How much of a `tar_source()` batch's rolling state one member can observe.
+///
+/// A member runs with an explicit prefix holding every earlier sibling's
+/// bindings. Copying that prefix into the member and back out costs time
+/// linear in the batch so far, which makes a batch quadratic. A member that
+/// cannot read those bindings is resolved without them. The batch loop then
+/// applies exactly the same effects, because it keeps only bindings the member
+/// produced and skips every prefix binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TarMemberInputs {
+    /// The member may read inherited bindings: it gets the full prefix.
+    Full,
+    /// The member reads inherited packages and the ancestor path but no
+    /// binding. Its top level holds only definitions, function frames,
+    /// removals and package loads, none of which consult existing bindings
+    /// (`Def` and parameters overwrite, `rm()` records the name either way),
+    /// and no named search path is attached, so no fallback projection can
+    /// depend on which names the prefix held.
+    PackagesOnly,
+    /// As `PackagesOnly`, and the member reads no package state, no ancestor
+    /// path and no cyclic work budget either: it has no package load, no
+    /// conditional Shiny helper scope and no targets worker packages, it is
+    /// absent from the ancestor path and outside every scope-lending cycle. Its
+    /// EOF scope is resolved with an empty prefix and shared through
+    /// [`ForwardChildMemo`] by every ordinal cutoff and driver in one query.
+    /// Prefix packages it would otherwise carry are already in the rolling
+    /// state, so the batch loop treats them as no-ops either way.
+    Shared,
+}
+
+/// Test-only oracle for [`TarMemberInputs`]. Members under a registered URI
+/// prefix can be forced to `Full`, which is how every member resolved before
+/// the classification existed, and members under a registered prefix that
+/// were classified below `Full` are counted, so an equivalence test can show
+/// that the cheaper paths actually ran. Keyed by prefix so concurrent tests on
+/// other workspaces are unaffected.
+#[cfg(test)]
+pub(crate) mod tar_member_oracle {
+    use std::sync::Mutex;
+
+    /// `(URI prefix, force every member to Full, members classified below Full)`.
+    static ROOTS: Mutex<Vec<(String, bool, usize)>> = Mutex::new(Vec::new());
+
+    fn with_entry<T>(uri: &str, f: impl FnOnce(&mut (String, bool, usize)) -> T) -> Option<T> {
+        let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+        roots
+            .iter_mut()
+            .find(|(prefix, _, _)| uri.starts_with(prefix.as_str()))
+            .map(f)
+    }
+
+    pub(crate) fn register(prefix: &str) {
+        ROOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((prefix.to_owned(), false, 0));
+    }
+
+    pub(crate) fn unregister(prefix: &str) {
+        ROOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(registered, _, _)| registered != prefix);
+    }
+
+    pub(crate) fn set_force_full(prefix: &str, force: bool) {
+        with_entry(prefix, |entry| entry.1 = force);
+    }
+
+    pub(crate) fn non_full(prefix: &str) -> usize {
+        with_entry(prefix, |entry| entry.2).unwrap_or(0)
+    }
+
+    pub(super) fn force_full(uri: &str) -> bool {
+        with_entry(uri, |entry| entry.1).unwrap_or(false)
+    }
+
+    pub(super) fn record_non_full(uri: &str) {
+        with_entry(uri, |entry| entry.2 += 1);
+    }
+}
+
+/// Classify a non-standalone batch member. See [`TarMemberInputs`].
+fn tar_member_inputs<F, G>(
+    child_uri: &Url,
+    get_artifacts: &F,
+    get_metadata: &G,
+    graph: &super::dependency::DependencyGraph,
+    ancestor_visited: &HashMap<Url, (u32, u32)>,
+    rolling_named_search_path: &NamedSearchPath,
+) -> TarMemberInputs
+where
+    F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
+    G: Fn(&Url) -> Option<std::sync::Arc<super::types::CrossFileMetadata>>,
+{
+    #[cfg(test)]
+    if tar_member_oracle::force_full(child_uri.as_str()) {
+        return TarMemberInputs::Full;
+    }
+    let inputs = classify_tar_member_inputs(
+        child_uri,
+        get_artifacts,
+        get_metadata,
+        graph,
+        ancestor_visited,
+        rolling_named_search_path,
+    );
+    #[cfg(test)]
+    if inputs != TarMemberInputs::Full {
+        tar_member_oracle::record_non_full(child_uri.as_str());
+    }
+    inputs
+}
+
+fn classify_tar_member_inputs<F, G>(
+    child_uri: &Url,
+    get_artifacts: &F,
+    get_metadata: &G,
+    graph: &super::dependency::DependencyGraph,
+    ancestor_visited: &HashMap<Url, (u32, u32)>,
+    rolling_named_search_path: &NamedSearchPath,
+) -> TarMemberInputs
+where
+    F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
+    G: Fn(&Url) -> Option<std::sync::Arc<super::types::CrossFileMetadata>>,
+{
+    if !rolling_named_search_path.is_empty() {
+        return TarMemberInputs::Full;
+    }
+    let Some(artifacts) = get_artifacts(child_uri) else {
+        return TarMemberInputs::Full;
+    };
+    let mut loads_packages = false;
+    for event in &artifacts.timeline {
+        match event {
+            ScopeEvent::Def { .. }
+            | ScopeEvent::FunctionScope { .. }
+            | ScopeEvent::Removal { .. } => {}
+            ScopeEvent::PackageLoad { .. } => loads_packages = true,
+            _ => return TarMemberInputs::Full,
+        }
+    }
+    if loads_packages
+        || !artifacts.conditional_shiny_deferred_scopes.is_empty()
+        || ancestor_visited.contains_key(child_uri)
+        || get_metadata(child_uri).is_some_and(|m| !m.targets_pipeline_packages.is_empty())
+        || graph.scope_cyclic_files().contains(child_uri)
+    {
+        TarMemberInputs::PackagesOnly
+    } else {
+        TarMemberInputs::Shared
+    }
+}
+
 /// Resolve one ordered `tar_source()` batch without walking a member's
 /// backward parents.
 ///
@@ -8985,6 +9196,15 @@ impl SourceBindingMerge<'_> {
 /// URI-keyed caches do not encode. Each member gets its own fork of the same
 /// ancestor `visited` snapshot; member-local visits never suppress a later
 /// sibling.
+///
+/// Cost: every member query re-runs the batch up to its own ordinal, once per
+/// incoming tar edge, so a member that copied the whole rolling prefix made
+/// checking a batch of `n` scripts cubic in `n`. [`TarMemberInputs`] lets a
+/// member that cannot read earlier siblings' bindings skip that copy, and
+/// lets one that reads no rolling state at all be resolved once per query.
+/// A member that may read bindings (a top-level `source()`, nested batch,
+/// `data()`, declaration or selective import, or any member once a named
+/// search path is attached) still gets the full prefix.
 #[allow(clippy::too_many_arguments)]
 fn resolve_tar_batch_contribution<F, G>(
     parent_uri: &Url,
@@ -9073,76 +9293,128 @@ where
             continue;
         }
 
-        let child_is_standalone = get_metadata(&child_uri).is_some_and(|m| m.standalone);
-        let child_ctx = build_forward_child_path_context(
-            &child_uri,
-            child_is_standalone,
-            source.chdir,
-            parent_path_ctx,
-            workspace_root,
-            get_metadata,
-        );
-
-        let member_prefix = if child_is_standalone {
-            Arc::new(ParentPrefix::default())
+        // Only a member already classified `Shared` in this query has an
+        // entry. Its file-level conditions are fixed for the query, so a
+        // hit needs only the two conditions that vary between calls.
+        let memo_slot =
+            usize::from(hoist_globals) * 2 + usize::from(merge_policy.is_execution_order());
+        let memoized =
+            if rolling_named_search_path.is_empty() && !ancestor_visited.contains_key(&child_uri) {
+                forward_child_memo
+                    .borrow()
+                    .tar_members
+                    .get(&child_uri)
+                    .and_then(|slots| slots[memo_slot].clone())
+            } else {
+                None
+            };
+        let member_scope = if let Some(memoized) = memoized {
+            memoized
         } else {
-            Arc::new(ParentPrefix {
-                symbols: rolling_symbols.clone(),
-                named_search_path: rolling_named_search_path.clone(),
-                inherited_packages: rolling_packages.clone(),
-                attached_packages: rolling_attached_packages.clone(),
-                targets_only_loaded_packages: rolling_targets_only_loaded.clone(),
-                targets_only_attached_packages: rolling_targets_only_attached.clone(),
-                package_origins: rolling_origins.clone(),
-                ..ParentPrefix::default()
-            })
+            let child_is_standalone = get_metadata(&child_uri).is_some_and(|m| m.standalone);
+            let child_ctx = build_forward_child_path_context(
+                &child_uri,
+                child_is_standalone,
+                source.chdir,
+                parent_path_ctx,
+                workspace_root,
+                get_metadata,
+            );
+            let inputs = if child_is_standalone {
+                TarMemberInputs::Full
+            } else {
+                tar_member_inputs(
+                    &child_uri,
+                    get_artifacts,
+                    get_metadata,
+                    graph,
+                    ancestor_visited,
+                    &rolling_named_search_path,
+                )
+            };
+            // A standalone member never inherits the batch's state. A member
+            // classified below `Full` cannot read the rolling symbols, so it
+            // runs without them; a `Shared` one reads no rolling state at all.
+            let member_prefix = match inputs {
+                _ if child_is_standalone => Arc::new(ParentPrefix::default()),
+                TarMemberInputs::Shared => Arc::new(ParentPrefix::default()),
+                TarMemberInputs::PackagesOnly | TarMemberInputs::Full => Arc::new(ParentPrefix {
+                    symbols: if inputs == TarMemberInputs::Full {
+                        rolling_symbols.clone()
+                    } else {
+                        HashMap::new()
+                    },
+                    named_search_path: rolling_named_search_path.clone(),
+                    inherited_packages: rolling_packages.clone(),
+                    attached_packages: rolling_attached_packages.clone(),
+                    targets_only_loaded_packages: rolling_targets_only_loaded.clone(),
+                    targets_only_attached_packages: rolling_targets_only_attached.clone(),
+                    package_origins: rolling_origins.clone(),
+                    ..ParentPrefix::default()
+                }),
+            };
+            let child_provider = if child_is_standalone {
+                None
+            } else {
+                data_alias_provider
+            };
+            let child_selective_provider = if child_is_standalone {
+                None
+            } else {
+                selective_import_provider
+            };
+            // A `Shared` member is absent from `ancestor_visited` and reads
+            // the map only at its own revisit guard, so an empty map is
+            // equivalent and spares a clone per member.
+            let mut member_visited = if inputs == TarMemberInputs::Shared {
+                HashMap::new()
+            } else {
+                ancestor_visited.clone()
+            };
+            // A fresh memo has no standalone-cache context. Passing
+            // `isolate_forward_source_visits = false` below also keeps every
+            // ordinary descendant off ForwardChildMemo for this batch execution.
+            let member_forward_memo = ForwardChildMemo::isolated(forward_child_memo);
+            let empty_packages = HashSet::new();
+            let resolved = Arc::new(scope_at_position_with_graph_recursive(
+                &child_uri,
+                u32::MAX,
+                u32::MAX,
+                get_artifacts,
+                get_metadata,
+                graph,
+                workspace_root,
+                child_ctx,
+                max_depth,
+                current_depth + 1,
+                &mut member_visited,
+                &empty_packages,
+                &empty_packages,
+                false,
+                base_exports,
+                hoist_globals,
+                backward_dep_mode,
+                is_cancelled,
+                false,
+                Some(&member_prefix),
+                None,
+                None,
+                child_provider,
+                child_selective_provider,
+                true,
+                None,
+                &member_forward_memo,
+                merge_policy,
+            ));
+            if inputs == TarMemberInputs::Shared && !is_cancelled() {
+                forward_child_memo
+                    .borrow_mut()
+                    .tar_members
+                    .entry(child_uri.clone())
+                    .or_default()[memo_slot] = Some(resolved.clone());
+            }
+            resolved
         };
-        let child_provider = if child_is_standalone {
-            None
-        } else {
-            data_alias_provider
-        };
-        let child_selective_provider = if child_is_standalone {
-            None
-        } else {
-            selective_import_provider
-        };
-        let mut member_visited = ancestor_visited.clone();
-        // A fresh memo has no standalone-cache context. Passing
-        // `isolate_forward_source_visits = false` below also keeps every
-        // ordinary descendant off ForwardChildMemo for this batch execution.
-        let member_forward_memo = ForwardChildMemo::isolated(forward_child_memo);
-        let empty_packages = HashSet::new();
-        let member_scope = scope_at_position_with_graph_recursive(
-            &child_uri,
-            u32::MAX,
-            u32::MAX,
-            get_artifacts,
-            get_metadata,
-            graph,
-            workspace_root,
-            child_ctx,
-            max_depth,
-            current_depth + 1,
-            &mut member_visited,
-            &empty_packages,
-            &empty_packages,
-            false,
-            base_exports,
-            hoist_globals,
-            backward_dep_mode,
-            is_cancelled,
-            false,
-            Some(&member_prefix),
-            None,
-            None,
-            child_provider,
-            child_selective_provider,
-            true,
-            None,
-            &member_forward_memo,
-            merge_policy,
-        );
 
         extend_visible_positions(
             &mut contribution.visible_positions,
@@ -9182,48 +9454,44 @@ where
         // produced by executing this member. Named-search-path projections stay
         // visible to later members through `rolling_named_search_path`, but remain
         // attached fallbacks rather than becoming lexical batch contributions.
-        for (name, symbol) in member_scope.symbols {
-            if member_scope.parent_prefix_symbol_names.contains(&name)
-                || member_scope.named_search_path.is_projected(&name)
+        for (name, symbol) in &member_scope.symbols {
+            if member_scope.parent_prefix_symbol_names.contains(name)
+                || member_scope.named_search_path.is_projected(name)
             {
                 continue;
             }
             rolling_symbols.insert(name.clone(), symbol.clone());
-            contribution.removed_names.remove(&name);
-            contribution.symbols.insert(name, symbol);
+            contribution.removed_names.remove(name);
+            contribution.symbols.insert(name.clone(), symbol.clone());
         }
 
         // Only packages attached while executing the member are new batch
         // effects. Their origin remains the loading member (or its descendant),
         // never the batch parent, so same-file leak filtering stays sound.
-        for package in member_scope.loaded_packages {
-            if member_scope.targets_only_loaded_packages.contains(&package) {
+        for package in &member_scope.loaded_packages {
+            if member_scope.targets_only_loaded_packages.contains(package) {
                 continue;
             }
-            rolling_targets_only_loaded.remove(&package);
+            rolling_targets_only_loaded.remove(package);
             rolling_packages.insert(package.clone());
             contribution.packages.insert(package.clone());
+            propagate_package_origins(&member_scope.package_origins, package, &mut rolling_origins);
             propagate_package_origins(
                 &member_scope.package_origins,
-                &package,
-                &mut rolling_origins,
-            );
-            propagate_package_origins(
-                &member_scope.package_origins,
-                &package,
+                package,
                 &mut contribution.package_origins,
             );
         }
-        for package in member_scope.attached_packages {
+        for package in &member_scope.attached_packages {
             if member_scope
                 .targets_only_attached_packages
-                .contains(&package)
+                .contains(package)
             {
                 continue;
             }
-            rolling_targets_only_attached.remove(&package);
+            rolling_targets_only_attached.remove(package);
             if rolling_attached_packages.insert(package.clone()) {
-                contribution.attached_packages.insert(package);
+                contribution.attached_packages.insert(package.clone());
             }
         }
     }
@@ -39342,11 +39610,106 @@ mod package_contribution_tests {
         for (ordinal, member) in members.iter().enumerate() {
             let name = format!("member_{ordinal}");
             assert!(scope.symbols.contains_key(name.as_str()));
+            // One read classifies the member (`TarMemberInputs`), one
+            // resolves it. Re-resolving per ordinal would read it far more.
             assert_eq!(
                 reads.borrow().get(member),
-                Some(&1),
-                "member {ordinal} must be resolved exactly once"
+                Some(&2),
+                "member {ordinal} must be classified and resolved exactly once"
             );
+        }
+    }
+
+    #[test]
+    fn tar_member_query_resolves_each_sibling_once_across_drivers() {
+        // Every driver's incoming tar edge re-runs the batch up to the queried
+        // member's ordinal. A sibling that reads no batch state must still be
+        // resolved once per query, not once per driver.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("R")).unwrap();
+        let root_uri = Url::from_directory_path(root).unwrap();
+        let mut metadata: HashMap<Url, Arc<super::super::types::CrossFileMetadata>> =
+            HashMap::new();
+        let mut artifacts: HashMap<Url, Arc<ScopeArtifacts>> = HashMap::new();
+        let mut members = Vec::new();
+        for ordinal in 0..16 {
+            let path = root.join(format!("R/{ordinal:02}.R"));
+            let code = format!("member_{ordinal} <- function() {ordinal}\n");
+            std::fs::write(&path, &code).unwrap();
+            let uri = Url::from_file_path(path).unwrap();
+            metadata.insert(
+                uri.clone(),
+                Arc::new(crate::cross_file::extract_metadata(&code)),
+            );
+            artifacts.insert(
+                uri.clone(),
+                Arc::new(compute_artifacts(&uri, &parse_r(&code), &code)),
+            );
+            members.push(uri);
+        }
+        let mut graph = super::super::dependency::DependencyGraph::new();
+        let drivers = 8;
+        for driver in 0..drivers {
+            std::fs::create_dir(root.join(format!("d{driver}"))).unwrap();
+            let path = root.join(format!("d{driver}/run.R"));
+            let code = format!("own_{driver} <- 1\ntargets::tar_source(\"../R\")\n");
+            std::fs::write(&path, &code).unwrap();
+            let uri = Url::from_file_path(path).unwrap();
+            let mut driver_metadata = crate::cross_file::extract_metadata(&code);
+            crate::cross_file::tar_source::finalize_tar_source_requests(
+                &mut driver_metadata,
+                &uri,
+                Some(&root_uri),
+            );
+            artifacts.insert(
+                uri.clone(),
+                Arc::new(compute_artifacts_with_metadata(
+                    &uri,
+                    &parse_r(&code),
+                    &code,
+                    Some(&driver_metadata),
+                )),
+            );
+            graph.update_file(&uri, &driver_metadata, Some(&root_uri), |_| None);
+            metadata.insert(uri, Arc::new(driver_metadata));
+        }
+        let queried = members.last().unwrap().clone();
+        let reads = std::cell::RefCell::new(HashMap::<Url, usize>::new());
+        let get_artifacts = |uri: &Url| {
+            *reads.borrow_mut().entry(uri.clone()).or_default() += 1;
+            artifacts.get(uri).cloned()
+        };
+        let scope = scope_at_position_with_graph(
+            &queried,
+            u32::MAX,
+            u32::MAX,
+            &get_artifacts,
+            &|uri| metadata.get(uri).cloned(),
+            &graph,
+            Some(&root_uri),
+            64,
+            &HashSet::new(),
+            false,
+            super::super::config::BackwardDependencyMode::Auto,
+            &|| false,
+            None,
+            None,
+        );
+        for (ordinal, member) in members.iter().enumerate().take(members.len() - 1) {
+            assert!(
+                scope
+                    .symbols
+                    .contains_key(format!("member_{ordinal}").as_str())
+            );
+            let count = reads.borrow().get(member).copied().unwrap_or(0);
+            assert!(
+                count <= 2,
+                "member {ordinal} was read {count} times for {drivers} drivers"
+            );
+        }
+        for driver in 0..drivers {
+            assert!(scope.symbols.contains_key(format!("own_{driver}").as_str()));
         }
     }
 
