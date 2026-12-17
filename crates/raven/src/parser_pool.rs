@@ -40,7 +40,9 @@ pub(crate) enum NestingError {
     /// never parsed; see [`check_brackets`].
     Brackets { depth: usize, limit: usize },
     /// Parsing the `bytes` bytes of text took more work than its budget
-    /// allows, so the parse was stopped; see [`parse_within_budget`].
+    /// allows, so the parse was stopped (see [`parse_within_budget`]), or
+    /// would have, rereading the text at raw strings with no terminator, so
+    /// it never started (see [`check_raw_strings`]).
     Work { bytes: usize },
 }
 
@@ -84,7 +86,9 @@ pub(crate) fn parse_r_with_old_tree(
 
 /// Parse R `text` with a parser of its own, refusing what the parser cannot
 /// finish in bounded time: brackets nested past [`MAX_OPEN_BRACKETS`]
-/// ([`check_brackets`]), and any parse that outgrows [`work_budget`].
+/// ([`check_brackets`]), raw strings with no terminator that the scanner
+/// would reread past [`raw_string_budget`] ([`check_raw_strings`]), and any
+/// parse that outgrows [`work_budget`].
 ///
 /// After a syntax error, tree-sitter-r can skip a closer without popping its
 /// opener, so text whose every line nests one bracket deep can still fill the
@@ -111,6 +115,7 @@ pub(crate) fn parse_within_budget(
     old_tree: Option<&Tree>,
 ) -> Result<Tree, NestingError> {
     check_brackets(text)?;
+    check_raw_strings(text)?;
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_r::LANGUAGE.into())
@@ -310,6 +315,88 @@ pub(crate) fn check_brackets(text: &str) -> Result<(), NestingError> {
     Ok(())
 }
 
+/// Refuse `text` before parsing when tree-sitter-r's scanner would spend
+/// more than [`raw_string_budget`] rereading it at raw strings with no
+/// terminator.
+///
+/// At every `r"(`, `R'[`, `r"-{`, and the like where the parser tries a raw
+/// string, the scanner reads ahead to the end of the text for the terminator.
+/// With none, it fails, and the parser reads `r` and an ordinary string, so
+/// each such opener costs a read of the rest of the file, and thousands of
+/// them make the parse quadratic. The scanner allocates nothing, so
+/// [`work_budget`] never sees this.
+///
+/// Where the parser tries a raw string depends on context that no pre-scan
+/// models exactly: in a formal list `r` is a parameter name, after a number
+/// `r` starts a new token, and a misread quote swaps strings and code. So
+/// every `r` or `R` before a quote, dashes, and an opening bracket is
+/// counted, wherever it is, including inside strings, comments, and closed
+/// raw strings. That over-counts only openers with no terminator anywhere
+/// after them, which ordinary code does not hold in numbers that matter.
+pub(crate) fn check_raw_strings(text: &str) -> Result<(), NestingError> {
+    if unterminated_raw_string_reread(text.as_bytes()) > raw_string_budget(text.len()) {
+        return Err(NestingError::Work { bytes: text.len() });
+    }
+    Ok(())
+}
+
+/// The bytes after every raw-string opener in `bytes` that has no
+/// terminator after it, wherever the opener is.
+///
+/// An opener has a terminator after it exactly when the last terminator of
+/// its kind (quote, closing bracket, and dash count) lies after its body.
+/// Each kind's last terminator is found once, searching backwards from the
+/// end of the text and stopping at the first opener of that kind, since
+/// later openers lie further on. Every opener spends its dashes plus four
+/// bytes, so `n` bytes of text hold `O(sqrt(n))` kinds, and these searches
+/// cost `O(n sqrt(n))` at worst. In practice a file has a handful of kinds,
+/// and text with no `r` or `R` before a quote costs one pass over its quotes.
+fn unterminated_raw_string_reread(bytes: &[u8]) -> u64 {
+    let mut last_terminator = std::collections::HashMap::new();
+    let mut reread = 0u64;
+    for quote in memchr::memchr2_iter(b'"', b'\'', bytes) {
+        if quote == 0 || !matches!(bytes[quote - 1], b'r' | b'R') {
+            continue;
+        }
+        let Some(opener) = Opener::at(bytes, quote - 1) else {
+            continue;
+        };
+        let last = *last_terminator.entry(opener.key).or_insert_with(|| {
+            let (_, closer, _) = opener.key;
+            let from = opener.body.min(bytes.len());
+            let mut end = bytes.len();
+            loop {
+                match memchr::memrchr(closer, &bytes[from..end]) {
+                    Some(offset) if terminator_at(bytes, from + offset, opener.key) => {
+                        break Some(from + offset);
+                    }
+                    Some(offset) => end = from + offset,
+                    None => break None,
+                }
+            }
+        });
+        if last.is_none_or(|last| last < opener.body) {
+            reread = reread.saturating_add(bytes.len().saturating_sub(opener.body) as u64);
+        }
+    }
+    reread
+}
+
+/// Bytes tree-sitter-r's scanner may reread at raw strings with no
+/// terminator, as [`unterminated_raw_string_reread`] counts them, while
+/// parsing `len` bytes of R: 32 MiB, plus 16 per byte of text.
+///
+/// `r"("` on 40,000 lines took 19 seconds to parse in a release build, at
+/// about 4 ns per byte reread, so 32 MiB is about 0.13 seconds of rereading.
+/// The per-byte term means text with at most 16 unterminated openers, counted
+/// wherever they appear, is never refused, whatever its length: a raw string
+/// typed into a large file, before its terminator, rereads that file once.
+fn raw_string_budget(len: usize) -> u64 {
+    const BASE: u64 = 32 << 20;
+    const PER_BYTE: u64 = 16;
+    BASE.saturating_add(PER_BYTE.saturating_mul(len as u64))
+}
+
 /// Whether `text` has an `r` or `R` right before a quote, at its start or
 /// after a byte that cannot end a word. Only there can [`bracket_scan`] open a
 /// raw string: [`RawStrings::end`] needs the quote, and the scan tries no `r`
@@ -500,6 +587,37 @@ impl RawStrings {
     /// just past it. `None` when no raw string opens there or it is never
     /// closed; the parser then reads `r` and, after it, an ordinary string.
     fn end(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
+        let Opener { key, body } = Opener::at(bytes, start)?;
+        if self.unclosed.contains(&key) {
+            return None;
+        }
+        let (_, closer, dashes) = key;
+        let mut i = body;
+        while i < bytes.len() {
+            i = memchr_from(bytes, i, closer);
+            if terminator_at(bytes, i, key) {
+                let end = i + 1 + dashes + 1;
+                self.searched += end - body;
+                return Some(end);
+            }
+            i += 1;
+        }
+        self.searched += bytes.len().saturating_sub(body);
+        self.unclosed.insert(key);
+        None
+    }
+}
+
+/// A raw-string opener: its terminator's `(quote, closing bracket, dashes)`,
+/// and where its body starts.
+struct Opener {
+    key: (u8, u8, usize),
+    body: usize,
+}
+
+impl Opener {
+    /// The opener at `start` (on its `r` or `R`), if one is there.
+    fn at(bytes: &[u8], start: usize) -> Option<Self> {
         let quote = *bytes.get(start + 1).filter(|&&q| q == b'"' || q == b'\'')?;
         let dashes = bytes[start + 2..]
             .iter()
@@ -512,30 +630,23 @@ impl RawStrings {
             b'{' => b'}',
             _ => return None,
         };
-        let key = (quote, closer, dashes);
-        if self.unclosed.contains(&key) {
-            return None;
-        }
-        let mut i = body;
-        while i < bytes.len() {
-            i = memchr_from(bytes, i, closer);
-            let after = i + 1;
-            if after + dashes < bytes.len()
-                && bytes[after..after + dashes]
-                    .iter()
-                    .all(|&byte| byte == b'-')
-                && bytes[after + dashes] == quote
-            {
-                let end = after + dashes + 1;
-                self.searched += end - body;
-                return Some(end);
-            }
-            i = after;
-        }
-        self.searched += bytes.len().saturating_sub(body);
-        self.unclosed.insert(key);
-        None
+        Some(Self {
+            key: (quote, closer, dashes),
+            body,
+        })
     }
+}
+
+/// Whether the terminator `key` starts at `i`: its closing bracket, its
+/// dashes, and its quote.
+fn terminator_at(bytes: &[u8], i: usize, (quote, closer, dashes): (u8, u8, usize)) -> bool {
+    let after = i + 1;
+    after + dashes < bytes.len()
+        && bytes[i] == closer
+        && bytes[after..after + dashes]
+            .iter()
+            .all(|&byte| byte == b'-')
+        && bytes[after + dashes] == quote
 }
 
 /// What [`walk_depth`] found, and how many nodes it visited to find it.
@@ -1065,6 +1176,151 @@ mod tests {
         };
         assert_eq!(check_brackets(&calls), Err(refused));
         assert_eq!(parse_r(&calls).unwrap_err(), refused);
+    }
+
+    /// The bytes [`check_raw_strings`] counts in `code`.
+    fn reread(code: &str) -> u64 {
+        unterminated_raw_string_reread(code.as_bytes())
+    }
+
+    /// `r"("` on `lines` lines.
+    fn unterminated_lines(lines: usize) -> String {
+        "r\"(\"\n".repeat(lines)
+    }
+
+    /// What the scanner rereads on [`unterminated_lines`]: the text after
+    /// each line's `r"(`.
+    fn unterminated_lines_reread(lines: usize) -> u64 {
+        let len = 5 * lines as u64;
+        (0..lines as u64).map(|line| len - (5 * line + 3)).sum()
+    }
+
+    /// No corpus file has a raw-string opener with no terminator after it.
+    #[test]
+    fn corpus_rereads_nothing_at_unterminated_raw_strings() {
+        let mut checked = 0;
+        for code in corpus() {
+            let head: String = code.chars().take(80).collect();
+            assert_eq!(reread(&code), 0, "{head}");
+            checked += 1;
+        }
+        assert!(checked > 50, "only {checked} files checked");
+    }
+
+    /// Each opener with no terminator after it is charged the bytes after
+    /// it, which the parser's scanner reads looking for one. Openers that are
+    /// closed cost nothing. Openers are counted wherever they are, inside
+    /// strings and comments and after a word too.
+    #[test]
+    fn unterminated_raw_strings_are_charged_the_bytes_after_them() {
+        for (code, charged) in [
+            ("", 0),
+            ("x <- r\"(a)\"; y <- R'[b]'; z <- r\"--{c}--\"\n", 0),
+            ("x <- \"r\" ( 1 )", 0),
+            // Unterminated: the bytes after the bracket.
+            ("r\"(", 0),
+            ("r\"( 12345", 6),
+            ("R'[ 12345", 6),
+            ("r\"--{ 12345", 6),
+            // `)-"` does not close a raw string opened with no dashes, and
+            // `]"` does not close `r"(`.
+            ("r\"( )-\" ]\"", 7),
+            // Counted wherever they are.
+            ("x <- 'r\"(' # r\"(\n", 9),
+            ("bar\"(\"", 1),
+            ("1r\"(\"", 1),
+            // A later terminator closes only the openers before it.
+            ("r\"( a )\" r\"( b", 2),
+        ] {
+            assert_eq!(reread(code), charged, "{code:?}");
+        }
+        // Each opener of the same kind is charged again.
+        for lines in [1, 2, 100] {
+            let text = unterminated_lines(lines);
+            assert_eq!(reread(&text), unterminated_lines_reread(lines));
+        }
+    }
+
+    /// The cutoff is a count of bytes, so it falls between two line counts.
+    /// Just under the budget the text is parsed; one more line is refused,
+    /// with the error a parse past its work budget gives.
+    #[test]
+    fn unterminated_raw_strings_past_the_budget_are_refused() {
+        let fits = |lines| {
+            unterminated_lines_reread(lines) <= raw_string_budget(unterminated_lines(lines).len())
+        };
+        let most = (1..).take_while(|&lines| fits(lines)).last().unwrap();
+        assert!((3000..4000).contains(&most), "{most}");
+
+        let under = unterminated_lines(most);
+        assert_eq!(reread(&under), unterminated_lines_reread(most));
+        assert!(check_raw_strings(&under).is_ok());
+        let over = unterminated_lines(most + 1);
+        assert_eq!(
+            check_raw_strings(&over),
+            Err(NestingError::Work { bytes: over.len() })
+        );
+        assert_eq!(
+            parse_r(&over).unwrap_err().to_string(),
+            format!(
+                "File is too costly to parse (parse work over the limit for a file of {} bytes)",
+                over.len()
+            )
+        );
+    }
+
+    /// Where the parser tries a raw string depends on context a pre-scan
+    /// does not model. In a formal list `r` is a parameter name, so the
+    /// parser tries no raw string at `function(r"(`, and tries each `r"[`
+    /// after it. After a number, `r` starts a token. A quote inside a raw
+    /// string puts a reading without raw strings out of step. Each opener is
+    /// counted all the same.
+    #[test]
+    fn unterminated_raw_strings_are_counted_whatever_their_context() {
+        let lines = |line: &str| line.repeat(5000);
+        for text in [
+            format!("function(r\"(\") {{\n{}# )\"\n", lines("r\"[\"\n")),
+            lines("1r\"(\"\n"),
+            format!(
+                "function(r'(') {{\ny <- r\"{{\"}}\"\n{}# )'\n",
+                lines("r\"-()\"\n")
+            ),
+        ] {
+            assert!(check_brackets(&text).is_ok());
+            assert_eq!(
+                check_raw_strings(&text),
+                Err(NestingError::Work { bytes: text.len() }),
+                "{}",
+                &text[..40]
+            );
+        }
+    }
+
+    /// A raw string typed into a large file, before its terminator, leaves
+    /// the file parsed, as do a few more: up to 16 are never refused, whatever
+    /// the file's length.
+    #[test]
+    fn a_few_unterminated_raw_strings_still_parse() {
+        let script: String = (0..400)
+            .map(|i| {
+                format!(
+                    "f{i} <- function(x, y = {i}) {{\n  z <- paste0(\"v\", x + y)\n  \
+                     lapply(seq_len(z), function(k) k^2)[[1]]\n}}\n"
+                )
+            })
+            .collect();
+        for openers in [1, 3] {
+            // Each closes its quote, so the next is read as an opener too.
+            let typed = "x <- r\"(a\"\n".repeat(openers);
+            let code = format!("{typed}{script}");
+            assert!(reread(&code) >= (openers * script.len()) as u64);
+            let tree = parse_r(&code).unwrap_or_else(|error| panic!("{openers}: {error}"));
+            let plain = with_parser(|parser| parser.parse(&code, None)).unwrap();
+            assert_eq!(tree.root_node().to_sexp(), plain.root_node().to_sexp());
+        }
+        for len in [0, 1 << 20, 1 << 30, usize::MAX / 32] {
+            assert!(16 * len as u64 <= raw_string_budget(len), "{len}");
+        }
     }
 
     /// The depth of `tree` from a walk of every node.

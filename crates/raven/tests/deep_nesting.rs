@@ -315,6 +315,61 @@ fn parse_past_its_work_budget_is_stopped_quickly() {
     );
 }
 
+/// At each `r"(`, tree-sitter-r's scanner searches to the end of the text
+/// for the raw string's terminator. With none, it fails, and the parser reads
+/// `r` and an ordinary string, so each opener rereads the rest of the file
+/// and the parse grows with the square of its length. The scanner allocates
+/// nothing, so the parse work budget never saw it: `raven check` on 40,000
+/// lines of `r"("` took 20 seconds in a release build, and 80,000 lines 77.
+/// The pre-scan now refuses the file.
+#[test]
+fn unterminated_raw_strings_are_refused_quickly() {
+    assert_refused_quickly(
+        "r\"(\"\n".repeat(80_000),
+        "File is too costly to parse (parse work over the limit for a file of 400000 bytes)",
+    );
+}
+
+/// In a formal list, `r` is a parameter name, so the parser reads no raw
+/// string at `function(r"(`, and tries every `r"[` after it. Read with raw
+/// strings, `r"(` runs to the final `)"`, which would hide those openers.
+#[test]
+fn unterminated_raw_strings_after_a_formal_named_r_are_refused_quickly() {
+    let source = format!("function(r\"(\") {{\n{}# )\"\n", "r\"[\"\n".repeat(80_000));
+    let message = format!(
+        "File is too costly to parse (parse work over the limit for a file of {} bytes)",
+        source.len()
+    );
+    assert_refused_quickly(source, &message);
+}
+
+/// After a number, `r` starts a new token, so the parser tries `r"(` there
+/// too, although a scan treating `1r` as one word would not.
+#[test]
+fn unterminated_raw_strings_after_numbers_are_refused_quickly() {
+    assert_refused_quickly(
+        "1r\"(\"\n".repeat(80_000),
+        "File is too costly to parse (parse work over the limit for a file of 480000 bytes)",
+    );
+}
+
+/// `r'(` in a formal list runs, as a raw string, to the final `)'`, and the
+/// quote inside `r"{"}"` puts a reading without raw strings out of step, so
+/// each line's `r` sits inside a string there. The parser still tries every
+/// `r"-(`.
+#[test]
+fn unterminated_raw_strings_hidden_from_both_readings_are_refused_quickly() {
+    let source = format!(
+        "function(r'(') {{\ny <- r\"{{\"}}\"\n{}# )'\n",
+        "r\"-()\"\n".repeat(80_000)
+    );
+    let message = format!(
+        "File is too costly to parse (parse work over the limit for a file of {} bytes)",
+        source.len()
+    );
+    assert_refused_quickly(source, &message);
+}
+
 /// `raven check` and the language server refuse `source`, nested 16,000
 /// brackets deep, within [`NESTED_CALLS_BUDGET`].
 fn assert_nested_calls_refused_quickly(source: String) {
