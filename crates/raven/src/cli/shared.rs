@@ -410,18 +410,13 @@ pub(crate) use eprintln_escaped;
 /// The LSP (`--stdio`) keeps plain `env_logger`: its stderr goes to the
 /// editor's log, not a terminal.
 pub fn init_cli_logger() {
-    struct EscapingLogger(env_logger::Logger);
-    impl log::Log for EscapingLogger {
-        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            self.0.enabled(metadata)
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            if !self.0.matches(record) {
-                return;
-            }
-            let message = record.args().to_string();
-            let escaped = escape_controls(&message);
-            self.0.log(
+    // Escape in the formatter, after `RUST_LOG` (including any `/regex`
+    // filter) has matched the original message.
+    env_logger::Builder::from_default_env()
+        .format(|buf, record| {
+            let escaped = escape_controls(&record.args().to_string()).into_owned();
+            env_logger::fmt::ConfigurableFormat::default().format(
+                buf,
                 &log::Record::builder()
                     .args(format_args!("{escaped}"))
                     .metadata(record.metadata().clone())
@@ -429,17 +424,9 @@ pub fn init_cli_logger() {
                     .file(record.file())
                     .line(record.line())
                     .build(),
-            );
-        }
-        fn flush(&self) {
-            self.0.flush()
-        }
-    }
-    let logger = env_logger::Builder::from_default_env().build();
-    let max_level = logger.filter();
-    if log::set_boxed_logger(Box::new(EscapingLogger(logger))).is_ok() {
-        log::set_max_level(max_level);
-    }
+            )
+        })
+        .init();
 }
 
 /// The text `raven` prints on stderr when a subcommand returns an error to

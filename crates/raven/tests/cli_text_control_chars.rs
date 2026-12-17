@@ -334,6 +334,28 @@ fn check_escapes_package_load_note_in_log_and_footer() {
     );
 }
 
+/// A `RUST_LOG` regex filter matches the message as logged, before
+/// escaping: a filter naming the raw escape byte still keeps the line.
+#[test]
+fn rust_log_regex_filter_matches_the_unescaped_message() {
+    let ws = workspace_with_duplicate_package();
+    let out = Command::new(raven_binary())
+        .current_dir(ws.path())
+        .args(["check", "--no-config", "--color", "never", "."])
+        .env("RUST_LOG", "warn/dup\x1b")
+        .env_remove("NO_COLOR")
+        .env_remove("FORCE_COLOR")
+        .output()
+        .expect("run raven");
+    let err = stderr(&out);
+    assert_no_raw_controls("check stderr", &err);
+    assert!(
+        err.contains("duplicate package record 'dup\\u{1b}[2J\\u{a}::error"),
+        "the filtered log line is missing:\n{}",
+        err.escape_debug()
+    );
+}
+
 /// With `--format json` the footer goes to stderr. It stays a block, the load
 /// note on a line of its own, while the package name in it is escaped.
 #[test]
