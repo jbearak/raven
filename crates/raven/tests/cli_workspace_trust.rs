@@ -882,8 +882,8 @@ fn untrusted_runs_do_not_read_modules_or_parents_outside_the_workspace() {
         ("imp.R", "g <- function() 2\n"),
         ("parent.R", "h <- function() 3\nsource(\"../ws/child.R\")\n"),
     ];
-    let trusted = run_with_outside_files(&ws_files, &outside, &["graph"]);
-    assert_eq!(trusted.matches("-> ").count(), 5, "{trusted}");
+    let baseline_graph = run_with_outside_files(&ws_files, &outside, &["graph"]);
+    assert_eq!(baseline_graph.matches("-> ").count(), 5, "{baseline_graph}");
     let graph = run_with_outside_files(&ws_files, &outside, &["--untrusted", "graph"]);
     assert!(!graph.contains("-> "), "{graph}");
     let check = run_with_outside_files(&ws_files, &outside, &["--untrusted", "check"]);
