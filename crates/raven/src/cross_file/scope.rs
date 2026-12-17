@@ -9123,7 +9123,9 @@ enum TarMemberOrigins {
     /// Only its own, though resolving it with the full prefix would have
     /// echoed the rolling ones (a `PackagesOnly` or `Shared` member).
     Omitted,
-    /// Only its own, exactly as with the full prefix (a standalone member).
+    /// Only its own, exactly as with the full prefix: a standalone member, or
+    /// one already on the ancestor path, whose revisit skips STEP 1 and so
+    /// never receives the prefix.
     Own,
 }
 
@@ -9443,7 +9445,10 @@ where
                     .entry(child_uri.clone())
                     .or_default()[memo_slot] = Some(resolved.clone());
             }
-            let origins = if child_is_standalone {
+            // A member already on the ancestor path is a revisit at a wider
+            // position (or a rejected one), which skips STEP 1, so it never
+            // receives the prefix and echoes no rolling origin.
+            let origins = if child_is_standalone || ancestor_visited.contains_key(&child_uri) {
                 TarMemberOrigins::Own
             } else if inputs == TarMemberInputs::Full {
                 TarMemberOrigins::Echoed
@@ -39717,6 +39722,9 @@ mod package_contribution_tests {
         // Pre-batch origins, a standalone load, cheaper-path loads before and
         // after a full-prefix member, a first load of a package only the
         // initial scope had, and removals of inherited and member bindings.
+        // The second pass puts two members on the ancestor path at a narrow
+        // position: a revisit skips STEP 1, so neither receives the prefix,
+        // whether or not it would have been given the full one.
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir(root.join("R")).unwrap();
@@ -39729,6 +39737,7 @@ mod package_contribution_tests {
             ("02.R", "# raven: standalone\nlibrary(tools)\ns02 <- 1\n"),
             ("03.R", "library(tools)\nlibrary(stats)\nrm(init_sym)\n"),
             ("04.R", "x04 <- f01()\nrm(f01)\n"),
+            ("045.R", "# raven: var d045\nlibrary(utils)\n"),
             (
                 "05.R",
                 "# raven: var d05\n# raven: var x04\nlibrary(tools)\nf01 <- 5\n",
@@ -39739,6 +39748,7 @@ mod package_contribution_tests {
                 "g07 <- function() { library(utils) }\nlibrary(utils)\n",
             ),
             ("08.R", "x08 <- d05\n"),
+            ("09.R", "library(grDevices)\n"),
         ];
         for (name, code) in members {
             let path = root.join("R").join(name);
@@ -39802,7 +39812,7 @@ mod package_contribution_tests {
                 is_declared: false,
             },
         );
-        for package in ["tools", "utils"] {
+        for package in ["tools", "utils", "grDevices"] {
             initial.loaded_packages.insert(package.to_owned());
             initial
                 .package_origins
@@ -39812,10 +39822,15 @@ mod package_contribution_tests {
         }
         let get_artifacts = |uri: &Url| artifacts.get(uri).cloned();
         let get_metadata = |uri: &Url| metadata.get(uri).cloned();
-        let visited: HashMap<Url, (u32, u32)> = [(parent_uri.clone(), (u32::MAX, u32::MAX))]
+        let parent_visited: HashMap<Url, (u32, u32)> = [(parent_uri.clone(), (u32::MAX, u32::MAX))]
             .into_iter()
             .collect();
-        let resolve = || {
+        let mut revisit_visited = parent_visited.clone();
+        for name in ["045.R", "09.R"] {
+            let uri = Url::from_file_path(root.join("R").join(name)).unwrap();
+            revisit_visited.insert(uri, (0, 0));
+        }
+        let resolve = |visited: &HashMap<Url, (u32, u32)>| {
             let memo = std::cell::RefCell::new(ForwardChildMemo::default());
             resolve_tar_batch_contribution(
                 &parent_uri,
@@ -39828,7 +39843,7 @@ mod package_contribution_tests {
                 None,
                 10,
                 0,
-                &visited,
+                visited,
                 &HashSet::new(),
                 false,
                 super::super::config::BackwardDependencyMode::Auto,
@@ -39840,15 +39855,20 @@ mod package_contribution_tests {
             )
             .equivalence_fingerprint()
         };
-        super::tar_member_oracle::register(root_uri.as_str());
-        let normal = resolve();
-        let cheaper = super::tar_member_oracle::non_full(root_uri.as_str());
-        super::tar_member_oracle::set_force_full(root_uri.as_str(), true);
-        let full = resolve();
-        super::tar_member_oracle::unregister(root_uri.as_str());
-        assert!(cheaper >= 5, "only {cheaper} members took a cheaper path");
-        assert_eq!(normal, full);
-        assert!(normal.contains("/pre.R"), "{normal}");
+        for (case, visited) in [("plain", &parent_visited), ("revisit", &revisit_visited)] {
+            super::tar_member_oracle::register(root_uri.as_str());
+            let normal = resolve(visited);
+            let cheaper = super::tar_member_oracle::non_full(root_uri.as_str());
+            super::tar_member_oracle::set_force_full(root_uri.as_str(), true);
+            let full = resolve(visited);
+            super::tar_member_oracle::unregister(root_uri.as_str());
+            assert!(
+                cheaper >= 5,
+                "{case}: only {cheaper} members took a cheaper path"
+            );
+            assert_eq!(normal, full, "{case}");
+            assert!(normal.contains("/pre.R"), "{case}: {normal}");
+        }
     }
 
     #[test]
