@@ -4986,7 +4986,7 @@ impl<'a> SymbolExtractor<'a> {
             .unwrap_or_else(|| (node.end_position(), node.end_byte()));
         let body_is_braced =
             body.is_some_and(|body| matches!(body.kind(), "brace_list" | "block_statement"));
-        let raw_header = extract_header(node, self.text);
+        let raw_header = extract_loop_header(node, self.text);
         let header = raw_header
             .trim()
             .trim_end_matches('{')
@@ -5050,10 +5050,6 @@ impl HierarchyBuilder {
 
     fn position_leq(lhs: Position, rhs: Position) -> bool {
         lhs.line < rhs.line || (lhs.line == rhs.line && lhs.character <= rhs.character)
-    }
-
-    fn range_contains_position(range: &Range, position: Position) -> bool {
-        Self::position_leq(range.start, position) && Self::position_leq(position, range.end)
     }
 
     fn is_section_container_boundary(symbol: &RawSymbol) -> bool {
@@ -5214,32 +5210,47 @@ impl HierarchyBuilder {
             }
         }
 
-        let section_starts: Vec<(usize, Position)> = section_indices
+        // Clamp each section to the function, loop, or Stan/JAGS block that
+        // contains its start: the smallest end among the boundaries whose range
+        // contains the start position. One sweep over the section starts in
+        // position order keeps the open boundaries in a min-heap by end, so a
+        // file of many sections does not test every symbol for every section.
+        let mut boundaries: Vec<(Position, Position)> = self
+            .symbols
             .iter()
-            .map(|&idx| (idx, self.symbols[idx].range.start))
+            .filter(|symbol| Self::is_section_container_boundary(symbol))
+            .map(|symbol| (symbol.range.start, symbol.range.end))
             .collect();
+        if boundaries.is_empty() {
+            return;
+        }
+        boundaries.sort_by_key(|&(start, _)| (start.line, start.character));
+        let mut section_starts: Vec<(Position, usize)> = section_indices
+            .iter()
+            .filter(|&&idx| self.symbols[idx].section_level != Some(0))
+            .map(|&idx| (self.symbols[idx].range.start, idx))
+            .collect();
+        section_starts.sort_by_key(|&(start, _)| (start.line, start.character));
 
-        for (idx, section_start) in section_starts {
-            if self.symbols[idx].section_level == Some(0) {
-                continue;
+        let mut open_ends = std::collections::BinaryHeap::new();
+        let mut next_boundary = 0;
+        for (section_start, idx) in section_starts {
+            while let Some(&(start, end)) = boundaries.get(next_boundary) {
+                if !Self::position_leq(start, section_start) {
+                    break;
+                }
+                open_ends.push(std::cmp::Reverse((end.line, end.character)));
+                next_boundary += 1;
             }
-
-            let container_end = self
-                .symbols
-                .iter()
-                .enumerate()
-                .filter(|(other_idx, other)| {
-                    *other_idx != idx
-                        && Self::is_section_container_boundary(other)
-                        && Self::position_leq(other.range.start, section_start)
-                        && Self::range_contains_position(&other.range, section_start)
-                })
-                .map(|(_, other)| other.range.end)
-                .reduce(Self::min_position);
-
-            if let Some(container_end) = container_end {
+            while let Some(&std::cmp::Reverse(end)) = open_ends.peek() {
+                if end >= (section_start.line, section_start.character) {
+                    break;
+                }
+                open_ends.pop();
+            }
+            if let Some(&std::cmp::Reverse((line, character))) = open_ends.peek() {
                 self.symbols[idx].range.end =
-                    Self::min_position(self.symbols[idx].range.end, container_end);
+                    Self::min_position(self.symbols[idx].range.end, Position { line, character });
             }
         }
     }
@@ -5255,10 +5266,25 @@ impl HierarchyBuilder {
     ///
     /// # Algorithm
     ///
-    /// 1. Sort all symbols by start line
-    /// 2. Separate sections from non-sections
-    /// 3. Build section hierarchy using a stack-based approach
-    /// 4. Insert non-section symbols into their containing sections
+    /// 1. Sort all symbols by start line (stable, so ties keep extraction order).
+    /// 2. Separate sections (any symbol with a `section_level`) from the rest.
+    /// 3. Insert each section, in order, under the **last** sibling at each
+    ///    level of the tree that has a lower `section_level` and whose line
+    ///    span contains the section's start line; otherwise append it there.
+    /// 4. Insert each non-section symbol, in order, under the **first** root
+    ///    whose line span contains its start line. A root can be a section or
+    ///    any earlier non-section root (a function, or a variable whose value
+    ///    spans lines, adopts what starts on its lines). Below that root the
+    ///    symbol descends into the first section child containing it, and is
+    ///    appended to the deepest one found. With no containing root it
+    ///    becomes a root.
+    ///
+    /// Every query line is a start line taken in sorted order, so a candidate
+    /// whose end line the queries have passed can never match again.
+    /// `OpenSpans` keeps each list's candidates in that form, which makes
+    /// each placement logarithmic instead of a scan of the list (40,000
+    /// one-line assignments took 14 seconds when every symbol scanned every
+    /// earlier root).
     ///
     /// # Requirements
     ///
@@ -5276,114 +5302,19 @@ impl HierarchyBuilder {
             return;
         }
 
-        // Take ownership of symbols
         let mut symbols = std::mem::take(&mut self.symbols);
-
-        // Sort by start line
         symbols.sort_by_key(|s| s.range.start.line);
-
-        // Separate sections from non-sections
         let (sections, non_sections): (Vec<_>, Vec<_>) =
             symbols.into_iter().partition(|s| s.section_level.is_some());
 
-        // Build section hierarchy
-        let mut root_sections = Self::build_section_hierarchy(sections);
-
-        // Insert non-section symbols into their containing sections
-        for symbol in non_sections {
-            Self::insert_symbol_into_hierarchy(&mut root_sections, symbol);
-        }
-
-        self.symbols = root_sections;
-    }
-
-    /// Build a hierarchy of sections based on heading level.
-    ///
-    /// Sections with higher level numbers (more `#` characters) are nested within
-    /// sections with lower level numbers (fewer `#` characters).
-    ///
-    /// Uses a stack-based approach where each stack entry is a mutable reference path
-    /// to the current section in the hierarchy.
-    fn build_section_hierarchy(mut sections: Vec<RawSymbol>) -> Vec<RawSymbol> {
-        if sections.is_empty() {
-            return Vec::new();
-        }
-
-        sections.sort_by_key(|section| section.range.start.line);
-        let mut result: Vec<RawSymbol> = Vec::new();
+        let mut tree = SectionTree::default();
         for section in sections {
-            Self::insert_section_into_hierarchy(&mut result, section);
+            tree.insert_section(section);
         }
-
-        result
-    }
-
-    fn insert_section_into_hierarchy(sections: &mut Vec<RawSymbol>, section: RawSymbol) {
-        let section_line = section.range.start.line;
-        let section_level = section
-            .section_level
-            .expect("section hierarchy only contains sections");
-
-        for parent in sections.iter_mut().rev() {
-            let parent_level = parent
-                .section_level
-                .expect("section hierarchy only contains sections");
-            if parent_level < section_level
-                && section_line >= parent.range.start.line
-                && section_line <= parent.range.end.line
-            {
-                Self::insert_section_into_hierarchy(&mut parent.children, section);
-                return;
-            }
+        for symbol in non_sections {
+            tree.insert_symbol(symbol);
         }
-
-        sections.push(section);
-    }
-
-    /// Insert a non-section symbol into the appropriate section in the hierarchy.
-    ///
-    /// Finds the innermost section that contains the symbol and adds it as a child.
-    /// If no section contains the symbol, it's added to the root level.
-    fn insert_symbol_into_hierarchy(sections: &mut Vec<RawSymbol>, symbol: RawSymbol) {
-        let symbol_line = symbol.range.start.line;
-
-        // Try to find a section that contains this symbol
-        for section in sections.iter_mut() {
-            if Self::try_insert_into_section(section, symbol.clone(), symbol_line) {
-                return;
-            }
-        }
-
-        // No section contains this symbol - add to root level
-        sections.push(symbol);
-    }
-
-    /// Try to insert a symbol into a section or its children.
-    ///
-    /// Returns true if the symbol was inserted, false otherwise.
-    fn try_insert_into_section(
-        section: &mut RawSymbol,
-        symbol: RawSymbol,
-        symbol_line: u32,
-    ) -> bool {
-        // Check if this section contains the symbol
-        if symbol_line < section.range.start.line || symbol_line > section.range.end.line {
-            return false;
-        }
-
-        // This section contains the symbol
-        // Check if any child section also contains it (for nested sections)
-        for child in section.children.iter_mut() {
-            if child.section_level.is_some()
-                && Self::try_insert_into_section(child, symbol.clone(), symbol_line)
-            {
-                return true;
-            }
-        }
-
-        // No child section contains it, add to this section
-        section.children.push(symbol);
-        true
+        self.symbols = tree.into_symbols();
     }
 
     /// Nest symbols within container bodies based on position.
@@ -5395,11 +5326,20 @@ impl HierarchyBuilder {
     ///
     /// # Algorithm
     ///
-    /// For each level of the hierarchy:
-    /// 1. Identify container symbols (functions and loops)
-    /// 2. For each non-container symbol, check if it falls within any container's range
-    /// 3. If so, move it to be a child of the innermost containing container
-    /// 4. Recursively process children of each symbol
+    /// For each list of siblings, after its symbols' own children:
+    /// 1. Sort the list by start line (stable).
+    /// 2. Take out every symbol some container in the list can adopt
+    ///    (`can_contain`: a function, loop, or chunk that starts on an earlier
+    ///    line and ends on or after the symbol's line; chunks never adopt
+    ///    sections).
+    /// 3. Place those symbols in order under the first remaining container that
+    ///    can adopt them, then under the first of its children that can, and so
+    ///    on down (`adopt_into_containers`); a symbol no remaining container
+    ///    adopts stays in the list.
+    /// 4. Sort the list by start line again.
+    ///
+    /// Adopted children are appended after the container's existing children,
+    /// not re-sorted.
     ///
     /// # Requirements
     ///
@@ -5420,12 +5360,11 @@ impl HierarchyBuilder {
             Self::nest_symbols_in_containers_recursive(std::mem::take(&mut self.symbols));
     }
 
-    /// Recursively nest symbols within containers at a given level of the hierarchy.
-    ///
-    /// This function processes a list of symbols and:
-    /// 1. Identifies container symbols that can contain other symbols
-    /// 2. Moves symbols (including nested containers) into their containing containers
-    /// 3. Recursively processes children of all symbols
+    /// Recursively nest symbols within containers at a given level of the
+    /// hierarchy, as described on [`Self::nest_in_functions`]. Near-linear: which
+    /// symbols move is one sweep over the sorted list, and each placement is an
+    /// [`OpenSpans`] lookup rather than a scan of every container (20,000
+    /// functions took 20 seconds when each symbol scanned them all).
     ///
     /// # Arguments
     ///
@@ -5452,69 +5391,133 @@ impl HierarchyBuilder {
         // Sort by start line for consistent processing
         symbols.sort_by_key(|s| s.range.start.line);
 
-        // Build the hierarchy by finding which symbols are contained by which containers.
-        // A symbol is contained by a container if it starts after the container starts
-        // and ends before or at the function's end line
-
-        loop {
-            let container_indices: Vec<usize> = symbols
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| Self::is_container_symbol(s))
-                .map(|(i, _)| i)
-                .collect();
-
-            let mut nested_indices: Vec<usize> = Vec::new();
-
-            for (i, sym) in symbols.iter().enumerate() {
-                for &container_idx in &container_indices {
-                    if i == container_idx {
-                        continue;
-                    }
-                    let container = &symbols[container_idx];
-                    if Self::can_contain(container, sym) {
-                        nested_indices.push(i);
-                        break;
-                    }
-                }
-            }
-
-            if nested_indices.is_empty() {
-                // No more nesting needed
-                return symbols;
-            }
-
-            let nested_set: std::collections::HashSet<usize> =
-                nested_indices.iter().cloned().collect();
-
-            let mut to_nest: Vec<RawSymbol> = Vec::new();
-            let mut remaining: Vec<RawSymbol> = Vec::new();
-
-            for (i, sym) in symbols.into_iter().enumerate() {
-                if nested_set.contains(&i) {
-                    to_nest.push(sym);
+        // A symbol moves into a container when some container at this level can
+        // adopt it (`can_contain`): one that starts on an earlier line and whose
+        // end line reaches the symbol's start line. With the list sorted by start
+        // line, the furthest end among containers on earlier lines decides it.
+        // Chunks never adopt sections, so sections consult only the furthest
+        // function or loop.
+        let mut nested = vec![false; symbols.len()];
+        let mut reach_any: Option<u32> = None;
+        let mut reach_non_chunk: Option<u32> = None;
+        let mut group_start = 0;
+        while group_start < symbols.len() {
+            let line = symbols[group_start].range.start.line;
+            let group_end = group_start
+                + symbols[group_start..]
+                    .iter()
+                    .take_while(|s| s.range.start.line == line)
+                    .count();
+            for (i, sym) in symbols[group_start..group_end].iter().enumerate() {
+                let reach = if Self::is_section_symbol(sym) {
+                    reach_non_chunk
                 } else {
-                    remaining.push(sym);
-                }
+                    reach_any
+                };
+                nested[group_start + i] = reach.is_some_and(|end| end >= line);
             }
-
-            for sym in to_nest {
-                let mut inserted = false;
-                for container in remaining.iter_mut() {
-                    if Self::can_contain(container, &sym) {
-                        Self::insert_into_innermost_container(&mut container.children, sym.clone());
-                        inserted = true;
-                        break;
+            for sym in &symbols[group_start..group_end] {
+                if Self::is_container_symbol(sym) {
+                    let end = sym.range.end.line;
+                    reach_any = Some(reach_any.map_or(end, |r| r.max(end)));
+                    if !matches!(sym.kind, DocumentSymbolKind::Chunk) {
+                        reach_non_chunk = Some(reach_non_chunk.map_or(end, |r| r.max(end)));
                     }
                 }
-                if !inserted {
-                    // Shouldn't happen, but add to remaining just in case
-                    remaining.push(sym);
-                }
             }
+            group_start = group_end;
+        }
 
-            symbols = remaining;
-            symbols.sort_by_key(|s| s.range.start.line);
+        if !nested.contains(&true) {
+            return symbols;
+        }
+
+        let mut remaining: Vec<RawSymbol> = Vec::new();
+        let mut to_nest: Vec<RawSymbol> = Vec::new();
+        for (sym, is_nested) in symbols.into_iter().zip(nested) {
+            if is_nested {
+                to_nest.push(sym);
+            } else {
+                remaining.push(sym);
+            }
+        }
+
+        // A symbol whose only containers were themselves nested finds no
+        // container left at this level and stays here, appended after the
+        // others; the final sort puts it back in line order. Nothing at this
+        // level can adopt it afterwards (any container it now sits next to
+        // starts on its line or later), so one pass reaches the fixed point.
+        Self::adopt_into_containers(&mut remaining, to_nest);
+        remaining.sort_by_key(|s| s.range.start.line);
+        remaining
+    }
+
+    /// Place each symbol of `batch`, in order, under the first container in
+    /// `children` that can adopt it (`can_contain`), descending the same way
+    /// into that container's children; a symbol no container adopts is
+    /// appended to `children` and can adopt later symbols itself.
+    ///
+    /// `batch` must be in non-decreasing start-line order. Each symbol is
+    /// routed by the ranges and kinds of `children` alone, never by their
+    /// subtrees, so the symbols routed to one child are collected and placed
+    /// into its subtree afterwards, in the same order. That gives the same
+    /// tree as placing them one at a time, while each routing step is a
+    /// logarithmic [`OpenSpans`] lookup instead of a scan of `children`.
+    fn adopt_into_containers(children: &mut Vec<RawSymbol>, batch: Vec<RawSymbol>) {
+        let mut any = OpenSpans::default();
+        let mut non_chunk = OpenSpans::default();
+        for (pos, child) in children.iter().enumerate() {
+            Self::add_container_span(&mut any, &mut non_chunk, pos, child);
+        }
+
+        let mut routed: Vec<Vec<RawSymbol>> = Vec::new();
+        routed.resize_with(children.len(), Vec::new);
+        for symbol in batch {
+            let line = symbol.range.start.line;
+            let spans = if Self::is_section_symbol(&symbol) {
+                &mut non_chunk
+            } else {
+                &mut any
+            };
+            if let Some(pos) = spans.first(line) {
+                debug_assert!(Self::can_contain(&children[pos], &symbol));
+                routed[pos].push(symbol);
+            } else {
+                let pos = children.len();
+                Self::add_container_span(&mut any, &mut non_chunk, pos, &symbol);
+                children.push(symbol);
+                routed.push(Vec::new());
+            }
+        }
+
+        for (child, batch) in children.iter_mut().zip(routed) {
+            if !batch.is_empty() {
+                Self::adopt_into_containers(&mut child.children, batch);
+            }
+        }
+    }
+
+    /// Register list entry `pos` in the container indexes of
+    /// [`Self::adopt_into_containers`] when `symbol` is a container: in `any`
+    /// for every container, and in `non_chunk` for functions and loops (the
+    /// containers that may adopt a section). A container adopts symbols that
+    /// start after its first line, through its last line.
+    fn add_container_span(
+        any: &mut OpenSpans,
+        non_chunk: &mut OpenSpans,
+        pos: usize,
+        symbol: &RawSymbol,
+    ) {
+        if !Self::is_container_symbol(symbol) {
+            return;
+        }
+        let Some(from) = symbol.range.start.line.checked_add(1) else {
+            return;
+        };
+        let to = symbol.range.end.line;
+        any.add(pos, from, to);
+        if !matches!(symbol.kind, DocumentSymbolKind::Chunk) {
+            non_chunk.add(pos, from, to);
         }
     }
 
@@ -5564,21 +5567,6 @@ impl HierarchyBuilder {
         let container_end = container.range.end.line;
 
         symbol_start > container_start && symbol_start <= container_end
-    }
-
-    /// Insert a symbol into the innermost containing container within a list of children.
-    ///
-    /// This recursively checks if any function children contain the symbol,
-    /// allowing for arbitrary nesting depth.
-    fn insert_into_innermost_container(children: &mut Vec<RawSymbol>, symbol: RawSymbol) {
-        for child in children.iter_mut() {
-            if Self::can_contain(child, &symbol) {
-                Self::insert_into_innermost_container(&mut child.children, symbol);
-                return;
-            }
-        }
-
-        children.push(symbol);
     }
 
     /// Build hierarchical DocumentSymbol tree from the flat symbols.
@@ -5683,6 +5671,249 @@ impl HierarchyBuilder {
             deprecated: None,
             tags: None,
         }
+    }
+}
+
+/// Entries of one list whose line spans may cover a query line, for queries
+/// whose line never decreases.
+///
+/// Each outline-nesting search asks "which entry of this list, first (or last)
+/// in list order, covers line `l`?" for start lines taken in sorted order. An
+/// entry becomes a candidate once the query line reaches its `from` line and
+/// stops being one for good once the query line passes its `to` line, so each
+/// entry enters and leaves the open set once and a search costs O(log n)
+/// instead of a scan of the list. Entries need not be added in any order.
+#[derive(Default)]
+struct OpenSpans {
+    /// Entries the queries have not reached yet: `(from, to, index)`.
+    pending: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32, usize)>>,
+    /// Open entries by `to`, to retire them once the queries pass it.
+    expiring: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>>,
+    /// Entries whose span covers the last query line, by list index.
+    open: std::collections::BTreeSet<usize>,
+    /// The last query line, to check that queries never go back.
+    line: u32,
+}
+
+impl OpenSpans {
+    /// Add list entry `index`, a candidate for query lines in `from..=to`.
+    fn add(&mut self, index: usize, from: u32, to: u32) {
+        if from <= to {
+            self.pending.push(std::cmp::Reverse((from, to, index)));
+        }
+    }
+
+    /// Move the open set to query line `line`.
+    fn advance(&mut self, line: u32) {
+        debug_assert!(line >= self.line, "OpenSpans queries must not go back");
+        self.line = line;
+        while let Some(&std::cmp::Reverse((from, to, index))) = self.pending.peek() {
+            if from > line {
+                break;
+            }
+            self.pending.pop();
+            if to >= line {
+                self.open.insert(index);
+                self.expiring.push(std::cmp::Reverse((to, index)));
+            }
+        }
+        while let Some(&std::cmp::Reverse((to, index))) = self.expiring.peek() {
+            if to >= line {
+                break;
+            }
+            self.expiring.pop();
+            self.open.remove(&index);
+        }
+    }
+
+    /// The first entry, in list order, whose span covers `line`.
+    fn first(&mut self, line: u32) -> Option<usize> {
+        self.advance(line);
+        self.open.first().copied()
+    }
+
+    /// The last entry, in list order, whose span covers `line`.
+    fn last(&mut self, line: u32) -> Option<usize> {
+        self.advance(line);
+        self.open.last().copied()
+    }
+}
+
+/// The outline tree while [`HierarchyBuilder::nest_in_sections`] builds it.
+///
+/// Symbols live in an arena and each list of children is a list of arena
+/// indices, so every list can carry the [`OpenSpans`] indexes its two
+/// placement rules search. A symbol's own children, if it arrives with any,
+/// come first in its list, ahead of the ones placed under it.
+#[derive(Default)]
+struct SectionTree {
+    nodes: Vec<SectionNode>,
+    roots: Vec<usize>,
+    /// Section roots by `section_level`, for [`SectionTree::insert_section`].
+    root_sections_by_level: std::collections::BTreeMap<u32, OpenSpans>,
+    /// Every root, for [`SectionTree::insert_symbol`]; built on first use.
+    root_spans: Option<OpenSpans>,
+}
+
+struct SectionNode {
+    /// The symbol, its own children moved to `children`.
+    symbol: RawSymbol,
+    children: Vec<usize>,
+    /// Section children by `section_level`, for [`SectionTree::insert_section`].
+    sections_by_level: std::collections::BTreeMap<u32, OpenSpans>,
+    /// Section children, for [`SectionTree::insert_symbol`]; built on first use.
+    section_spans: Option<OpenSpans>,
+}
+
+impl SectionTree {
+    /// Add `symbol` and, recursively, the children it already has to the
+    /// arena, without placing it in the tree. Returns its arena index.
+    fn add_node(&mut self, mut symbol: RawSymbol) -> usize {
+        let own_children = std::mem::take(&mut symbol.children);
+        let id = self.nodes.len();
+        self.nodes.push(SectionNode {
+            symbol,
+            children: Vec::new(),
+            sections_by_level: std::collections::BTreeMap::new(),
+            section_spans: None,
+        });
+        for child in own_children {
+            let child_id = self.add_node(child);
+            self.push_child(Some(id), child_id);
+        }
+        id
+    }
+
+    /// Append arena node `id` to the roots (`parent` is `None`) or to the
+    /// children of `parent`, and register it in that list's indexes.
+    fn push_child(&mut self, parent: Option<usize>, id: usize) {
+        let symbol = &self.nodes[id].symbol;
+        let (from, to) = (symbol.range.start.line, symbol.range.end.line);
+        let level = symbol.section_level;
+        let (children, by_level, spans, spans_take_all) = match parent {
+            None => (
+                &mut self.roots,
+                &mut self.root_sections_by_level,
+                &mut self.root_spans,
+                true,
+            ),
+            Some(parent) => {
+                let node = &mut self.nodes[parent];
+                (
+                    &mut node.children,
+                    &mut node.sections_by_level,
+                    &mut node.section_spans,
+                    false,
+                )
+            }
+        };
+        let pos = children.len();
+        children.push(id);
+        if let Some(level) = level {
+            by_level.entry(level).or_default().add(pos, from, to);
+        }
+        if let Some(spans) = spans
+            && (spans_take_all || level.is_some())
+        {
+            spans.add(pos, from, to);
+        }
+    }
+
+    /// Place a section: under the last sibling with a lower level whose line
+    /// span contains its start line, at each depth in turn; append it to the
+    /// list where no sibling qualifies. Sections must arrive in start-line
+    /// order.
+    fn insert_section(&mut self, section: RawSymbol) {
+        let line = section.range.start.line;
+        let level = section
+            .section_level
+            .expect("section hierarchy only contains sections");
+        let id = self.add_node(section);
+        let mut parent: Option<usize> = None;
+        loop {
+            let (children, by_level) = match parent {
+                None => (&self.roots, &mut self.root_sections_by_level),
+                Some(parent) => {
+                    let node = &mut self.nodes[parent];
+                    (&node.children, &mut node.sections_by_level)
+                }
+            };
+            let last = by_level
+                .range_mut(..level)
+                .filter_map(|(_, spans)| spans.last(line))
+                .max();
+            match last {
+                Some(pos) => parent = Some(children[pos]),
+                None => break,
+            }
+        }
+        self.push_child(parent, id);
+    }
+
+    /// Place a non-section symbol: under the first root whose line span
+    /// contains its start line, then into the first section child containing
+    /// it at each depth; it becomes a root when no root contains it. Symbols
+    /// must arrive in start-line order, after every section.
+    fn insert_symbol(&mut self, symbol: RawSymbol) {
+        let line = symbol.range.start.line;
+        let id = self.add_node(symbol);
+        if self.root_spans.is_none() {
+            let mut spans = OpenSpans::default();
+            for (pos, &root) in self.roots.iter().enumerate() {
+                let range = &self.nodes[root].symbol.range;
+                spans.add(pos, range.start.line, range.end.line);
+            }
+            self.root_spans = Some(spans);
+        }
+        let first_root = self.root_spans.as_mut().and_then(|spans| spans.first(line));
+        let Some(pos) = first_root else {
+            self.push_child(None, id);
+            return;
+        };
+        let mut parent = self.roots[pos];
+        loop {
+            if self.nodes[parent].section_spans.is_none() {
+                let mut spans = OpenSpans::default();
+                for (pos, &child) in self.nodes[parent].children.iter().enumerate() {
+                    let child = &self.nodes[child].symbol;
+                    if child.section_level.is_some() {
+                        spans.add(pos, child.range.start.line, child.range.end.line);
+                    }
+                }
+                self.nodes[parent].section_spans = Some(spans);
+            }
+            let node = &mut self.nodes[parent];
+            match node
+                .section_spans
+                .as_mut()
+                .and_then(|spans| spans.first(line))
+            {
+                Some(pos) => parent = node.children[pos],
+                None => break,
+            }
+        }
+        self.push_child(Some(parent), id);
+    }
+
+    /// The finished tree, each symbol's children in list order.
+    fn into_symbols(self) -> Vec<RawSymbol> {
+        fn build(slots: &mut [Option<(RawSymbol, Vec<usize>)>], id: usize) -> RawSymbol {
+            let (mut symbol, children) = slots[id].take().expect("each node has one parent");
+            symbol.children = children
+                .into_iter()
+                .map(|child| build(slots, child))
+                .collect();
+            symbol
+        }
+        let mut slots: Vec<Option<(RawSymbol, Vec<usize>)>> = self
+            .nodes
+            .into_iter()
+            .map(|node| Some((node.symbol, node.children)))
+            .collect();
+        self.roots
+            .into_iter()
+            .map(|root| build(&mut slots, root))
+            .collect()
     }
 }
 
@@ -6122,13 +6353,28 @@ impl BlockDetector {
         let total_lines = lines.len();
         let mut symbols = Vec::new();
 
+        // Line numbers of the keywords and braces, counted incrementally: each
+        // offset below is at or past the previous one (matches do not overlap,
+        // and the only `{` a match can hold is the optional one after its
+        // keyword), so only the newlines since the last offset are counted.
+        // Counting from the start of the text for each block made a file of
+        // many blocks quadratic.
+        let mut counted_to = 0;
+        let mut counted_lines = 0;
+        let mut line_of = |byte: usize| {
+            debug_assert!(byte >= counted_to, "block offsets must not go back");
+            counted_lines += memchr::memchr_iter(b'\n', &text.as_bytes()[counted_to..byte]).count();
+            counted_to = byte;
+            counted_lines
+        };
+
         for cap in pattern.captures_iter(text) {
             let full_match = cap.get(0).unwrap();
             let keyword_match = cap.get(1).unwrap();
 
             // Compute the line number of the keyword by counting newlines before it
             let keyword_start = keyword_match.start();
-            let keyword_line = text[..keyword_start].matches('\n').count();
+            let keyword_line = line_of(keyword_start);
 
             // Compute character offset within the line
             let line_start = if keyword_line == 0 {
@@ -6154,7 +6400,7 @@ impl BlockDetector {
             let (brace_line, brace_col) = if let Some(pos) = full_text.rfind('{') {
                 // Brace on the same line as keyword
                 let brace_byte = full_match.start() + pos;
-                let bl = text[..brace_byte].matches('\n').count();
+                let bl = line_of(brace_byte);
                 let bl_start = if bl == 0 {
                     0
                 } else {
@@ -6327,34 +6573,9 @@ impl BlockDetector {
 
 // ---- End BlockDetector ----------------------------------------------------
 
-/// Handles the `textDocument/documentSymbol` LSP request.
-///
-/// This function extracts symbols from the document using `SymbolExtractor` and builds
-/// a hierarchical structure using `HierarchyBuilder`. The response type depends on the
-/// client's capability:
-///
-/// - If `hierarchicalDocumentSymbolSupport` is true: Returns `DocumentSymbolResponse::Nested`
-///   with a hierarchical `DocumentSymbol[]` structure
-/// - If `hierarchicalDocumentSymbolSupport` is false: Returns `DocumentSymbolResponse::Flat`
-///   with a flat `SymbolInformation[]` structure (correct URIs set on each symbol)
-///
-/// # Requirements
-///
-/// - Requirement 1.1: Return `DocumentSymbol[]` when client supports hierarchical symbols
-/// - Requirement 1.2: Return `SymbolInformation[]` as fallback when client doesn't support hierarchical
-/// - Requirement 1.3: Set correct document URI in each symbol's location for flat fallback
-///
-/// # Arguments
-///
-/// * `state` - The world state containing document and configuration information
-/// * `uri` - The URI of the document to get symbols for
-///
-/// # Returns
-///
-/// `Some(DocumentSymbolResponse)` if the document exists and has a valid parse tree,
-/// `None` otherwise.
-pub fn document_symbol(state: &WorldState, uri: &Url) -> Option<DocumentSymbolResponse> {
-    let doc = state.get_document(uri)?;
+/// The flat outline symbols of `doc` and its line count, the input of
+/// [`HierarchyBuilder`]. `None` when the document has no syntax tree.
+fn raw_document_symbols(doc: &crate::state::Document) -> Option<(Vec<RawSymbol>, u32)> {
     let tree = doc.tree.as_ref()?;
     // The analysis text is what `tree` was parsed from, so AST symbol extraction
     // (which slices by `tree` byte offsets) must use it. The text-based detectors
@@ -6436,6 +6657,38 @@ pub fn document_symbol(state: &WorldState, uri: &Url) -> Option<DocumentSymbolRe
     // raw and analysis text, so either gives the same count; use the analysis
     // text (always materialized).
     let line_count = analysis_text.lines().count() as u32;
+    Some((raw_symbols, line_count))
+}
+
+/// Handles the `textDocument/documentSymbol` LSP request.
+///
+/// This function extracts symbols from the document using `SymbolExtractor` and builds
+/// a hierarchical structure using `HierarchyBuilder`. The response type depends on the
+/// client's capability:
+///
+/// - If `hierarchicalDocumentSymbolSupport` is true: Returns `DocumentSymbolResponse::Nested`
+///   with a hierarchical `DocumentSymbol[]` structure
+/// - If `hierarchicalDocumentSymbolSupport` is false: Returns `DocumentSymbolResponse::Flat`
+///   with a flat `SymbolInformation[]` structure (correct URIs set on each symbol)
+///
+/// # Requirements
+///
+/// - Requirement 1.1: Return `DocumentSymbol[]` when client supports hierarchical symbols
+/// - Requirement 1.2: Return `SymbolInformation[]` as fallback when client doesn't support hierarchical
+/// - Requirement 1.3: Set correct document URI in each symbol's location for flat fallback
+///
+/// # Arguments
+///
+/// * `state` - The world state containing document and configuration information
+/// * `uri` - The URI of the document to get symbols for
+///
+/// # Returns
+///
+/// `Some(DocumentSymbolResponse)` if the document exists and has a valid parse tree,
+/// `None` otherwise.
+pub fn document_symbol(state: &WorldState, uri: &Url) -> Option<DocumentSymbolResponse> {
+    let doc = state.get_document(uri)?;
+    let (raw_symbols, line_count) = raw_document_symbols(doc)?;
 
     // Use HierarchyBuilder to build the hierarchical structure
     let builder = HierarchyBuilder::new(raw_symbols, line_count);
@@ -26387,12 +26640,21 @@ fn jags_relation_identifier(lhs: Node) -> Option<Node> {
 fn jags_node_range(node: Node, text: &str) -> Range {
     let start = node.start_position();
     let end = node.end_position();
-    let column = |point: Point| {
-        byte_offset_to_utf16_column(text.split('\n').nth(point.row).unwrap_or(""), point.column)
+    // The `\n`-delimited line holding `byte` (a trailing `\r` kept), the same
+    // line as `text.split('\n').nth(row)` for the node's row but found by
+    // scanning only that line: the `nth` walk made a pass over every relation
+    // quadratic in file length (a model of 20,000 loops took 35 seconds).
+    let line_at = |byte: usize| {
+        let byte = byte.min(text.len());
+        let start = crate::utf16::line_start_at_byte(text, byte);
+        let end = memchr::memchr(b'\n', &text.as_bytes()[byte..]).map_or(text.len(), |i| byte + i);
+        &text[start..end]
     };
+    let column =
+        |byte: usize, point: Point| byte_offset_to_utf16_column(line_at(byte), point.column);
     Range::new(
-        Position::new(start.row as u32, column(start)),
-        Position::new(end.row as u32, column(end)),
+        Position::new(start.row as u32, column(node.start_byte(), start)),
+        Position::new(end.row as u32, column(node.end_byte(), end)),
     )
 }
 
@@ -28084,6 +28346,9 @@ pub struct DefinitionInfo {
 #[cfg(test)]
 mod test_helper_hover_tests;
 
+#[cfg(test)]
+mod document_symbol_nesting_tests;
+
 /// Recover a test-preamble binding's real definition only after scope resolution
 /// selected the location-free internal sentinel. The latest eligible contributing
 /// preamble wins; if its live definition is unavailable or removed, do not invent
@@ -28453,6 +28718,41 @@ fn extract_statement_text(stmt: StatementMatch, content: &str) -> String {
 
 fn extract_header(node: tree_sitter::Node, content: &str) -> String {
     let lines: Vec<&str> = content.lines().collect();
+    extract_header_from_rows(node, content, |row| lines.get(row).copied())
+}
+
+/// [`extract_header`] for the outline's loops. It reads only the rows the
+/// header spans, walking from the node's own line, where `extract_header`
+/// collects every line of `content` per call: per loop, that made the
+/// outline quadratic in file length (a JAGS model of 20,000 loops took 14
+/// seconds). `content` must be the text `node`'s tree was parsed from.
+fn extract_loop_header(node: tree_sitter::Node, content: &str) -> String {
+    // The header reads its rows in ascending order, so keep a cursor on the
+    // last row read and walk forward from it.
+    let bytes = content.as_bytes();
+    let mut cursor = (
+        node.start_position().row,
+        crate::utf16::line_start_at_byte(content, node.start_byte()),
+    );
+    extract_header_from_rows(node, content, move |row| {
+        let (mut at_row, mut at_byte) = cursor;
+        if row < at_row {
+            return crate::utf16::line_at_row_near(content, at_byte, at_row, row);
+        }
+        while at_row < row {
+            at_byte += memchr::memchr(b'\n', bytes.get(at_byte..)?)? + 1;
+            at_row += 1;
+        }
+        cursor = (at_row, at_byte);
+        crate::utf16::line_at_byte(content, at_byte)
+    })
+}
+
+fn extract_header_from_rows<'a>(
+    node: tree_sitter::Node,
+    content: &'a str,
+    mut line: impl FnMut(usize) -> Option<&'a str>,
+) -> String {
     let start_line = node.start_position().row;
 
     match node.kind() {
@@ -28464,7 +28764,7 @@ fn extract_header(node: tree_sitter::Node, content: &str) -> String {
             }) {
                 let body_start = body.start_position();
                 if body_start.row == start_line {
-                    let line = lines.get(start_line).unwrap_or(&"");
+                    let line = line(start_line).unwrap_or("");
                     return line[..body_start.column.min(line.len())]
                         .trim_end()
                         .to_string();
@@ -28475,7 +28775,7 @@ fn extract_header(node: tree_sitter::Node, content: &str) -> String {
                     if i > start_line {
                         result.push('\n');
                     }
-                    if let Some(line) = lines.get(i) {
+                    if let Some(line) = line(i) {
                         result.push_str(line);
                     }
                 }
@@ -28483,13 +28783,13 @@ fn extract_header(node: tree_sitter::Node, content: &str) -> String {
             }
 
             // Fallback: just first line
-            lines.get(start_line).unwrap_or(&"").to_string()
+            line(start_line).unwrap_or("").to_string()
         }
         "function_definition" | "binary_operator" => {
             // Function: extract signature up to body
             extract_function_header(node, content)
         }
-        _ => lines.get(start_line).unwrap_or(&"").to_string(),
+        _ => line(start_line).unwrap_or("").to_string(),
     }
 }
 

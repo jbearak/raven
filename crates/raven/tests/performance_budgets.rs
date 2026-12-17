@@ -2677,3 +2677,128 @@ fn budget_check_4000_files_in_r_directory() {
 fn budget_check_4000_files_in_shiny_helper_directory() {
     assert_large_shiny_helper_directory_budget(true);
 }
+
+// ---------------------------------------------------------------------------
+// Document symbols
+// ---------------------------------------------------------------------------
+
+/// Time one `textDocument/documentSymbol` request for `code`, opened as `name`
+/// (the extension picks R, JAGS, or Stan). Returns the elapsed time, the
+/// number of root symbols, and the number of symbols in the whole tree.
+///
+/// One timed run, not `median_of_3`: before the outline nesting was made
+/// near-linear, these shapes took tens of seconds each.
+fn time_document_symbol(name: &str, code: &str) -> (Duration, usize, usize) {
+    use raven::handlers::document_symbol;
+    use tower_lsp::lsp_types::{DocumentSymbol, DocumentSymbolResponse};
+
+    fn count(symbols: &[DocumentSymbol]) -> usize {
+        symbols
+            .iter()
+            .map(|s| 1 + s.children.as_deref().map_or(0, count))
+            .sum()
+    }
+
+    let uri = Url::parse(&format!("file:///{name}")).unwrap();
+    let mut state = WorldState::new();
+    state.symbol_config.hierarchical_document_symbol_support = true;
+    state.open_document(uri.clone(), code, None);
+    let start = Instant::now();
+    let response = document_symbol(&state, &uri);
+    let elapsed = start.elapsed();
+    let Some(DocumentSymbolResponse::Nested(roots)) = response else {
+        panic!("expected a nested documentSymbol response for {name}");
+    };
+    (elapsed, roots.len(), count(&roots))
+}
+
+/// 40,000 one-line assignments. Each symbol was checked against every
+/// earlier root, and cloned once per root it was checked against, so the
+/// outline took 14 to 21 seconds (0.9 at 10,000, 3.5 at 20,000). It now takes
+/// about 0.05.
+#[test]
+fn budget_document_symbol_40000_assignments() {
+    let code: String = (0..40_000).map(|i| format!("v{i} <- {i}\n")).collect();
+    let (elapsed, roots, total) = time_document_symbol("assignments.R", &code);
+    assert_eq!((roots, total), (40_000, 40_000));
+    assert_within_budget("document_symbol_40000_assignments", elapsed, 2000);
+}
+
+/// 100,001 assignments to the same name, the longest of the shapes the
+/// root scan was quadratic in: 80 to 110 seconds. It now takes about 0.2.
+#[test]
+fn budget_document_symbol_100000_reassignments() {
+    let code = "x <- 0\n".to_string() + &"x <- x + 1\n".repeat(100_000);
+    let (elapsed, roots, total) = time_document_symbol("reassignments.R", &code);
+    assert_eq!((roots, total), (100_001, 100_001));
+    assert_within_budget("document_symbol_100000_reassignments", elapsed, 2000);
+}
+
+/// 20,000 functions, each with one local. The function-nesting pass also
+/// checked every symbol against every function: 16 to 20 seconds. It now
+/// takes about 0.1.
+#[test]
+fn budget_document_symbol_20000_functions() {
+    let code: String = (0..20_000)
+        .map(|i| format!("x{i} <- function(a, b = {i}) {{\n  y <- a + b\n  y * 2\n}}\n"))
+        .collect();
+    let (elapsed, roots, total) = time_document_symbol("functions.R", &code);
+    assert_eq!((roots, total), (20_000, 40_000));
+    assert_within_budget("document_symbol_20000_functions", elapsed, 2000);
+}
+
+/// 30,000 roxygen-documented functions: 18 to 21 seconds. It now takes about
+/// 0.1.
+#[test]
+fn budget_document_symbol_30000_roxygen_functions() {
+    let code: String = (0..30_000)
+        .map(|i| {
+            format!(
+                "#' Title {i}\n#' @param a thing\n#' @export\nf{i} <- function(a) {{\n  a + {i}\n}}\n\n"
+            )
+        })
+        .collect();
+    let (elapsed, roots, total) = time_document_symbol("roxygen.R", &code);
+    assert_eq!((roots, total), (30_000, 30_000));
+    assert_within_budget("document_symbol_30000_roxygen_functions", elapsed, 2000);
+}
+
+/// 50,000 `# Section ----` dividers, each with one assignment. Clamping each
+/// section to an enclosing function or loop scanned every symbol per section,
+/// on top of the quadratic nesting: 28 to 36 seconds. It now takes about 0.2.
+#[test]
+fn budget_document_symbol_50000_sections() {
+    let code: String = (0..50_000)
+        .map(|i| format!("# Section {i} ----\nv{i} <- {i}\n"))
+        .collect();
+    let (elapsed, roots, total) = time_document_symbol("sections.R", &code);
+    assert_eq!((roots, total), (50_000, 100_000));
+    assert_within_budget("document_symbol_50000_sections", elapsed, 2000);
+}
+
+/// A JAGS model with 20,000 `for` loops: 34 to 40 seconds. Besides the
+/// nesting, each relation's range and each loop's header looked their lines
+/// up from the top of the file. It now takes about 0.1.
+#[test]
+fn budget_document_symbol_jags_20000_loops() {
+    let body: String = (0..20_000)
+        .map(|k| format!("  for (i{k} in 1:N) {{\n    y{k}[i{k}] ~ dnorm(mu, tau)\n  }}\n"))
+        .collect();
+    let code = format!("model {{\n{body}}}\n");
+    let (elapsed, roots, total) = time_document_symbol("loops.jags", &code);
+    assert_eq!((roots, total), (1, 40_001));
+    assert_within_budget("document_symbol_jags_20000_loops", elapsed, 2000);
+}
+
+/// A Stan file with 20,000 `functions` blocks: 19 seconds. Besides the
+/// nesting, block detection counted the lines before each block from the top
+/// of the file. It now takes about 0.1.
+#[test]
+fn budget_document_symbol_stan_20000_blocks() {
+    let code: String = (0..20_000)
+        .map(|k| format!("functions {{\n  real f{k}(real x) {{\n    return x;\n  }}\n}}\n"))
+        .collect();
+    let (elapsed, roots, total) = time_document_symbol("blocks.stan", &code);
+    assert_eq!((roots, total), (20_000, 60_000));
+    assert_within_budget("document_symbol_stan_20000_blocks", elapsed, 2000);
+}
