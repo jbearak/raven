@@ -378,7 +378,7 @@ fn unterminated_raw_string_reread(text: &str) -> u64 {
         let Some(opener) = Opener::scanned(text, start) else {
             continue;
         };
-        if !may_start_token(bytes, start) {
+        if !may_start_token(text, start) {
             continue;
         }
         let last = last.get_or_insert_with(|| last_terminators(bytes));
@@ -419,7 +419,8 @@ fn last_terminators(bytes: &[u8]) -> std::collections::HashMap<(u8, u8, usize), 
 /// Whether tree-sitter-r can start a token at the `r` at `at`, as it must for
 /// its scanner to try a raw string there.
 ///
-/// An `r` right after a letter, digit, `.`, or `_` continues the word before
+/// An `r` right after a character that continues an identifier (a letter,
+/// digit, `.`, `_`, or [`trusted_identifier_char`]) continues the word before
 /// it, and the lexer reads an identifier to the end of its word, `r`
 /// included. Two tokens end inside a word, though, and leave the `r` to start
 /// one. A number ends where its pattern does, so `1r`, `1e5r`, and `0x1Fr`
@@ -428,37 +429,85 @@ fn last_terminators(bytes: &[u8]) -> std::collections::HashMap<(u8, u8, usize), 
 /// after `if (a) b`, `elser` splits too. So the word is read as those tokens
 /// from its start ([`tokens_reach_the_end`]). A word after `+` or `-` may be
 /// the end of an exponent, as `5` is in `1e+5`, so it is also read with its
-/// leading digits skipped. An `r` right after a byte that is not ASCII
-/// counts, since that byte may end a token. A word after such a byte is read
-/// as here: the byte either starts an identifier that runs on through the
-/// word, or ends a token so that the word starts one.
-fn may_start_token(bytes: &[u8], at: usize) -> bool {
-    let start = bytes[..at]
-        .iter()
-        .rposition(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_'))
-        .map_or(0, |before| before + 1);
-    let word = &bytes[start..at];
-    let exponent_digits = word.iter().take_while(|byte| byte.is_ascii_digit()).count();
+/// leading digits skipped.
+///
+/// The word starts after a character that continues no identifier, or one
+/// this does not trust, so it may start inside an identifier. That
+/// identifier then runs on through the word, `r` included, so reading the
+/// word from where it starts here errs only toward counting.
+fn may_start_token(text: &str, at: usize) -> bool {
+    let start = text[..at]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, character)| identifier_char(character))
+        .last()
+        .map_or(at, |(start, _)| start);
+    let word = &text[start..at];
+    let exponent_digits = word.bytes().take_while(u8::is_ascii_digit).count();
     tokens_reach_the_end(word, 0)
         || (start > 0
-            && matches!(bytes[start - 1], b'+' | b'-')
+            && matches!(text.as_bytes()[start - 1], b'+' | b'-')
             && tokens_reach_the_end(word, exponent_digits))
 }
 
 /// Whether `word`, read from `at` as numbers and `else`s, ends a token
-/// exactly at its end. Any other token there is an identifier, which runs to
-/// the end of the word and past it.
-fn tokens_reach_the_end(word: &[u8], mut at: usize) -> bool {
+/// exactly at its end, so an `r` after it starts one.
+///
+/// An identifier starts with a letter, `_`, or `.`, and runs to the end of
+/// the word and past it. Only `.` before a character that continues an
+/// identifier but cannot start one, as a combining accent cannot, ends
+/// sooner, and the accent then starts no token, so the `r` may: counted.
+fn tokens_reach_the_end(word: &str, mut at: usize) -> bool {
     while at < word.len() {
-        if word[at..].starts_with(b"else") {
+        let rest = &word[at..];
+        if rest.starts_with("else") {
             at += 4;
-        } else if let Some(len) = number_len(&word[at..]) {
+        } else if let Some(len) = number_len(rest.as_bytes()) {
             at += len;
         } else {
-            return false;
+            let mut characters = rest.chars();
+            return match characters.next() {
+                Some('.') => characters
+                    .next()
+                    .is_some_and(|next| !(identifier_start(next) || matches!(next, '.' | '_'))),
+                Some(first) => !(identifier_start(first) || first == '_'),
+                None => true,
+            };
         }
     }
     true
+}
+
+/// Whether tree-sitter-r's lexer reads `character` inside an identifier:
+/// `\p{XID_Continue}` or `.`, ASCII or [`trusted_identifier_char`].
+fn identifier_char(character: char) -> bool {
+    if character.is_ascii() {
+        character.is_ascii_alphanumeric() || matches!(character, '.' | '_')
+    } else {
+        trusted_identifier_char(character) && unicode_ident::is_xid_continue(character)
+    }
+}
+
+/// Whether tree-sitter-r's lexer starts an identifier at `character`, as
+/// `\p{XID_Start}`, ASCII or [`trusted_identifier_char`].
+fn identifier_start(character: char) -> bool {
+    if character.is_ascii() {
+        character.is_ascii_alphabetic()
+    } else {
+        trusted_identifier_char(character) && unicode_ident::is_xid_start(character)
+    }
+}
+
+/// Whether `unicode_ident`'s identifier tables agree with tree-sitter-r's on
+/// `character`. tree-sitter-r's were generated from an older Unicode than
+/// `unicode_ident`'s, and lack every character added since, as `U+088F`, so
+/// an `r` after one of those starts a token. The two agree below `U+0870`,
+/// where the first such character falls: Latin, Greek, Cyrillic, Armenian,
+/// Hebrew, Arabic, and Syriac letters. An `r` after any later character is
+/// counted, as one after any character that cannot end an identifier is.
+/// `identifier_tables_agree_with_the_lexer` checks the agreement.
+fn trusted_identifier_char(character: char) -> bool {
+    character < '\u{870}'
 }
 
 /// The length of the number tree-sitter-r's lexer reads at the start of
@@ -694,18 +743,17 @@ fn quoted_end(bytes: &[u8], start: usize) -> usize {
 /// a token, as tree-sitter-r's scanner tries them.
 ///
 /// A raw string's terminator is fixed by its quote, its bracket, and its
-/// count of dashes. When a search for one terminator from some position finds
-/// none before the end of the text, a search from any later position finds
-/// none either, so each such key is searched for to the end at most once and
-/// later openers with it fail at once. Every opener spends its dashes plus
-/// four bytes, so `n` bytes of text hold `O(sqrt(n))` distinct keys, and
-/// failed searches cost `O(n sqrt(n))` at worst. A search that succeeds reads
-/// only the raw string, which the scan then skips. In practice a file has a
-/// handful of keys and the scan is linear.
+/// count of dashes. Where the last terminator of each kind starts is found
+/// in one pass ([`last_terminators`]), at the first opener, so an opener with
+/// no terminator after it fails without a search. A search that runs reads
+/// only the raw string it finds, which the scan then skips, so the scan is
+/// linear. Searching to the end once for each kind instead cost
+/// `O(n sqrt(n))`: `n` bytes of openers hold `O(sqrt(n))` dash counts.
 #[derive(Default)]
 struct RawStrings {
-    /// `(quote, closing bracket, dashes)` of terminators not found.
-    unclosed: std::collections::HashSet<(u8, u8, usize)>,
+    /// Where the last terminator of each kind starts, once an opener needs
+    /// it.
+    last: Option<std::collections::HashMap<(u8, u8, usize), usize>>,
     /// Bytes read by terminator searches.
     searched: usize,
 }
@@ -716,7 +764,8 @@ impl RawStrings {
     /// closed; the parser then reads `r` and, after it, an ordinary string.
     fn end(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
         let Opener { key, body } = Opener::at(bytes, start)?;
-        if self.unclosed.contains(&key) {
+        let last = self.last.get_or_insert_with(|| last_terminators(bytes));
+        if last.get(&key).is_none_or(|&closer| closer < body) {
             return None;
         }
         let (_, closer, dashes) = key;
@@ -730,8 +779,7 @@ impl RawStrings {
             }
             i += 1;
         }
-        self.searched += bytes.len().saturating_sub(body);
-        self.unclosed.insert(key);
+        // Not reached: the last terminator of this kind starts after `body`.
         None
     }
 }
@@ -1295,10 +1343,11 @@ mod tests {
     }
 
     /// Unterminated raw strings with many dash counts, each count repeated,
-    /// cost one search to the end per count, not one per opener. A raw string
-    /// of another kind after them is still read.
+    /// cost no search: each kind's last terminator is looked up. Searching to
+    /// the end once per count made the scan `O(n sqrt(n))`. A raw string of
+    /// another kind after them is still read.
     #[test]
-    fn unterminated_raw_strings_cost_one_search_per_terminator() {
+    fn unterminated_raw_strings_cost_no_search() {
         const COUNTS: usize = 40;
         let block: String = (0..COUNTS)
             .map(|dashes| format!("r\"{}( \"\n", "-".repeat(dashes)))
@@ -1307,7 +1356,7 @@ mod tests {
         let scan = bracket_scan(&text, Lexing::RawStrings);
         assert_eq!(scan.deepest, 3);
         assert!(
-            scan.raw_searched <= COUNTS * text.len(),
+            scan.raw_searched <= text.len(),
             "searched {} bytes of {}",
             scan.raw_searched,
             text.len()
@@ -1438,9 +1487,31 @@ mod tests {
             // After `+` or `-`, the word may end an exponent.
             ("1e+5elser\"(\"", 1),
             ("0x1p-5r\"(\"", 1),
-            // After a byte that is not ASCII, counted.
-            ("\u{e9}r\"(\"", 1),
+            // A letter that is not ASCII ends a name too, as the lexer reads
+            // `\p{XID_Start}` and `\p{XID_Continue}`.
+            ("\u{e9}r\"(\"", 0),
+            ("data$\"\u{e5}r\"[i]", 0),
+            ("1\u{e5}r\"(\"", 0),
+            ("\u{e5}1r\"(\"", 0),
+            ("x\u{301}r\"(\"", 0),
+            (".\u{3c0}r\"(\"", 0),
+            // A character that ends no name, or starts none and follows no
+            // name, leaves the `r` to start a token: an arrow, a BOM, and a
+            // combining accent after a number or `.`, or alone.
             ("\u{2192}r\"(\"", 1),
+            ("\u{d7}r\"(\"", 1),
+            ("\u{feff}r\"(\"", 1),
+            ("\u{301}r\"(\"", 1),
+            ("1\u{301}r\"(\"", 1),
+            (".\u{301}r\"(\"", 1),
+            // Letters newer than tree-sitter-r's tables are errors to its
+            // lexer, and later scripts are not trusted, so counted.
+            ("\u{88f}r\"(\"", 1),
+            ("a\u{88f}r\"(\"", 1),
+            ("\u{4e00}r\"(\"", 1),
+            // A one-letter quoted member name ends no name. Its quote may
+            // close a string that ends in `$`, so it is counted.
+            ("data$\"r\"[i]", 2),
             // A later terminator closes only the openers before it.
             ("r\"( a )\" r\"( b", 2),
         ] {
@@ -1487,7 +1558,11 @@ mod tests {
     /// after it. After a number, `r` starts a token. A quote inside a raw
     /// string puts a reading without raw strings out of step. The scanner
     /// reads `else` without looking past it, and keeps only the low byte of
-    /// the quote and the bracket. Each opener is counted all the same.
+    /// the quote and the bracket. A string can end in `$`, so the `r` in
+    /// `"a$"r"("` starts a token, and one stray quote above 20,000 lines of
+    /// `data$"r"[i] <- 1L` makes their parse take 50 seconds. A character
+    /// that ends no name leaves the `r` to start a token. Each opener is
+    /// counted all the same.
     #[test]
     fn unterminated_raw_strings_are_counted_whatever_their_context() {
         let lines = |line: &str| line.repeat(5000);
@@ -1503,6 +1578,14 @@ mod tests {
             lines("if (TRUE) 1e+5elser\"(\"\n"),
             lines("r\u{422}()\n"),
             lines("r\"\u{428}\"\n"),
+            lines("\"a\"r\"(\"\n"),
+            lines("\"a$\"r\"(\"\n"),
+            lines("'a@'r\"(\"\n"),
+            format!("\"\n{}", lines("data$\"r\"[i] <- 1L\n")),
+            lines("\u{feff}r\"(\"\n"),
+            lines("\u{301}r\"(\"\n"),
+            lines("1\u{301}r\"(\"\n"),
+            lines("\u{88f}r\"(\"\n"),
         ] {
             assert!(check_brackets(&text).is_ok());
             assert_eq!(
@@ -1517,13 +1600,17 @@ mod tests {
     /// Code that holds an `r` before a quote and a bracket at the end of a
     /// word, as quoted member access does, opens no raw string there, so it
     /// is parsed however long it is. 2,000 lines of `data$"year"[i] <- 2026L`
-    /// used to count 53 MB against a 34 MB budget and be refused.
+    /// used to count 53 MB against a 34 MB budget and be refused, and of
+    /// `data$"år"[i] <- 2026L` 51 MB.
     #[test]
     fn identifiers_ending_in_r_before_a_quote_are_not_counted() {
         let generated: String = (0..2000)
             .map(|i| {
                 format!(
                     "data$\"year\"[{i}] <- 2026L\n\
+                     data$\"\u{e5}r\"[{i}] <- 2026L\n\
+                     data@\"f\u{f8}r\"[{i}]\n\
+                     data$\"\u{3c0}r\"({i})\n\
                      obj$\"counter\"({i})\n\
                      x{i} <- paste0(\"Number\", \"r\", {i}, \"year\")\n\
                      path{i} <- \"C:\\\\Users\\\\r\"\n\
@@ -1533,6 +1620,60 @@ mod tests {
             .collect();
         assert_eq!(reread(&generated), 0);
         assert!(parse_r(&generated).is_ok());
+    }
+
+    /// Every character [`identifier_start`] and [`identifier_char`] take
+    /// beyond ASCII, tree-sitter-r's lexer reads as starting or continuing an
+    /// identifier. Where they took one it does not, an `r` after it would
+    /// start a token uncounted. Newer Unicode tables in `unicode_ident`, or
+    /// older ones in tree-sitter-r, fail this.
+    #[test]
+    fn identifier_tables_agree_with_the_lexer() {
+        let mut lines = Vec::new();
+        for character in ('\u{80}'..=char::MAX).filter(|&c| identifier_char(c)) {
+            lines.push(format!("a{character}"));
+            if identifier_start(character) {
+                lines.push(character.to_string());
+            }
+        }
+        assert!(lines.len() > 1000, "{}", lines.len());
+        let code: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let tree = with_parser(|parser| parser.parse(&code, None)).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error());
+        let mut cursor = root.walk();
+        let read: Vec<&str> = root
+            .named_children(&mut cursor)
+            .map(|node| {
+                assert_eq!(node.kind(), "identifier");
+                node.utf8_text(code.as_bytes()).unwrap()
+            })
+            .collect();
+        assert_eq!(read, lines);
+    }
+
+    /// Before an `r`, the count reads the word as tree-sitter-r's lexer
+    /// does: where the parser reads a closed raw string at the `r`, the
+    /// opener is counted when its terminator is removed.
+    #[test]
+    fn words_before_an_opener_are_read_as_the_lexer_reads_them() {
+        for word in [
+            "", "x", "1", "1e5", "else", "1L", "\u{e5}", "x\u{301}", "\u{301}", "1\u{301}",
+            ".\u{301}", ".\u{3c0}", "1\u{e5}", "\u{e5}1", "\u{feff}", "\u{2192}", "\u{88f}",
+            "a\u{88f}", "\u{4e00}", "\u{d7}", "data$\"",
+        ] {
+            let closed = format!("{word}r\"(x)\"");
+            let tree = with_parser(|parser| parser.parse(&closed, None)).unwrap();
+            let raw_string = all_nodes(&tree)
+                .iter()
+                .any(|node| node.utf8_text(closed.as_bytes()) == Ok("r\"(x)\""));
+            let counted = reread(&format!("{word}r\"(x")) > 0;
+            assert!(
+                counted || !raw_string,
+                "{word:?} {}",
+                tree.root_node().to_sexp()
+            );
+        }
     }
 
     /// A raw string typed into a large file, before its terminator, leaves

@@ -1902,6 +1902,7 @@ dependencies = [
  "tree-sitter-jags",
  "tree-sitter-r",
  "tree-sitter-stan",
+ "unicode-ident",
  "url",
  "walkdir",
  "winapi-util",

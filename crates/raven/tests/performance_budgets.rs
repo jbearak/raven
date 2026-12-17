@@ -494,6 +494,28 @@ fn budget_raw_string_prescan_8mb_many_terminator_kinds() {
     assert_within_budget("raw_string_prescan_8mb", elapsed, 1000);
 }
 
+/// 1,000 raw strings with no terminator, each with its own number of
+/// dashes, then 7.4 MB of `)`. The bracket pre-scan used to search from each
+/// to the end once per kind of terminator, so every `)` was tried 1,000
+/// times. It now looks up where each kind last starts, so the file is
+/// refused in one pass over it.
+#[test]
+fn budget_raw_string_prescan_8mb_many_unterminated_kinds() {
+    let mut code = String::new();
+    for dashes in 0..1000 {
+        writeln!(code, "r\"{}(\"", "-".repeat(dashes)).unwrap();
+    }
+    code.push_str(&")".repeat(7_400_000));
+    assert!(code.len() > 7_900_000, "{}", code.len());
+
+    let elapsed = median_of_3(|| {
+        let document = Document::new_with_file_type(&code, None, FileType::R);
+        assert!(document.tree.is_none(), "the file should be refused");
+    });
+
+    assert_within_budget("raw_string_prescan_8mb_unterminated", elapsed, 1000);
+}
+
 // ---------------------------------------------------------------------------
 // Metadata extraction budget
 // Requirements: 2.1 — single file < 2ms
