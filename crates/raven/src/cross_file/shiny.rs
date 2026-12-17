@@ -4,6 +4,8 @@
 //! candidate application's direct children. Scope queries consume the finalized
 //! topology from metadata and never inspect the filesystem.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -45,7 +47,11 @@ pub(crate) struct ShinyExpansion {
 /// The cost per call is one scan of the application directory and, only when
 /// it holds `server.R` or `app.R`, a scan of `R/` that stops past
 /// [`MAX_SHINY_HELPERS`] helpers. Every file of an `R/` directory runs this, so
-/// nothing here may grow with the size of `R/`.
+/// nothing here may grow with the size of `R/`. The application directory
+/// holds whatever else sits beside `R/` (a data dump can be 100,000 files), so
+/// its scan is shared by every call in one `DirListingScope`
+/// ([`conventional_entries`]); a caller that runs this for many files holds a
+/// scope across them.
 pub(crate) fn discover_shiny_application(
     uri: &Url,
     exclusions: &CompiledWorkspaceExclusions,
@@ -71,7 +77,7 @@ pub(crate) fn discover_shiny_application(
         ..ShinyExpansion::default()
     };
 
-    let root_entries = read_conventional_entries(&application_root)
+    let root_entries = conventional_entries(&application_root)
         .into_iter()
         .filter(|entry| !exclusions.is_excluded_path(entry))
         .collect::<Vec<_>>();
@@ -264,6 +270,75 @@ fn candidate_application_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+thread_local! {
+    /// [`read_conventional_entries`] results for the `DirListingScope` whose
+    /// id is the tag; stale entries are dropped on the next call in a new
+    /// scope.
+    static CONVENTIONAL_ENTRIES: RefCell<(u64, HashMap<PathBuf, Vec<PathBuf>>)> =
+        RefCell::new((0, HashMap::new()));
+}
+
+/// [`read_conventional_entries`], read once per directory while a
+/// `DirListingScope` is open on this thread, like the case lookups' listings:
+/// a file created or renamed during a scope is seen by the next one. Without a
+/// scope every call scans again.
+fn conventional_entries(directory: &Path) -> Vec<PathBuf> {
+    let Some(scope) = super::path_resolve::dir_listing_scope_id() else {
+        return read_conventional_entries(directory);
+    };
+    with_conventional_memo(scope, |memo| {
+        memo.entry(directory.to_path_buf())
+            .or_insert_with(|| read_conventional_entries(directory))
+            .clone()
+    })
+}
+
+/// Run `f` on [`CONVENTIONAL_ENTRIES`]'s memo for scope `scope`, emptying it
+/// first if it belongs to an earlier scope.
+fn with_conventional_memo<R>(
+    scope: u64,
+    f: impl FnOnce(&mut HashMap<PathBuf, Vec<PathBuf>>) -> R,
+) -> R {
+    CONVENTIONAL_ENTRIES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let (tag, memo) = &mut *cache;
+        if *tag != scope {
+            *tag = scope;
+            memo.clear();
+        }
+        f(memo)
+    })
+}
+
+/// The application directory [`discover_shiny_application`] would read for
+/// `uri`, with the entries it would read there, for a caller that opens many
+/// files one at a time with `.await`s between them and so cannot hold one
+/// `DirListingScope` across the opens. Read them all in one scope, then pass
+/// each file's pair to [`seed_application_entries`] inside the scope that opens
+/// it. `None` when `uri` is not a Shiny candidate.
+pub(crate) fn prepare_application_entries(uri: &Url) -> Option<(PathBuf, ApplicationEntries)> {
+    let path = uri.to_file_path().ok()?;
+    let root = candidate_application_root(&path)?;
+    let entries = conventional_entries(&root);
+    Some((root, ApplicationEntries(entries)))
+}
+
+/// What [`prepare_application_entries`] read from one application directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApplicationEntries(Vec<PathBuf>);
+
+/// Make the open `DirListingScope` use `entries` for `root` instead of reading
+/// the directory again. A no-op without a scope, or once the scope has read
+/// `root` itself.
+pub(crate) fn seed_application_entries(root: &Path, entries: ApplicationEntries) {
+    let Some(scope) = super::path_resolve::dir_listing_scope_id() else {
+        return;
+    };
+    with_conventional_memo(scope, |memo| {
+        memo.entry(root.to_path_buf()).or_insert(entries.0);
+    });
+}
+
 /// The direct entries of `directory` whose names match a conventional Shiny
 /// file name ASCII-case-insensitively, in C-locale order. Selection reads only
 /// these, so other entries are neither kept nor stat'ed. An unreadable
@@ -437,6 +512,7 @@ fn c_locale_file_name_key(path: &Path) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cross_file::path_resolve::DirListingScope;
     use tempfile::TempDir;
 
     fn write(path: &Path) {
@@ -897,5 +973,146 @@ mod tests {
         assert!(expansion.watch_paths.contains(&canonical_real));
         assert!(expansion.watch_paths.contains(&root.path().join("alias/R")));
         assert!(expansion.watch_paths.contains(&canonical_real.join("R")));
+    }
+
+    // ---- The application directory read once per DirListingScope ----
+
+    type Answer = (
+        Option<ShinyApplicationMetadata>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+    );
+
+    /// Everything discovery reports, for comparing runs.
+    fn answer(expansion: ShinyExpansion) -> Answer {
+        (
+            expansion.metadata,
+            expansion.application_working_directory,
+            expansion.selected_entry,
+            expansion.global,
+            expansion.helpers,
+            expansion.watch_paths,
+        )
+    }
+
+    /// Application directories covering the selection rules (exact names, a
+    /// single case variant, a directory with a conventional name, an excluded
+    /// variant, no conventional file, an unreadable directory, and, on a
+    /// case-sensitive host, an ambiguous pair), and the files to discover.
+    fn selection_fixture(root: &Path) -> Vec<PathBuf> {
+        for file in ["exact/server.R", "exact/ui.R", "exact/global.R"] {
+            write(&root.join(file));
+        }
+        write(&root.join("variant/App.r"));
+        std::fs::create_dir_all(root.join("directory/server.R")).unwrap();
+        write(&root.join("directory/app.R"));
+        write(&root.join("excluded/SERVER.R"));
+        write(&root.join("excluded/app.R"));
+        let mut applications = vec!["exact", "variant", "directory", "excluded", "none"];
+        if crate::test_utils::host_is_case_sensitive() {
+            for file in [
+                "ambiguous/SERVER.r",
+                "ambiguous/SeRvEr.R",
+                "ambiguous/app.R",
+            ] {
+                write(&root.join(file));
+            }
+            applications.push("ambiguous");
+        }
+        let mut files = vec![
+            root.join("exact/server.R"),
+            root.join("exact/ui.R"),
+            root.join("exact/global.R"),
+            root.join("variant/App.r"),
+            root.join("missing/R/h.R"),
+        ];
+        for application in applications {
+            write(&root.join(application).join("R/h.R"));
+            files.push(root.join(application).join("R/h.R"));
+        }
+        files
+    }
+
+    /// Discovery answers the same with no scope, inside one scope (where the
+    /// application directory is read once), and with entries prepared in an
+    /// earlier scope and seeded into the scope that discovers.
+    #[test]
+    fn discovery_does_not_depend_on_dir_listing_scope() {
+        let root = TempDir::new().unwrap();
+        let files = selection_fixture(root.path());
+        let exclusions = exclusions(root.path(), &["excluded/SERVER.R"]);
+        let discover_all = || -> Vec<Answer> {
+            files
+                .iter()
+                .map(|file| answer(discover_shiny_application(&uri(file), &exclusions)))
+                .collect()
+        };
+        let unscoped = discover_all();
+        {
+            let _scope = DirListingScope::enter();
+            assert_eq!(discover_all(), unscoped);
+            assert_eq!(discover_all(), unscoped);
+        }
+        let prepared: Vec<_> = {
+            let _scope = DirListingScope::enter();
+            files
+                .iter()
+                .map(|file| prepare_application_entries(&uri(file)))
+                .collect()
+        };
+        for ((file, prepared), unscoped) in files.iter().zip(prepared).zip(&unscoped) {
+            let _scope = DirListingScope::enter();
+            let (root, entries) = prepared.expect("every fixture file is a Shiny candidate");
+            seed_application_entries(&root, entries);
+            assert_eq!(
+                &answer(discover_shiny_application(&uri(file), &exclusions)),
+                unscoped,
+                "{file:?}"
+            );
+        }
+    }
+
+    /// One scope reads the application directory once: a file created during
+    /// it is seen by the next scope. Every file of `R/` runs discovery, so a
+    /// read per file costs time proportional to files in `R/` times entries
+    /// beside it.
+    #[test]
+    fn a_scope_reads_the_application_directory_once() {
+        let root = TempDir::new().unwrap();
+        let helper = uri(&root.path().join("R/h.R"));
+        write(&root.path().join("R/h.R"));
+        let mode = || discover(&helper).metadata.unwrap().mode;
+        {
+            let _scope = DirListingScope::enter();
+            assert_eq!(mode(), None);
+            write(&root.path().join("app.R"));
+            assert_eq!(mode(), None);
+        }
+        assert_eq!(mode(), Some(ShinyApplicationMode::SingleFile));
+    }
+
+    /// Seeded entries stand in for reading the directory, and nothing is
+    /// seeded without a scope.
+    #[test]
+    fn seeded_entries_replace_the_read_in_their_scope_only() {
+        let root = TempDir::new().unwrap();
+        let helper = uri(&root.path().join("R/h.R"));
+        write(&root.path().join("R/h.R"));
+        let (application, entries) = prepare_application_entries(&helper).unwrap();
+        assert_eq!(application, root.path());
+        write(&root.path().join("app.R"));
+        let mode = || discover(&helper).metadata.unwrap().mode;
+        seed_application_entries(&application, entries.clone());
+        assert_eq!(mode(), Some(ShinyApplicationMode::SingleFile));
+        {
+            let _scope = DirListingScope::enter();
+            seed_application_entries(&application, entries);
+            assert_eq!(mode(), None);
+        }
+        let _scope = DirListingScope::enter();
+        assert_eq!(mode(), Some(ShinyApplicationMode::SingleFile));
     }
 }

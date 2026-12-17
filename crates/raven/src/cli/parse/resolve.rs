@@ -1613,7 +1613,7 @@ pub(crate) fn workspace_names(
     };
     let indexed = state.workspace_index.contains(&uri);
     if !indexed {
-        crate::cli::check::open_disk_fallback_target(state, &uri, fs_path, text);
+        crate::cli::check::open_disk_fallback_target(state, &uri, fs_path, text, None);
     }
     let plan = crate::cli::check::prepare_cli_contextual_providers(state, &uri);
     let snapshot = match state.workspace_index.get(&uri).filter(|_| indexed) {

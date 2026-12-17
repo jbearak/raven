@@ -28,7 +28,7 @@
 // awareness. User-facing explanation lives in `docs/cross-file.md`.
 //
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::marker::PhantomData;
@@ -1131,6 +1131,9 @@ thread_local! {
     /// open, keyed by directory. `None` outside any scope.
     static DIR_LISTINGS: RefCell<Option<HashMap<PathBuf, Option<Rc<DirListing>>>>> =
         const { RefCell::new(None) };
+    /// How many outermost [`DirListingScope`]s this thread has opened; the
+    /// open one's number is its [`dir_listing_scope_id`].
+    static DIR_LISTING_SCOPES_OPENED: Cell<u64> = const { Cell::new(0) };
 }
 
 /// While alive, case lookups on this thread read each directory once and reuse
@@ -1155,7 +1158,15 @@ thread_local! {
 ///
 /// Only the directory listing behind the case lookups is cached. Existence
 /// probes (`Path::exists`) still go to the filesystem, because they follow
-/// symlinks and a directory entry does not.
+/// symlinks and a directory entry does not. Other per-pass memos key on
+/// [`dir_listing_scope_id`] so they share this lifetime (Shiny discovery
+/// reads each application directory once per scope).
+///
+/// Besides the per-file passes above, the workspace scan holds one scope
+/// across its serial per-file loop, and `raven check` holds one while it reads
+/// what each file it opens from disk needs (its case and symlink aliases and
+/// its Shiny application directory; `PreparedDiskOpen`), so a directory shared
+/// by many files is read once per scan rather than once per file.
 #[must_use = "the cache is cleared when the scope is dropped"]
 pub(crate) struct DirListingScope {
     outermost: bool,
@@ -1170,6 +1181,7 @@ impl DirListingScope {
             let outermost = cache.is_none();
             if outermost {
                 *cache = Some(HashMap::new());
+                DIR_LISTING_SCOPES_OPENED.with(|opened| opened.set(opened.get().wrapping_add(1)));
             }
             outermost
         });
@@ -1186,6 +1198,15 @@ impl Drop for DirListingScope {
             DIR_LISTINGS.with(|cache| *cache.borrow_mut() = None);
         }
     }
+}
+
+/// An id for the [`DirListingScope`] open on this thread, distinct from every
+/// earlier scope's on this thread; `None` when no scope is open. A memo tagged
+/// with it is valid exactly as long as the scope's directory listings.
+pub(crate) fn dir_listing_scope_id() -> Option<u64> {
+    DIR_LISTINGS
+        .with(|cache| cache.borrow().is_some())
+        .then(|| DIR_LISTING_SCOPES_OPENED.with(Cell::get))
 }
 
 /// Run `f` on the open [`DirListingScope`]'s listing of `dir` (read now if this
@@ -1614,6 +1635,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The id names the outermost open scope: shared by nested scopes, new
+    /// for each later scope, and absent outside one.
+    #[test]
+    fn dir_listing_scope_id_names_the_open_scope() {
+        assert_eq!(dir_listing_scope_id(), None);
+        let first = {
+            let _outer = DirListingScope::enter();
+            let id = dir_listing_scope_id().expect("a scope is open");
+            {
+                let _inner = DirListingScope::enter();
+                assert_eq!(dir_listing_scope_id(), Some(id));
+            }
+            assert_eq!(dir_listing_scope_id(), Some(id));
+            id
+        };
+        assert_eq!(dir_listing_scope_id(), None);
+        let _next = DirListingScope::enter();
+        assert_ne!(dir_listing_scope_id(), Some(first));
+        assert!(dir_listing_scope_id().is_some());
     }
 
     /// A directory that could not be read when a pass first looked in it
