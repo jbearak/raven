@@ -1000,7 +1000,7 @@ fn package_attached_at(
     attaching_calls: &[LibraryCall],
 ) -> bool {
     let start = call.start_position();
-    let line_text = content.lines().nth(start.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, call.start_byte()).unwrap_or("");
     let position = (
         start.row as u32,
         byte_offset_to_utf16_column(line_text, start.column),
@@ -1217,8 +1217,8 @@ fn declaration_at(name: String, node: Node, content: &str) -> TargetDeclaration 
 fn node_range(node: Node, content: &str) -> (u32, u32, u32) {
     let start = node.start_position();
     let end = node.end_position();
-    let start_line = content.lines().nth(start.row).unwrap_or("");
-    let end_line = content.lines().nth(end.row).unwrap_or("");
+    let start_line = crate::utf16::line_at_byte(content, node.start_byte()).unwrap_or("");
+    let end_line = crate::utf16::line_at_byte(content, node.end_byte()).unwrap_or("");
     (
         start.row as u32,
         byte_offset_to_utf16_column(start_line, start.column),

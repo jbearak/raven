@@ -4230,12 +4230,21 @@ impl<'a> SymbolExtractor<'a> {
     ///
     /// Converts tree-sitter byte positions to LSP positions with UTF-16 columns.
     fn compute_node_range(&self, node: tree_sitter::Node<'a>) -> Range {
-        self.compute_point_range(node.start_position(), node.end_position())
+        self.compute_point_range(
+            (node.start_position(), node.start_byte()),
+            (node.end_position(), node.end_byte()),
+        )
     }
 
-    fn compute_point_range(&self, start_pos: Point, end_pos: Point) -> Range {
-        let start_line_text = self.text.lines().nth(start_pos.row).unwrap_or("");
-        let end_line_text = self.text.lines().nth(end_pos.row).unwrap_or("");
+    /// Range between two tree-sitter positions, each given with its byte
+    /// offset so its line is found without walking the lines before it.
+    fn compute_point_range(
+        &self,
+        (start_pos, start_byte): (Point, usize),
+        (end_pos, end_byte): (Point, usize),
+    ) -> Range {
+        let start_line_text = crate::utf16::line_at_byte(self.text, start_byte).unwrap_or("");
+        let end_line_text = crate::utf16::line_at_byte(self.text, end_byte).unwrap_or("");
 
         let start_column = crate::cross_file::types::byte_offset_to_utf16_column(
             start_line_text,
@@ -4257,7 +4266,8 @@ impl<'a> SymbolExtractor<'a> {
         header: &str,
     ) -> Range {
         let start_pos = node.start_position();
-        let start_line_text = self.text.lines().nth(start_pos.row).unwrap_or("");
+        let start_line_text =
+            crate::utf16::line_at_byte(self.text, node.start_byte()).unwrap_or("");
         let raw_first_line = raw_header.lines().next().unwrap_or(raw_header);
         let leading_ws = raw_first_line.len() - raw_first_line.trim_start().len();
         let start_column = crate::cross_file::types::byte_offset_to_utf16_column(
@@ -4963,8 +4973,8 @@ impl<'a> SymbolExtractor<'a> {
                 .last()
         });
         let body_end = body
-            .map(|body| body.end_position())
-            .unwrap_or_else(|| node.end_position());
+            .map(|body| (body.end_position(), body.end_byte()))
+            .unwrap_or_else(|| (node.end_position(), node.end_byte()));
         let body_is_braced =
             body.is_some_and(|body| matches!(body.kind(), "brace_list" | "block_statement"));
         let raw_header = extract_header(node, self.text);
@@ -4973,8 +4983,9 @@ impl<'a> SymbolExtractor<'a> {
             .trim_end_matches('{')
             .trim_end()
             .to_string();
-        let mut range = self.compute_point_range(node.start_position(), body_end);
-        if !body_is_braced && body_end.row > node.start_position().row {
+        let mut range =
+            self.compute_point_range((node.start_position(), node.start_byte()), body_end);
+        if !body_is_braced && body_end.0.row > node.start_position().row {
             range.end.character = LSP_EOL_CHARACTER;
         }
 
@@ -6018,8 +6029,8 @@ fn build_selection_range(root: Node, point: Point, text: &str) -> Option<Selecti
 
     loop {
         let range = Range {
-            start: ts_point_to_lsp_position(text, node.start_position()),
-            end: ts_point_to_lsp_position(text, node.end_position()),
+            start: ts_start_to_lsp(node, text),
+            end: ts_end_to_lsp(node, text),
         };
 
         if ranges.last() != Some(&range) {
@@ -11999,7 +12010,7 @@ fn find_opener_for_missing<'a>(missing: Node<'a>, text: &str) -> Option<(Node<'a
     let opener_row = opener.start_position().row as u32;
     let opener_start_byte_col = opener.start_position().column;
 
-    let line = text.lines().nth(opener_row as usize).unwrap_or("");
+    let line = crate::utf16::line_at_byte(text, opener.start_byte()).unwrap_or("");
     let start_col = byte_offset_to_utf16_column(line, opener_start_byte_col);
     let end_col = end_of_meaningful_content(line);
 
@@ -12227,7 +12238,12 @@ fn find_first_content_line(node: Node) -> Option<usize> {
 fn minimize_error_range(node: Node, text: &str) -> Range {
     use crate::cross_file::types::byte_offset_to_utf16_column;
 
-    let line_at = |row: usize| -> &str { text.lines().nth(row).unwrap_or("") };
+    // Every row below is inside `node`, so walk from its start rather than
+    // from the top of the file.
+    let line_at = |row: usize| -> &str {
+        crate::utf16::line_at_row_near(text, node.start_byte(), node.start_position().row, row)
+            .unwrap_or("")
+    };
 
     let start_row = node.start_position().row;
     let start_col = node.start_position().column;
@@ -12301,7 +12317,7 @@ fn minimize_error_range(node: Node, text: &str) -> Range {
             }
 
             // Fallback: span the content line (no children found on it)
-            let first_line_end_col = text.lines().nth(content_row).map(utf16_len).unwrap_or(0);
+            let first_line_end_col = utf16_len(line_at(content_row));
 
             let start_col = if content_row == inner_start_row {
                 byte_offset_to_utf16_column(
@@ -15503,8 +15519,8 @@ fn classify_via_delimiter_scan(
         // closer
         match stack.last() {
             None => {
-                let line = text.lines().nth(ev.row as usize).unwrap_or("");
-                let line_start = line_start_byte(text, ev.row as usize);
+                let line = crate::utf16::line_at_byte(text, ev.range_bytes.start).unwrap_or("");
+                let line_start = crate::utf16::line_start_at_byte(text, ev.range_bytes.start);
                 let start_col_byte = ev.range_bytes.start - line_start;
                 let end_col_byte = ev.range_bytes.end - line_start;
                 out.push(ClassifiedSyntaxDiagnostic {
@@ -15524,8 +15540,8 @@ fn classify_via_delimiter_scan(
             Some(top) => {
                 let opener_kind = top.kind;
                 let opener_node_id = top.node_id;
-                let line = text.lines().nth(ev.row as usize).unwrap_or("");
-                let line_start = line_start_byte(text, ev.row as usize);
+                let line = crate::utf16::line_at_byte(text, ev.range_bytes.start).unwrap_or("");
+                let line_start = crate::utf16::line_start_at_byte(text, ev.range_bytes.start);
                 let start_col_byte = ev.range_bytes.start - line_start;
                 let end_col_byte = ev.range_bytes.end - line_start;
                 out.push(ClassifiedSyntaxDiagnostic {
@@ -15561,8 +15577,8 @@ fn classify_via_delimiter_scan(
         let start_byte_of: Vec<usize> = stack.iter().map(|s| s.start_byte).collect();
 
         for (i, item) in stack.iter().enumerate() {
-            let line = text.lines().nth(item.row as usize).unwrap_or("");
-            let line_start = line_start_byte(text, item.row as usize);
+            let line = crate::utf16::line_at_byte(text, item.start_byte).unwrap_or("");
+            let line_start = crate::utf16::line_start_at_byte(text, item.start_byte);
             let start_col_utf16 = byte_offset_to_utf16_column(line, item.start_byte - line_start);
 
             // Next opener at a later byte on the SAME row
@@ -15596,26 +15612,6 @@ fn classify_via_delimiter_scan(
     }
 
     out
-}
-
-/// Byte offset of the start of line `row` in `text` (0-indexed row).
-fn line_start_byte(text: &str, row: usize) -> usize {
-    let mut start = 0;
-    let mut current_row = 0;
-    for (idx, b) in text.bytes().enumerate() {
-        if current_row == row {
-            return start;
-        }
-        if b == b'\n' {
-            current_row += 1;
-            start = idx + 1;
-        }
-    }
-    if current_row == row {
-        start
-    } else {
-        text.len()
-    }
 }
 
 /// Returns a diagnostic message if `node` is an ERROR whose only non-trivial
@@ -15690,12 +15686,15 @@ fn detect_mismatched_bracket(node: Node, text: &str) -> Option<ClassifiedSyntaxD
         let leading_ws = child_raw.len() - child_raw.trim_start().len();
         let closer_start_byte = child.start_byte() + leading_ws;
         let closer_end_byte = closer_start_byte + child_text.len();
-        let row = text[..closer_start_byte]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count() as u32;
-        let line = text.lines().nth(row as usize).unwrap_or("");
-        let line_start = line_start_byte(text, row as usize);
+        // The child's row plus any newlines in its leading whitespace; counting
+        // from the start of the file would make each error cost O(file).
+        let row = (child.start_position().row
+            + child_raw.as_bytes()[..leading_ws]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()) as u32;
+        let line = crate::utf16::line_at_byte(text, closer_start_byte).unwrap_or("");
+        let line_start = crate::utf16::line_start_at_byte(text, closer_start_byte);
         let start_col = byte_offset_to_utf16_column(line, closer_start_byte - line_start);
         let end_col = byte_offset_to_utf16_column(line, closer_end_byte - line_start);
         return Some(ClassifiedSyntaxDiagnostic {
@@ -15765,8 +15764,8 @@ fn detect_mismatched_via_structural_parent(
     state.covered_openers.insert(opener.id());
 
     let row = node.start_position().row as u32;
-    let line = text.lines().nth(row as usize).unwrap_or("");
-    let line_start = line_start_byte(text, row as usize);
+    let line = crate::utf16::line_at_byte(text, node.start_byte()).unwrap_or("");
+    let line_start = crate::utf16::line_start_at_byte(text, node.start_byte());
     let start_col = byte_offset_to_utf16_column(line, node.start_byte() - line_start);
     let end_col = byte_offset_to_utf16_column(line, node.end_byte() - line_start);
 
@@ -19593,7 +19592,7 @@ fn if_statement_has_else(if_stmt: Node) -> bool {
 fn ts_start_to_lsp(node: Node, text: &str) -> Position {
     use crate::cross_file::types::byte_offset_to_utf16_column;
     let row = node.start_position().row;
-    let line_text = text.lines().nth(row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(text, node.start_byte()).unwrap_or("");
     Position::new(
         row as u32,
         byte_offset_to_utf16_column(line_text, node.start_position().column),
@@ -19605,7 +19604,7 @@ fn ts_start_to_lsp(node: Node, text: &str) -> Position {
 fn ts_end_to_lsp(node: Node, text: &str) -> Position {
     use crate::cross_file::types::byte_offset_to_utf16_column;
     let row = node.end_position().row;
-    let line_text = text.lines().nth(row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(text, node.end_byte()).unwrap_or("");
     Position::new(
         row as u32,
         byte_offset_to_utf16_column(line_text, node.end_position().column),
@@ -19941,23 +19940,9 @@ fn classify_comment_for_ignore(
     let row = comment.start_position().row as u32;
     // Was there any non-whitespace code on the same line before the `#`?
     // Use the underlying line text rather than the AST; cheaper and exact.
-    // The line is found from the comment's byte offset, not by counting lines
-    // from the top, which is quadratic in a file of many comments.
-    let bytes = text.as_bytes();
-    let start = comment.start_byte().min(bytes.len());
-    let line_start = bytes[..start]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |i| i + 1);
-    // As `str::lines`: a `\r` is dropped only before a `\n`.
-    let line_text = match bytes[start..].iter().position(|&b| b == b'\n') {
-        Some(i) => {
-            let line = text.get(line_start..start + i).unwrap_or("");
-            line.strip_suffix('\r').unwrap_or(line)
-        }
-        None => text.get(line_start..).unwrap_or(""),
-    };
-    let prefix = text.get(line_start..start).unwrap_or("");
+    let start_col = comment.start_position().column;
+    let line_text = crate::utf16::line_at_byte(text, comment.start_byte()).unwrap_or("");
+    let prefix = line_text.get(..start_col).unwrap_or("");
     let standalone = prefix.trim().is_empty();
 
     let insert = |out: &mut std::collections::HashMap<u32, LineSuppression>,
@@ -20070,13 +20055,13 @@ fn check_invalid_assignment_target(
         }
         return;
     }
-    let line_text = text.lines().nth(row as usize).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(text, target.start_byte()).unwrap_or("");
     let start_col = crate::cross_file::types::byte_offset_to_utf16_column(
         line_text,
         target.start_position().column,
     );
     let end_row = target.end_position().row as u32;
-    let end_line_text = text.lines().nth(end_row as usize).unwrap_or("");
+    let end_line_text = crate::utf16::line_at_byte(text, target.end_byte()).unwrap_or("");
     let end_col = crate::cross_file::types::byte_offset_to_utf16_column(
         end_line_text,
         target.end_position().column,
@@ -26154,14 +26139,6 @@ pub(crate) fn lsp_position_to_ts_point(text: &str, position: Position) -> Point 
     Point::new(position.line as usize, byte_col)
 }
 
-/// Convert a tree-sitter `Point` (byte column) into an LSP `Position`
-/// (UTF-16 column) by indexing into the file's text.
-fn ts_point_to_lsp_position(text: &str, point: Point) -> Position {
-    let line_text = text.lines().nth(point.row).unwrap_or("");
-    let character = crate::utf16::byte_offset_to_utf16_column(line_text, point.column);
-    Position::new(point.row as u32, character)
-}
-
 #[derive(Debug, Clone)]
 struct DollarMemberCompletionContext {
     /// Container the member is completed against (`alpha$beta` in
@@ -28154,8 +28131,8 @@ pub fn prepare_hover(state: &WorldState, uri: &Url, position: Position) -> Optio
         && let Some(def_info) = member_definition_info(state, &location)
     {
         let string_range = Range {
-            start: ts_point_to_lsp_position(&text, m.string_node.start_position()),
-            end: ts_point_to_lsp_position(&text, m.string_node.end_position()),
+            start: ts_start_to_lsp(m.string_node, &text),
+            end: ts_end_to_lsp(m.string_node, &text),
         };
         return ready(markdown_hover(
             local_definition_hover(state, &def_info, uri),
@@ -28171,8 +28148,8 @@ pub fn prepare_hover(state: &WorldState, uri: &Url, position: Position) -> Optio
     };
 
     let node_range = Range {
-        start: ts_point_to_lsp_position(&text, node.start_position()),
-        end: ts_point_to_lsp_position(&text, node.end_position()),
+        start: ts_start_to_lsp(node, &text),
+        end: ts_end_to_lsp(node, &text),
     };
     // A hover that waits on one R help lookup for `topic` in `package`.
     let help = |topic: &str, package: Option<String>, missing: Option<String>| {
@@ -30198,7 +30175,7 @@ fn selective_namespace_declaration_target(
         return None;
     }
     let value = argument.child_by_field_name("value")?;
-    let value_start = ts_point_to_lsp_position(text, value.start_position());
+    let value_start = ts_start_to_lsp(value, text);
     let content_provider = state.content_provider();
     let metadata = content_provider.get_metadata(uri)?;
     let import = metadata
@@ -30327,7 +30304,7 @@ fn selective_attachment_declaration_definition(
         return None;
     }
 
-    let value_start = ts_point_to_lsp_position(text, value.start_position());
+    let value_start = ts_start_to_lsp(value, text);
     let content_provider = state.content_provider();
     let metadata = content_provider.get_metadata(uri)?;
     let import = metadata
@@ -30481,8 +30458,8 @@ fn selective_member_reference_target(
     let cursor_location = Location {
         uri: uri.clone(),
         range: Range {
-            start: ts_point_to_lsp_position(text, node.start_position()),
-            end: ts_point_to_lsp_position(text, node.end_position()),
+            start: ts_start_to_lsp(node, text),
+            end: ts_end_to_lsp(node, text),
         },
     };
     let cursor_definition = if node.kind() == "identifier"
@@ -30804,7 +30781,7 @@ fn collect_selective_namespace_references_in_subtree(
         && crate::r_names::canonical_use_name(node_text(node, text))
             == crate::r_names::canonical_use_name(&target.alias)
     {
-        let position = ts_point_to_lsp_position(text, node.start_position());
+        let position = ts_start_to_lsp(node, text);
         if selective_namespace_reference_target(
             state,
             uri,
@@ -30820,7 +30797,7 @@ fn collect_selective_namespace_references_in_subtree(
                 uri: uri.clone(),
                 range: Range {
                     start: position,
-                    end: ts_point_to_lsp_position(text, node.end_position()),
+                    end: ts_end_to_lsp(node, text),
                 },
             });
         }
@@ -30894,7 +30871,7 @@ fn collect_selective_member_references_in_subtree(
             .iter()
             .any(|name| unquote_backtick_name(name).unwrap_or(name) == canonical)
             .then(|| {
-                let mut position = ts_point_to_lsp_position(text, node.start_position());
+                let mut position = ts_start_to_lsp(node, text);
                 if unquote_backtick_name(raw).is_some() {
                     position.character = position.character.saturating_add(1);
                 }
@@ -30903,7 +30880,7 @@ fn collect_selective_member_references_in_subtree(
     } else if node.kind() == "string" {
         crate::qualified_resolve::string_subscript_value(node, text).and_then(|value| {
             target.candidate_names.contains(value).then(|| {
-                let mut position = ts_point_to_lsp_position(text, node.start_position());
+                let mut position = ts_start_to_lsp(node, text);
                 position.character = position.character.saturating_add(1);
                 position
             })
@@ -30916,8 +30893,8 @@ fn collect_selective_member_references_in_subtree(
         let location = Location {
             uri: uri.clone(),
             range: Range {
-                start: ts_point_to_lsp_position(text, node.start_position()),
-                end: ts_point_to_lsp_position(text, node.end_position()),
+                start: ts_start_to_lsp(node, text),
+                end: ts_end_to_lsp(node, text),
             },
         };
         let matches_identity = match &target.identity {
@@ -30982,13 +30959,11 @@ fn find_references_in_subtree(
     if node.kind() == "identifier"
         && crate::r_names::canonical_use_name(node_text(node, text)) == canonical_name
     {
-        let start_pos = node.start_position();
-        let end_pos = node.end_position();
         locations.push(Location {
             uri: uri.clone(),
             range: Range {
-                start: ts_point_to_lsp_position(text, start_pos),
-                end: ts_point_to_lsp_position(text, end_pos),
+                start: ts_start_to_lsp(node, text),
+                end: ts_end_to_lsp(node, text),
             },
         });
     }
@@ -31010,8 +30985,8 @@ fn find_references_in_subtree(
         locations.push(Location {
             uri: uri.clone(),
             range: Range {
-                start: ts_point_to_lsp_position(text, node.start_position()),
-                end: ts_point_to_lsp_position(text, node.end_position()),
+                start: ts_start_to_lsp(node, text),
+                end: ts_end_to_lsp(node, text),
             },
         });
     }

@@ -107,6 +107,12 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
     let mut reexports: Vec<BoxImport> = Vec::new();
     let mut saw_export_tag = false;
     for child in root.children(&mut root.walk()) {
+        // A top-level comment is a child too, but never a definition or a
+        // `box::use()` call. Scanning back from each one would be quadratic
+        // in a file of comments.
+        if child.kind() == "comment" {
+            continue;
+        }
         let start_line = child.start_position().row;
         if !preceded_by_export_tag(&lines, start_line) {
             continue;

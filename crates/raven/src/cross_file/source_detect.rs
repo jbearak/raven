@@ -735,7 +735,7 @@ fn try_parse_source_call<'tree, 'text>(
     );
 
     let start = node.start_position();
-    let line_text = content.lines().nth(start.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.start_byte()).unwrap_or("");
     let column = byte_offset_to_utf16_column(line_text, start.column);
 
     Some(ForwardSource {
@@ -1124,7 +1124,7 @@ fn node_text<'a>(node: Node<'a>, content: &'a str) -> &'a str {
 
 fn node_start_position_utf16(node: Node, content: &str) -> (u32, u32) {
     let start = node.start_position();
-    let line_text = content.lines().nth(start.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.start_byte()).unwrap_or("");
     (
         start.row as u32,
         byte_offset_to_utf16_column(line_text, start.column),
@@ -1354,7 +1354,7 @@ fn try_parse_rm_call(node: Node, content: &str) -> Option<RmCall> {
     symbols.extend(list_symbols);
 
     let start = node.start_position();
-    let line_text = content.lines().nth(start.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.start_byte()).unwrap_or("");
     let column = byte_offset_to_utf16_column(line_text, start.column);
 
     Some(RmCall {
@@ -2206,7 +2206,7 @@ fn try_parse_for_library_loop(
     };
 
     let end = node.end_position();
-    let line_text = content.lines().nth(end.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.end_byte()).unwrap_or("");
     let column = byte_offset_to_utf16_column(line_text, end.column);
     packages
         .into_iter()
@@ -2458,7 +2458,7 @@ fn try_parse_library_call(node: Node, content: &str) -> Option<LibraryCall> {
 
     // Get position at the end of the call (after the closing paren)
     let end = node.end_position();
-    let line_text = content.lines().nth(end.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.end_byte()).unwrap_or("");
     let column = byte_offset_to_utf16_column(line_text, end.column);
 
     Some(LibraryCall {
@@ -2835,7 +2835,7 @@ fn try_parse_apply_library_call(
     };
 
     let end = node.end_position();
-    let line_text = content.lines().nth(end.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.end_byte()).unwrap_or("");
     let column = byte_offset_to_utf16_column(line_text, end.column);
     let line = end.row as u32;
 
@@ -3020,7 +3020,7 @@ fn try_parse_pacman_p_load_call(
     };
 
     let end = node.end_position();
-    let line_text = content.lines().nth(end.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.end_byte()).unwrap_or("");
     let requires_attached = (callee == PacmanCallee::Bare).then(|| "pacman".to_string());
     Some(ParsedPacmanPLoad {
         calls: packages
@@ -3221,7 +3221,7 @@ fn try_parse_tar_option_set_call(
     // column), matching how the other detectors in this file anchor.
     let declaration_at = |package: String, anchor: Node| -> TargetsPackageDeclaration {
         let end = anchor.end_position();
-        let line_text = content.lines().nth(end.row).unwrap_or("");
+        let line_text = crate::utf16::line_at_byte(content, anchor.end_byte()).unwrap_or("");
         TargetsPackageDeclaration {
             package,
             line: end.row as u32,
@@ -3486,7 +3486,7 @@ fn parse_bounded_source_loop(
         return None;
     }
     let start = source_call.start_position();
-    let line_text = content.lines().nth(start.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, source_call.start_byte()).unwrap_or("");
     Some(ListFilesSourceRequest {
         directory,
         line: start.row as u32,
@@ -3817,7 +3817,7 @@ fn try_parse_tar_source_call(
         },
     };
     let start = node.start_position();
-    let line_text = content.lines().nth(start.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.start_byte()).unwrap_or("");
     Some(TarSourceRequest {
         files,
         line: start.row as u32,

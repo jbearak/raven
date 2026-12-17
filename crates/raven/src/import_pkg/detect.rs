@@ -173,7 +173,7 @@ fn parse_call(node: Node, content: &str, kind: CallKind, in_function: bool) -> O
     }
 
     let start = node.start_position();
-    let line_text = content.lines().nth(start.row).unwrap_or("");
+    let line_text = crate::utf16::line_at_byte(content, node.start_byte()).unwrap_or("");
     let line = start.row as u32;
     let column = byte_offset_to_utf16_column(line_text, start.column);
     let end = node.end_position();
@@ -184,7 +184,8 @@ fn parse_call(node: Node, content: &str, kind: CallKind, in_function: bool) -> O
     };
     let source_start = args[source_index].value.start_position();
     let source_end = args[source_index].value.end_position();
-    let source_line_text = content.lines().nth(source_start.row).unwrap_or("");
+    let source_line_text =
+        crate::utf16::line_at_byte(content, args[source_index].value.start_byte()).unwrap_or("");
     let source_line = source_start.row as u32;
     let source_column = byte_offset_to_utf16_column(source_line_text, source_start.column);
     let source_end_column = if source_end.row == source_start.row {
@@ -463,7 +464,7 @@ pub(crate) fn attachment_token_ranges(
     fn find<'a>(node: Node<'a>, content: &str, import: &ImportCall) -> Option<Node<'a>> {
         if let Some(kind) = import_call_kind(node, content) {
             let start = node.start_position();
-            let line_text = content.lines().nth(start.row).unwrap_or("");
+            let line_text = crate::utf16::line_at_byte(content, node.start_byte()).unwrap_or("");
             if start.row as u32 == import.line
                 && byte_offset_to_utf16_column(line_text, start.column) == import.column
                 && parse_call(node, content, kind, false).is_some()
@@ -500,8 +501,8 @@ pub(crate) fn attachment_token_ranges(
     let node_range = |node: Node| {
         let start = node.start_position();
         let end = node.end_position();
-        let start_line = content.lines().nth(start.row).unwrap_or("");
-        let end_line = content.lines().nth(end.row).unwrap_or("");
+        let start_line = crate::utf16::line_at_byte(content, node.start_byte()).unwrap_or("");
+        let end_line = crate::utf16::line_at_byte(content, node.end_byte()).unwrap_or("");
         Range::new(
             Position::new(
                 start.row as u32,
