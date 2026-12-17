@@ -1084,6 +1084,15 @@ impl<'s, 'tree> Lineage<'s, 'tree> {
         self.chain.get(1).copied()
     }
 
+    /// The lineage of `self.node().parent()`, without the linear search that
+    /// [`Lineage::of`] makes. Climb with this when each ancestor's own checks
+    /// need its parent too.
+    pub(crate) fn parent_lineage(self) -> Option<Self> {
+        (self.chain.len() > 1).then(|| Self {
+            chain: &self.chain[1..],
+        })
+    }
+
     /// `ancestors(self.node())`: the parent, then the grandparent, up to the
     /// root.
     pub(crate) fn ancestors(self) -> impl Iterator<Item = tree_sitter::Node<'tree>> + 's {

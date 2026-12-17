@@ -25444,6 +25444,13 @@ fn normalized_assignment_target_name<'a>(target: Node<'a>, text: &'a str) -> Opt
 /// injected by the methods package and fields / methods are visible as bare
 /// names. Keep this contextual: ordinary functions using the same names should
 /// still get undefined-variable diagnostics.
+///
+/// This runs for every usage and asks about the surroundings of every
+/// enclosing function, so the helpers below read each parent from the usage's
+/// lineage rather than calling `Node::parent`, which descends from the root.
+/// With a descent per question, a usage at the bottom of 1,000 nested lambdas
+/// (`\(a0) a0 + \(a1) a1 + ...`) cost 1,000 descents of 2,000 levels, and
+/// `raven check` on that 15 KB file took 46 seconds.
 fn is_reference_class_method_special_variable_usage(
     usage: Lineage,
     text: &str,
@@ -25453,9 +25460,9 @@ fn is_reference_class_method_special_variable_usage(
     let is_special = matches!(name, ".self" | ".refClassDef" | "callSuper");
 
     // Each enclosing function definition, innermost first.
-    for function in usage
-        .ancestors()
-        .filter(|parent| parent.kind() == "function_definition")
+    for function in
+        std::iter::successors(usage.parent_lineage(), |lineage| lineage.parent_lineage())
+            .filter(|lineage| lineage.node().kind() == "function_definition")
     {
         if let Some(generators) = reference_class_method_generators(function, text, analysis) {
             if is_special {
@@ -25481,7 +25488,7 @@ fn is_reference_class_method_special_variable_usage(
 }
 
 fn reference_class_method_generators(
-    function: Node,
+    function: Lineage,
     text: &str,
     analysis: &NseAnalysis,
 ) -> Option<Vec<String>> {
@@ -25495,7 +25502,7 @@ fn reference_class_method_generators(
 }
 
 fn function_definition_registered_reference_class_generators(
-    function: Node,
+    function: Lineage,
     text: &str,
     analysis: &NseAnalysis,
 ) -> Option<Vec<String>> {
@@ -25503,7 +25510,7 @@ fn function_definition_registered_reference_class_generators(
         .parent()
         .filter(|parent| parent.kind() == "binary_operator")?;
     let target = assignment_target_node(parent)?;
-    if target.id() == function.id() {
+    if target.id() == function.node().id() {
         return None;
     }
 
@@ -25515,16 +25522,14 @@ fn function_definition_registered_reference_class_generators(
 }
 
 fn function_definition_direct_reference_class_generators(
-    function: Node,
+    function: Lineage,
     text: &str,
 ) -> Option<Vec<String>> {
-    let arg = containing_argument_value(function)?;
-    let args = arg.parent().filter(|parent| parent.kind() == "arguments")?;
-    let call = args.parent().filter(|parent| parent.kind() == "call")?;
+    let call = call_of_argument_value(function)?;
 
-    if call_is_reference_class_methods_registration(call, text) {
+    if call_is_reference_class_methods_registration(call.node(), text) {
         return Some(
-            reference_class_methods_registration_generator(call, text)
+            reference_class_methods_registration_generator(call.node(), text)
                 .into_iter()
                 .collect(),
         );
@@ -25543,27 +25548,45 @@ fn function_definition_direct_reference_class_generators(
     None
 }
 
-fn direct_set_ref_class_method_info(function: Node, text: &str) -> Option<ReferenceClassInfo> {
-    let arg = containing_argument_value(function)?;
-    let args = arg.parent().filter(|parent| parent.kind() == "arguments")?;
-    let call = args.parent().filter(|parent| parent.kind() == "call")?;
+fn direct_set_ref_class_method_info(function: Lineage, text: &str) -> Option<ReferenceClassInfo> {
+    let call = call_of_argument_value(function)?;
     let set_ref_class_call = set_ref_class_call_for_methods_list(call, text)?;
-    reference_class_info_from_set_ref_class(set_ref_class_call, text)
+    reference_class_info_from_set_ref_class(set_ref_class_call.node(), text)
 }
 
-fn containing_argument_value(node: Node) -> Option<Node> {
-    let parent = node.parent()?;
-    if parent.kind() != "argument" {
+/// The `argument` whose value is `node`. A parenthesized value such as
+/// `m = (function() ...)` does not match, as before the lineage rewrite.
+fn containing_argument_value<'s, 'tree>(node: Lineage<'s, 'tree>) -> Option<Lineage<'s, 'tree>> {
+    let parent = node.parent_lineage()?;
+    if parent.node().kind() != "argument" {
         return None;
     }
     parent
+        .node()
         .child_by_field_name("value")
-        .is_some_and(|value| unwrap_parenthesized(value).id() == node.id())
+        .is_some_and(|value| unwrap_parenthesized(value).id() == node.node().id())
         .then_some(parent)
 }
 
-fn set_ref_class_call_for_methods_list<'a>(list_call: Node<'a>, text: &str) -> Option<Node<'a>> {
+/// The `call` that passes `node` as an argument's value.
+fn call_of_argument_value<'s, 'tree>(node: Lineage<'s, 'tree>) -> Option<Lineage<'s, 'tree>> {
+    call_of_argument(containing_argument_value(node)?)
+}
+
+/// The `call` whose argument list holds `arg`.
+fn call_of_argument<'s, 'tree>(arg: Lineage<'s, 'tree>) -> Option<Lineage<'s, 'tree>> {
+    arg.parent_lineage()
+        .filter(|parent| parent.node().kind() == "arguments")?
+        .parent_lineage()
+        .filter(|parent| parent.node().kind() == "call")
+}
+
+fn set_ref_class_call_for_methods_list<'s, 'tree>(
+    list_call: Lineage<'s, 'tree>,
+    text: &str,
+) -> Option<Lineage<'s, 'tree>> {
     if list_call
+        .node()
         .child_by_field_name("function")
         .and_then(|func| callee_leaf_name(func, text))
         != Some("list")
@@ -25573,27 +25596,29 @@ fn set_ref_class_call_for_methods_list<'a>(list_call: Node<'a>, text: &str) -> O
 
     let arg = containing_argument_value(list_call)?;
     if arg
+        .node()
         .child_by_field_name("name")
         .is_none_or(|name| !matches!(node_text(name, text), "methods" | "refMethods"))
     {
         return None;
     }
-    let args = arg.parent().filter(|parent| parent.kind() == "arguments")?;
-    let parent_call = args.parent().filter(|parent| parent.kind() == "call")?;
+    let parent_call = call_of_argument(arg)?;
     (parent_call
+        .node()
         .child_by_field_name("function")
         .and_then(|func| callee_leaf_name(func, text))
         == Some("setRefClass"))
     .then_some(parent_call)
 }
 
-fn set_ref_class_call_generator(call: Node, text: &str) -> Option<String> {
+fn set_ref_class_call_generator(call: Lineage, text: &str) -> Option<String> {
     let mut value = call;
-    let mut parent = value.parent()?;
-    while parent.kind() == "parenthesized_expression" {
+    let mut parent = value.parent_lineage()?;
+    while parent.node().kind() == "parenthesized_expression" {
         value = parent;
-        parent = value.parent()?;
+        parent = value.parent_lineage()?;
     }
+    let (value, parent) = (value.node(), parent.node());
 
     if parent.kind() != "binary_operator" {
         return None;
@@ -25624,7 +25649,8 @@ fn reference_class_methods_registration_generator(call: Node, text: &str) -> Opt
     (lhs.kind() == "identifier").then(|| node_text(lhs, text).to_string())
 }
 
-fn list_call_is_env_ref_methods_table(call: Node, text: &str) -> bool {
+fn list_call_is_env_ref_methods_table(call: Lineage, text: &str) -> bool {
+    let (call, call_parent) = (call.node(), call.parent());
     if call
         .child_by_field_name("function")
         .and_then(|func| callee_leaf_name(func, text))
@@ -25633,10 +25659,7 @@ fn list_call_is_env_ref_methods_table(call: Node, text: &str) -> bool {
         return false;
     }
 
-    let Some(parent) = call
-        .parent()
-        .filter(|parent| parent.kind() == "binary_operator")
-    else {
+    let Some(parent) = call_parent.filter(|parent| parent.kind() == "binary_operator") else {
         return false;
     };
     if assignment_value_node(parent)
