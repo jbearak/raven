@@ -316,20 +316,7 @@ pub(crate) fn prepare_cli_contextual_providers(
             max_depth,
             max_visited,
             &|provider_uri| state.get_enriched_metadata(provider_uri),
-            &|parent_uri, source| {
-                let target = state
-                    .cross_file_graph
-                    .get_dependencies(parent_uri)
-                    .into_iter()
-                    .find(|edge| {
-                        edge.call_site_line == Some(source.line)
-                            && edge.call_site_column == Some(source.column)
-                            && edge.tar_source_ordinal == source.tar_source_ordinal
-                            && edge.source_batch_kind == source.source_batch_kind
-                    })
-                    .map(|edge| edge.to.clone());
-                crate::cross_file::tar_source::GraphPrefixEdgeLookup::Known(target)
-            },
+            &crate::cross_file::dependency::graph_prefix_lookup(&state.cross_file_graph, None),
         );
         let mut installed_any = false;
         let mut attempted = std::collections::HashSet::new();
@@ -347,17 +334,17 @@ pub(crate) fn prepare_cli_contextual_providers(
         }
     }
 
-    let neighborhood: std::collections::HashSet<Url> = state
-        .cross_file_graph
-        .cached_neighborhood_subgraph(
-            uri,
-            state.cross_file_config.max_chain_depth,
-            state.cross_file_config.max_transitive_dependents_visited,
-        )
-        .neighborhood
-        .iter()
-        .cloned()
-        .collect();
+    if collected.providers.is_empty() {
+        return CliContextualProviderPlan {
+            extras: Default::default(),
+            divergence: collected.divergence,
+        };
+    }
+    let neighborhood = state.cross_file_graph.collect_neighborhood(
+        uri,
+        state.cross_file_config.max_chain_depth,
+        state.cross_file_config.max_transitive_dependents_visited,
+    );
     CliContextualProviderPlan {
         extras: collected
             .providers
@@ -1554,7 +1541,8 @@ fn reported_packages_to_warm(
 
 /// Graph-aware conditional package targets active at their call sites in one
 /// indexed file. Unlike the permissive warm set, this is suitable for
-/// user-facing missing-metadata reporting.
+/// user-facing missing-metadata reporting. All probes for the file share
+/// one budget. Only completed queries can establish an attachment.
 fn active_conditional_packages_for_uri(state: &crate::state::WorldState, uri: &Url) -> Vec<String> {
     let metadata = state
         .documents
@@ -1587,6 +1575,7 @@ fn active_conditional_packages_for_uri(state: &crate::state::WorldState, uri: &U
     let mut active = Vec::new();
     let mut attachment_cache = std::collections::HashMap::new();
     let mut prefix_cache = crate::cross_file::scope::ParentPrefixCache::new();
+    prefix_cache.start_diagnostic_pass();
     let package_contribution = state.package_state.scope_contribution();
     let base_exports = if state.package_library_ready {
         state.package_library.base_exports().as_ref()
@@ -1618,6 +1607,9 @@ fn active_conditional_packages_for_uri(state: &crate::state::WorldState, uri: &U
             )
             .attached_packages
         });
+        if prefix_cache.truncated() {
+            break;
+        }
         if attached_packages.contains(required)
             && crate::r_subprocess::is_valid_package_name(&call.package)
         {
@@ -1781,19 +1773,14 @@ fn footer_stream(format: OutputFormat) -> FooterStream {
 /// Build the cross-file traversal-budget note for `raven check`, or `None` if
 /// no traversal was truncated (issue #473).
 ///
-/// Two independent budgets can truncate cross-file analysis: the visited-node
-/// budget (`maxTransitiveDependentsVisited`), recorded by the neighborhood walk
-/// on the full graph; and the chain-depth limit (`maxChainDepth`) on the
-/// bidirectional neighborhood walk (resolver-level depth exceedances also
-/// surface per-site as `depth_exceeded` diagnostics). Either truncation can drop
-/// `source()` edges, so dropped symbols may appear as false-positive
-/// `undefined-variable` warnings. The note tells the user which budget to raise
-/// so a budget-induced drop is distinguishable from a genuine undefined variable
-/// in CI.
+/// The neighborhood's visited and depth limits can hide bindings during
+/// graph discovery. A later cyclic scope cutoff skips the affected file's
+/// undefined-variable and source-order checks.
 fn format_traversal_budget_note(state: &crate::state::WorldState) -> Option<String> {
     let visited_trunc = state.cross_file_graph.visited_budget_truncations();
     let depth_trunc = state.cross_file_graph.depth_truncations();
-    if visited_trunc == 0 && depth_trunc == 0 {
+    let frame_trunc = state.cross_file_graph.scope_frame_truncations();
+    if visited_trunc == 0 && depth_trunc == 0 && frame_trunc == 0 {
         return None;
     }
     let mut lines = Vec::new();
@@ -1816,7 +1803,10 @@ fn format_traversal_budget_note(state: &crate::state::WorldState) -> Option<Stri
              dependency chains."
         ));
     }
-    // Blank line between the two sub-notes so they read as distinct paragraphs
+    if frame_trunc > 0 {
+        lines.push(crate::cross_file::scope::cyclic_scope_budget_note());
+    }
+    // Blank line between the sub-notes so they read as distinct paragraphs
     // in the footer (which carries no header and no per-note prefix).
     Some(lines.join("\n\n"))
 }
@@ -1963,6 +1953,11 @@ fn compute_file_diagnostics_sync(
             &contextual_providers.extras,
             contextual_providers.divergence,
         )?;
+    state.cross_file_graph.release_neighborhood(
+        uri,
+        state.cross_file_config.max_chain_depth,
+        state.cross_file_config.max_transitive_dependents_visited,
+    );
     let cancel = crate::handlers::DiagCancelToken::never();
     let sync_diags = crate::handlers::diagnostics_from_snapshot(&snapshot, uri, &cancel)?;
     Some((sync_diags, snapshot.missing_file_checks()))
@@ -2575,6 +2570,19 @@ mod tests {
     fn traversal_budget_note_none_when_no_truncation() {
         let state = crate::state::WorldState::new();
         assert!(super::format_traversal_budget_note(&state).is_none());
+    }
+
+    #[test]
+    fn traversal_budget_note_reports_cyclic_scope_truncation_from_snapshot() {
+        let state = crate::state::WorldState::new();
+        let snapshot = state.cross_file_graph.extract_subgraph(&Default::default());
+        snapshot.clone().record_scope_frame_truncation();
+        let note = super::format_traversal_budget_note(&state).unwrap();
+        assert!(note.contains("cyclic source()"));
+        assert!(note.contains("Some diagnostics were skipped"));
+        assert!(note.contains("per file analysis"));
+        assert!(note.contains("work budget"));
+        assert!(!note.contains("maxChainDepth"));
     }
 
     #[test]

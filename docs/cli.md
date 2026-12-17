@@ -870,6 +870,8 @@ There are two modes:
 - **Plain `raven packages fetch`** computes the used set without R (a scan of your sources, plus `DESCRIPTION` `Depends`/`Imports`, valid package names in `renv.lock`, and transitive `Depends` from r-universe), skips base and recommended packages (known offline from the embedded base set), and fetches the rest from r-universe.
 - **`raven packages fetch --missing-only`** is an optimization. When R is present with a populated library, it skips packages that are already installed, since those resolve from your local R library in the same CI run. When R is absent or `.libPaths()` is empty, nothing is skipped and it fetches everything. Passing `--missing-only` without R is **never an error**.
 
+If a [cyclic source graph](cross-file.md#traversal-budgets-in-large-workspaces) prevents Raven from confirming that `pacman` is attached at a bare `p_load()` call, that call alone won't trigger a fetch, a missing-package warning, or a `--fail-on-missing` failure. `raven packages freeze --used` still includes those packages if they're installed.
+
 <a id="options-2"></a>
 
 #### Fetch options
@@ -1050,7 +1052,7 @@ All three variants end the same way, ``package symbol resolution is limited to b
 
 1. **Package-database load note.** Fires when a package symbol database is *present but unusable*, such as a malformed or unreadable committed `.raven/packages.json` or a corrupt `names.db`, and names the specific failure. The database wasn't searched, so some symbols may be unresolved; the note tells that apart from a genuine typo.
 2. **Missing-export-metadata warning.** Fires when attached packages' exported symbols couldn't be loaded (`couldn't load exported symbols for <packages>. Some "Undefined variable" warnings above may be inaccurate …`), followed by a fix that depends on why the metadata was missing: install the package, run `raven packages freeze`, or run `raven packages update` in CI. Without a package's exports, calls into it can produce false undefined-variable findings.
-3. **Cross-file traversal-budget note.** Fires when a cross-file traversal was cut short, by either the visited-file budget (`maxTransitiveDependentsVisited`) or the chain-depth limit (`maxChainDepth`), and names the limit and how to raise it in `raven.toml`. A truncated traversal stops following `source()` edges, so symbols defined across a dropped edge may appear as false undefined-variable warnings. The note lets you tell a budget-induced drop from a real undefined variable.
+3. **Cross-file traversal-budget note.** Names the [limit Raven reached](cross-file.md#traversal-budgets-in-large-workspaces). The file count and depth limits can hide definitions and cause false undefined-variable warnings. If the cyclic `source()` graph exceeds the fixed work budget, Raven skips undefined-variable warnings (including “used before it's available”) and missing-package warnings for the affected file. Break the cycle to restore those checks.
 4. **NSE footer**, described next.
 
 <a id="nse-discoverability-footer"></a>

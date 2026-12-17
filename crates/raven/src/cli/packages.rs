@@ -587,7 +587,7 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
     };
 
     // Step 5: used packages (non-base, deduped)
-    let mut used_nonbase: Vec<String> = collect_used_package_names(&root)?
+    let mut used_nonbase: Vec<String> = collect_used_package_names(&root, PackageScan::Fetch)?
         .into_iter()
         .filter(|name| !base.contains(name))
         .collect();
@@ -781,7 +781,7 @@ pub async fn run_freeze(args: FreezeArgs, trust: WorkspaceTrust) -> Result<(), S
     match args.scope {
         FreezeScope::All => queue.extend(lib.enumerate_installed_packages()),
         FreezeScope::Used => {
-            queue.extend(collect_used_package_names(&root)?);
+            queue.extend(collect_used_package_names(&root, PackageScan::Freeze)?);
         }
     }
 
@@ -848,12 +848,20 @@ pub async fn run_freeze(args: FreezeArgs, trust: WorkspaceTrust) -> Result<(), S
     Ok(())
 }
 
+enum PackageScan {
+    Fetch,
+    Freeze,
+}
+
 /// Compute the union of package names referenced in the workspace: scan R files
 /// for `library()`/`require()`/`loadNamespace()`/`requireNamespace()` calls and
 /// `::` / `:::` LHS, plus DESCRIPTION Depends+Imports, plus renv.lock names.
-fn collect_used_package_names(root: &std::path::Path) -> Result<Vec<String>, String> {
+fn collect_used_package_names(
+    root: &std::path::Path,
+    scan: PackageScan,
+) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
-    names.extend(scan_workspace_referenced_packages(root));
+    names.extend(scan_workspace_referenced_packages(root, scan));
     names.extend(read_description_depends_imports(&root.join("DESCRIPTION")));
     names.extend(read_renv_lock_package_names(&root.join("renv.lock")).map_err(|e| e.to_string())?);
     Ok(names)
@@ -870,9 +878,10 @@ fn embedded_base_packages() -> std::collections::HashSet<String> {
 /// args ∪ the `::`/`:::` namespace LHS. A single tree walk
 /// ([`collect_referenced_packages`]) collects both — covering `requireNamespace`
 /// directly rather than relying on `Document::loaded_packages` (whose detector
-/// omits it). Over-inclusion is harmless: the `package_exists` gate in
-/// `run_freeze` drops anything not installed.
-fn scan_workspace_referenced_packages(root: &std::path::Path) -> Vec<String> {
+/// omits it). Conditional loaders share one cyclic scope budget per file.
+/// Fetch needs a confirmed attachment. Freeze can keep uncertain candidates
+/// because its `package_exists` gate drops anything not installed.
+fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan) -> Vec<String> {
     use tower_lsp::lsp_types::Url;
     let Ok(workspace_url) = Url::from_file_path(root) else {
         return Vec::new();
@@ -895,20 +904,19 @@ fn scan_workspace_referenced_packages(root: &std::path::Path) -> Vec<String> {
         |uri: &tower_lsp::lsp_types::Url| index.get(uri).map(|entry| entry.artifacts.clone());
     let get_metadata =
         |uri: &tower_lsp::lsp_types::Url| index.get(uri).map(|entry| entry.metadata.clone());
-    let mut activation_cache: std::collections::HashMap<
-        (tower_lsp::lsp_types::Url, u32, u32, String),
-        bool,
-    > = std::collections::HashMap::new();
     for (uri, doc) in &index {
-        for call in &doc.metadata.library_calls {
+        let mut activation_cache = std::collections::HashMap::new();
+        let mut prefix_cache = crate::cross_file::scope::ParentPrefixCache::new();
+        prefix_cache.start_diagnostic_pass();
+        for (i, call) in doc.metadata.library_calls.iter().enumerate() {
             let Some(required) = call.requires_attached.as_deref() else {
                 continue;
             };
             let (line, column) =
                 crate::cross_file::source_detect::position_before_library_call(call);
-            let key = (uri.clone(), line, column, required.to_string());
+            let key = (line, column, required);
             let active = *activation_cache.entry(key).or_insert_with(|| {
-                crate::cross_file::scope::scope_at_position_with_graph(
+                crate::cross_file::scope::scope_at_position_with_graph_budgeted(
                     uri,
                     line,
                     column,
@@ -921,12 +929,28 @@ fn scan_workspace_referenced_packages(root: &std::path::Path) -> Vec<String> {
                     true,
                     crate::cross_file::config::BackwardDependencyMode::Auto,
                     &|| false,
+                    &prefix_cache,
+                    None,
+                    None,
                     None,
                     None,
                 )
                 .attached_packages
                 .contains(required)
             });
+            if prefix_cache.truncated() {
+                if matches!(scan, PackageScan::Freeze) {
+                    names.extend(
+                        doc.metadata.library_calls[i..]
+                            .iter()
+                            .filter(|c| {
+                                c.requires_attached.is_some() && is_valid_package_name(&c.package)
+                            })
+                            .map(|c| c.package.clone()),
+                    );
+                }
+                break;
+            }
             if active && is_valid_package_name(&call.package) {
                 names.insert(call.package.clone());
             }
@@ -2316,7 +2340,8 @@ mod tests {
         )
         .unwrap();
 
-        let packages = super::scan_workspace_referenced_packages(root.path());
+        let packages =
+            super::scan_workspace_referenced_packages(root.path(), super::PackageScan::Fetch);
         assert!(packages.contains(&"localpkg".to_string()), "{packages:?}");
         assert!(
             packages.contains(&"inheritedpkg".to_string()),
@@ -2877,7 +2902,7 @@ mod tests {
         )
         .unwrap();
 
-        let names = super::collect_used_package_names(root).unwrap();
+        let names = super::collect_used_package_names(root, super::PackageScan::Fetch).unwrap();
         let set: std::collections::HashSet<&str> = names.iter().map(|s| s.as_str()).collect();
         assert!(set.contains("ggplot2"), "missing ggplot2, got {set:?}");
         assert!(set.contains("dplyr"), "missing dplyr, got {set:?}");
@@ -3103,6 +3128,17 @@ mod tests {
 
             let prefix = "/api/packages/";
             if let Some(pkg) = path.strip_prefix(prefix) {
+                if matches!(pkg, "pacman" | "shiny") {
+                    let body = format!(
+                        r#"{{"Package":"{pkg}","Version":"1.0.0","_exports":["example"]}}"#
+                    );
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    return;
+                }
                 let fixture_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/package_db/runiverse");
                 let fixture_path = fixture_dir.join(format!("{pkg}.json"));
@@ -3663,6 +3699,87 @@ mod tests {
             bytes_before, bytes_after,
             "file should be unchanged (no-op)"
         );
+    }
+
+    fn cyclic_workspace(count: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..count {
+            let code: String = (0..count)
+                .filter(|&j| i != j)
+                .map(|j| format!("source(\"f{j}.R\")\n"))
+                .collect();
+            std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn run_fetch_truncated_probe_cannot_add_missing_package() {
+        let dir = cyclic_workspace(7);
+        let root = dir.path();
+        std::fs::write(root.join("g.R"), "source(\"g.R\")\nlibrary(shiny)\n").unwrap();
+        // Missing shiny in the partial scope makes reactive() look like an
+        // ordinary call and library(pacman) look like a top-level attachment.
+        std::fs::write(
+            root.join("main.R"),
+            format!(
+                "# raven: ignore-file[undefined-variable]\n{}source(\"g.R\")\n\
+                 reactive({{library(pacman)}}) # raven: ignore[package-not-installed]\n\
+                 p_load(zzzzNonexistentPackage)\n",
+                "source(\"f0.R\")\n".repeat(3)
+            ),
+        )
+        .unwrap();
+        assert_fetch_only_pacman_and_shiny(root).await;
+    }
+
+    #[tokio::test]
+    async fn run_fetch_repeated_source_respects_previous_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // The first execution of a.R attaches shiny via g.R. On the second,
+        // reactive() defers library(pacman), so p_load() is inactive.
+        std::fs::write(root.join("b.R"), "source(\"a.R\")\nsource(\"a.R\")\n").unwrap();
+        std::fs::write(
+            root.join("a.R"),
+            "reactive({library(pacman)})\np_load(zzzzNonexistentPackage)\nsource(\"g.R\")\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("g.R"), "library(shiny)\n").unwrap();
+        assert_fetch_only_pacman_and_shiny(root).await;
+    }
+
+    async fn assert_fetch_only_pacman_and_shiny(root: &std::path::Path) {
+        let server = TestServer::start(false);
+        let args = super::FetchArgs {
+            missing_only: false,
+            fail_on_missing: true,
+            output: ".raven/packages.json".into(),
+            workspace: Some(root.to_owned()),
+            base_urls: vec![server.base_url()],
+        };
+        super::run_fetch(args, WorkspaceTrust::Trusted)
+            .await
+            .unwrap();
+        let mut paths: Vec<_> = server.paths.try_iter().collect();
+        paths.sort();
+        assert_eq!(paths, ["/api/packages/pacman", "/api/packages/shiny"]);
+    }
+
+    #[test]
+    fn workspace_package_probes_share_one_file_budget() {
+        let dir = cyclic_workspace(6);
+        let code = "library(pacman)\nsource(\"f0.R\")\n".to_owned()
+            + &"p_load(firstpkg)\n".repeat(60)
+            + "p_load(lastpkg)\n";
+        std::fs::write(dir.path().join("main.R"), code).unwrap();
+        let names =
+            super::scan_workspace_referenced_packages(dir.path(), super::PackageScan::Fetch);
+        assert!(names.contains(&"firstpkg".to_owned()));
+        assert!(!names.contains(&"lastpkg".to_owned()));
+        let candidates =
+            super::scan_workspace_referenced_packages(dir.path(), super::PackageScan::Freeze);
+        assert!(candidates.contains(&"lastpkg".to_owned()));
     }
 
     #[tokio::test]

@@ -631,6 +631,612 @@ fn budget_scope_resolution_50_file_workspace_auto() {
     );
 }
 
+// Source fan-out (issue #978). Measure one open document, as on didOpen.
+// Cancel a runaway walk so a regression in the cyclic case can't exhaust
+// the test runner before it gets to the time assertion.
+fn check_source_fanout(label: &str, budget_ms: u64, files: Vec<String>) -> Vec<String> {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = Url::from_directory_path(workspace.path().canonicalize().unwrap()).unwrap();
+    let mut state = WorldState::new();
+    state.workspace_scan_complete = true;
+    state.workspace_folders.push(root.clone());
+    for (i, code) in files.iter().enumerate() {
+        let uri = root.join(&format!("f{i}.R")).unwrap();
+        state.open_document(uri.clone(), code, None);
+        state.cross_file_graph.update_file(
+            &uri,
+            &raven::cross_file::extract_metadata(code),
+            Some(&root),
+            |_| None,
+        );
+    }
+    let uri = root.join("f0.R").unwrap();
+    let deadline = Duration::from_millis(budget_ms).mul_f64(ci_factor());
+    let token = tokio_util::sync::CancellationToken::new();
+    let cancel = DiagCancelToken::from_token(token.clone());
+    let (elapsed, result) = std::thread::scope(|threads| {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        threads.spawn(move || {
+            if wait.recv_timeout(deadline) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                token.cancel();
+            }
+        });
+        let start = Instant::now();
+        let result = raven::handlers::diagnostics_via_snapshot_scope_counts(&state, &uri, &cancel);
+        let elapsed = start.elapsed();
+        drop(done);
+        (elapsed, result)
+    });
+    assert_within_budget(label, elapsed, budget_ms);
+    let (found, counts) = result.expect("diagnostics should finish before cancellation");
+    assert!(counts.full <= 1, "kept {} full scopes", counts.full);
+    found.into_iter().map(|d| d.message).collect()
+}
+
+#[test]
+fn budget_source_fanout_1500_missing() {
+    let mut code: String = (0..1500)
+        .map(|i| format!("source(\"nope{i}.R\")\n"))
+        .collect();
+    code.push_str("unknown_after_sources\n");
+    let messages = check_source_fanout("1500 missing sources", 750, vec![code]);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m == "unknown_after_sources is not defined")
+    );
+}
+
+#[test]
+fn budget_source_fanout_1000_children() {
+    let mut code = String::from("x1000\n");
+    for i in 1..=1000 {
+        writeln!(code, "source(\"f{i}.R\")").unwrap();
+    }
+    code.push_str("x1 + x1000\n");
+    let mut files = vec![code];
+    files.extend((1..=1000).map(|i| format!("x{i} <- 1\n")));
+    let messages = check_source_fanout("1000 sourced children", 750, files);
+    assert!(messages.iter().any(|m| m.contains("sourced on line 1001")));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.ends_with("is not defined") && m.starts_with('x'))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn budget_source_fanout_mixed_children() {
+    let mut code: String = (1..=1200)
+        .map(|i| format!("source(\"f{i}.R\")\n"))
+        .collect();
+    code.push_str("x1() + x1200\n");
+    let mut files = vec![code, "x1 <- function() 1\n".into()];
+    files.extend((2..=1200).map(|i| format!("x{i} <- 1\n")));
+    let messages = check_source_fanout("function and value leaves", 750, files);
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+/// A walk that spends the whole cyclic work budget stops after 1.1 to 1.8
+/// seconds in a release build by design, so these runs get more room.
+const EXHAUSTING_BUDGET_MS: u64 = 2000;
+
+fn check_mutual_bindings(n: usize) {
+    let files = (0..n)
+        .map(|i| {
+            let mut code = format!("v{i} <- {i}\n");
+            for j in 0..n {
+                if i != j {
+                    writeln!(code, "source(\"f{j}.R\")").unwrap();
+                }
+            }
+            // Keep the local use and force a real cross-file lookup too.
+            writeln!(code, "w{i} <- v{i} + v{}", (i + 1) % n).unwrap();
+            code
+        })
+        .collect();
+    let messages = on_analysis_stack(|| {
+        check_source_fanout("mutual sources with bindings", EXHAUSTING_BUDGET_MS, files)
+    });
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("Circular dependency:"))
+    );
+    assert!(!messages.iter().any(|m| m.contains("v0 is not defined")));
+    assert!(!messages.iter().any(|m| m.contains("v1 is not defined")));
+}
+
+/// The `raven` binary for budget tests that run the CLI. CI's Time-Budget
+/// job runs this test binary on a machine without the build tree, so it
+/// passes the downloaded release binary in `RAVEN_BIN`.
+fn raven_bin() -> std::ffi::OsString {
+    std::env::var_os("RAVEN_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_raven").into())
+}
+
+#[test]
+fn budget_source_fanout_selective_cycle() {
+    // The import closes a dependency cycle without lending scope. Every
+    // level used to resolve both copies of the entire remaining subtree.
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        let next = i + 1;
+        let code = format!("source(\"f{next}.R\")\n").repeat(2) + "print(leaf)\n";
+        std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("f20.R"),
+        "leaf <- 1\nreader <- function() {box::use(./f0)}\n",
+    )
+    .unwrap();
+
+    // With a cutoff, the leaf is out of reach. Repeated calls at the
+    // same depth must still share work without hiding that diagnostic.
+    for (depth, missing) in [(64, false), (20, true)] {
+        std::fs::write(
+            dir.path().join("raven.toml"),
+            format!("[packages]\nenabled = false\n[crossFile]\nmaxChainDepth = {depth}\n"),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let output = std::process::Command::new(raven_bin())
+            .current_dir(dir.path())
+            .args(["check", "--no-color", "f0.R"])
+            .output()
+            .unwrap();
+        assert_within_budget(
+            &format!("duplicate sources in a selective cycle at depth {depth}"),
+            start.elapsed(),
+            750,
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Circular dependency:"), "{stdout}");
+        assert_eq!(stdout.contains("leaf is not defined"), missing, "{stdout}");
+        assert!(!stdout.contains("cyclic source()"), "{stdout}");
+    }
+}
+
+fn check_fanout_file(root: &std::path::Path, file: &str, label: &str, truncated: bool) {
+    std::fs::write(
+        root.join("raven.toml"),
+        "[packages]\nenabled = false\n[crossFile]\nmaxChainDepth = 64\n",
+    )
+    .unwrap();
+    let start = Instant::now();
+    let output = std::process::Command::new(raven_bin())
+        .current_dir(root)
+        .args(["check", "--no-color", file])
+        .output()
+        .unwrap();
+    let budget_ms = if truncated {
+        EXHAUSTING_BUDGET_MS
+    } else {
+        1500
+    };
+    assert_within_budget(label, start.elapsed(), budget_ms);
+    assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.contains("cyclic source()"), truncated, "{stdout}");
+    assert!(!stdout.contains("leaf is not defined"), "{stdout}");
+    assert_eq!(
+        stdout.contains("missing_probe is not defined"),
+        !truncated,
+        "{stdout}"
+    );
+}
+
+#[test]
+fn budget_source_fanout_after_cyclic_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // The first branch exhausts the budget. The independent second branch
+    // doubles at each level if completed results stop entering the memo.
+    for i in 0..8 {
+        let mut code = String::new();
+        for j in 0..8 {
+            if i != j {
+                writeln!(code, "source(\"m{j}.R\")").unwrap();
+            }
+        }
+        writeln!(code, "v{i} <- {i}").unwrap();
+        std::fs::write(root.join(format!("m{i}.R")), code).unwrap();
+    }
+    std::fs::write(
+        root.join("f0.R"),
+        "source(\"m0.R\")\nsource(\"f1.R\")\nprint(leaf + missing_probe)\n",
+    )
+    .unwrap();
+    for i in 1..21 {
+        let code = format!("source(\"f{}.R\")\n", i + 1).repeat(2);
+        std::fs::write(root.join(format!("f{i}.R")), code).unwrap();
+    }
+    std::fs::write(root.join("f21.R"), "leaf <- 1\n").unwrap();
+    check_fanout_file(
+        root,
+        "f0.R",
+        "duplicate sources after a cyclic cutoff",
+        true,
+    );
+}
+
+// Every step sources one shared config, and an unrelated cycle sits beside
+// them. Parent walks reach each step with a different visited map, so
+// none of these repeats hit the memo, but main still finishes quickly.
+fn shared_config_steps(
+    steps: usize,
+    probe_step: usize,
+    setup: &str,
+    files: &[(String, String)],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut run_all = String::new();
+    for i in 1..=steps {
+        writeln!(run_all, "source(\"step{i}.R\")").unwrap();
+        let mut code = format!("source(\"setup.R\")\ns{i} <- cfg\n");
+        if i == probe_step {
+            code.push_str("print(missing_probe)\n");
+        }
+        std::fs::write(root.join(format!("step{i}.R")), code).unwrap();
+    }
+    run_all.push_str("source(\"cyc_a.R\")\n");
+    std::fs::write(root.join("run_all.R"), run_all).unwrap();
+    std::fs::write(root.join("setup.R"), format!("cfg <- 1\n{setup}")).unwrap();
+    std::fs::write(root.join("cyc_a.R"), "a <- 1\nsource(\"cyc_b.R\")\n").unwrap();
+    std::fs::write(root.join("cyc_b.R"), "b <- 1\nsource(\"cyc_a.R\")\n").unwrap();
+    for (name, code) in files {
+        std::fs::write(root.join(name), code).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn budget_source_fanout_shared_config_beside_cycle() {
+    let dir = shared_config_steps(100, 98, "", &[]);
+    check_fanout_file(
+        dir.path(),
+        "step98.R",
+        "100 steps sharing a config beside a cycle",
+        false,
+    );
+}
+
+#[test]
+fn budget_source_fanout_shared_helpers_beside_cycle() {
+    let mut setup = String::new();
+    let mut helpers = Vec::new();
+    for chain in 0..20 {
+        writeln!(setup, "source(\"c{chain}_0.R\")").unwrap();
+        for link in 0..5 {
+            let mut code = format!("v{chain}_{link} <- 1\n");
+            if link < 4 {
+                writeln!(code, "source(\"c{chain}_{}.R\")", link + 1).unwrap();
+            }
+            helpers.push((format!("c{chain}_{link}.R"), code));
+        }
+    }
+    let dir = shared_config_steps(40, 30, &setup, &helpers);
+    check_fanout_file(
+        dir.path(),
+        "step30.R",
+        "40 steps sharing 100 helpers beside a cycle",
+        false,
+    );
+}
+
+#[test]
+fn budget_source_fanout_guarded_cycle_beside_shared_config() {
+    // The guarded cycle lends scope, so its own frames are charged.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut main = String::from("source(\"utils.R\")\n");
+    for i in 1..=40 {
+        writeln!(main, "source(\"s{i}.R\")").unwrap();
+        let previous = if i == 1 {
+            String::new()
+        } else {
+            format!("out_{} + ", i - 1)
+        };
+        let mut code = format!("source(\"config.R\")\nout_{i} <- {previous}cfg + h1()\n");
+        if i == 20 {
+            code.push_str("print(missing_probe)\n");
+        }
+        std::fs::write(root.join(format!("s{i}.R")), code).unwrap();
+    }
+    main.push_str("print(out_40)\n");
+    for (name, code) in [
+        ("main.R", main.as_str()),
+        (
+            "utils.R",
+            "UTILS_LOADED <- TRUE\nif (!exists(\"h1\")) source(\"h1.R\")\n",
+        ),
+        (
+            "h1.R",
+            "if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh1 <- function() 1\n",
+        ),
+        ("config.R", "cfg <- 1\n"),
+    ] {
+        std::fs::write(root.join(name), code).unwrap();
+    }
+    check_fanout_file(root, "s20.R", "guarded cycle beside 40 steps", false);
+}
+
+#[test]
+fn budget_source_fanout_grouped_helpers_beside_cycle() {
+    // main.R sources four group files, then an unrelated cycle. Each group
+    // sources its helper and five steps, and each step sources the shared
+    // config and its group's helper.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut main = String::new();
+    for group in 0..4 {
+        writeln!(main, "source(\"group{group}.R\")").unwrap();
+        let mut code = format!("source(\"helper{group}.R\")\n");
+        for i in group * 5 + 1..=group * 5 + 5 {
+            writeln!(code, "source(\"step{i}.R\")").unwrap();
+            let mut step = format!(
+                "source(\"config.R\")\nsource(\"helper{group}.R\")\ns{i} <- cfg + h{group}\n"
+            );
+            if i == 19 {
+                step.push_str("print(missing_probe)\n");
+            }
+            std::fs::write(root.join(format!("step{i}.R")), step).unwrap();
+        }
+        std::fs::write(root.join(format!("group{group}.R")), code).unwrap();
+        std::fs::write(
+            root.join(format!("helper{group}.R")),
+            format!("h{group} <- 1\n"),
+        )
+        .unwrap();
+    }
+    main.push_str("source(\"cyc_a.R\")\n");
+    for (name, code) in [
+        ("main.R", main.as_str()),
+        ("config.R", "cfg <- 1\n"),
+        ("cyc_a.R", "a <- 1\nsource(\"cyc_b.R\")\n"),
+        ("cyc_b.R", "b <- 1\nsource(\"cyc_a.R\")\n"),
+    ] {
+        std::fs::write(root.join(name), code).unwrap();
+    }
+    check_fanout_file(root, "step19.R", "20 grouped steps beside a cycle", false);
+}
+
+// main.R sources each step. Every step sources utils.R and a config, and
+// utils.R loads each helper behind an exists() guard that sources utils.R
+// back. Each step's parent walk re-enters main.R at every later step, so
+// the cyclic work grows with steps times helpers. On main these sizes
+// finish in under a second. Probes sit in main.R and in the middle step.
+fn guarded_helper_steps(steps: usize, helpers: usize, prelude: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
+    let mut utils = format!("{prelude}UTILS_LOADED <- TRUE\n");
+    for h in 1..=helpers {
+        writeln!(utils, "if (!exists(\"h{h}\")) source(\"h{h}.R\")").unwrap();
+        write(
+            &format!("h{h}.R"),
+            &format!(
+                "if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh{h} <- function() {h}\n"
+            ),
+        );
+    }
+    write("utils.R", &utils);
+    write("cfg.R", "cfg <- 1\n");
+    let mut main = String::new();
+    for k in 0..steps {
+        writeln!(main, "source(\"s{k}.R\")").unwrap();
+        let mut code = format!(
+            "source(\"utils.R\")\nsource(\"cfg.R\")\ns{k} <- h{}() + cfg\n",
+            k % helpers + 1
+        );
+        if k == steps / 2 {
+            code.push_str("print(missing_probe)\n");
+        }
+        write(&format!("s{k}.R"), &code);
+    }
+    writeln!(main, "print(s{} + missing_probe)", steps - 1).unwrap();
+    write("main.R", &main);
+    dir
+}
+
+fn check_guarded_helpers(steps: usize, helpers: usize, prelude: &str) {
+    let dir = guarded_helper_steps(steps, helpers, prelude);
+    for file in ["main.R".to_owned(), format!("s{}.R", steps / 2)] {
+        check_fanout_file(
+            dir.path(),
+            &file,
+            &format!("{steps} steps with {helpers} guarded helpers, {file}"),
+            false,
+        );
+    }
+}
+
+#[test]
+fn budget_source_fanout_guarded_helpers_10_steps() {
+    check_guarded_helpers(10, 4, "");
+}
+
+#[test]
+fn budget_source_fanout_guarded_helpers_with_library_10_steps() {
+    check_guarded_helpers(10, 4, "library(stats)\n");
+}
+
+#[test]
+fn budget_source_fanout_guarded_helpers_with_library_12_steps_16_helpers() {
+    check_guarded_helpers(12, 16, "library(stats)\n");
+}
+
+/// Code inside helper bodies that the walk never enters must not spend the
+/// cyclic budget as if each line were walked.
+#[test]
+fn budget_source_fanout_guarded_helpers_with_long_bodies() {
+    let helpers = 10;
+    let dir = guarded_helper_steps(12, helpers, "library(stats)\n");
+    for h in 1..=helpers {
+        let mut code =
+            format!("if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh{h} <- function() {{\n");
+        for j in 0..1000 {
+            writeln!(code, "  a{j} <- {j}").unwrap();
+        }
+        writeln!(code, "  {h}\n}}").unwrap();
+        std::fs::write(dir.path().join(format!("h{h}.R")), code).unwrap();
+    }
+    check_fanout_file(
+        dir.path(),
+        "s6.R",
+        "guarded helpers with long bodies",
+        false,
+    );
+}
+
+/// A local `source()` inside a helper body the walk skips is never followed,
+/// so it must not cost what a followed `source()` does.
+#[test]
+fn budget_source_fanout_guarded_helpers_with_skipped_local_sources() {
+    let helpers = 20;
+    let dir = guarded_helper_steps(14, helpers, "library(stats)\n");
+    for j in 0..60 {
+        std::fs::write(dir.path().join(format!("c{j}.R")), format!("c{j} <- {j}\n")).unwrap();
+    }
+    for h in 1..=helpers {
+        let mut code =
+            format!("if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh{h} <- function() {{\n");
+        for j in 0..60 {
+            writeln!(code, "  source(\"c{j}.R\", local = TRUE)").unwrap();
+        }
+        writeln!(code, "  {h}\n}}").unwrap();
+        std::fs::write(dir.path().join(format!("h{h}.R")), code).unwrap();
+    }
+    check_fanout_file(
+        dir.path(),
+        "s7.R",
+        "guarded helpers with skipped local sources",
+        false,
+    );
+}
+
+/// A closure nested in a helper body the walk skips is skipped with it.
+#[test]
+fn budget_source_fanout_guarded_helpers_with_skipped_closures() {
+    let helpers = 20;
+    let dir = guarded_helper_steps(14, helpers, "library(stats)\n");
+    for h in 1..=helpers {
+        let mut code =
+            format!("if (!exists(\"UTILS_LOADED\")) source(\"utils.R\")\nh{h} <- function() {{\n");
+        for j in 0..240 {
+            writeln!(code, "  x{j} <- function() {{{j}}}").unwrap();
+        }
+        writeln!(code, "  {h}\n}}").unwrap();
+        std::fs::write(dir.path().join(format!("h{h}.R")), code).unwrap();
+    }
+    check_fanout_file(
+        dir.path(),
+        "s7.R",
+        "guarded helpers with skipped closures",
+        false,
+    );
+}
+
+#[test]
+fn budget_source_fanout_ring_of_long_files() {
+    // Each visit to a 300-line file costs more than a visit to a short one,
+    // so the cycle still stops quickly. A flat frame count large enough for
+    // the guarded helpers above took seconds here.
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        let mut code = format!("source(\"f{}.R\")\n", (i + 1) % 20).repeat(2);
+        writeln!(code, "x{i} <- 1").unwrap();
+        for j in 0..150 {
+            writeln!(code, "pad{i}_{j} <- {j}\nuse{i}_{j} <- pad{i}_{j} + 1").unwrap();
+        }
+        code.push_str("print(missing_probe)\n");
+        std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
+    }
+    check_fanout_file(dir.path(), "f0.R", "ring of 20 files of 300 lines", true);
+}
+
+#[test]
+fn budget_source_fanout_ring_of_long_function_bodies() {
+    // A visit skips the body of a function it doesn't enter, but still
+    // classifies each event there, so that work counts toward the budget too.
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        let mut code = format!("source(\"f{}.R\")\n", (i + 1) % 20).repeat(2);
+        writeln!(code, "x{i} <- 1\nf <- function() {{").unwrap();
+        for j in 0..5000 {
+            writeln!(code, "  a{j} <- {j}").unwrap();
+        }
+        code.push_str("  1\n}\nprint(missing_probe)\n");
+        std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
+    }
+    check_fanout_file(
+        dir.path(),
+        "f0.R",
+        "ring of 20 files with 5,000-line function bodies",
+        true,
+    );
+}
+
+// Unlike duplicate sibling calls, each path through this lattice reaches
+// the same child with different visited ancestors.
+fn source_lattice(bottom: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let level = |i| format!("source(\"a{i}_0.R\")\nsource(\"a{i}_1.R\")\n");
+    std::fs::write(
+        root.join("f0.R"),
+        level(1) + "print(leaf + missing_probe)\n",
+    )
+    .unwrap();
+    for i in 1..=14 {
+        for j in 0..2 {
+            let code = if i == 14 {
+                format!("leaf <- 1\n{bottom}")
+            } else {
+                level(i + 1) + &format!("x{i}_{j} <- 1\nprint(leaf)\n")
+            };
+            std::fs::write(root.join(format!("a{i}_{j}.R")), code).unwrap();
+        }
+    }
+    dir
+}
+
+#[test]
+fn budget_source_fanout_acyclic_lattice() {
+    let dir = source_lattice("");
+    check_fanout_file(dir.path(), "f0.R", "acyclic lattice", false);
+}
+
+#[test]
+fn budget_source_fanout_10_mutual_bindings() {
+    check_mutual_bindings(10);
+}
+
+#[test]
+fn budget_source_fanout_50_mutual_bindings() {
+    check_mutual_bindings(50);
+}
+
+#[test]
+fn budget_source_fanout_50_mutual() {
+    let files = (0..50)
+        .map(|i| {
+            (0..50)
+                .filter(|&j| i != j)
+                .map(|j| format!("source(\"f{j}.R\")\n"))
+                .collect()
+        })
+        .collect();
+    let messages =
+        on_analysis_stack(|| check_source_fanout("50 mutually sourcing files", 750, files));
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("Circular dependency:"))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Single-file completion budget
 // Requirements: 2.1 — single-file completion < 20ms

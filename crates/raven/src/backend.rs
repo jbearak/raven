@@ -2068,11 +2068,14 @@ impl OpenTarSourceRefreshReceipt {
 struct TraversalTruncationDelta {
     visited_budget: u64,
     depth: u64,
+    scope_frames: u64,
 }
 
 impl TraversalTruncationDelta {
     fn total(&self) -> u64 {
-        self.visited_budget.saturating_add(self.depth)
+        self.visited_budget
+            .saturating_add(self.depth)
+            .saturating_add(self.scope_frames)
     }
 }
 
@@ -2081,6 +2084,8 @@ struct TraversalTruncationState {
     visited_budget_baseline: AtomicU64,
     depth_baseline: AtomicU64,
     visited_budget_notified: AtomicBool,
+    scope_frames_baseline: AtomicU64,
+    scope_frames_notified_revision: AtomicU64,
 }
 
 impl TraversalTruncationState {
@@ -2088,6 +2093,7 @@ impl TraversalTruncationState {
         &self,
         visited_budget_total: u64,
         depth_total: u64,
+        scope_frames_total: u64,
     ) -> TraversalTruncationDelta {
         let visited_budget_previous = self
             .visited_budget_baseline
@@ -2097,6 +2103,10 @@ impl TraversalTruncationState {
         TraversalTruncationDelta {
             visited_budget: visited_budget_total.saturating_sub(visited_budget_previous),
             depth: depth_total.saturating_sub(depth_previous),
+            scope_frames: scope_frames_total.saturating_sub(
+                self.scope_frames_baseline
+                    .swap(scope_frames_total, Ordering::AcqRel),
+            ),
         }
     }
 
@@ -2104,8 +2114,18 @@ impl TraversalTruncationState {
         !self.visited_budget_notified.swap(true, Ordering::AcqRel)
     }
 
+    fn should_show_scope_frames_notice(&self, revision: u64) -> bool {
+        // Reserve zero for "no notice yet", including on a fresh graph at revision 0.
+        let stamp = revision.wrapping_add(1);
+        self.scope_frames_notified_revision
+            .swap(stamp, Ordering::AcqRel)
+            != stamp
+    }
+
     fn reset_notice_throttle(&self) {
         self.visited_budget_notified.store(false, Ordering::Release);
+        self.scope_frames_notified_revision
+            .store(0, Ordering::Release);
     }
 }
 
@@ -17184,17 +17204,23 @@ async fn check_and_warn_traversal_truncation(
     client: &Client,
     traversal_truncation: &TraversalTruncationState,
 ) {
-    let (visited_budget_total, depth_total, max_visited, max_chain_depth) = {
+    let (delta, show_scope_notice, max_visited, max_chain_depth) = {
         let state = state_arc.read().await;
+        let graph = &state.cross_file_graph;
+        let delta = traversal_truncation.consume_delta(
+            graph.visited_budget_truncations(),
+            graph.depth_truncations(),
+            graph.scope_frame_truncations(),
+        );
+        let show_scope_notice = delta.scope_frames > 0
+            && traversal_truncation.should_show_scope_frames_notice(graph.edge_revision());
         (
-            state.cross_file_graph.visited_budget_truncations(),
-            state.cross_file_graph.depth_truncations(),
+            delta,
+            show_scope_notice,
             state.cross_file_config.max_transitive_dependents_visited,
             state.cross_file_config.max_chain_depth,
         )
     };
-
-    let delta = traversal_truncation.consume_delta(visited_budget_total, depth_total);
     if delta.total() == 0 {
         return;
     }
@@ -17215,6 +17241,15 @@ async fn check_and_warn_traversal_truncation(
                 )
                 .await;
         }
+    }
+
+    if show_scope_notice {
+        client
+            .show_message(
+                MessageType::WARNING,
+                crate::cross_file::scope::cyclic_scope_budget_note(),
+            )
+            .await;
     }
 
     if delta.depth > 0 {
@@ -17486,10 +17521,6 @@ async fn run_debounced_diagnostics(
 
     let (snapshot, coherence_generation) = snapshot_data;
 
-    if let Some(traversal_truncation) = traversal_truncation.as_deref() {
-        check_and_warn_traversal_truncation(&state_arc, &client, traversal_truncation).await;
-    }
-
     // Compute diagnostics WITHOUT holding any lock. A disabled model language
     // deliberately carries no snapshot and reaches the publish tail with an
     // empty result so a live config change can clear earlier findings cheaply.
@@ -17505,6 +17536,12 @@ async fn run_debounced_diagnostics(
         }
         None => Vec::new(),
     };
+
+    // Snapshot construction charges the neighborhood limits. The scope
+    // frame limit can only fire during the unlocked walk above.
+    if let Some(traversal_truncation) = traversal_truncation.as_deref() {
+        check_and_warn_traversal_truncation(&state_arc, &client, traversal_truncation).await;
+    }
 
     if cancel.is_cancelled() {
         log::trace!(
@@ -20269,34 +20306,7 @@ impl LanguageServer for Backend {
                         state.build_package_scope_snapshot(&[(revalidation_uri.clone(), last_line)])
                     }; // read lock released
 
-                    let empty_base = std::collections::HashSet::new();
-                    let get_artifacts = |u: &Url| probe.artifacts_map.get(u).cloned();
-                    let get_metadata = |u: &Url| probe.metadata_map.get(u).cloned();
-                    let probe_line = probe.docs.first().map(|(_, l)| *l).unwrap_or(0);
-                    let scope =
-                        crate::cross_file::scope::scope_at_position_with_graph_with_package_query_uri(
-                        &revalidation_uri,
-                        probe_line,
-                        u32::MAX,
-                        &get_artifacts,
-                        &get_metadata,
-                        &probe.graph,
-                        probe.workspace_folder.as_ref(),
-                        probe.max_chain_depth,
-                        &empty_base,
-                        false,
-                        probe.backward_dependencies,
-                        &|| false,
-                        Some(&probe.scope_contribution),
-                        // Probe reads only packages, not `scope.symbols`;
-                        // no `data()` alias expansion needed (issue #429).
-                        None,
-                        // Probe path: selective-import provider not wired here.
-                        None,
-                        probe.package_query_uris.get(&revalidation_uri),
-                    );
-                    all_packages.extend(scope.inherited_packages);
-                    all_packages.extend(scope.loaded_packages);
+                    all_packages.extend(probe.packages_to_warm());
                 }
 
                 if all_packages.is_empty() {
@@ -23486,32 +23496,8 @@ impl Backend {
             state.build_package_scope_snapshot(&[(uri.clone(), last_line)])
         };
 
-        let empty_base_exports = std::collections::HashSet::new();
-        let get_artifacts = |candidate: &Url| probe.artifacts_map.get(candidate).cloned();
-        let get_metadata = |candidate: &Url| probe.metadata_map.get(candidate).cloned();
-        let probe_line = probe.docs.first().map(|(_, line)| *line).unwrap_or(0);
-        let scope = crate::cross_file::scope::scope_at_position_with_graph_with_package_query_uri(
-            uri,
-            probe_line,
-            u32::MAX,
-            &get_artifacts,
-            &get_metadata,
-            &probe.graph,
-            probe.workspace_folder.as_ref(),
-            probe.max_chain_depth,
-            &empty_base_exports,
-            false,
-            probe.backward_dependencies,
-            &|| false,
-            Some(&probe.scope_contribution),
-            None,
-            // Probe path: selective-import provider not wired here.
-            None,
-            probe.package_query_uris.get(uri),
-        );
         let mut packages = direct_packages;
-        packages.extend(scope.inherited_packages);
-        packages.extend(scope.loaded_packages);
+        packages.extend(probe.packages_to_warm());
         packages.retain(|package| {
             is_valid_package_name(package) && !crate::package_library::is_load_all_sentinel(package)
         });
@@ -25747,38 +25733,7 @@ async fn prefetch_packages_for_open_documents_into(
             .flatten()
             .cloned(),
     );
-    let empty_base_exports = std::collections::HashSet::new();
-    let get_artifacts = |target_uri: &Url| probe.artifacts_map.get(target_uri).cloned();
-    let get_metadata = |target_uri: &Url| probe.metadata_map.get(target_uri).cloned();
-    for (uri, line) in &probe.docs {
-        let scope = crate::cross_file::scope::scope_at_position_with_graph_with_package_query_uri(
-            uri,
-            *line,
-            u32::MAX,
-            &get_artifacts,
-            &get_metadata,
-            &probe.graph,
-            probe.workspace_folder.as_ref(),
-            probe.max_chain_depth,
-            &empty_base_exports,
-            false,
-            probe.backward_dependencies,
-            &|| false,
-            Some(&probe.scope_contribution),
-            // Probe reads only packages, not `scope.symbols`; no `data()`
-            // alias expansion needed (issue #429).
-            None,
-            // Probe path: selective-import provider not wired here.
-            None,
-            probe.package_query_uris.get(uri),
-        );
-        for p in scope.inherited_packages {
-            all_pkgs.insert(p);
-        }
-        for p in scope.loaded_packages {
-            all_pkgs.insert(p);
-        }
-    }
+    all_pkgs.extend(probe.packages_to_warm());
 
     // `is_valid_package_name` already rejects the underscore-prefixed load_all()
     // sentinel; the explicit guard is defense-in-depth.
@@ -26158,6 +26113,122 @@ pub(crate) struct ScopeProbeSnapshot {
     pub(crate) max_chain_depth: usize,
     pub(crate) backward_dependencies: crate::cross_file::config::BackwardDependencyMode,
     pub(crate) scope_contribution: crate::package_state::PackageScopeContribution,
+}
+
+impl ScopeProbeSnapshot {
+    /// One incomplete probe is enough to warm every possible load in the
+    /// snapshot. Scan the inventory at most once, even for many open files.
+    fn packages_to_warm(&self) -> impl Iterator<Item = String> {
+        let mut fallback = Some(self.metadata_map.values());
+        self.packages_by_document()
+            .flat_map(move |(_, mut packages, truncated)| {
+                if truncated && let Some(metadata) = fallback.take() {
+                    for meta in metadata {
+                        packages.extend(meta.referenced_packages().map(str::to_owned));
+                    }
+                }
+                packages
+            })
+    }
+
+    /// Packages visible at each document's final line and whether the probe
+    /// exhausted its cyclic scope budget. Computed after
+    /// releasing the state lock. Only timeline loads and targets worker
+    /// declarations can pass packages along source edges. In their absence
+    /// there is no need to enumerate paths through a cycle to recover the
+    /// queried file's own package-mode and preamble contributions (#978).
+    fn packages_by_document(
+        &self,
+    ) -> impl Iterator<Item = (&Url, std::collections::HashSet<String>, bool)> {
+        use crate::cross_file::scope;
+        let mut producers: Vec<_> = self
+            .artifacts_map
+            .iter()
+            .filter(|(_, artifacts)| {
+                artifacts
+                    .timeline
+                    .iter()
+                    .any(|event| matches!(event, scope::ScopeEvent::PackageLoad { .. }))
+            })
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        producers.extend(
+            self.metadata_map
+                .iter()
+                .filter(|(_, meta)| !meta.targets_pipeline_packages.is_empty())
+                .map(|(uri, _)| uri.clone()),
+        );
+        // A probe can cover disconnected open documents. Flood from loads
+        // in both directions once, within the already bounded snapshot.
+        // Keep the exact resolver for components with contextual batches,
+        // missing graph sites or one-way edges: their lexical fallback or
+        // omitted reverse link may reach a producer outside this walk.
+        if !producers.is_empty() {
+            use crate::cross_file::dependency::{ordinary_source_edge_at, source_edges_by_site};
+            for (uri, artifacts) in &self.artifacts_map {
+                let sites = std::cell::OnceCell::new();
+                if artifacts.timeline.iter().any(|event| match event {
+                    scope::ScopeEvent::SourceBatch { .. } => true,
+                    scope::ScopeEvent::Source {
+                        line,
+                        column,
+                        source,
+                        ..
+                    } => ordinary_source_edge_at(
+                        sites.get_or_init(|| source_edges_by_site(&self.graph, uri)),
+                        *line,
+                        *column,
+                        source,
+                    )
+                    .is_none_or(|edge| edge.non_lending),
+                    _ => false,
+                }) {
+                    producers.push(uri.clone());
+                }
+            }
+        }
+        let with_loads = self
+            .graph
+            .collect_neighborhood_multi(producers, usize::MAX, usize::MAX);
+        self.docs.iter().map(move |(uri, line)| {
+            let query_uri = self.package_query_uris.get(uri);
+            if !with_loads.contains(uri) {
+                let mut packages = std::collections::HashSet::new();
+                if self.max_chain_depth > 0 && self.artifacts_map.contains_key(uri) {
+                    scope::seed_contributed_packages(
+                        query_uri.unwrap_or(uri),
+                        &self.scope_contribution,
+                        &mut packages,
+                    );
+                }
+                return (uri, packages, false);
+            }
+            let mut cache = scope::ParentPrefixCache::new();
+            cache.start_diagnostic_pass();
+            let scope = scope::scope_at_position_with_graph_cached_with_package_query_uri(
+                uri,
+                *line,
+                u32::MAX,
+                &|target| self.artifacts_map.get(target).cloned(),
+                &|target| self.metadata_map.get(target).cloned(),
+                &self.graph,
+                self.workspace_folder.as_ref(),
+                self.max_chain_depth,
+                &std::collections::HashSet::new(),
+                false,
+                self.backward_dependencies,
+                &|| false,
+                &mut cache,
+                Some(&self.scope_contribution),
+                None,
+                None,
+                query_uri,
+            );
+            let mut packages = scope.inherited_packages;
+            packages.extend(scope.loaded_packages);
+            (uri, packages, cache.truncated())
+        })
+    }
 }
 
 async fn commit_libpath_changed(
@@ -26712,7 +26783,6 @@ async fn run_libpath_consumer(
                 // compute [...] from the snapshot." Holding the lock across N
                 // cross-file scope resolutions can starve `did_change`
                 // writers in workspaces with many open files.
-                use std::collections::HashSet;
                 let probe = {
                     let state = state_arc.read().await;
 
@@ -26728,57 +26798,18 @@ async fn run_libpath_consumer(
                     state.build_package_scope_snapshot(&docs)
                 };
 
-                let get_artifacts =
-                    |target_uri: &Url| -> Option<Arc<crate::cross_file::scope::ScopeArtifacts>> {
-                        probe.artifacts_map.get(target_uri).cloned()
-                    };
-                let get_metadata = |target_uri: &Url| -> Option<
-                    std::sync::Arc<crate::cross_file::CrossFileMetadata>,
-                > {
-                    probe.metadata_map.get(target_uri).cloned()
-                };
-                let empty_base_exports: HashSet<String> = HashSet::new();
                 let affected_uris: Vec<Url> = probe
-                    .docs
-                    .iter()
-                    .filter_map(|(uri, line)| {
-                        let scope =
-                            crate::cross_file::scope::scope_at_position_with_graph_with_package_query_uri(
-                            uri,
-                            *line,
-                            u32::MAX,
-                            &get_artifacts,
-                            &get_metadata,
-                            &probe.graph,
-                            probe.workspace_folder.as_ref(),
-                            probe.max_chain_depth,
-                            &empty_base_exports,
-                            false,
-                            probe.backward_dependencies,
-                            &|| false,
-                            Some(&probe.scope_contribution),
-                            // Probe reads only packages, not `scope.symbols`;
-                            // no `data()` alias expansion needed (issue #429).
-                            None,
-                            // Probe path: selective-import provider not wired here.
-                            None,
-                            probe.package_query_uris.get(uri),
-                        );
-                        // Scope probe captures inherited + global-scope packages.
-                        // Also check the document's full loaded_packages which
-                        // includes function-local library() calls the EOF scope
-                        // probe misses.
-                        let scope_hit = scope
-                            .inherited_packages
-                            .iter()
-                            .chain(scope.loaded_packages.iter())
-                            .any(|p| trigger_set.contains(p));
+                    .packages_by_document()
+                    .filter_map(|(uri, packages, truncated)| {
+                        // The document store also covers function-local
+                        // library() calls the final-line probe misses.
+                        let scope_hit = packages.iter().any(|p| trigger_set.contains(p));
                         let doc_hit = probe
                             .doc_loaded_packages
                             .get(uri)
                             .map(|pkgs| pkgs.iter().any(|p| trigger_set.contains(p)))
                             .unwrap_or(false);
-                        if scope_hit || doc_hit {
+                        if truncated || scope_hit || doc_hit {
                             Some(uri.clone())
                         } else {
                             None
@@ -33243,15 +33274,27 @@ mod tests {
         fn delta_detects_new_truncations_and_advances_baselines() {
             let state = TraversalTruncationState::default();
 
-            let delta = state.consume_delta(3, 2);
+            let delta = state.consume_delta(3, 2, 1);
 
+            assert_eq!(delta.scope_frames, 1);
             assert_eq!(delta.visited_budget, 3);
             assert_eq!(delta.depth, 2);
-            assert_eq!(state.consume_delta(3, 2).total(), 0);
+            assert_eq!(state.consume_delta(3, 2, 1).total(), 0);
 
-            let delta = state.consume_delta(5, 4);
+            let delta = state.consume_delta(5, 4, 3);
+            assert_eq!(delta.scope_frames, 2);
             assert_eq!(delta.visited_budget, 2);
             assert_eq!(delta.depth, 2);
+        }
+
+        #[test]
+        fn scope_frames_notice_is_throttled_per_graph_revision() {
+            let state = TraversalTruncationState::default();
+
+            assert!(state.should_show_scope_frames_notice(0));
+            assert!(!state.should_show_scope_frames_notice(0));
+            assert!(state.should_show_scope_frames_notice(1));
+            assert!(!state.should_show_scope_frames_notice(1));
         }
 
         #[test]
@@ -35768,6 +35811,9 @@ mod refresh_packages_tests {
             "closed parent must be included in snapshot metadata_map"
         );
 
+        let (_, packages, _) = snapshot.packages_by_document().next().unwrap();
+        assert!(packages.contains("dplyr"));
+
         // Verify scope resolution using the snapshot discovers inherited packages.
         let get_artifacts = |u: &Url| snapshot.artifacts_map.get(u).cloned();
         let get_metadata = |u: &Url| snapshot.metadata_map.get(u).cloned();
@@ -35840,6 +35886,94 @@ mod refresh_packages_tests {
              inherited={:?}, loaded={:?}",
             scope.inherited_packages,
             scope.loaded_packages
+        );
+    }
+
+    #[test]
+    fn truncated_package_probe_keeps_loads_beyond_the_cycle() {
+        let mut state = crate::state::WorldState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| Url::from_file_path(dir.path().join(name)).unwrap();
+        let mut add = |name: &str, text: &str| {
+            let uri = file(name);
+            state.open_document(uri.clone(), text, Some(1));
+            state.cross_file_graph.update_file(
+                &uri,
+                &crate::cross_file::extract_metadata(text),
+                None,
+                |_| None,
+            );
+        };
+        for i in 0..7 {
+            let code: String = (0..7)
+                .filter(|&j| i != j)
+                .map(|j| format!("source('f{j}.R')\n"))
+                .collect();
+            add(&format!("f{i}.R"), &code);
+        }
+        add("g.R", "source('g.R')\nlibrary(shiny)");
+        add("main.R", &("source('f0.R')\n".repeat(3) + "source('g.R')"));
+        let probe = state.build_package_scope_snapshot(&[(file("main.R"), 3)]);
+        assert!(probe.packages_by_document().next().unwrap().2);
+        assert!(probe.packages_to_warm().any(|pkg| pkg == "shiny"));
+    }
+
+    #[test]
+    fn package_probe_skips_disconnected_cycle_with_other_open_loads() {
+        use crate::cross_file::scope::FORWARD_CHILD_COMPUTE_COUNT;
+        let mut state = crate::state::WorldState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| Url::from_file_path(dir.path().join(name)).unwrap();
+        for (name, text) in [
+            ("a.R", "source('b.R')"),
+            ("b.R", "source('a.R')"),
+            ("other.R", "library(stats)"),
+        ] {
+            let uri = file(name);
+            state.open_document(uri.clone(), text, Some(1));
+            state.cross_file_graph.update_file(
+                &uri,
+                &crate::cross_file::extract_metadata(text),
+                None,
+                |_| None,
+            );
+        }
+        let probe = state.build_package_scope_snapshot(&[(file("a.R"), 0), (file("other.R"), 0)]);
+        let before = FORWARD_CHILD_COMPUTE_COUNT.get();
+        let packages: std::collections::HashMap<_, _> = probe
+            .packages_by_document()
+            .map(|(uri, packages, _)| (uri, packages))
+            .collect();
+        assert!(packages[&file("other.R")].contains("stats"));
+        assert!(packages[&file("a.R")].is_empty());
+        assert_eq!(FORWARD_CHILD_COMPUTE_COUNT.get(), before);
+    }
+
+    #[test]
+    fn package_probe_preserves_profile_attachments_in_a_source_only_cycle() {
+        let mut state = crate::state::WorldState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let a = Url::from_file_path(dir.path().join("a.R")).unwrap();
+        let b = Url::from_file_path(dir.path().join("b.R")).unwrap();
+        for (uri, text) in [(&a, "source('b.R')"), (&b, "source('a.R')")] {
+            state.open_document(uri.clone(), text, Some(1));
+            state.cross_file_graph.update_file(
+                uri,
+                &crate::cross_file::extract_metadata(text),
+                None,
+                |_| None,
+            );
+        }
+        let mut probe = state.build_package_scope_snapshot(&[(a.clone(), 0)]);
+        assert!(probe.graph.contains_cycle());
+        probe.scope_contribution.rprofile_root = Some(dir.path().to_owned());
+        probe.scope_contribution.rprofile_attached_packages =
+            std::sync::Arc::new(std::collections::BTreeSet::from(["profile_pkg".to_owned()]));
+        let (uri, packages, _) = probe.packages_by_document().next().unwrap();
+        assert_eq!(uri, &a);
+        assert_eq!(
+            packages,
+            std::collections::HashSet::from(["profile_pkg".to_owned()])
         );
     }
 

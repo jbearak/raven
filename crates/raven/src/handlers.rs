@@ -1552,6 +1552,8 @@ pub(crate) struct DiagnosticsSnapshot {
     /// wrongly skip.)
     pub any_nse_or_func_directives: bool,
 
+    // Classified lazily, outside the WorldState lock.
+    source_effects: std::cell::OnceCell<SourceEffects>,
     // Pre-collected scope data for all reachable files
     pub artifacts_map: HashMap<Url, Arc<scope::ScopeArtifacts>>,
     pub metadata_map: HashMap<Url, Arc<crate::cross_file::CrossFileMetadata>>,
@@ -1846,7 +1848,66 @@ mod indentation_advice_policy_tests {
     }
 }
 
+/// What ordinary source paths can contribute to a binding or package query.
+/// Cycle and depth diagnostics use the original graph and artifacts separately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceEffects {
+    Empty,
+    Bindings,
+    General,
+}
+
 impl DiagnosticsSnapshot {
+    /// Check exactly the providers the scope resolver can read, including
+    /// contextual providers. Missing artifacts end recursion. A neighborhood
+    /// made entirely of Source events has no binding or package to propagate,
+    /// however many paths (including cycles) connect its files.
+    fn source_effects(&self) -> SourceEffects {
+        *self.source_effects.get_or_init(|| {
+            if self
+                .metadata_map
+                .values()
+                .any(|m| !m.targets_pipeline_packages.is_empty())
+            {
+                return SourceEffects::General;
+            }
+            let mut effects = SourceEffects::Empty;
+            for artifacts in self.artifacts_map.values() {
+                if !artifacts.r6.is_empty()
+                    || !artifacts.conditional_shiny_deferred_scopes.is_empty()
+                {
+                    return SourceEffects::General;
+                }
+                for event in &artifacts.timeline {
+                    match event {
+                        scope::ScopeEvent::Source { .. } => {}
+                        // These events change lexical bindings only. They do
+                        // not make an unrelated leaf's inherited packages or
+                        // named search path observable in its caller.
+                        scope::ScopeEvent::Def { .. }
+                        | scope::ScopeEvent::FunctionScope { .. }
+                        | scope::ScopeEvent::Declaration { .. }
+                        | scope::ScopeEvent::Removal { .. }
+                        | scope::ScopeEvent::DataLoad { .. } => effects = SourceEffects::Bindings,
+                        _ => return SourceEffects::General,
+                    }
+                }
+            }
+            effects
+        })
+    }
+
+    /// Binding queries don't read the execution chain. For an effect-free
+    /// graph keep a root for base/package contributions, but no source events
+    /// or callers to expand. Other collectors still see the original data.
+    fn binding_artifacts(&self, root: &Url, target: &Url) -> Option<Arc<scope::ScopeArtifacts>> {
+        let artifacts = self.artifacts_map.get(target)?;
+        if self.source_effects() == SourceEffects::Empty {
+            return (root == target).then(Arc::default);
+        }
+        Some(artifacts.clone())
+    }
+
     /// Build a snapshot from WorldState under the read lock.
     pub fn build(state: &WorldState, uri: &Url) -> Option<Self> {
         Self::build_with_open_documents(state, uri, &state.documents)
@@ -1940,6 +2001,7 @@ impl DiagnosticsSnapshot {
                 alias_declarations: Arc::default(),
                 workspace_scan_complete: state.workspace_scan_complete,
                 any_nse_or_func_directives: false,
+                source_effects: Default::default(),
                 artifacts_map: HashMap::new(),
                 metadata_map: HashMap::new(),
                 target_authority_names: None,
@@ -2031,23 +2093,10 @@ impl DiagnosticsSnapshot {
             state.cross_file_config.max_forward_depth,
             max_visited,
             &|provider_uri| content_provider.get_metadata(provider_uri),
-            &|parent_uri, source| {
-                if !payload.neighborhood.contains(parent_uri) {
-                    return crate::cross_file::tar_source::GraphPrefixEdgeLookup::Unknown;
-                }
-                let target = payload
-                    .subgraph
-                    .get_dependencies(parent_uri)
-                    .into_iter()
-                    .find(|edge| {
-                        edge.call_site_line == Some(source.line)
-                            && edge.call_site_column == Some(source.column)
-                            && edge.tar_source_ordinal == source.tar_source_ordinal
-                            && edge.source_batch_kind == source.source_batch_kind
-                    })
-                    .map(|edge| edge.to.clone());
-                crate::cross_file::tar_source::GraphPrefixEdgeLookup::Known(target)
-            },
+            &crate::cross_file::dependency::graph_prefix_lookup(
+                &payload.subgraph,
+                Some(&payload.neighborhood),
+            ),
         );
         let mut all_extra_provider_uris = extra_provider_uris.clone();
         all_extra_provider_uris.extend(contextual_providers.providers);
@@ -2157,6 +2206,7 @@ impl DiagnosticsSnapshot {
             alias_declarations: Arc::clone(&state.alias_declarations),
             workspace_scan_complete: state.workspace_scan_complete,
             any_nse_or_func_directives,
+            source_effects: Default::default(),
             artifacts_map,
             metadata_map,
             target_authority_names,
@@ -2207,6 +2257,10 @@ impl DiagnosticsSnapshot {
         self.rmd_declared_params && name == "params"
     }
 
+    fn scope_truncated(&self) -> bool {
+        self.parent_prefix_cache.borrow().truncated()
+    }
+
     /// Resolve cross-file scope from pre-collected snapshot data.
     ///
     /// Routes through `scope_at_position_with_graph_cached` so STEP 1 (the
@@ -2220,7 +2274,7 @@ impl DiagnosticsSnapshot {
         cancel: &DiagCancelToken,
     ) -> scope::ScopeAtPosition {
         let get_artifacts = |target_uri: &Url| -> Option<Arc<scope::ScopeArtifacts>> {
-            self.artifacts_map.get(target_uri).cloned()
+            self.binding_artifacts(uri, target_uri)
         };
         let get_metadata =
             |target_uri: &Url| -> Option<std::sync::Arc<crate::cross_file::CrossFileMetadata>> {
@@ -2284,7 +2338,7 @@ impl DiagnosticsSnapshot {
         f: impl FnOnce(Option<&mut SnapshotScopeStream<'_>>) -> R,
     ) -> R {
         let get_artifacts = |target_uri: &Url| -> Option<Arc<scope::ScopeArtifacts>> {
-            self.artifacts_map.get(target_uri).cloned()
+            self.binding_artifacts(uri, target_uri)
         };
         let get_metadata =
             |target_uri: &Url| -> Option<std::sync::Arc<crate::cross_file::CrossFileMetadata>> {
@@ -2331,6 +2385,11 @@ impl DiagnosticsSnapshot {
             self.standalone_ctx.clone(),
             self.package_query_uri.as_ref(),
         );
+        if let Some(stream) = &mut stream
+            && self.source_effects() == SourceEffects::Bindings
+        {
+            stream.skip_redundant_child_prefixes();
+        }
         f(stream.as_mut())
     }
 }
@@ -2349,9 +2408,8 @@ pub(crate) type SnapshotScopeStream<'a> =
 /// undefined-variable collectors.
 ///
 /// A [`scope::ScopeAtPosition`] copies every visible symbol, and the default
-/// packages alone export about 3,500. So the pass keeps a full one only where
-/// the file bounds how many there are: at each `source()` call, at the start
-/// of the file, and at each use in a file with no artifacts of its own (which
+/// packages alone export about 3,500. So the pass keeps a full one only at
+/// the start of the file and at each use in a file with no artifacts (which
 /// has no stream to ask instead). At a use the stream cannot resolve it keeps
 /// at most a [`UseScope`]. Keeping a full scope at each such use cost about
 /// 1.3 MB per undefined name (issue #898).
@@ -2559,6 +2617,11 @@ fn diagnostics_from_snapshot_counting(
 
     let mut diagnostics = Vec::new();
 
+    snapshot
+        .parent_prefix_cache
+        .borrow_mut()
+        .start_diagnostic_pass();
+
     // F2 Step 3: the `unused-suppression` sweep. Active when any `expect`
     // directive is present (always reported) OR the project-wide
     // `reportUnusedSuppressions` setting is on (reports every ignore too). When
@@ -2574,7 +2637,7 @@ fn diagnostics_from_snapshot_counting(
     // (line, kebab-code) pairs that were actually suppressed across both tracks.
     let mut suppressed_pairs: Vec<(u32, String)> = Vec::new();
 
-    // Fast collectors (no scope resolution needed)
+    // Early collectors. Conditional package loaders can already query scope.
     diagnostics.extend(r_syntax_diagnostics(tree.root_node(), &snapshot.text));
     collect_invalid_assignment_targets(
         tree.root_node(),
@@ -2763,7 +2826,9 @@ fn diagnostics_from_snapshot_counting(
     }
 
     // Undefined variable diagnostics
-    if let Some(severity) = snapshot.cross_file_config.undefined_variable_severity {
+    if !snapshot.scope_truncated()
+        && let Some(severity) = snapshot.cross_file_config.undefined_variable_severity
+    {
         collect_undefined_variables_from_snapshot(
             snapshot,
             uri,
@@ -2789,6 +2854,21 @@ fn diagnostics_from_snapshot_counting(
         return None;
     }
 
+    // A late cutoff invalidates earlier findings too, including source-order
+    // and target reads. Keep suppression accounting in sync with this list.
+    const SCOPE_DEPENDENT_CODES: [&str; 3] = [
+        crate::diagnostic_code::UNDEFINED_VARIABLE,
+        crate::diagnostic_code::PACKAGE_NOT_INSTALLED,
+        crate::diagnostic_code::PACKAGE_OUTSIDE_ACTIVE_LIBRARY,
+    ];
+    let truncated = snapshot.scope_truncated();
+    if truncated {
+        diagnostics.retain(|d| {
+            !SCOPE_DEPENDENT_CODES
+                .iter()
+                .any(|code| crate::diagnostic_code::diagnostic_has_code(&d.code, code))
+        });
+    }
     *scope_counts = PassScopeCounts::of(&scopes);
     log::trace!(
         "Diagnostics computed in {}ms (scope resolution: {}ms, {} scope cache entries, {} use entries)",
@@ -2840,8 +2920,19 @@ fn diagnostics_from_snapshot_counting(
             snapshot.cross_file_config.mixed_logical_severity,
             snapshot.cross_file_config.condition_assignment_severity,
         ));
+        // A skipped check cannot prove that its suppression was unused.
+        let checkable = snapshot
+            .directive_meta
+            .suppression_directives
+            .iter()
+            .filter(|d| {
+                !truncated
+                    || !SCOPE_DEPENDENT_CODES
+                        .iter()
+                        .any(|code| d.what.covers(Some(code)))
+            });
         collect_unused_suppression_diagnostics(
-            &snapshot.directive_meta.suppression_directives,
+            checkable,
             &suppressed_pairs,
             report_unused_all,
             &mut diagnostics,
@@ -8104,6 +8195,21 @@ fn collect_max_depth_diagnostics_from_snapshot(
         return;
     };
 
+    // Only cutoffs reported against this URI can produce a diagnostic here.
+    // This EOF walk marks the root visited at the widest possible position,
+    // so an ordinary recursive visit can never execute its edges again. They
+    // can exceed the budget only on the first hop. Ordered batches also run
+    // from a member's backward walk, even when the caller was already visited.
+    if snapshot.cross_file_config.max_chain_depth > 1
+        && !snapshot
+            .directive_meta
+            .sources
+            .iter()
+            .any(|s| s.source_batch_kind.is_some())
+    {
+        return;
+    }
+
     let get_artifacts = |target_uri: &Url| -> Option<Arc<scope::ScopeArtifacts>> {
         snapshot.artifacts_map.get(target_uri).cloned()
     };
@@ -8113,7 +8219,9 @@ fn collect_max_depth_diagnostics_from_snapshot(
         };
 
     let empty_base_exports = HashSet::new();
-    let scope_result = scope::scope_at_position_with_graph_with_package_query_uri(
+    // The EOF probe shares the file's budget but has distinct scope inputs.
+    let mut cache = snapshot.parent_prefix_cache.borrow().isolated();
+    let scope_result = scope::scope_at_position_with_graph_cached_with_package_query_uri(
         uri,
         u32::MAX,
         u32::MAX,
@@ -8126,6 +8234,7 @@ fn collect_max_depth_diagnostics_from_snapshot(
         false,
         snapshot.cross_file_config.backward_dependencies,
         &|| cancel.is_cancelled(),
+        &mut cache,
         Some(&snapshot.scope_contribution),
         // No `data()` alias expansion (issue #429): this pass only reads
         // `scope_result.depth_exceeded`, never `scope.symbols`.
@@ -8809,7 +8918,9 @@ fn collect_missing_package_diagnostics_from_snapshot(
 type LibraryActivationCache = HashMap<(Url, u32, u32, String), bool>;
 
 /// Whether a conditional loader's prerequisite is present in resolved scope
-/// immediately before its effect position.
+/// immediately before its effect position. A truncated query cannot establish
+/// activation, even if the partial scope contains the prerequisite. Leave
+/// that result out of the cache.
 ///
 /// `None` is used only by focused legacy unit tests that do not retain their
 /// query URI; unconditional calls remain active and conditional calls fail
@@ -8827,12 +8938,18 @@ fn library_call_activation_satisfied(
     let Some(uri) = uri else {
         return false;
     };
+    if snapshot.scope_truncated() {
+        return false;
+    }
     let key = (uri.clone(), call.line, call.column, required.to_string());
     if let Some(active) = cache.get(&key) {
         return *active;
     }
     let (line, column) = crate::cross_file::source_detect::position_before_library_call(call);
     let scope = snapshot.get_scope(uri, line, column, cancel);
+    if snapshot.scope_truncated() {
+        return false;
+    }
     let active = scope.attached_packages.contains(required);
     cache.insert(key, active);
     active
@@ -8963,8 +9080,8 @@ fn collect_namespace_member_diagnostics_from_snapshot(
 /// `what` covers. An unused `Expect` is always reported; an unused `Ignore` is
 /// reported only when `report_all` (the `reportUnusedSuppressions` setting) is
 /// enabled. The hint is anchored at the directive's own line.
-fn collect_unused_suppression_diagnostics(
-    directives: &[crate::cross_file::types::SuppressionDirective],
+fn collect_unused_suppression_diagnostics<'a>(
+    directives: impl IntoIterator<Item = &'a crate::cross_file::types::SuppressionDirective>,
     suppressed: &[(u32, String)],
     report_all: bool,
     diagnostics: &mut Vec<Diagnostic>,
@@ -9080,7 +9197,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         .iter()
         .filter(|s| !s.is_function_scoped)
         .collect();
-    if source_calls.is_empty() {
+    if source_calls.is_empty() || snapshot.source_effects() == SourceEffects::Empty {
         return;
     }
 
@@ -9151,72 +9268,6 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     collect_identifier_usages_utf16(node, text, &line_starts, &mut usages);
     usages.sort_by_key(|(_, l, c, _)| (*l, *c));
 
-    // Defaults are forced later, so source-order attribution must follow the
-    // binding that survives in the caller's full EOF scope, not merely notice
-    // that the name is absent at the default's source position. This one
-    // rm-aware provenance query covers later same-file redefinitions/removals,
-    // competing sources, and repeated calls to the same target.
-    let default_eof_symbols = if usages
-        .iter()
-        .any(|(_, _, _, node)| containing_default_parameter(*node).is_some())
-    {
-        snapshot.get_scope(uri, u32::MAX, u32::MAX, cancel).symbols
-    } else {
-        HashMap::new()
-    };
-
-    // Build a ScopeStream for the queried URI. The closures borrow the
-    // snapshot's pre-collected artifacts/metadata maps; the stream
-    // borrows the snapshot's shared `parent_prefix_cache` so child-source
-    // recursion benefits from the same Stage-1 caching.
-    let get_artifacts = |target_uri: &Url| -> Option<Arc<scope::ScopeArtifacts>> {
-        snapshot.artifacts_map.get(target_uri).cloned()
-    };
-    let get_metadata =
-        |target_uri: &Url| -> Option<std::sync::Arc<crate::cross_file::CrossFileMetadata>> {
-            snapshot.metadata_map.get(target_uri).cloned()
-        };
-    let is_cancelled_fn = || cancel.is_cancelled();
-
-    // `data()` alias expansion provider (issue #429); see `get_scope`.
-    let data_lookup = |pkg: &str, stem: &str| -> Vec<String> {
-        snapshot
-            .package_library
-            .data_objects_for_stem_sync(pkg, stem)
-    };
-    let data_provider = (snapshot.cross_file_config.packages_enabled
-        && snapshot.package_library_ready)
-        .then(|| scope::DataAliasProvider {
-            lookup: &data_lookup,
-            base_packages: snapshot.package_library.base_packages(),
-        });
-    let import_env = crate::selective_import::ArtifactSelectiveImportEnv::new(
-        &get_artifacts,
-        &get_metadata,
-        (snapshot.cross_file_config.packages_enabled && snapshot.package_library_ready)
-            .then_some(snapshot.package_library.as_ref()),
-    );
-    let selective_import_provider = scope::SelectiveImportProvider { env: &import_env };
-
-    let mut stream_opt = scope::ScopeStream::new_with_standalone_cache_and_package_query_uri(
-        uri,
-        &get_artifacts,
-        &get_metadata,
-        &snapshot.cross_file_graph,
-        snapshot.workspace_folders.first(),
-        snapshot.cross_file_config.max_chain_depth,
-        &snapshot.base_exports,
-        snapshot.cross_file_config.hoist_globals_in_functions,
-        snapshot.cross_file_config.backward_dependencies,
-        &is_cancelled_fn,
-        &snapshot.parent_prefix_cache,
-        Some(&snapshot.scope_contribution),
-        data_provider.as_ref(),
-        Some(&selective_import_provider),
-        snapshot.standalone_ctx.clone(),
-        snapshot.package_query_uri.as_ref(),
-    );
-
     // Pre-compute the names of test-attached packages (testthat under
     // `tests/testthat/`) for this URI so the per-usage loop below can
     // suppress "used before available" misattributions for testthat
@@ -9228,41 +9279,133 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     // symbol set, so we need the explicit guard.
     let test_attached_packages_for_uri: Vec<String> = test_attached_packages_for_uri(snapshot, uri);
 
-    // Pre-resolve scope at each forward-source's call site so the
-    // defense-in-depth check (which needs `symbol.source_uri != *uri`)
-    // doesn't require per-usage out-of-order cursor jumps. Source
-    // positions are typically a small set (≤ tens) so the upfront cost
-    // is bounded; computing once per source is cheaper than per-usage.
-    //
-    // We use `snapshot.get_scope` here (cached path with the same prefix
-    // cache as the stream) rather than the stream itself because the
-    // source positions can be ANY line/column in the file, not necessarily
-    // monotonic with the per-usage forward sweep.
-    let mut source_scope_symbols: HashMap<(u32, u32), HashMap<String, Url>> = HashMap::new();
-    for source in &source_calls {
-        if !source.inherits_symbols() {
-            continue;
+    // Ordinary uses can only be attributed to a later call. A default
+    // before a source also needs earlier calls to identify a binding
+    // that survived a re-source. Keep providers in metadata order even
+    // when line= puts their effects out of order.
+    let last_source = source_calls
+        .iter()
+        .map(|s| (s.line, s.column))
+        .max()
+        .unwrap();
+    let mut first_use = HashMap::new();
+    let mut defaults = HashSet::new();
+    for (name, line, col, node) in &usages {
+        first_use.entry(name.as_str()).or_insert((*line, *col));
+        if (*line, *col) < last_source && containing_default_parameter(*node).is_some() {
+            defaults.insert(name.as_str());
         }
-        let key = (source.line, source.column);
-        source_scope_symbols.entry(key).or_insert_with(|| {
-            let s = full_pass_scope(scopes, key, || {
-                snapshot.get_scope(uri, key.0, key.1, cancel)
-            });
-            // Build a slimmed map of (symbol_name → source_uri) for the
-            // defense-in-depth `inherited` check. Cloning just the URI
-            // avoids holding borrows on `scopes`.
-            s.symbols
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.source_uri.clone()))
-                .collect()
-        });
+    }
+    let mut providers = HashMap::<&str, Vec<usize>>::new();
+    for (i, source) in source_calls.iter().enumerate() {
+        if source.inherits_symbols()
+            && let Some(exports) = source_target_uris[i]
+                .as_ref()
+                .and_then(|u| live_exports_cache.get(u))
+        {
+            for name in exports {
+                if first_use
+                    .get(name.as_str())
+                    .is_some_and(|&site| site < (source.line, source.column))
+                    || defaults.contains(name.as_str())
+                {
+                    providers.entry(name).or_default().push(i);
+                }
+            }
+        }
+    }
+    if providers.is_empty() {
+        return;
     }
 
+    // Defaults are forced later, so source-order attribution must follow the
+    // binding that survives in the caller's full EOF scope, not merely notice
+    // that the name is absent at the default's source position. This one
+    // rm-aware provenance query covers later same-file redefinitions/removals,
+    // competing sources, and repeated calls to the same target.
+    let default_eof_symbols = if !defaults.is_empty() {
+        snapshot.get_scope(uri, u32::MAX, u32::MAX, cancel).symbols
+    } else {
+        HashMap::new()
+    };
+
+    // Interleave pre-call provenance queries with usage visibility in a
+    // single forward sweep. A point query per call replays all earlier
+    // sources and retaining its scope copies every visible binding (#978).
+    #[derive(Clone, Copy)]
+    enum Lookup {
+        Before(usize),
+        Usage(usize),
+    }
+    let mut lookups = Vec::new();
+    for (&name, sites) in &providers {
+        for &i in sites {
+            let source = source_calls[i];
+            lookups.push(((source.line, source.column), name, Lookup::Before(i)));
+        }
+    }
+    for (i, (name, line, col, _)) in usages.iter().enumerate() {
+        if providers.contains_key(name.as_str()) {
+            lookups.push(((*line, *col), name.as_str(), Lookup::Usage(i)));
+        }
+    }
+    lookups.sort_unstable_by_key(|&(key, ..)| key);
+    let mut before = HashMap::new();
+    let mut visible = vec![false; usages.len()];
+    // A stream seeds its root at EOF. In a cycle the original point
+    // query allowed a wider-position revisit through a child, so only a
+    // point query can determine the pre-call origin. Keep one site at a time.
+    let cyclic = !snapshot.cross_file_graph.scope_cyclic_files().is_empty();
+    snapshot.with_scope_stream(uri, cancel, |mut stream| {
+        for group in lookups.chunk_by(|a, b| a.0 == b.0) {
+            let mut point = None;
+            for &(key, name, lookup) in group {
+                if cancel.is_cancelled() || snapshot.scope_truncated() {
+                    return;
+                }
+                match lookup {
+                    Lookup::Usage(i) => {
+                        visible[i] = if let Some(stream) = stream.as_mut() {
+                            stream.advance_to(key.0, key.1);
+                            stream.is_visible(name)
+                        } else {
+                            full_pass_scope(scopes, key, || {
+                                snapshot.get_scope(uri, key.0, key.1, cancel)
+                            })
+                            .symbols
+                            .contains_key(name)
+                        };
+                    }
+                    Lookup::Before(i) => {
+                        let origin = if let Some(stream) = stream.as_mut().filter(|_| !cyclic) {
+                            stream.advance_to(key.0, key.1);
+                            stream.symbol_for(name).map(|s| s.source_uri)
+                        } else {
+                            point
+                                .get_or_insert_with(|| {
+                                    snapshot.get_scope(uri, key.0, key.1, cancel)
+                                })
+                                .symbols
+                                .get(name)
+                                .map(|s| s.source_uri.clone())
+                        };
+                        if let Some(origin) = origin {
+                            before.insert((i, name), origin);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     for (idx, (name, usage_line, usage_col, usage_node)) in usages.iter().enumerate() {
-        if idx & 63 == 0 && cancel.is_cancelled() {
+        if idx & 63 == 0 && (cancel.is_cancelled() || snapshot.scope_truncated()) {
             return;
         }
 
+        let Some(candidates) = providers.get(name.as_str()) else {
+            continue;
+        };
         // Whether this usage's line carries a suppression covering
         // undefined-variable. When not tracking unused suppressions we skip
         // immediately (fast path); when tracking we proceed so the directive's
@@ -9285,16 +9428,6 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
             continue;
         }
 
-        // Stream-based visibility check. Collapses the original
-        // `locally_resolved_usages` set + `scope.symbols.contains_key`
-        // pre-filter into a single `is_visible` check: any symbol in
-        // scope (locally defined or inherited) suppresses the
-        // out-of-scope diagnostic. The original two-pass structure was
-        // an optimization that no longer applies under streaming
-        // (single forward sweep amortizes the cache work). Falls back
-        // to the legacy snapshot-cache path when the stream couldn't be
-        // constructed.
-        //
         // Ordinary usages are attributed only when absent at their source
         // position. Defaults are different: they are forced later, so the
         // candidate source must own the binding that survives at EOF. Nested
@@ -9303,15 +9436,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         let default_expression = containing_default_parameter(*usage_node).is_some();
         let default_body_binding =
             default_expression && default_body_binding_precedes_force(*usage_node, text, name);
-        let in_scope = if let Some(stream) = stream_opt.as_mut() {
-            stream.advance_to(*usage_line, *usage_col);
-            stream.is_visible(name)
-        } else {
-            let scope = full_pass_scope(scopes, (*usage_line, *usage_col), || {
-                snapshot.get_scope(uri, *usage_line, *usage_col, cancel)
-            });
-            scope.symbols.contains_key(name.as_str())
-        };
+        let in_scope = visible[idx];
         let default_eof_source_uri = default_expression
             .then(|| {
                 default_eof_symbols
@@ -9332,24 +9457,10 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         let default_eof_provider = default_expression
             .then(|| {
                 let mut provider = None;
-                for (source, target) in source_calls.iter().zip(source_target_uris.iter()).rev() {
-                    if !source.inherits_symbols() {
-                        continue;
-                    }
-                    let Some(target_uri) = target.as_ref() else {
-                        continue;
-                    };
-                    if live_exports_cache
-                        .get(target_uri)
-                        .is_none_or(|exports| !exports.contains(name.as_str()))
-                    {
-                        continue;
-                    }
-
-                    match source_scope_symbols
-                        .get(&(source.line, source.column))
-                        .and_then(|symbols| symbols.get(name.as_str()))
-                    {
+                for &i in candidates.iter().rev() {
+                    let source = source_calls[i];
+                    let target_uri = source_target_uris[i].as_ref().expect("indexed target");
+                    match before.get(&(i, name.as_str())) {
                         // Re-sourcing the same provider does not establish new
                         // availability; keep walking to the original call.
                         Some(pre_source_uri) if pre_source_uri == target_uri => continue,
@@ -9403,33 +9514,14 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
             continue;
         }
 
-        for (src_idx, source) in source_calls.iter().enumerate() {
-            if !source.inherits_symbols() {
-                continue;
-            }
+        for &src_idx in candidates {
+            let source = source_calls[src_idx];
             if (source.line, source.column) <= (*usage_line, *usage_col) {
                 continue;
             }
-
-            // Only fire if `name` is actually exported by *this* source's
-            // target file at EOF (rm-aware; rejects misattribution to a
-            // later source() that defines-then-removes the symbol or
-            // doesn't bring it in at all). When the target's artifacts
-            // aren't available (closed file not yet indexed), we
-            // conservatively skip — better to under-report than misattribute.
-            let Some(target_uri) = source_target_uris
-                .get(src_idx)
-                .and_then(|target| target.as_ref())
-            else {
-                continue;
-            };
-            let Some(exports) = live_exports_cache.get(target_uri) else {
-                continue;
-            };
-            if !exports.contains(name.as_str()) {
-                continue;
-            }
-
+            let target_uri = source_target_uris[src_idx]
+                .as_ref()
+                .expect("indexed target");
             // Defaults use the exact provider identity derived above rather
             // than reapplying the ordinary per-candidate proxy below. URI plus
             // call site distinguishes a provider re-established after rm()
@@ -9442,20 +9534,9 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
                 continue;
             }
 
-            // Defense in depth: also confirm the symbol record at the
-            // source() position points to a different file, guarding
-            // against the original `xyz <- xyz` self-leak shape that
-            // motivated commit 91c3617. The pre-computed
-            // `source_scope_symbols` map gives us the (name → source_uri)
-            // mapping for this source's call site without re-querying.
-            let inherited = match source_scope_symbols.get(&(source.line, source.column)) {
-                Some(syms) => syms
-                    .get(name.as_str())
-                    .map(|src_uri| src_uri != uri)
-                    .unwrap_or(true), // No symbol record yet (will be brought by source) → still attribute
-                None => true, // Source not in pre-resolve map (e.g. doesn't inherit symbols)
-            };
-            if !default_expression && !inherited {
+            // A binding already present from this file cannot be attributed
+            // to the later source (the xyz <- xyz self-leak case).
+            if !default_expression && before.get(&(src_idx, name.as_str())) == Some(uri) {
                 continue;
             }
 
@@ -10298,6 +10379,83 @@ fn attached_at(
     InfixSite::Packages(packages)
 }
 
+/// Earliest direct source of each name, including function-scoped calls.
+/// Resolve each target's live exports once, even across repeated sources.
+fn first_direct_exports(snapshot: &DiagnosticsSnapshot, uri: &Url) -> HashMap<String, (u32, u32)> {
+    let mut exports = HashMap::new();
+    if snapshot.source_effects() == SourceEffects::Empty {
+        return exports;
+    }
+    let Some(ctx) = crate::cross_file::path_resolve::PathContext::from_metadata(
+        uri,
+        &snapshot.directive_meta,
+        snapshot.workspace_folders.first(),
+    ) else {
+        return exports;
+    };
+    let mut targets = HashMap::new();
+    for source in snapshot
+        .directive_meta
+        .sources
+        .iter()
+        .filter(|s| s.inherits_symbols())
+    {
+        if let Some(path) = crate::cross_file::path_resolve::resolve_path_with_workspace_fallback(
+            &source.path,
+            &ctx,
+        ) && let Ok(target) = Url::from_file_path(path)
+        {
+            let site = (source.line, source.column);
+            let first = targets.entry(target).or_insert(site);
+            *first = site.min(*first);
+        }
+    }
+    for (target, site) in targets {
+        if let Some(artifacts) = snapshot.artifacts_map.get(&target) {
+            for name in scope::live_top_level_exports(artifacts) {
+                let first = exports.entry(name).or_insert(site);
+                *first = site.min(*first);
+            }
+        }
+    }
+    exports
+}
+
+/// On a cycle, avoid a potentially truncated walk when every use is
+/// already bound by an earlier top-level definition. Ordinary forward
+/// sources only fill missing names. Removals, local sources and other
+/// effects require the normal resolver. Compare UTF-16 effect positions so
+/// a definition covers later statements on its line but excludes its own RHS.
+fn uses_only_earlier_bindings(
+    artifacts: &scope::ScopeArtifacts,
+    used: &[(String, Node)],
+    lines: &scope::LineIndex<'_>,
+) -> bool {
+    let mut bound = HashMap::new();
+    for event in &artifacts.timeline {
+        match event {
+            scope::ScopeEvent::Def {
+                symbol,
+                visible_from_line,
+                visible_from_column,
+                function_scope: None,
+                ..
+            } => {
+                bound
+                    .entry(symbol.name.as_ref())
+                    .or_insert((*visible_from_line, *visible_from_column));
+            }
+            scope::ScopeEvent::Source { source, .. } if source.inherits_symbols() => {}
+            _ => return false,
+        }
+    }
+    used.iter().all(|(name, node)| {
+        bound
+            .get(name.as_str())
+            .is_some_and(|&effect| effect <= scope::node_start_position_utf16(*node, lines))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_undefined_variables_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
@@ -10394,25 +10552,22 @@ fn collect_undefined_variables_from_snapshot(
         &mut used,
     );
 
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-
-    let get_line = |row: usize| -> &str {
-        if row >= line_starts.len() {
-            return "";
-        }
-        let start = line_starts[row];
-        let end = if row + 1 < line_starts.len() {
-            line_starts[row + 1].saturating_sub(1).min(text.len())
-        } else {
-            text.len()
-        };
-        if start > text.len() || end > text.len() || start > end {
-            return "";
-        }
-        &text[start..end]
-    };
+    // A file can consist entirely of source() calls. These names never
+    // produce a finding here, so discard them before building either scope.
+    used.retain(|(name, _)| !is_reserved_word(name) && !is_builtin(name));
+    if used.is_empty() {
+        return;
+    }
+    let lines = scope::LineIndex::new(text);
+    if snapshot.cross_file_graph.scope_cyclic_files().contains(uri)
+        && snapshot.source_effects() == SourceEffects::Bindings
+        && snapshot
+            .artifacts_map
+            .get(uri)
+            .is_some_and(|a| uses_only_earlier_bindings(a, &used, &lines))
+    {
+        return;
+    }
 
     let package_loader_call_end_offsets = collect_package_loader_call_end_offsets(text);
     let random_seed_initializer_end_offsets =
@@ -10485,28 +10640,10 @@ fn collect_undefined_variables_from_snapshot(
             .collect()
     };
 
-    let workspace_root = snapshot.workspace_folders.first();
-    let source_path_ctx = crate::cross_file::path_resolve::PathContext::from_metadata(
-        uri,
-        &snapshot.directive_meta,
-        workspace_root,
-    );
-    let direct_sources: Vec<(u32, u32, Url)> = snapshot
-        .directive_meta
-        .sources
-        .iter()
-        .filter(|source| source.inherits_symbols())
-        .filter_map(|source| {
-            let ctx = source_path_ctx.as_ref()?;
-            let resolved = crate::cross_file::path_resolve::resolve_path_with_workspace_fallback(
-                &source.path,
-                ctx,
-            )?;
-            let source_uri = Url::from_file_path(resolved).ok()?;
-            Some((source.line, source.column, source_uri))
-        })
-        .collect();
-    let mut source_exports_cache: HashMap<Url, HashSet<String>> = HashMap::new();
+    // The direct-source fallback asks only whether some live provider
+    // precedes this use. Index its earliest site once instead of scanning
+    // every previous source for each unresolved name.
+    let direct_exports = std::cell::OnceCell::new();
     // Memoize package_exists() — it does filesystem I/O — so each unique package
     // name is checked at most once across all identifiers in this diagnostic pass.
     let mut package_exists_memo: HashMap<String, bool> = HashMap::new();
@@ -10548,12 +10685,8 @@ fn collect_undefined_variables_from_snapshot(
         }
 
         for (idx, (name, usage_node)) in used.into_iter().enumerate() {
-            if idx & 63 == 0 && cancel.is_cancelled() {
+            if idx & 63 == 0 && (cancel.is_cancelled() || snapshot.scope_truncated()) {
                 return;
-            }
-
-            if is_reserved_word(&name) {
-                continue;
             }
 
             let usage_line = usage_node.start_position().row as u32;
@@ -10577,9 +10710,6 @@ fn collect_undefined_variables_from_snapshot(
                 continue;
             }
 
-            if is_builtin(&name) {
-                continue;
-            }
             if is_implicit_search_path_binding(&name) {
                 continue;
             }
@@ -10613,7 +10743,7 @@ fn collect_undefined_variables_from_snapshot(
 
             // Compute usage_col_utf16 once per iteration; subsequent checks
             // share it.
-            let usage_line_text = get_line(usage_node.start_position().row);
+            let usage_line_text = lines.get_line(usage_node.start_position().row);
             let usage_col_utf16 =
                 byte_offset_to_utf16_column(usage_line_text, usage_node.start_position().column);
 
@@ -10759,26 +10889,11 @@ fn collect_undefined_variables_from_snapshot(
                 continue;
             }
 
-            let defined_in_loaded_direct_source = direct_sources
-                .iter()
-                .filter(|(source_line, source_col, _)| {
-                    *source_line < usage_line
-                        || (*source_line == usage_line && *source_col <= usage_col_utf16)
-                })
-                .any(|(_, _, source_uri)| {
-                    let exported = source_exports_cache
-                        .entry(source_uri.clone())
-                        .or_insert_with(|| {
-                            // Use `live_top_level_exports` (timeline replay with
-                            // rm() applied), not `exported_interface.keys()`.
-                            if let Some(artifacts) = snapshot.artifacts_map.get(source_uri) {
-                                return crate::cross_file::scope::live_top_level_exports(artifacts);
-                            }
-                            HashSet::new()
-                        });
-                    exported.contains(name.as_str())
-                });
-            if defined_in_loaded_direct_source {
+            if direct_exports
+                .get_or_init(|| first_direct_exports(snapshot, uri))
+                .get(name.as_str())
+                .is_some_and(|&site| site <= key)
+            {
                 continue;
             }
 
@@ -10852,8 +10967,8 @@ fn collect_undefined_variables_from_snapshot(
                 }
             }
 
-            let start_line_text = get_line(usage_node.start_position().row);
-            let end_line_text = get_line(usage_node.end_position().row);
+            let start_line_text = lines.get_line(usage_node.start_position().row);
+            let end_line_text = lines.get_line(usage_node.end_position().row);
             let start_col =
                 byte_offset_to_utf16_column(start_line_text, usage_node.start_position().column);
             let end_col =
@@ -68302,6 +68417,115 @@ mod pass_scope_retention_tests {
         messages
     }
 
+    #[test]
+    fn cycle_revisit_preserves_pre_call_default_provenance() {
+        let (state, uri) = state_with(&[
+            (
+                "a.R",
+                "f <- function(y = xyz123) y\nsource(\"b.R\")\nsource(\"c.R\")\n",
+            ),
+            ("b.R", "source(\"a.R\")\n"),
+            ("c.R", "xyz123 <- 1\n"),
+        ]);
+        let (messages, counts) = run(&state, &uri);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].starts_with("Circular dependency:"));
+        assert!(counts.full <= 1);
+    }
+
+    #[test]
+    fn mixed_definition_leaves_do_not_retain_sibling_prefixes() {
+        let (state, uri) = state_with(&[
+            ("a.R", "source('b.R')\nsource('c.R')\nsource('d.R')\nf(x)\n"),
+            ("b.R", "f <- function(y) y\n"),
+            ("c.R", "x <- 1\n"),
+            ("d.R", "z <- 1\nrm(z)\n"),
+        ]);
+        let snapshot = super::DiagnosticsSnapshot::build(&state, &uri).unwrap();
+        snapshot.with_scope_stream(&uri, &DiagCancelToken::never(), |stream| {
+            let stream = stream.unwrap();
+            let initial = snapshot.parent_prefix_cache.borrow().len();
+            stream.advance_to(2, 0);
+            assert!(stream.is_visible("f") && stream.is_visible("x"));
+            assert_eq!(snapshot.parent_prefix_cache.borrow().len(), initial);
+        });
+    }
+
+    #[test]
+    fn source_only_cycle_keeps_depth_and_name_diagnostics() {
+        let (mut state, uri) = state_with(&[
+            ("a.R", "source(\"b.R\")\nunknown_after_cycle\n"),
+            ("b.R", "source(\"a.R\")\n"),
+        ]);
+        for depth in [1, 2, 64] {
+            state.cross_file_config.max_chain_depth = depth;
+            let (messages, counts) = run(&state, &uri);
+            assert_eq!(counts.full, 1);
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m.starts_with("Circular dependency:"))
+            );
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m == "unknown_after_cycle is not defined")
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .any(|m| m.starts_with("Maximum chain depth")),
+                depth == 1
+            );
+        }
+    }
+
+    #[test]
+    fn late_cutoff_withholds_both_kinds_of_missing_package() {
+        let check = |repeats| {
+            let (mut state, uri) = state_with(&[
+                (
+                    "main.R",
+                    "library(plotpkg)\nlibrary(missingpkg)\nsource('a.R')\nunknown\n",
+                ),
+                ("a.R", &"source('b.R')\n".repeat(repeats)),
+                ("b.R", &"source('c.R')\n".repeat(repeats)),
+                ("c.R", &"source('d.R')\n".repeat(repeats)),
+                ("d.R", "source('a.R')\n"),
+            ]);
+            state
+                .workspace_folders
+                .push(Url::parse("file:///workspace/").unwrap());
+            state.package_library_ready = true;
+            let mut library = crate::package_library::PackageLibrary::new_empty();
+            library.set_lib_paths(vec!["/nonexistent-active-library".into()]);
+            library.set_renv_outside_active_packages_for_test(
+                "/workspace".into(),
+                HashSet::from(["plotpkg".to_string()]),
+            );
+            state.package_library = std::sync::Arc::new(library);
+            let messages = run(&state, &uri).0;
+            assert_eq!(
+                state.cross_file_graph.scope_frame_truncations() > 0,
+                repeats > 1
+            );
+            messages
+        };
+        let complete = check(1);
+        assert!(
+            complete
+                .iter()
+                .any(|m| m.contains("outside this active renv")),
+            "{complete:?}"
+        );
+        assert!(
+            complete.iter().any(|m| m.contains("No installed package")),
+            "{complete:?}"
+        );
+        let truncated = check(120);
+        assert!(truncated.is_empty(), "{truncated:?}");
+    }
+
     /// One undefined name per line, each assigned to a new variable: the
     /// issue's reproduction. The only full scope left is the one at the start
     /// of the file. Before the fix the pass kept one more for every use.
@@ -68347,9 +68571,8 @@ mod pass_scope_retention_tests {
 
     /// Uses of a name that a later `source()` defines. Each gets both
     /// diagnostics, as before the fix, and the pass keeps only the package sets
-    /// of the scope at each use for the second collector. The two full scopes are
-    /// the ones at the start of the file and at the `source()` call. Before
-    /// the fix the pass kept a full scope at every use as well.
+    /// of the scope at each use for the second collector. Only the start
+    /// of the file keeps a full scope, even with a later `source()` call.
     #[test]
     fn uses_before_a_later_source_keep_package_sets_only() {
         let mut code: String = (0..USES).map(|i| format!("y{i} <- later\n")).collect();
@@ -68370,7 +68593,7 @@ mod pass_scope_retention_tests {
         assert_eq!(
             counts,
             PassScopeCounts {
-                full: 2,
+                full: 1,
                 at_use: USES
             }
         );
@@ -68402,7 +68625,7 @@ mod pass_scope_retention_tests {
         assert_eq!(
             counts,
             PassScopeCounts {
-                full: 2,
+                full: 1,
                 at_use: USES
             }
         );
@@ -68497,10 +68720,10 @@ source(\"provider.R\")
                 .collect::<Vec<_>>(),
             ["'shape' is used before it's available (sourced on line 2)"]
         );
-        // The scope at the `source()` call and the one at the start of the file.
+        // Only the scope at the start of the file.
         assert_eq!(
             PassScopeCounts::of(&scopes),
-            PassScopeCounts { full: 2, at_use: 0 }
+            PassScopeCounts { full: 1, at_use: 0 }
         );
     }
 
@@ -68525,7 +68748,7 @@ source(\"provider.R\")
             messages,
             ["'shape' is used before it's available (sourced on line 4)"]
         );
-        assert_eq!(counts, PassScopeCounts { full: 2, at_use: 1 });
+        assert_eq!(counts, PassScopeCounts { full: 1, at_use: 1 });
     }
 }
 
