@@ -28306,8 +28306,8 @@ fn resolve_package_param_doc(
 ///
 /// Returns the raw `@param` text; the caller escapes it with
 /// [`escape_markdown`] before sending it as Markdown, as hover does
-/// ([`parameter_hover`]), so workspace text cannot add an image, link, or
-/// HTML to the completion documentation.
+/// ([`parameter_hover`]), so workspace text cannot add an image, a command
+/// link, or HTML to the completion documentation.
 fn resolve_user_param_doc(
     document_contents: &HashMap<Url, String>,
     uri_str: &str,
@@ -28326,7 +28326,7 @@ fn resolve_user_param_doc(
 /// The roxygen text and the source file name are workspace text, so they go
 /// through [`escape_markdown`] / [`markdown_label`] and show literally: roxygen
 /// Markdown such as `` `code` `` keeps its backticks, and the text cannot add
-/// an image, link, or HTML to the completion documentation.
+/// an image, a command link, or HTML to the completion documentation.
 fn resolve_user_function_documentation(
     item: CompletionItem,
     data: &serde_json::Value,
@@ -84683,6 +84683,35 @@ mod load_all_owner_display_tests {
         assert!(
             !value.contains("openHelpPanel"),
             "sentinel hover must not build an R help panel link: {value}"
+        );
+    }
+
+    /// Signature help for a load_all() internal shows the dev-package label with
+    /// the DESCRIPTION `Package:` name escaped, so a hostile name renders
+    /// literally rather than as a link (L9-2).
+    #[tokio::test]
+    async fn signature_load_all_internal_escapes_package_name() {
+        let mut state = state_with_named_pkg(&["helper"], "x](command:evil)");
+        let caller = open_doc(
+            &mut state,
+            "file:///work/pkg/explore.R",
+            "pkgload::load_all()\nhelper()\n",
+        )
+        .await;
+
+        let prepared = super::prepare_signature_help(&state, &caller, Position::new(1, 7))
+            .expect("signature help for the load_all internal");
+        let help = super::resolve_signature_help(prepared)
+            .await
+            .expect("signature help result");
+        let Some(tower_lsp::lsp_types::Documentation::MarkupContent(doc)) =
+            &help.signatures[0].documentation
+        else {
+            panic!("expected Markdown documentation");
+        };
+        assert_eq!(
+            doc.value,
+            "from package under development \\(x\\]\\(command:evil\\)\\)"
         );
     }
 
