@@ -137,6 +137,43 @@ fn redundant_hint_matches_the_directive_target() {
     assert_eq!(redundant(&rows), Vec::<&Row>::new(), "{rows:?}");
 }
 
+/// A `box::use()` import of the same file is not a `source()` call, so a plain
+/// directive after it is not redundant.
+#[test]
+fn redundant_hint_ignores_box_use_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "x.R", "f <- function() 1\n");
+    write(
+        dir.path(),
+        "main.R",
+        "box::use(./x[f])\n# raven: source x.R\nf()\n",
+    );
+
+    let rows = check(dir.path());
+    assert_eq!(redundant(&rows), Vec::<&Row>::new(), "{rows:?}");
+}
+
+/// In R Markdown, a `line=N` directive may target the closing fence of the
+/// last chunk even with no trailing newline: masking blanks that line, but it
+/// is still in the document, so the finding sits on it.
+#[test]
+fn rmd_directive_may_target_a_closing_fence_without_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "doc.Rmd",
+        "```{r}\n# raven: source nothere.R line=3\n```",
+    );
+
+    let rows = check(dir.path());
+    let found: Vec<_> = rows
+        .iter()
+        .filter(|(p, _, message)| p == "doc.Rmd" && message.contains("nothere.R"))
+        .collect();
+    assert_eq!(found.len(), 1, "{rows:?}");
+    assert_eq!(found[0].1, 2, "{rows:?}");
+}
+
 /// A `line=N` directive whose call site is past the file's last line reports
 /// a missing target on the directive's own line.
 #[test]

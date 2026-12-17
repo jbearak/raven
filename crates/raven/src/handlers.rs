@@ -6966,7 +6966,10 @@ impl DiagnosticsSnapshot {
             workspace_folder: self.workspace_folders.first().cloned(),
             missing_file_severity: self.cross_file_config.missing_file_severity,
             case_mismatch_severity: self.cross_file_config.case_mismatch_severity,
-            last_line: self.text.lines().count().saturating_sub(1) as u32,
+            // Count `\n` bytes, not `str::lines()`: a masked R Markdown
+            // closing fence with no trailing newline is an empty final
+            // segment that `lines()` drops, but it is still a document line.
+            last_line: self.text.bytes().filter(|&b| b == b'\n').count() as u32,
         }
     }
 }
@@ -9233,10 +9236,14 @@ fn collect_redundant_directive_diagnostics_from_snapshot(
     }
 
     // The earliest `source()` call of each target: a directive is redundant
-    // only after one.
+    // only after one. Other non-directive edges (`box::use()` module imports,
+    // tarchetypes report documents) are not `source()` calls.
     let deps = snapshot.cross_file_graph.get_dependencies(uri);
     let mut first_call_line: HashMap<&Url, u32> = HashMap::new();
-    for edge in deps.iter().filter(|e| !e.is_directive) {
+    for edge in deps
+        .iter()
+        .filter(|e| !e.is_directive && e.is_ordinary_source())
+    {
         if let Some(line) = edge.call_site_line {
             first_call_line
                 .entry(&edge.to)
