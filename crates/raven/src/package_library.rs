@@ -235,6 +235,13 @@ fn build_renv_outside_active_overlay(
     })
 }
 
+// Counts `find_package_directory` calls on this thread, so a test can show
+// that a query answered from memory never touched the library paths.
+#[cfg(test)]
+thread_local! {
+    static FIND_PACKAGE_DIRECTORY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How complete a package's exported-member set is, for absence diagnostics.
 /// `Absent` may be concluded only from a `Complete` set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3071,6 +3078,8 @@ impl PackageLibrary {
     /// Validates package names to prevent path traversal attacks - rejects names
     /// containing path separators or parent directory references.
     pub fn find_package_directory(&self, name: &str) -> Option<PathBuf> {
+        #[cfg(test)]
+        FIND_PACKAGE_DIRECTORY_PROBES.with(|probes| probes.set(probes.get() + 1));
         // Validate package name to prevent path traversal attacks
         // Valid R package names contain only alphanumeric, '.', and '_' characters
         // and must not contain path separators or '..'
@@ -3168,12 +3177,16 @@ impl PackageLibrary {
     /// paths are added. The overlay's package names and diagnostic-only export
     /// evidence cannot participate in ordinary export lookup, completion,
     /// package loading, or filesystem watching.
+    ///
+    /// The overlay is consulted before [`Self::package_exists`], which probes
+    /// every library path on disk: diagnostics ask this for every undefined
+    /// name and every attached package, so the probe runs only for a package
+    /// the overlay lists, and never without a renv project.
     pub(crate) fn package_available_outside_active_renv(&self, name: &str) -> bool {
-        !self.package_exists(name)
-            && self
-                .renv_outside_active_overlay
-                .as_ref()
-                .is_some_and(|overlay| overlay.package_names.contains(name))
+        self.renv_outside_active_overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.package_names.contains(name))
+            && !self.package_exists(name)
     }
 
     /// Whether a package unavailable in the active renv library explicitly
@@ -3182,17 +3195,19 @@ impl PackageLibrary {
     /// This query is diagnostic-only. Keeping it separate from the ordinary
     /// caches and export APIs prevents outside installations from contributing
     /// completion, namespace resolution, or runtime/path-sensitive behavior.
+    ///
+    /// The export evidence is checked first, so the library paths are probed
+    /// only when the overlay says `package` exports `symbol`.
     pub(crate) fn outside_active_renv_has_explicit_export(
         &self,
         package: &str,
         symbol: &str,
     ) -> bool {
-        self.package_available_outside_active_renv(package)
-            && self
-                .renv_outside_active_overlay
-                .as_ref()
-                .and_then(|overlay| overlay.explicit_exports.get(package))
-                .is_some_and(|exports| exports.contains(symbol))
+        self.renv_outside_active_overlay
+            .as_ref()
+            .and_then(|overlay| overlay.explicit_exports.get(package))
+            .is_some_and(|exports| exports.contains(symbol))
+            && self.package_available_outside_active_renv(package)
     }
 
     #[cfg(test)]
@@ -4323,6 +4338,51 @@ pub(crate) mod tests {
         library.add_library_paths(&[active]);
         assert!(library.package_exists("plotpkg"));
         assert!(!library.package_available_outside_active_renv("plotpkg"));
+    }
+
+    /// `find_package_directory` calls made on this thread while `f` runs.
+    fn package_directory_probes(f: impl FnOnce()) -> usize {
+        let before = FIND_PACKAGE_DIRECTORY_PROBES.with(std::cell::Cell::get);
+        f();
+        FIND_PACKAGE_DIRECTORY_PROBES.with(std::cell::Cell::get) - before
+    }
+
+    /// The outside-renv queries run for every undefined name and every
+    /// attached package, so they must answer from the overlay before probing
+    /// the library paths: without an overlay, or for a package or symbol the
+    /// overlay doesn't list, no package directory is looked up. Probing first
+    /// made `raven check` on 8,000 `library()` calls and 8,000 undefined names
+    /// take two minutes, half of it in the kernel.
+    #[test]
+    fn outside_active_renv_queries_answer_from_the_overlay_before_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut library = PackageLibrary::new_empty();
+        library.set_lib_paths(vec![temp.path().to_path_buf()]);
+
+        let probes = package_directory_probes(|| {
+            assert!(!library.package_available_outside_active_renv("plotpkg"));
+            assert!(!library.outside_active_renv_has_explicit_export("plotpkg", "known_plot"));
+        });
+        assert_eq!(probes, 0, "no overlay");
+
+        library.set_renv_outside_active_exports_for_test(
+            temp.path().join("project"),
+            "plotpkg".to_string(),
+            HashSet::from(["known_plot".to_string()]),
+        );
+        let probes = package_directory_probes(|| {
+            assert!(!library.package_available_outside_active_renv("otherpkg"));
+            assert!(!library.outside_active_renv_has_explicit_export("otherpkg", "known_plot"));
+            assert!(!library.outside_active_renv_has_explicit_export("plotpkg", "unknown_plot"));
+        });
+        assert_eq!(probes, 0, "package or symbol not in the overlay");
+
+        // A real hit still checks the active library, which wins.
+        let probes = package_directory_probes(|| {
+            assert!(library.package_available_outside_active_renv("plotpkg"));
+            assert!(library.outside_active_renv_has_explicit_export("plotpkg", "known_plot"));
+        });
+        assert!(probes > 0, "a hit must confirm the package is not active");
     }
 
     #[test]

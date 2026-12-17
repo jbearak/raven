@@ -1210,7 +1210,9 @@ fn encoded_e_arg_len(code: &str) -> usize {
 /// [`PACKAGE_BATCH_CODE_BUDGET`] encoded bytes. Order is preserved. A name too
 /// long to fit even alone gets a batch of its own; that batch still runs
 /// unless its code exceeds [`R_E_ARG_LIMIT`], which
-/// `execute_r_code_with_timeout` rejects.
+/// `execute_r_code_with_timeout` rejects. The one caller validates the names
+/// first, and [`MAX_PACKAGE_NAME_LEN`] keeps a valid name far below the
+/// budget, so in practice every batch holds many names.
 fn package_name_batches(packages: &[String], build_code: fn(&str) -> String) -> Vec<&[String]> {
     let budget = PACKAGE_BATCH_CODE_BUDGET.saturating_sub(encoded_e_arg_len(&build_code("")));
     let mut batches = Vec::new();
@@ -1571,6 +1573,16 @@ fn parse_packages_output(output: &str) -> Vec<String> {
         .collect()
 }
 
+/// Longest package name, in bytes, that [`is_valid_package_name`] accepts.
+///
+/// R sets no length limit, but a package is installed as a directory named
+/// after it, and a directory entry holds at most 255 bytes on the file systems
+/// R runs on (APFS, ext4, NTFS), so no longer name can be installed. The
+/// longest names on CRAN and Bioconductor are 40 and 50 characters. Without
+/// the cap, a name of thousands of characters filled an R query batch alone
+/// and started an R process of its own (see [`package_name_batches`]).
+const MAX_PACKAGE_NAME_LEN: usize = 255;
+
 /// Validate an R package name to prevent injection attacks
 ///
 /// R package names must:
@@ -1578,10 +1590,11 @@ fn parse_packages_output(output: &str) -> Vec<String> {
 /// - Start with a letter or a dot
 /// - If starting with a dot, the second character must be a letter
 /// - Be at least 2 characters long (or 1 character if it's a letter)
+/// - Be at most [`MAX_PACKAGE_NAME_LEN`] bytes long
 ///
 /// This validation prevents malicious input from being executed as R code.
 pub(crate) fn is_valid_package_name(name: &str) -> bool {
-    if name.is_empty() {
+    if name.is_empty() || name.len() > MAX_PACKAGE_NAME_LEN {
         return false;
     }
 
@@ -2473,6 +2486,25 @@ mod tests {
         assert!(is_valid_package_name(".Ab")); // Dot followed by letters
         assert!(!is_valid_package_name("_a")); // Cannot start with underscore
         assert!(!is_valid_package_name("1a")); // Cannot start with number
+    }
+
+    /// A package is installed as a directory named after it, and a directory
+    /// entry holds at most 255 bytes, so no longer name can be installed. Each
+    /// accepted name is queried through R, and a long one fills a batch alone:
+    /// 800 `library()` calls of 7,900-character names took two minutes, one R
+    /// process each. The longest names on CRAN and Bioconductor, 40 and 50
+    /// characters, stay valid.
+    #[test]
+    fn test_is_valid_package_name_rejects_names_too_long_to_install() {
+        assert!(is_valid_package_name(
+            "ExperimentalDesignGeneratorandRandomiser"
+        ));
+        assert!(is_valid_package_name(
+            "BSgenome.CneoformansVarGrubiiKN99.NCBI.ASM221672v1"
+        ));
+        assert!(is_valid_package_name(&"a".repeat(255)));
+        assert!(!is_valid_package_name(&"a".repeat(256)));
+        assert!(!is_valid_package_name(&"a".repeat(7_900)));
     }
 
     // Tests for error handling continuity (Requirement 15.3)
