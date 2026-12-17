@@ -88,7 +88,19 @@ fn trust_from_env() -> WorkspaceTrust {
     }
 }
 
-fn main() -> anyhow::Result<()> {
+/// Print a subcommand's error the way Rust's `main` would (`Error: ...`, exit
+/// code 1), but escaped: see `cli::shared::render_cli_error`.
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{}", cli::shared::render_cli_error(&err));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> anyhow::Result<()> {
     let mut trust = trust_from_env();
     // Accept the global flag on either side of a subcommand. The console
     // passes everything after --args verbatim to the user's R program.
@@ -151,7 +163,7 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
             return Ok(());
         }
         Some("analysis-stats") => {
-            env_logger::init();
+            cli::shared::init_cli_logger();
             let mut rest = args.into_iter().skip(1);
             match cli::analysis_stats::parse_args(&mut rest) {
                 Ok(stats_args) => {
@@ -173,7 +185,7 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
             }
         }
         Some("lint") => {
-            env_logger::init();
+            cli::shared::init_cli_logger();
             let rest = args.into_iter().skip(1);
             match cli::lint::parse_args(rest) {
                 Ok(lint_args) => {
@@ -190,7 +202,7 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
             }
         }
         Some("check") => {
-            env_logger::init();
+            cli::shared::init_cli_logger();
             let rest = args.into_iter().skip(1);
             match cli::check::parse_args(rest) {
                 Ok(check_args) => {
@@ -209,7 +221,7 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
             }
         }
         Some("graph") => {
-            env_logger::init();
+            cli::shared::init_cli_logger();
             let rest = args.into_iter().skip(1);
             match cli::graph::parse_args(rest) {
                 Ok(graph_args) => {
@@ -226,7 +238,7 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
             }
         }
         Some("parse") => {
-            env_logger::init();
+            cli::shared::init_cli_logger();
             let rest = args.into_iter().skip(1);
             match cli::parse::parse_args(rest) {
                 Ok(parse_args) => {
@@ -243,7 +255,7 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
             }
         }
         Some("packages") => {
-            env_logger::init();
+            cli::shared::init_cli_logger();
             let rest = args.into_iter().skip(1);
             match cli::packages::run(rest, trust).await {
                 Ok(()) => return Ok(()),
@@ -257,7 +269,7 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
             }
         }
         Some(tok) if cli::packages_top_level_alias(tok).is_some() => {
-            env_logger::init();
+            cli::shared::init_cli_logger();
             let alias = args[0].clone();
             let rest = args.into_iter();
             match cli::packages::run(rest, trust).await {

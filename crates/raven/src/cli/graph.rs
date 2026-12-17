@@ -21,8 +21,7 @@ use crate::cli::check::{
     PreparedWorkspace, WorkspaceSetup, prepare_workspace, resolve_workspace_root,
 };
 use crate::cli::shared::{
-    EXIT_OK, EXIT_OPERATOR_ERROR, eprintln_escaped, escape_controls, escape_controls_in_block,
-    stdout_writer, write_output,
+    EXIT_OK, EXIT_OPERATOR_ERROR, eprintln_escaped, escape_controls, stdout_writer, write_output,
 };
 use crate::cross_file::dependency::DependencyEdge;
 use crate::cross_file::dependency::DependencyEdgeKind;
@@ -128,7 +127,7 @@ pub async fn run(args: GraphArgs, trust: WorkspaceTrust) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(path) => path,
         Err(e) => {
-            eprintln!("raven graph: cannot read current directory: {e}");
+            eprintln_escaped!("raven graph: cannot read current directory: {e}");
             return EXIT_OPERATOR_ERROR;
         }
     };
@@ -1144,7 +1143,7 @@ pub(crate) fn render_text(report: &GraphReport) -> String {
     if !report.warnings.is_empty() {
         out.push_str("\nWarnings:\n");
         for warning in &report.warnings {
-            out.push_str(&format!("{}\n", escape_controls_in_block(warning)));
+            out.push_str(&format!("{}\n", escape_controls(warning)));
         }
     }
     out.push_str(&format!(

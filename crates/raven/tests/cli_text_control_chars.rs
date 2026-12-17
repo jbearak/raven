@@ -201,3 +201,156 @@ fn graph_text_escapes_controls() {
     assert!(text.contains("a\\u{1b}]8;;http:"), "{text}");
     assert!(text.contains("evil/\\u{1b}\\\\b.R"), "{text}");
 }
+
+/// The GitHub Actions workflow command a repository string tries to plant on
+/// a line of its own. Any line of output that starts with it was injected.
+const INJECTED: &str = "::error file=main.R,line=1::Injected by repo";
+
+fn assert_no_injected_line(stream: &str, text: &str) {
+    assert!(
+        !text.lines().any(|line| line.starts_with("::")),
+        "{stream} has an injected column-0 line:\n{}",
+        text.escape_debug()
+    );
+}
+
+/// A `\n` in a quoted `raven.toml` key would end the one-line warning that
+/// names it and put a workflow command at column 0.
+#[test]
+fn check_escapes_newline_in_config_warning() {
+    let ws = TempDir::new().unwrap();
+    std::fs::write(
+        ws.path().join("raven.toml"),
+        format!("\"evil\\n{INJECTED}\" = 1\n"),
+    )
+    .unwrap();
+    std::fs::write(ws.path().join("main.R"), "x <- 1\n").unwrap();
+    let out = run(ws.path(), &["check", "--color", "never", "."]);
+    let err = stderr(&out);
+    assert_no_injected_line("check stderr", &err);
+    assert!(
+        err.contains(&format!("unknown top-level key 'evil\\u{{a}}{INJECTED}'")),
+        "{}",
+        err.escape_debug()
+    );
+}
+
+/// A file name holding `\n` lands in a one-line graph warning.
+#[cfg(unix)]
+#[test]
+fn graph_text_escapes_newline_in_warning_file_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("main.R"), "x <- 1\n").unwrap();
+    let locked = ws.path().join(format!("locked\n{INJECTED}.R"));
+    std::fs::write(&locked, "y <- 1\n").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&locked).is_ok() {
+        // Running as root: permissions don't stop the read.
+        return;
+    }
+    let out = run(ws.path(), &["graph", "--no-config"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let text = stdout(&out);
+    assert_no_injected_line("graph stdout", &text);
+    assert!(
+        text.contains(&format!("locked\\u{{a}}{INJECTED}.R")),
+        "{}",
+        text.escape_debug()
+    );
+}
+
+/// A `.raven/packages.json` with two records for one name, the name holding
+/// ESC and `\n`.
+fn workspace_with_duplicate_package() -> TempDir {
+    let ws = TempDir::new().unwrap();
+    let name = format!("dup\u{1b}[2J\n{INJECTED}");
+    let record = serde_json::json!({
+        "name": name,
+        "version": "1.0.0",
+        "exports": ["f"],
+        "depends": [],
+        "lazy_data": [],
+    });
+    let db = serde_json::json!({
+        "schema_version": 1,
+        "provenance": {"raven_version": "0.0.0", "r_version": "4.4.0", "generated_unix": 0},
+        "packages": [record.clone(), record],
+    });
+    std::fs::create_dir(ws.path().join(".raven")).unwrap();
+    std::fs::write(
+        ws.path().join(".raven/packages.json"),
+        serde_json::to_string_pretty(&db).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(ws.path().join("main.R"), "x <- 1\n").unwrap();
+    ws
+}
+
+/// `raven fetch` returns the duplicate-record error to `main`, which prints
+/// it; the package name must not reach stderr raw.
+#[test]
+fn fetch_error_escapes_duplicate_package_name() {
+    let ws = workspace_with_duplicate_package();
+    let out = run(ws.path(), &["fetch", "--workspace", "."]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert_no_raw_controls("fetch stderr", &err);
+    assert_no_injected_line("fetch stderr", &err);
+    assert!(
+        err.contains("duplicate package record 'dup\\u{1b}[2J\\u{a}::error"),
+        "{}",
+        err.escape_debug()
+    );
+}
+
+/// With `RUST_LOG=warn` the package-database load note is also logged; the
+/// log line and the footer must both be escaped.
+#[test]
+fn check_escapes_package_load_note_in_log_and_footer() {
+    let ws = workspace_with_duplicate_package();
+    let out = Command::new(raven_binary())
+        .current_dir(ws.path())
+        .args(["check", "--no-config", "--color", "never", "."])
+        .env("RUST_LOG", "warn")
+        .env_remove("NO_COLOR")
+        .env_remove("FORCE_COLOR")
+        .output()
+        .expect("run raven");
+    let (text, err) = (stdout(&out), stderr(&out));
+    for (stream, s) in [("check stdout", &text), ("check stderr", &err)] {
+        assert_no_raw_controls(stream, s);
+        assert_no_injected_line(stream, s);
+    }
+    assert!(
+        text.contains("duplicate package record 'dup\\u{1b}[2J\\u{a}::error"),
+        "footer:\n{}",
+        text.escape_debug()
+    );
+    assert!(
+        err.contains("duplicate package record 'dup\\u{1b}[2J\\u{a}::error"),
+        "log:\n{}",
+        err.escape_debug()
+    );
+}
+
+/// With `--format json` the footer goes to stderr. It stays a block, the load
+/// note on a line of its own, while the package name in it is escaped.
+#[test]
+fn check_json_footer_on_stderr_keeps_layout_and_escapes_name() {
+    let ws = workspace_with_duplicate_package();
+    let out = run(
+        ws.path(),
+        &["check", "--no-config", "--format", "json", "."],
+    );
+    let err = stderr(&out);
+    assert_no_raw_controls("check stderr", &err);
+    assert_no_injected_line("check stderr", &err);
+    assert!(
+        err.lines().any(|line| line.starts_with(
+            ".raven/packages.json is unreadable: duplicate package record 'dup\\u{1b}[2J\\u{a}::error"
+        )),
+        "{}",
+        err.escape_debug()
+    );
+}

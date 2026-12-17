@@ -358,10 +358,15 @@ pub(crate) fn escape_controls(text: &str) -> std::borrow::Cow<'_, str> {
     escape_controls_except(text, &['\t'])
 }
 
-/// [`escape_controls`] for a block of text Raven composed across several lines
-/// (a startup note, a config warning, the `raven check` footer): `\n` is kept
-/// so the block keeps its layout; every other control but tab, `\r` included,
-/// is escaped.
+/// [`escape_controls`] for a block Raven composed across several lines, which
+/// today is only the `raven check` footer: `\n` is kept so the block keeps its
+/// layout; every other control but tab, `\r` included, is escaped.
+///
+/// This is a second line of defense, not the escaping itself. A `\n` the
+/// repository supplies would survive it and start a line of its own (a
+/// `::error` workflow command at column 0, say), so every repository value in
+/// the block must already have gone through [`escape_controls`] when the block
+/// was composed. A one-line message never uses this.
 pub(crate) fn escape_controls_in_block(text: &str) -> std::borrow::Cow<'_, str> {
     escape_controls_except(text, &['\t', '\n'])
 }
@@ -382,19 +387,92 @@ fn escape_controls_except<'a>(text: &'a str, keep: &[char]) -> std::borrow::Cow<
     std::borrow::Cow::Owned(out)
 }
 
-/// `eprintln!` for the CLI's human-readable notes, warnings, and errors on
-/// stderr: the formatted text goes through [`escape_controls_in_block`], so a
-/// path, config key, or package name taken from the repository can't write
-/// a terminal control sequence.
+/// `eprintln!` for the CLI's one-line notes, warnings, and errors on stderr:
+/// the formatted line goes through [`escape_controls`], so a path, config key,
+/// or package name taken from the repository can't write a terminal control
+/// sequence or, with a `\n`, start a line of its own. Every message printed
+/// through it is one line; a multi-line block escapes its repository values
+/// field by field and prints with [`escape_controls_in_block`] instead.
 macro_rules! eprintln_escaped {
     ($($arg:tt)*) => {
         eprintln!(
             "{}",
-            $crate::cli::shared::escape_controls_in_block(&format!($($arg)*))
+            $crate::cli::shared::escape_controls(&format!($($arg)*))
         )
     };
 }
 pub(crate) use eprintln_escaped;
+
+/// Install the CLI's logger: `env_logger` configured from `RUST_LOG` as
+/// before, but each record's message goes through `escape_controls` first.
+/// A log record is one line, and messages such as the package-database load
+/// notes carry repository text (a package name in `.raven/packages.json`).
+/// The LSP (`--stdio`) keeps plain `env_logger`: its stderr goes to the
+/// editor's log, not a terminal.
+pub fn init_cli_logger() {
+    struct EscapingLogger(env_logger::Logger);
+    impl log::Log for EscapingLogger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            self.0.enabled(metadata)
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if !self.0.matches(record) {
+                return;
+            }
+            let message = record.args().to_string();
+            let escaped = escape_controls(&message);
+            self.0.log(
+                &log::Record::builder()
+                    .args(format_args!("{escaped}"))
+                    .metadata(record.metadata().clone())
+                    .module_path(record.module_path())
+                    .file(record.file())
+                    .line(record.line())
+                    .build(),
+            );
+        }
+        fn flush(&self) {
+            self.0.flush()
+        }
+    }
+    let logger = env_logger::Builder::from_default_env().build();
+    let max_level = logger.filter();
+    if log::set_boxed_logger(Box::new(EscapingLogger(logger))).is_ok() {
+        log::set_max_level(max_level);
+    }
+}
+
+/// The text `raven` prints on stderr when a subcommand returns an error to
+/// `main`: the layout Rust prints for `main`'s `Err` (`Error: {err:?}`), with
+/// the message and each cause escaped by `escape_controls`. The message can
+/// carry repository text (a duplicate package name in `.raven/packages.json`,
+/// a path), so it gets the same treatment as every other one-line message.
+pub fn render_cli_error(err: &anyhow::Error) -> String {
+    let mut out = format!("Error: {}", escape_controls(&err.to_string()));
+    let causes: Vec<String> = err
+        .chain()
+        .skip(1)
+        .map(|cause| escape_controls(&cause.to_string()).into_owned())
+        .collect();
+    match causes.as_slice() {
+        [] => {}
+        [only] => {
+            out.push_str("\n\nCaused by:\n    ");
+            out.push_str(only);
+        }
+        many => {
+            out.push_str("\n\nCaused by:");
+            for (i, cause) in many.iter().enumerate() {
+                out.push_str(&format!("\n    {i}: {cause}"));
+            }
+        }
+    }
+    let backtrace = err.backtrace();
+    if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+        out.push_str(&format!("\n\nStack backtrace:\n{backtrace}"));
+    }
+    out
+}
 
 /// Wrap a severity word in a minimal ANSI style span when `use_color` is set,
 /// returning it unchanged otherwise. Only the severity word is colorized (per
