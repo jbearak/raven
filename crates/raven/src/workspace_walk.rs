@@ -334,8 +334,9 @@ impl LinkContainment {
 }
 
 /// Restricted Mode's rule for a discovered `raven.toml` or `.lintr`: one that
-/// is a link is read only when its target is itself named `raven.toml` or
-/// `.lintr`, lies inside the folder that holds the link, and is under no
+/// is a link is read only when its target is the same kind of config file
+/// (`raven.toml` to `raven.toml`, `.lintr` to `.lintr`), lies inside the
+/// folder that holds the link, and is under no
 /// directory the walk prunes, so `.lintr -> .git/config`, `.lintr -> .env`,
 /// or `raven.toml -> ../../secrets` can't put the target's text into a
 /// warning.
@@ -349,7 +350,9 @@ pub(crate) fn admits_config_file(path: &Path) -> bool {
     let (Some(folder), Ok(canonical)) = (path.parent(), path.canonicalize()) else {
         return false;
     };
-    crate::config_file::ConfigFileKind::from_path(&canonical).is_some()
+    let kind = crate::config_file::ConfigFileKind::from_path(path);
+    kind.is_some()
+        && crate::config_file::ConfigFileKind::from_path(&canonical) == kind
         && LinkContainment::new([folder.to_owned()]).reaches(&canonical, false)
 }
 

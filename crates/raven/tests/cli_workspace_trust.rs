@@ -617,6 +617,29 @@ fn untrusted_runs_ignore_config_links_to_other_files() {
     assert!(stderr.contains(".lintr"), "{stderr}");
 }
 
+/// A config link must point at the same kind of config file: `raven.toml ->
+/// .lintr` is treated as absent rather than parsed as TOML.
+#[test]
+fn untrusted_runs_ignore_config_links_to_the_other_kind() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join(".lintr"),
+        "linters: linters_with_defaults()\n",
+    )
+    .unwrap();
+    symlink(".lintr", temp.path().join("raven.toml")).unwrap();
+    fs::write(temp.path().join("main.R"), "x <- 1\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_raven"))
+        .current_dir(temp.path())
+        .args(["--untrusted", "check"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("raven.toml"), "{stderr}");
+}
+
 /// The note names links the repository chose, so a control character in a
 /// name is escaped like any other repository text on stderr.
 #[test]
