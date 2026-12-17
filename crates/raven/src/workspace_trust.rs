@@ -278,9 +278,11 @@ pub(crate) fn restricted_read_refused(
     lib_paths: &[std::path::PathBuf],
     path: &std::path::Path,
 ) -> bool {
+    if trust.is_trusted() {
+        return false;
+    }
     let folders = folder_paths(folders);
-    !trust.is_trusted()
-        && !folders.is_empty()
+    !folders.is_empty()
         && !SourceBoundary(folders).contains(path)
         && !SourceBoundary(lib_paths.to_vec()).contains(path)
 }
@@ -344,13 +346,14 @@ pub(crate) fn source_boundary(
 /// roots, Rhino root discovery). Pass the root wherever the caller has it:
 /// without it, a file in no registered folder (an open buffer in a removed
 /// folder, or one opened from outside every folder) has no owner and is not
-/// confined.
+/// confined. `file` is `None` for an untitled buffer, which the root alone
+/// confines.
 pub(crate) fn source_boundary_for_file(
     workspace_root: Option<&tower_lsp::lsp_types::Url>,
-    file: &std::path::Path,
+    file: Option<&std::path::Path>,
 ) -> Option<SourceBoundary> {
     let root = workspace_root.and_then(|root| root.to_file_path().ok());
-    source_boundary(root.as_deref(), Some(file))
+    source_boundary(root.as_deref(), file)
 }
 
 /// Create a fresh, owner-only directory for an R process started on behalf of

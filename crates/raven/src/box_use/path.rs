@@ -140,10 +140,10 @@ pub fn resolve_local_module(
     workspace_root: Option<&Url>,
 ) -> Result<ResolvedModule, BoxResolveError> {
     let (bases, components) = module_bases(importing_uri, spec)?;
-    let boundary = importing_uri
-        .to_file_path()
-        .ok()
-        .and_then(|path| crate::workspace_trust::source_boundary_for_file(workspace_root, &path));
+    // An untitled buffer has no file path; its boundary comes from the root.
+    let importing_path = importing_uri.to_file_path().ok();
+    let boundary =
+        crate::workspace_trust::source_boundary_for_file(workspace_root, importing_path.as_deref());
     let bases: Vec<(PathBuf, &[String])> = match &boundary {
         None => bases.into_iter().map(|base| (base, components)).collect(),
         Some(boundary) => bases
@@ -326,7 +326,7 @@ pub(crate) fn enrich_local_imports(
 /// `rhino.yml` above it is probed (see [`crate::workspace_trust`]).
 fn rhino_root(importing_uri: &Url, workspace_root: Option<&Url>) -> Option<PathBuf> {
     let file = importing_uri.to_file_path().ok()?;
-    let boundary = crate::workspace_trust::source_boundary_for_file(workspace_root, &file);
+    let boundary = crate::workspace_trust::source_boundary_for_file(workspace_root, Some(&file));
     file.parent()?
         .ancestors()
         .take_while(|dir| {
@@ -692,6 +692,20 @@ mod tests {
         assert_eq!(
             resolve_local_module(&stray, &local(0, &["mod"]), None).map(|module| module.uri),
             Ok(uri(&tree.join("out/mod.R")))
+        );
+
+        // An untitled buffer has no file path; the owning server's root still
+        // confines a search root outside the workspace.
+        fs::create_dir_all(tree.join("out/x")).unwrap();
+        fs::write(tree.join("out/x/mod.R"), "").unwrap();
+        let untitled = Url::parse("untitled:Untitled-1").unwrap();
+        let search = BoxSpec::SearchPathModule {
+            components: vec!["x".to_string(), "mod".to_string()],
+            roots: Some(vec![tree.join("out")]),
+        };
+        assert_eq!(
+            resolve_local_module(&untitled, &search, Some(&root)),
+            Err(BoxResolveError::NotFound { searched: vec![] })
         );
     }
 

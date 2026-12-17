@@ -261,7 +261,7 @@ fn canonical_identity_path(path: &Path) -> PathBuf {
 /// entry files are never read (see [`crate::workspace_trust`]).
 fn candidate_application_root(path: &Path, workspace_root: Option<&Url>) -> Option<PathBuf> {
     let root = conventional_application_root(path)?;
-    crate::workspace_trust::source_boundary_for_file(workspace_root, path)
+    crate::workspace_trust::source_boundary_for_file(workspace_root, Some(path))
         .is_none_or(|boundary| boundary.contains(&root))
         .then_some(root)
 }
