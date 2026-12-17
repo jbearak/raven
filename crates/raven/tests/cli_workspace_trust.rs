@@ -298,3 +298,21 @@ fn untrusted_parse_skips_links_out_of_workspace() {
     assert!(!stdout.contains("EXPLICITTOKEN"), "{stdout}");
     assert!(stdout.contains("outside the workspace"), "{stdout}");
 }
+
+/// An explicit `--config` in a subdirectory moves lint's root there, but the
+/// working directory stays readable: refusing it would pass CI with 0 issues.
+#[test]
+fn untrusted_lint_with_nested_config_still_lints_working_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("sub")).unwrap();
+    fs::write(
+        temp.path().join("sub/raven.toml"),
+        "[linting]\nenabled = true\n",
+    )
+    .unwrap();
+    fs::write(temp.path().join("a.R"), "x = 1\n").unwrap();
+    let args = ["--untrusted", "lint", "--config", "sub/raven.toml", "."];
+    let (stdout, stderr) = run_in(temp.path(), &args);
+    assert!(stdout.contains("a.R"), "{stdout}");
+    assert!(!stderr.contains("outside the workspace"), "{stderr}");
+}

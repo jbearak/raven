@@ -34,9 +34,9 @@ You can also set `RAVEN_UNTRUSTED` to `1`, `true`, or `yes` to enable restricted
 
 In restricted mode, Raven can still query R for package metadata in a private directory. It ignores the project's `packages.rPath` and `packages.additionalLibraryPaths`, skips `renv/activate.R`, and never asks R to load `R/sysdata.rda`. The console refuses to start.
 
-Restricted mode also reads no file that a link leads to outside the workspace. A repository can commit a link such as `leak.R -> ../../.aws/credentials`, and diagnostics quote the code they read, so following the link could print that file in a public CI log. Raven skips a file link, or a folder link on the way to a file, whose target is outside the workspace. A path you name on the command line is skipped the same way when it resolves outside the workspace. One note on standard error names each skipped link but not its target, and the exit code doesn't change.
+Restricted mode also reads no file that a link leads to outside the workspace. A repository can commit a link such as `leak.R -> ../../.aws/credentials`, and diagnostics quote the code they read, so following the link could print that file in a public CI log. Raven skips a file link, or a folder link on the way to a file, whose target is outside the workspace. A path you name on the command line is skipped the same way when it resolves outside the workspace. One note on standard error names each skipped link but not its target, and the exit code doesn't change. The exception is `raven parse`, which prints an [error document](#parse-output-and-exit-codes) for a named file it skips.
 
-`raven check`, `raven lint`, `raven parse`, and the language server's workspace scan all skip these links. For `raven lint`, the workspace is the folder of the config file, or the current folder without one. A trusted run follows every link, so a layout such as `shared.R -> ../shared/helpers.R` works as before.
+`raven check`, `raven lint`, `raven parse`, and the language server's workspace scan all skip these links. For `raven lint`, the workspace is the current folder and the folder of the config file. A trusted run follows every link, so a layout such as `shared.R -> ../shared/helpers.R` works as before.
 
 For the language server, use `raven --stdio --untrusted` or set `RAVEN_UNTRUSTED=1`. Your [editor](editor-integrations.md) can also request restricted mode with `initializationOptions.workspaceTrusted=false`. It can't override a restriction set at startup.
 
@@ -458,7 +458,7 @@ Only R scripts (`.R`, `.r`) are parsed. A named `.Rmd`, `.qmd`, Stan, or JAGS fi
 The output is JSON Lines: one compact JSON document per line, each ending in a newline, in the order requested. Notes about the run, such as a degraded R environment, go to stderr.
 
 - `0`: every requested file has a parsed document. A file with syntax errors still gets a full document.
-- `3`: at least one file couldn't be read or decoded. Its error document is printed in its place, and every other document is still printed.
+- `3`: at least one file couldn't be read or decoded, or, in [restricted mode](#untrusted-workspaces), resolves outside the workspace. Its error document is printed in its place, and every other document is still printed.
 - `1`: a usage error, such as an unknown flag or a `--format` other than `json`.
 - `2`: an operator error, such as a config file that fails to load or a `--workspace` that isn't a directory, and then nothing is printed on stdout. Output that can't be written, such as to a full disk or to a stdout that isn't open for writing, is an operator error too, reported on stderr, after whatever documents were written. So is a directory that can't be listed or whose entries can't be examined, such as one without read or search permission: the files Raven could find are still printed, and the directory is named on stderr. A closed pipe, as in `raven parse | head -1`, only ends the output, and the exit code stays the same.
 

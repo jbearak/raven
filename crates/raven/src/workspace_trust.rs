@@ -51,10 +51,11 @@
 //!   workspace folders, so links between folders stay readable.
 //! - `raven check`'s report walk and named paths
 //!   (`cli::check::collect_report_targets_with_exclusions`), `raven lint`'s walk
-//!   and named paths (rooted at the config's directory, else the working
+//!   and named paths (rooted at the working directory and the config's
 //!   directory), and `raven parse`'s requested files. A named path that
 //!   resolves outside the workspace is skipped too, link or not. The CLI names
-//!   each skipped path, never its target, in one stderr note.
+//!   each skipped path, never its target, in one stderr note; `raven parse`
+//!   also gives a skipped named file its error document.
 //!
 //! Files reached through `source()` and `# raven: source` are still read: only
 //! the names they define reach another file's diagnostics, never their text.

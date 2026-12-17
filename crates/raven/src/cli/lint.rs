@@ -253,8 +253,9 @@ fn run_with_cwd(args: LintArgs, cwd: &Path) -> i32 {
 }
 
 /// Under [`WorkspaceTrust::Restricted`], the lint root (the config's
-/// directory, else `cwd`) bounds what is read: a walked or named path that
-/// resolves outside it is skipped and named in one stderr note.
+/// directory, else `cwd`) and `cwd` bound what is read: a walked or named path
+/// that resolves outside both is skipped and named in one stderr note. `cwd`
+/// is a root too, or `--config sub/raven.toml .` would refuse everything.
 fn run_with_cwd_and_options(
     args: LintArgs,
     cwd: &Path,
@@ -284,7 +285,8 @@ fn run_with_cwd_and_options(
 
     let mut diagnostics: Vec<(PathBuf, Diagnostic)> = Vec::new();
     let mut operator_error = false;
-    let mut containment = crate::workspace_walk::LinkContainment::for_trust(trust, [root.clone()]);
+    let mut containment =
+        crate::workspace_walk::LinkContainment::for_trust(trust, [root.clone(), cwd.to_owned()]);
     for p in args.paths.iter().map(|p| {
         if p.is_absolute() {
             p.clone()
