@@ -1080,7 +1080,7 @@ fn budget_tar_source_50_scripts_sourcing_one_package_helper() {
     assert!(stdout.contains("1 issues"), "{stdout}");
 }
 
-// Opening the last of 100 such scripts took 70 seconds.
+// Opening the last of 100 such scripts took 70 to 110 seconds.
 #[test]
 fn budget_tar_source_100_scripts_sourcing_one_helper_last_member() {
     let dir = shared_helper_project(100, SHARED_HELPER);
