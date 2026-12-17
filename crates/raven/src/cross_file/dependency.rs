@@ -375,11 +375,16 @@ where
     );
 
     // If multiple backward directives resolve to different working directories, log which one we used.
-    if meta.sourced_by.len() > 1
+    // Only when that log is on, since it reads each other parent's metadata,
+    // and once per parent: repeated directives naming one parent would
+    // otherwise read it once each.
+    if log::log_enabled!(log::Level::Trace)
+        && meta.sourced_by.len() > 1
         && let Some(ref first_wd) = inherited_wd
     {
         let mut differing_parent: Option<(String, String)> = None;
         let backward_ctx = PathContext::new(uri, workspace_root);
+        let mut checked_parents = HashSet::from([parent_uri.clone()]);
         for directive in meta.sourced_by.iter().skip(1) {
             let ctx = match backward_ctx.as_ref() {
                 Some(ctx) => ctx,
@@ -393,6 +398,9 @@ where
                 Some(uri) => uri,
                 None => continue,
             };
+            if !checked_parents.insert(other_parent_uri.clone()) {
+                continue;
+            }
             let mut other_visited = HashSet::new();
             let other_wd = resolve_parent_working_directory_with_visited(
                 &other_parent_uri,
@@ -1359,50 +1367,53 @@ impl DependencyGraph {
         }
     }
 
-    /// Remove edges where the given URI is the child that were created from backward directives
+    /// Remove the backward-directive edges whose child is `child_uri` (the
+    /// edges `child_uri`'s own `# raven: sourced-by` lines created) from both
+    /// indexes.
+    ///
+    /// One pass per affected list, matching against the set of removed
+    /// [`GraphEdgeDedupKey`]s: a file with N backward directives removes them
+    /// in O(N), not one pass over the list per edge. Only backward-directive
+    /// edges into `child_uri` can carry one of those keys, so the cheap
+    /// prefilter skips building a key for every other edge. `retain` keeps
+    /// the survivors' order.
     fn remove_backward_edges_for_child(&mut self, child_uri: &Url) {
-        // Get edges where this file is the child
-        let edges_to_remove: Vec<DependencyEdge> = self
-            .backward
-            .get(child_uri)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter(|e| e.is_backward_directive && &e.to == child_uri)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if !edges_to_remove.is_empty() {
-            log::trace!(
-                "Removing {} backward directive edges for child {}",
-                edges_to_remove.len(),
-                child_uri
-            );
+        let is_candidate =
+            |edge: &DependencyEdge| edge.is_backward_directive && &edge.to == child_uri;
+        let Some(incoming) = self.backward.get(child_uri) else {
+            return;
+        };
+        let mut keys = HashSet::new();
+        let mut parents = Vec::new();
+        let mut seen_parents = HashSet::new();
+        for edge in incoming.iter().filter(|edge| is_candidate(edge)) {
+            keys.insert(edge.graph_dedup_key());
+            if seen_parents.insert(&edge.from) {
+                parents.push(edge.from.clone());
+            }
         }
-
-        // Remove from both forward and backward indices
-        for edge in edges_to_remove {
-            log::trace!(
-                "  Removing backward directive edge: {} -> {}",
-                edge.from,
-                edge.to
-            );
-            let dedup_key = edge.graph_dedup_key();
-            // Remove the same semantic invocation from the forward index.
-            if let Some(forward_edges) = self.forward.get_mut(&edge.from) {
-                forward_edges.retain(|candidate| candidate.graph_dedup_key() != dedup_key);
+        if keys.is_empty() {
+            return;
+        }
+        log::trace!(
+            "Removing {} backward directive edges for child {}",
+            keys.len(),
+            child_uri
+        );
+        let removed =
+            |edge: &DependencyEdge| is_candidate(edge) && keys.contains(&edge.graph_dedup_key());
+        for parent in &parents {
+            if let Some(forward_edges) = self.forward.get_mut(parent) {
+                forward_edges.retain(|edge| !removed(edge));
                 if forward_edges.is_empty() {
-                    self.forward.remove(&edge.from);
+                    self.forward.remove(parent);
                 }
             }
-            // Remove the same semantic invocation from the backward index.
-            if let Some(backward_edges) = self.backward.get_mut(child_uri) {
-                backward_edges.retain(|candidate| candidate.graph_dedup_key() != dedup_key);
-                if backward_edges.is_empty() {
-                    self.backward.remove(child_uri);
-                }
+        }
+        if let Some(backward_edges) = self.backward.get_mut(child_uri) {
+            backward_edges.retain(|edge| !removed(edge));
+            if backward_edges.is_empty() {
+                self.backward.remove(child_uri);
             }
         }
     }
@@ -2022,8 +2033,11 @@ impl DependencyGraph {
             self.forward.insert(uri.clone(), edges_to_keep);
         }
 
-        // Remove from backward index
-        for edge in edges_to_remove {
+        // Remove from each target's backward index this file's own edges
+        // (AST and forward-directive edges, not backward-directive edges),
+        // once per distinct target so many edges to one file stay linear.
+        let mut seen_targets = HashSet::new();
+        for edge in &edges_to_remove {
             log::trace!(
                 "  Removing edge: {} -> {} (is_directive={}, is_backward_directive={})",
                 edge.from,
@@ -2031,14 +2045,12 @@ impl DependencyGraph {
                 edge.is_directive,
                 edge.is_backward_directive
             );
+            if !seen_targets.insert(&edge.to) {
+                continue;
+            }
             if let Some(backward_edges) = self.backward.get_mut(&edge.to) {
-                // Remove edges that match the from/to and are NOT backward directive edges
-                // (i.e., remove AST edges and forward directive edges)
-                backward_edges.retain(|e| {
-                    !(e.from == edge.from
-                        && e.to == edge.to
-                        && !(e.is_directive && e.is_backward_directive))
-                });
+                backward_edges
+                    .retain(|e| !(&e.from == uri && !(e.is_directive && e.is_backward_directive)));
                 if backward_edges.is_empty() {
                     self.backward.remove(&edge.to);
                 }
@@ -2087,28 +2099,25 @@ impl DependencyGraph {
             changed = true;
         }
 
-        let outgoing: Vec<GraphEdgeDedupKey> = self
-            .forward
-            .get_mut(uri)
-            .map(|edges| {
-                edges
-                    .iter_mut()
-                    .map(|edge| {
-                        if !edge.non_lending {
-                            edge.non_lending = true;
-                            changed = true;
-                        }
-                        edge.graph_dedup_key()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // The outgoing edges' keys, by target, so each target's backward
+        // list is scanned once however many edges lead to it.
+        let mut outgoing: HashMap<Url, HashSet<GraphEdgeDedupKey>> = HashMap::new();
+        for edge in self.forward.get_mut(uri).into_iter().flatten() {
+            if !edge.non_lending {
+                edge.non_lending = true;
+                changed = true;
+            }
+            let key = edge.graph_dedup_key();
+            outgoing
+                .entry(key.target().clone())
+                .or_default()
+                .insert(key);
+        }
 
-        for key in outgoing {
-            let to = key.target().clone();
+        for (to, keys) in outgoing {
             if let Some(backward_edges) = self.backward.get_mut(&to) {
                 for candidate in backward_edges {
-                    if candidate.graph_dedup_key() == key && !candidate.non_lending {
+                    if !candidate.non_lending && keys.contains(&candidate.graph_dedup_key()) {
                         candidate.non_lending = true;
                         changed = true;
                     }
@@ -2121,6 +2130,12 @@ impl DependencyGraph {
         }
 
         changed
+    }
+
+    /// `make_forward_edges_non_lending`, for the time-budget tests.
+    #[cfg(feature = "test-support")]
+    pub fn make_forward_edges_non_lending_for_test(&mut self, uri: &Url) -> bool {
+        self.make_forward_edges_non_lending(uri)
     }
 
     /// Collect all URIs reachable from `uri` within `max_depth` hops,
@@ -4897,6 +4912,38 @@ z <- 3
         assert_eq!(wd, "/project/first");
     }
 
+    /// With trace logging off, the other parents' metadata is not read at
+    /// all: it only fed a trace line, and an open or unindexed parent is
+    /// parsed again on every read, so reading it once per directive took
+    /// minutes for 20,000 of them. (With trace on, each is read once.)
+    #[test]
+    fn test_compute_inherited_wd_reads_other_parents_only_for_tracing() {
+        let child_uri = Url::parse("file:///project/src/child.R").unwrap();
+        let workspace = Url::parse("file:///project").unwrap();
+        let child_meta = CrossFileMetadata {
+            sourced_by: (0..1_000)
+                .map(|line| BackwardDirective {
+                    path: "parent.R".to_string(),
+                    call_site: CallSiteSpec::Default,
+                    directive_line: line,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let parent_meta = std::sync::Arc::new(CrossFileMetadata {
+            working_directory: Some("/data".to_string()),
+            ..Default::default()
+        });
+        let reads = std::cell::Cell::new(0);
+        let result =
+            compute_inherited_working_directory(&child_uri, &child_meta, Some(&workspace), |_| {
+                reads.set(reads.get() + 1);
+                Some(parent_meta.clone())
+            });
+        assert_eq!(result.as_deref(), Some("/project/data"));
+        assert_eq!(reads.get(), 1);
+    }
+
     #[test]
     fn test_compute_inherited_wd_parent_implicit() {
         // Validates: Requirement 2.1
@@ -6382,5 +6429,434 @@ z <- 3
         );
         assert!(payload.neighborhood.contains(&url("D.R")));
         assert!(!payload.neighborhood.contains(&url("X.R")));
+    }
+
+    /// `remove_backward_edges_for_child` before it removed the edges in one
+    /// pass per list: one pass over each list per removed edge.
+    fn reference_remove_backward_edges_for_child(graph: &mut DependencyGraph, child_uri: &Url) {
+        let edges_to_remove: Vec<DependencyEdge> = graph
+            .backward
+            .get(child_uri)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .filter(|e| e.is_backward_directive && &e.to == child_uri)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for edge in edges_to_remove {
+            let dedup_key = edge.graph_dedup_key();
+            if let Some(forward_edges) = graph.forward.get_mut(&edge.from) {
+                forward_edges.retain(|candidate| candidate.graph_dedup_key() != dedup_key);
+                if forward_edges.is_empty() {
+                    graph.forward.remove(&edge.from);
+                }
+            }
+            if let Some(backward_edges) = graph.backward.get_mut(child_uri) {
+                backward_edges.retain(|candidate| candidate.graph_dedup_key() != dedup_key);
+                if backward_edges.is_empty() {
+                    graph.backward.remove(child_uri);
+                }
+            }
+        }
+    }
+
+    /// `remove_forward_edges_from_this_file` before it cleaned each target's
+    /// list once: one pass over the target's list per removed edge.
+    fn reference_remove_forward_edges_from_this_file(graph: &mut DependencyGraph, uri: &Url) {
+        let edges_to_check = graph.forward.get(uri).cloned().unwrap_or_default();
+        if edges_to_check.is_empty() {
+            return;
+        }
+        let (edges_to_keep, edges_to_remove): (Vec<_>, Vec<_>) = edges_to_check
+            .into_iter()
+            .partition(|edge| edge.is_directive && edge.is_backward_directive);
+        if edges_to_keep.is_empty() {
+            graph.forward.remove(uri);
+        } else {
+            graph.forward.insert(uri.clone(), edges_to_keep);
+        }
+        for edge in edges_to_remove {
+            if let Some(backward_edges) = graph.backward.get_mut(&edge.to) {
+                backward_edges.retain(|e| {
+                    !(e.from == edge.from
+                        && e.to == edge.to
+                        && !(e.is_directive && e.is_backward_directive))
+                });
+                if backward_edges.is_empty() {
+                    graph.backward.remove(&edge.to);
+                }
+            }
+        }
+    }
+
+    /// Both indexes, every list in order, compared by full revision identity
+    /// (which includes lending), with map keys sorted.
+    fn ordered_indexes(graph: &DependencyGraph) -> Vec<(bool, String, Vec<EdgeRevisionIdentity>)> {
+        let mut lists: Vec<_> = [(false, &graph.forward), (true, &graph.backward)]
+            .into_iter()
+            .flat_map(|(is_backward, index)| {
+                index.iter().map(move |(uri, edges)| {
+                    (
+                        is_backward,
+                        uri.to_string(),
+                        edges
+                            .iter()
+                            .map(DependencyEdge::revision_identity)
+                            .collect(),
+                    )
+                })
+            })
+            .collect();
+        lists.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        lists
+    }
+
+    /// A small deterministic generator, so the randomized graphs below are
+    /// the same on every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// A graph of edges among four files with few distinct call sites, so
+    /// duplicates, same-relationship directives and AST calls, backward
+    /// directives, self edges, and other files' edges interleaved in a shared
+    /// list all occur. Inserted the way `apply_file_edges` inserts, without
+    /// deduplication, so duplicate copies are exercised too.
+    fn random_graph(rng: &mut Lcg, files: &[Url]) -> DependencyGraph {
+        let mut graph = DependencyGraph::new();
+        for _ in 0..rng.below(40) {
+            let pick = |rng: &mut Lcg| files[rng.below(files.len() as u64) as usize].clone();
+            let is_backward_directive = rng.below(3) == 0;
+            let call_site_line = match rng.below(4) {
+                0 => None,
+                1 => Some(u32::MAX),
+                line => Some(line as u32),
+            };
+            graph.add_edge(DependencyEdge {
+                from: pick(rng),
+                to: pick(rng),
+                call_site_line,
+                call_site_column: call_site_line.map(|_| rng.below(2) as u32),
+                tar_source_ordinal: None,
+                source_batch_kind: None,
+                locality: SourceLocality::Global,
+                chdir: rng.below(4) == 0,
+                is_sys_source: false,
+                is_function_scoped: false,
+                is_directive: is_backward_directive || rng.below(2) == 0,
+                is_backward_directive,
+                non_lending: rng.below(5) == 0,
+                kind: DependencyEdgeKind::OrdinarySource,
+            });
+        }
+        graph
+    }
+
+    /// The one-pass removals leave both indexes exactly as the per-edge
+    /// removals they replaced did: the same edges, in the same order, for
+    /// every file, on many randomized graphs.
+    #[test]
+    fn one_pass_edge_removal_matches_per_edge_removal() {
+        let files: Vec<Url> = ["a.R", "b.R", "c.R", "d.R"].map(url).into();
+        let mut rng = Lcg(0x5eed);
+        for round in 0..2000 {
+            let graph = random_graph(&mut rng, &files);
+            for uri in &files {
+                let mut expected = graph.clone();
+                reference_remove_backward_edges_for_child(&mut expected, uri);
+                let mut actual = graph.clone();
+                actual.remove_backward_edges_for_child(uri);
+                assert_eq!(
+                    ordered_indexes(&actual),
+                    ordered_indexes(&expected),
+                    "backward removal, round {round}, {uri}"
+                );
+
+                let mut expected = graph.clone();
+                reference_remove_forward_edges_from_this_file(&mut expected, uri);
+                let mut actual = graph.clone();
+                actual.remove_forward_edges_from_this_file(uri);
+                assert_eq!(
+                    ordered_indexes(&actual),
+                    ordered_indexes(&expected),
+                    "forward removal, round {round}, {uri}"
+                );
+            }
+        }
+    }
+
+    /// Re-updating files whose directives repeat, conflict with calls, and
+    /// name one another: every update reports the same change and leaves the
+    /// same ordered graph as the per-edge removals did.
+    #[test]
+    fn re_updating_directive_heavy_files_matches_per_edge_removal() {
+        let directive = |path: &str, line: u32, explicit_line: bool| ForwardSource {
+            is_directive: true,
+            explicit_line,
+            ..make_source(path, line)
+        };
+        let sourced_by = |path: &str, call_site: CallSiteSpec, line: u32| BackwardDirective {
+            path: path.to_string(),
+            call_site,
+            directive_line: line,
+        };
+        let main_v1 = CrossFileMetadata {
+            sources: vec![
+                directive("a.R", 0, false),
+                directive("a.R", 1, false),
+                directive("b.R", 5, true),
+                directive("c.R", u32::MAX, true),
+                make_source("b.R", 5),
+                make_source("a.R", 6),
+                make_source("a.R", 7),
+                make_source("c.R", 8),
+            ],
+            sourced_by: vec![
+                sourced_by("parent.R", CallSiteSpec::Default, 9),
+                sourced_by("parent.R", CallSiteSpec::Line(2), 10),
+                sourced_by("parent.R", CallSiteSpec::Default, 11),
+                sourced_by("main.R", CallSiteSpec::Line(u32::MAX), 12),
+                sourced_by("other.R", CallSiteSpec::Match("main".into()), 13),
+            ],
+            ..Default::default()
+        };
+        let main_v2 = CrossFileMetadata {
+            sources: main_v1.sources[2..].to_vec(),
+            sourced_by: main_v1.sourced_by[1..].to_vec(),
+            ..Default::default()
+        };
+        let child = CrossFileMetadata {
+            sources: vec![make_source("a.R", 3)],
+            sourced_by: vec![
+                sourced_by("main.R", CallSiteSpec::Default, 0),
+                sourced_by("parent.R", CallSiteSpec::Line(4), 1),
+                sourced_by("parent.R", CallSiteSpec::Line(4), 2),
+            ],
+            ..Default::default()
+        };
+        let parent = CrossFileMetadata {
+            sources: vec![
+                make_source("main.R", 2),
+                make_source("child.R", 4),
+                make_source("main.R", 5),
+            ],
+            ..Default::default()
+        };
+        let parent_text = |uri: &Url| {
+            (uri == &url("parent.R") || uri == &url("other.R"))
+                .then(|| "p <- 1\n\nsource(\"main.R\")\n\nsource(\"child.R\") # main\n".to_owned())
+        };
+        let steps = [
+            ("parent.R", &parent),
+            ("main.R", &main_v1),
+            ("child.R", &child),
+            ("main.R", &main_v1),
+            ("child.R", &child),
+            ("main.R", &main_v2),
+            ("parent.R", &parent),
+            ("main.R", &main_v1),
+            ("child.R", &child),
+        ];
+
+        let mut graph = DependencyGraph::new();
+        let mut expected = DependencyGraph::new();
+        for (step, (file, meta)) in steps.into_iter().enumerate() {
+            let uri = url(file);
+            let before = ordered_indexes(&graph);
+            let revision = graph.edge_revision();
+            let result = graph.update_file(&uri, meta, Some(&workspace_root()), parent_text);
+
+            // The same update, through the per-edge removals.
+            let plan = plan::plan_file_edges(
+                &uri,
+                meta,
+                &ExcludedGraphEntries::default(),
+                Some(&workspace_root()),
+                parent_text,
+            )
+            .unwrap();
+            reference_remove_forward_edges_from_this_file(&mut expected, &uri);
+            reference_remove_backward_edges_for_child(&mut expected, &uri);
+            for edge in plan.into_surviving_edges() {
+                expected.add_edge(edge);
+            }
+
+            assert_eq!(
+                ordered_indexes(&graph),
+                ordered_indexes(&expected),
+                "step {step}: {file}"
+            );
+            assert!(result.diagnostics.is_empty(), "step {step}: {file}");
+            // A change is reported only when the ordered graph changed, and
+            // dropping directives (step 5) is one.
+            let changed = before != ordered_indexes(&graph);
+            assert!(changed || !result.edges_changed, "step {step}: {file}");
+            assert_eq!(
+                graph.edge_revision() != revision,
+                changed,
+                "step {step}: {file}"
+            );
+            if step == 5 {
+                assert!(result.edges_changed, "step {step}");
+            }
+        }
+    }
+
+    /// The directive-vs-AST rule as it was applied before it was summarized
+    /// per relationship: a call is superseded when any directive of the same
+    /// relationship covers it, each directive checked in turn. Returns the
+    /// `meta.sources` indices of the superseded calls.
+    fn reference_superseded_calls(
+        meta: &CrossFileMetadata,
+        plan: &plan::FileEdgePlan,
+        uri: &Url,
+    ) -> Vec<usize> {
+        let directives: Vec<_> = plan
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.edge.is_directive)
+            .collect();
+        let mut superseded = Vec::new();
+        for (index, call) in meta.sources.iter().enumerate() {
+            if call.is_directive {
+                continue;
+            }
+            // The planned target of this call, from its candidate or drop.
+            let target = plan
+                .candidates
+                .iter()
+                .find(|candidate| candidate.entry == plan::PlanEntry::Source(index))
+                .map(|candidate| candidate.edge.to.clone())
+                .or_else(|| {
+                    plan.dropped
+                        .iter()
+                        .find(|drop| drop.entry == plan::PlanEntry::Source(index))
+                        .and_then(|drop| drop.target.clone())
+                });
+            let Some(target) = target else {
+                continue;
+            };
+            let call_site = SourceCallSiteIdentity {
+                line: Some(call.line),
+                column: Some(call.column),
+                tar_source_ordinal: call.tar_source_ordinal,
+                source_batch_kind: call.source_batch_kind,
+            };
+            let first_directive_line = directives
+                .iter()
+                .find(|d| !d.edge.is_backward_directive && d.edge.to == target)
+                .and_then(|d| d.edge.call_site_line);
+            let matching: Vec<_> = directives
+                .iter()
+                .filter(|d| &d.edge.from == uri && d.edge.to == target)
+                .collect();
+            let covered = !matching.is_empty()
+                && matching.iter().any(|d| {
+                    let site = d.edge.call_site_identity();
+                    if let (plan::CallSiteBasis::Line, plan::PlanEntry::Source(directive)) =
+                        (d.basis, d.entry)
+                    {
+                        let directive = &meta.sources[directive];
+                        directive.is_line_directive()
+                            && call.can_be_covered_by_line_directive()
+                            && call.line == directive.line
+                    } else if site.is_known_directive_call_site() {
+                        site == call_site
+                    } else {
+                        first_directive_line.is_none_or(|line| call.line >= line)
+                    }
+                });
+            if covered {
+                superseded.push(index);
+            }
+        }
+        superseded
+    }
+
+    /// Calls the plan drops as superseded by a directive are exactly those
+    /// the per-directive rule drops, on many randomized mixes of forward
+    /// directives (with and without `line=`, at `eof`), backward directives
+    /// naming the file itself, and calls (including batch members).
+    #[test]
+    fn summarized_directive_coverage_matches_per_directive_rule() {
+        let uri = url("main.R");
+        let parent_text =
+            |u: &Url| (u == &url("main.R")).then(|| "x <- 1\nsource(\"main.R\")\n".to_owned());
+        let mut rng = Lcg(0xc0ffee);
+        let mut superseded_total = 0;
+        for round in 0..3000 {
+            let targets = ["a.R", "b.R", "main.R"];
+            let mut sources = Vec::new();
+            for _ in 0..rng.below(12) {
+                let path = targets[rng.below(3) as usize];
+                let line = match rng.below(6) {
+                    0 => u32::MAX,
+                    line => line as u32,
+                };
+                let is_directive = rng.below(2) == 0;
+                let mut source = ForwardSource {
+                    is_directive,
+                    explicit_line: is_directive && rng.below(2) == 0,
+                    column: rng.below(2) as u32,
+                    ..make_source(path, line)
+                };
+                if !is_directive && rng.below(6) == 0 {
+                    source.source_batch_kind = Some(SourceBatchKind::ListFiles);
+                    source.tar_source_ordinal = Some(rng.below(2) as u32);
+                }
+                if is_directive {
+                    source.column = 0;
+                }
+                sources.push(source);
+            }
+            let sourced_by = (0..rng.below(3))
+                .map(|i| BackwardDirective {
+                    path: "main.R".to_owned(),
+                    call_site: match rng.below(3) {
+                        0 => CallSiteSpec::Default,
+                        1 => CallSiteSpec::Line(rng.below(5) as u32),
+                        _ => CallSiteSpec::Match("nothing".into()),
+                    },
+                    directive_line: i as u32,
+                })
+                .collect();
+            let meta = CrossFileMetadata {
+                sources,
+                sourced_by,
+                ..Default::default()
+            };
+            let plan = plan::plan_file_edges(
+                &uri,
+                &meta,
+                &ExcludedGraphEntries::default(),
+                Some(&workspace_root()),
+                parent_text,
+            )
+            .unwrap();
+            let actual: Vec<usize> = plan
+                .dropped
+                .iter()
+                .filter(|drop| drop.reason == plan::DropReason::Superseded)
+                .filter_map(|drop| match drop.entry {
+                    plan::PlanEntry::Source(index) => Some(index),
+                    _ => None,
+                })
+                .collect();
+            let expected = reference_superseded_calls(&meta, &plan, &uri);
+            assert_eq!(actual, expected, "round {round}: {meta:?}");
+            superseded_total += expected.len();
+        }
+        // The mixes exercise the rule, not only its empty case.
+        assert!(superseded_total > 1000, "{superseded_total}");
     }
 }

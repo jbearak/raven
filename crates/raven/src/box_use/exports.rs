@@ -107,10 +107,11 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
     let mut reexports: Vec<BoxImport> = Vec::new();
     let mut saw_export_tag = false;
     for child in root.children(&mut root.walk()) {
-        // A top-level comment is a child too, but never a definition or a
-        // `box::use()` call. Scanning back from each one would be quadratic
-        // in a file of comments.
-        if child.kind() == "comment" {
+        // Only a `box::use()` call or an assignment can be exported. Skip
+        // everything else (comments above all) before scanning upward for a
+        // tag: each scan crosses every comment line above, so scanning from
+        // each of N consecutive comments was quadratic.
+        if !matches!(child.kind(), "call" | "binary_operator") {
             continue;
         }
         let start_line = child.start_position().row;

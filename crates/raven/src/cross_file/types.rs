@@ -932,22 +932,26 @@ impl<'de> Deserialize<'de> for ForwardSource {
 }
 
 impl ForwardSource {
-    /// Whether this is a `line=N` forward directive whose call site is the
-    /// line the `source()` call `call` is on.
+    /// Whether this is a forward directive with a `line=N` call site
+    /// (`line=eof` excluded).
     ///
-    /// Such a directive stands in for the call when both also resolve to the
-    /// same file; the caller compares the targets with its own resolver. The
-    /// column isn't compared, because a directive's is always 0. Batch members
-    /// are never covered. The edge plan and the missing-file collector share
-    /// this so they agree on which calls a directive covers (issue #814).
-    pub(crate) fn is_line_directive_at_call(&self, call: &ForwardSource) -> bool {
-        self.is_directive
-            && self.explicit_line
-            && self.line != u32::MAX
-            && !call.is_directive
-            && !call.is_source_batch_member()
-            && call.source_batch_kind.is_none()
-            && call.line == self.line
+    /// Such a directive covers a `source()` call that
+    /// [`Self::can_be_covered_by_line_directive`] and is on line N, when both
+    /// also resolve to the same file; the caller compares the targets with its
+    /// own resolver. The column isn't compared, because a directive's is
+    /// always 0. The edge plan and the missing-file and case-mismatch
+    /// collectors share these two halves so they agree on which calls a
+    /// directive covers (issue #814). Each indexes the directives by line
+    /// rather than checking every directive against every call.
+    pub(crate) fn is_line_directive(&self) -> bool {
+        self.is_directive && self.explicit_line && self.line != u32::MAX
+    }
+
+    /// Whether a `line=N` directive on this source's line can cover it: a
+    /// `source()` call that is not a batch member. See
+    /// [`Self::is_line_directive`].
+    pub(crate) fn can_be_covered_by_line_directive(&self) -> bool {
+        !self.is_directive && !self.is_source_batch_member() && self.source_batch_kind.is_none()
     }
 
     /// The line a diagnostic about this source's path sits on, in a document

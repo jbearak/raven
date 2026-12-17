@@ -19,7 +19,10 @@ use std::path::PathBuf;
 
 use tower_lsp::lsp_types::Url;
 
-use super::{DependencyEdge, DependencyEdgeKind, DirectiveConflictIdentity, GraphEdgeDedupKey};
+use super::{
+    DependencyEdge, DependencyEdgeKind, DirectiveConflictIdentity, GraphEdgeDedupKey,
+    SourceCallSiteIdentity,
+};
 use crate::cross_file::parent_resolve::{infer_call_site_from_parent, resolve_match_pattern};
 use crate::cross_file::path_resolve::{
     CaseMismatchRegime, DirListingScope, PathContext, ResolveOutcome, path_to_uri,
@@ -210,6 +213,59 @@ pub(crate) struct GraphTrace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoPathContext;
 
+/// Which `source()` calls one relationship's directives cover: the rule the
+/// directive-vs-AST conflict check applies, summarized as the directives are
+/// planned so each call is checked by lookup instead of against every
+/// directive (a file with many of both stays linear).
+///
+/// A call is covered when any of its relationship's directives covers it:
+/// - a `line=N` forward directive covers a call on line N (issue #814);
+/// - another directive with a known call site covers the call at that site;
+/// - a directive without one covers a call at or after the first forward
+///   directive naming the call's file (Requirement 4.5).
+#[derive(Debug, Default)]
+struct DirectiveCoverage {
+    /// Lines of `line=N` forward directives.
+    lines: HashSet<u32>,
+    /// Call sites of the other directives whose call site is known.
+    sites: HashSet<SourceCallSiteIdentity>,
+    /// Whether some other directive has no known call site.
+    unknown_site: bool,
+}
+
+impl DirectiveCoverage {
+    fn add(&mut self, directive: &DependencyEdge, basis: CallSiteBasis) {
+        let site = directive.call_site_identity();
+        if basis == CallSiteBasis::Line {
+            // A `line=N` forward directive's call site line is N.
+            self.lines.extend(site.line);
+        } else if site.is_known_directive_call_site() {
+            self.sites.insert(site);
+        } else {
+            self.unknown_site = true;
+        }
+    }
+
+    /// Whether these directives cover `call`, whose edge is `edge`.
+    /// `call_is_earlier` says whether the call precedes the first forward
+    /// directive naming its file; it's consulted only for a directive without
+    /// a known call site.
+    fn covers(
+        &self,
+        edge: &DependencyEdge,
+        call: &ForwardSource,
+        call_is_earlier: impl FnOnce() -> bool,
+    ) -> bool {
+        // `self.lines` holds only directives that are
+        // `ForwardSource::is_line_directive`.
+        let line_covered =
+            call.can_be_covered_by_line_directive() && self.lines.contains(&call.line);
+        line_covered
+            || self.sites.contains(&edge.call_site_identity())
+            || (self.unknown_site && !call_is_earlier())
+    }
+}
+
 /// Plan the edges `update_file` inserts for `uri`, without touching the graph.
 ///
 /// `meta` is the graph metadata (after exclusion filtering); `excluded` is
@@ -273,10 +329,15 @@ where
     }
 
     let mut directive_candidates: Vec<PlannedEdge> = Vec::new();
-    // Relationship-only index for directive-vs-AST conflict detection. Edge
-    // storage is call-site-aware and deduplicated by `GraphEdgeDedupKey`
-    // after conflict resolution.
-    let mut directive_from_to: HashSet<DirectiveConflictIdentity> = HashSet::new();
+    // Relationship-only index for directive-vs-AST conflict detection: what
+    // each relationship's directives cover. Edge storage is call-site-aware
+    // and deduplicated by `GraphEdgeDedupKey` after conflict resolution.
+    let mut directive_from_to: HashMap<DirectiveConflictIdentity, DirectiveCoverage> =
+        HashMap::new();
+    // The line of the first forward directive resolving to each target, in
+    // `meta.sources` order: the line a directive without a known call site
+    // compares a call against (Requirement 4.5).
+    let mut first_forward_directive_line: HashMap<Url, u32> = HashMap::new();
 
     // Forward directives (`# raven: source` / `run` / `include`).
     for (index, source) in meta.sources.iter().enumerate() {
@@ -312,7 +373,9 @@ where
             non_lending: false,
             kind: DependencyEdgeKind::OrdinarySource,
         };
-        directive_from_to.insert(edge.directive_conflict_identity());
+        first_forward_directive_line
+            .entry(edge.to.clone())
+            .or_insert(source.line);
         let basis = if !source.explicit_line {
             CallSiteBasis::Directive
         } else if source.line == u32::MAX {
@@ -320,6 +383,10 @@ where
         } else {
             CallSiteBasis::Line
         };
+        directive_from_to
+            .entry(edge.directive_conflict_identity())
+            .or_default()
+            .add(&edge, basis);
         directive_candidates.push(PlannedEdge {
             edge,
             entry: PlanEntry::Source(index),
@@ -331,6 +398,11 @@ where
 
     // Backward directives (`# raven: sourced-by` / `run-by` / `included-by`):
     // forward edges from the named parent to this file.
+    //
+    // A call site found by reading the parent, by parent and `match=` pattern
+    // (`None` for an inferred one), so repeated directives naming one parent
+    // read and scan it once rather than once each.
+    let mut parent_call_sites: HashMap<(Url, Option<&str>), _> = HashMap::new();
     for (index, directive) in meta.sourced_by.iter().enumerate() {
         let Some((parent_uri, resolution)) = do_resolve_backward(&directive.path) else {
             plan.dropped.push(PlannedDrop {
@@ -363,23 +435,27 @@ where
                 ((Some(*n), Some(u32::MAX)), None, basis)
             }
             CallSiteSpec::Match(pattern) => {
-                let (site, failure) = match get_content(&parent_uri) {
-                    Some(parent_content) => found(resolve_match_pattern(
-                        &parent_content,
-                        pattern,
-                        child_filename,
-                    )),
-                    None => unavailable,
-                };
+                let (site, failure) = *parent_call_sites
+                    .entry((parent_uri.clone(), Some(pattern.as_str())))
+                    .or_insert_with(|| match get_content(&parent_uri) {
+                        Some(parent_content) => found(resolve_match_pattern(
+                            &parent_content,
+                            pattern,
+                            child_filename,
+                        )),
+                        None => unavailable,
+                    });
                 (site, failure, CallSiteBasis::Match)
             }
             CallSiteSpec::Default => {
-                let (site, failure) = match get_content(&parent_uri) {
-                    Some(parent_content) => {
-                        found(infer_call_site_from_parent(&parent_content, child_filename))
-                    }
-                    None => unavailable,
-                };
+                let (site, failure) = *parent_call_sites
+                    .entry((parent_uri.clone(), None))
+                    .or_insert_with(|| match get_content(&parent_uri) {
+                        Some(parent_content) => {
+                            found(infer_call_site_from_parent(&parent_content, child_filename))
+                        }
+                        None => unavailable,
+                    });
                 (site, failure, CallSiteBasis::Inferred)
             }
         };
@@ -399,7 +475,10 @@ where
             non_lending: false,
             kind: DependencyEdgeKind::OrdinarySource,
         };
-        directive_from_to.insert(edge.directive_conflict_identity());
+        directive_from_to
+            .entry(edge.directive_conflict_identity())
+            .or_default()
+            .add(&edge, basis);
         directive_candidates.push(PlannedEdge {
             edge,
             entry: PlanEntry::SourcedBy(index),
@@ -463,64 +542,20 @@ where
             non_lending: false,
             kind: DependencyEdgeKind::OrdinarySource,
         };
-        let pair = edge.directive_conflict_identity();
-
-        if directive_from_to.contains(&pair) {
-            let mut found_matching_directive = false;
-            let directive_covers_ast = directive_candidates
-                .iter()
-                .filter(|candidate| candidate.edge.directive_conflict_identity() == pair)
-                .any(|candidate| {
-                    found_matching_directive = true;
-                    let dir_edge = &candidate.edge;
-                    let directive_call_site = dir_edge.call_site_identity();
-
-                    if let (CallSiteBasis::Line, PlanEntry::Source(directive)) =
-                        (candidate.basis, candidate.entry)
-                    {
-                        // A `line=N` forward directive covers a call to the
-                        // same file anywhere on line N. Extraction keeps
-                        // every call, so this is the only place a call on
-                        // the directive's line is dropped (issue #814).
-                        meta.sources[directive].is_line_directive_at_call(source)
-                    } else if directive_call_site.is_known_directive_call_site() {
-                        // A known directive covers only an AST edge at the
-                        // same call site. All matching directives participate
-                        // because one relationship can retain multiple
-                        // distinct call sites.
-                        directive_call_site == edge.call_site_identity()
-                    } else {
-                        // A directive without an explicit call site covers an
-                        // AST edge at the same or a later line
-                        // (Requirement 4.5).
-                        let directive_line = meta
-                            .sources
-                            .iter()
-                            .find(|source| {
-                                source.is_directive
-                                    && do_resolve(&source.path).map(|(to, _)| to)
-                                        == Some(to_uri.clone())
-                            })
-                            .map(|source| source.line);
-                        let ast_is_earlier = match directive_line {
-                            Some(directive_line) => source.line < directive_line,
-                            None => false,
-                        };
-                        !ast_is_earlier
-                    }
-                });
-
-            if directive_covers_ast || !found_matching_directive {
-                // The index and edge list are populated together, so the
-                // no-match case should be impossible. Preserve the existing
-                // fail-closed behavior if they ever drift.
-                plan.dropped.push(PlannedDrop {
-                    entry: PlanEntry::Source(index),
-                    reason: DropReason::Superseded,
-                    target: Some(to_uri),
-                });
-                continue;
-            }
+        let call_is_earlier = || match first_forward_directive_line.get(&to_uri) {
+            Some(&directive_line) => source.line < directive_line,
+            None => false,
+        };
+        if directive_from_to
+            .get(&edge.directive_conflict_identity())
+            .is_some_and(|coverage| coverage.covers(&edge, source, call_is_earlier))
+        {
+            plan.dropped.push(PlannedDrop {
+                entry: PlanEntry::Source(index),
+                reason: DropReason::Superseded,
+                target: Some(to_uri),
+            });
+            continue;
         }
 
         let basis = match source.source_batch_kind {
