@@ -11,7 +11,8 @@
 //! writes the repository's control characters as visible escapes (see
 //! `cli::shared::escape_controls`).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -177,7 +178,14 @@ pub(crate) async fn build_graph_report(
     for note in &prepared.startup_notes {
         eprintln_escaped!("{note}");
     }
-    Ok(report_from_prepared(&prepared, &root))
+    if let Some(note) = crate::cli::shared::untrusted_refused_note(
+        "raven graph",
+        prepared.scan.refused.iter().cloned(),
+        &root,
+    ) {
+        eprintln_escaped!("{note}");
+    }
+    Ok(report_from_prepared(&prepared, &root, trust))
 }
 
 // ---------------------------------------------------------------------------
@@ -757,7 +765,65 @@ fn position_sort_key(position: Option<Position>) -> (u8, u32, u32) {
 
 /// Facts the report reads from the prepared state, separated from the graph
 /// so the join and the file inventory can be built from one place.
-fn report_from_prepared(prepared: &PreparedWorkspace, root: &Path) -> GraphReport {
+/// The files whose text the report may quote. Under
+/// [`WorkspaceTrust::Restricted`], those
+/// [`crate::workspace_walk::LinkContainment::admits_named`] admits: an
+/// `import::from()` or `box::use()` module outside the workspace, or reached
+/// through a link the walk refuses, is still read to resolve names, but its
+/// `source()` calls, directives, and working directory are its text, so a
+/// restricted report leaves out the rows they make. Trusted: every file.
+struct Quotable<'a> {
+    containment: Option<crate::workspace_walk::LinkContainment>,
+    exclusions: &'a crate::config_file::CompiledWorkspaceExclusions,
+    seen: RefCell<HashMap<Url, bool>>,
+}
+
+impl<'a> Quotable<'a> {
+    fn new(
+        trust: WorkspaceTrust,
+        root: &Path,
+        exclusions: &'a crate::config_file::CompiledWorkspaceExclusions,
+    ) -> Self {
+        Self {
+            containment: crate::workspace_walk::LinkContainment::for_trust(
+                trust,
+                [root.to_owned()],
+            ),
+            exclusions,
+            seen: RefCell::default(),
+        }
+    }
+
+    fn admits(&self, uri: &Url) -> bool {
+        let Some(containment) = &self.containment else {
+            return true;
+        };
+        *self
+            .seen
+            .borrow_mut()
+            .entry(uri.clone())
+            .or_insert_with(|| {
+                uri.to_file_path()
+                    .is_ok_and(|path| containment.admits_named(&path, Some(self.exclusions)))
+            })
+    }
+
+    /// Whether the file that holds `edge`'s call site or directive may be
+    /// quoted: the caller, or the child for a backward directive.
+    fn admits_edge(&self, edge: &DependencyEdge) -> bool {
+        self.admits(if edge.is_backward_directive {
+            &edge.to
+        } else {
+            &edge.from
+        })
+    }
+}
+
+fn report_from_prepared(
+    prepared: &PreparedWorkspace,
+    root: &Path,
+    trust: WorkspaceTrust,
+) -> GraphReport {
     let state = &prepared.state;
     let traced = state
         .cross_file_graph
@@ -765,13 +831,22 @@ fn report_from_prepared(prepared: &PreparedWorkspace, root: &Path) -> GraphRepor
         .expect("raven graph sets up a traced graph");
     let artifacts: BTreeMap<Url, crate::workspace_index::ArtifactEntry> =
         state.workspace_index.artifact_iter().into_iter().collect();
+    let quotable = Quotable::new(trust, root, &state.workspace_exclusions);
 
-    let edges = edge_rows(&traced, root);
-    let dropped = dropped_rows(&traced, root);
+    let edges = edge_rows(&traced, root, &quotable);
+    let dropped = dropped_rows(&traced, root, &quotable);
 
     // Every indexed file and every edge endpoint.
-    let mut uris: BTreeSet<Url> = artifacts.keys().cloned().collect();
-    for joined in &traced.edges {
+    let mut uris: BTreeSet<Url> = artifacts
+        .keys()
+        .filter(|uri| quotable.admits(uri))
+        .cloned()
+        .collect();
+    for joined in traced
+        .edges
+        .iter()
+        .filter(|joined| quotable.admits_edge(joined.edge))
+    {
         uris.insert(joined.edge.from.clone());
         uris.insert(joined.edge.to.clone());
     }
@@ -779,7 +854,10 @@ fn report_from_prepared(prepared: &PreparedWorkspace, root: &Path) -> GraphRepor
     let mut files: Vec<FileRow> = uris
         .iter()
         .map(|uri| {
-            let (row, nesting) = file_row(state, uri, artifacts.get(uri), root);
+            let (mut row, nesting) = file_row(state, uri, artifacts.get(uri), root);
+            if !quotable.admits(uri) {
+                row.working_directory = None;
+            }
             if let Some(error) = nesting {
                 too_deep.push(format!("{} ({})", row.path, error.detail()));
             }
@@ -788,7 +866,8 @@ fn report_from_prepared(prepared: &PreparedWorkspace, root: &Path) -> GraphRepor
         .collect();
     files.sort();
     too_deep.sort();
-    let (complete, warnings) = completeness(prepared, &traced, &artifacts, &too_deep, root);
+    let (complete, warnings) =
+        completeness(prepared, &traced, &artifacts, &too_deep, root, &quotable);
 
     GraphReport {
         schema_version: SCHEMA_VERSION,
@@ -803,10 +882,11 @@ fn report_from_prepared(prepared: &PreparedWorkspace, root: &Path) -> GraphRepor
     }
 }
 
-fn edge_rows(traced: &TracedGraph<'_>, root: &Path) -> Vec<EdgeRow> {
+fn edge_rows(traced: &TracedGraph<'_>, root: &Path, quotable: &Quotable<'_>) -> Vec<EdgeRow> {
     let mut rows: Vec<EdgeRow> = traced
         .edges
         .iter()
+        .filter(|joined| quotable.admits_edge(joined.edge))
         .map(|joined| edge_row(joined.edge, joined.planned, root))
         .collect();
     rows.sort_by(|a, b| {
@@ -825,9 +905,12 @@ fn edge_rows(traced: &TracedGraph<'_>, root: &Path) -> Vec<EdgeRow> {
     rows
 }
 
-fn dropped_rows(traced: &TracedGraph<'_>, root: &Path) -> Vec<DroppedRow> {
+fn dropped_rows(traced: &TracedGraph<'_>, root: &Path, quotable: &Quotable<'_>) -> Vec<DroppedRow> {
     let mut rows = Vec::new();
     for (owner, stored) in traced.plans {
+        if !quotable.admits(owner) {
+            continue;
+        }
         for drop in &stored.plan.dropped {
             rows.push(dropped_row(
                 owner,
@@ -840,6 +923,9 @@ fn dropped_rows(traced: &TracedGraph<'_>, root: &Path) -> Vec<DroppedRow> {
         }
     }
     for duplicate in &traced.duplicates {
+        if !quotable.admits(duplicate.owner) {
+            continue;
+        }
         let edge = &duplicate.candidate.edge;
         let target = if edge.is_backward_directive {
             &edge.from
@@ -856,6 +942,9 @@ fn dropped_rows(traced: &TracedGraph<'_>, root: &Path) -> Vec<DroppedRow> {
         ));
     }
     for uri in &traced.no_path_context {
+        if !quotable.admits(uri) {
+            continue;
+        }
         rows.push(DroppedRow {
             caller: display_path(uri, root),
             position: None,
@@ -957,6 +1046,7 @@ fn completeness(
     artifacts: &BTreeMap<Url, crate::workspace_index::ArtifactEntry>,
     too_deep: &[String],
     root: &Path,
+    quotable: &Quotable<'_>,
 ) -> (bool, Vec<String>) {
     let scan = &prepared.scan;
     let state = &prepared.state;
@@ -1030,7 +1120,7 @@ fn completeness(
 
     let mut no_full_text: Vec<String> = artifacts
         .keys()
-        .filter(|uri| !state.workspace_index.contains(uri))
+        .filter(|uri| quotable.admits(uri) && !state.workspace_index.contains(uri))
         .map(|uri| display_path(uri, root))
         .collect();
     no_full_text.sort();
@@ -1042,7 +1132,11 @@ fn completeness(
         ));
     }
     let mut failed_batches = BTreeMap::new();
-    for (uri, failure) in &scan.failed_source_batches {
+    for (uri, failure) in scan
+        .failed_source_batches
+        .iter()
+        .filter(|(uri, _)| quotable.admits(uri))
+    {
         failed_batches
             .entry(failure.call)
             .or_insert_with(Vec::new)

@@ -24,7 +24,7 @@ use crate::cli::shared::{
     absolute_path, collect_check_target_paths_with_exclusions, encoding_diagnostic,
     eprintln_escaped, escape_controls, escape_controls_in_block, is_chunk_file, is_jags_file,
     is_r_file, is_stan_file, parse_color_choice, parse_output_format, parse_severity_level, render,
-    resolve_color_from_env,
+    resolve_color_from_env, untrusted_refused_note,
 };
 use crate::handlers::MissingFileChecks;
 use crate::workspace_trust::WorkspaceTrust;
@@ -520,7 +520,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
         startup_notes,
         db_load_notes,
         shipped_db_load,
-        scan: _,
+        scan,
         package_data: _,
     } = match prepare_workspace(WorkspaceSetup {
         trust,
@@ -558,12 +558,25 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
     // Resolve which files to report diagnostics for. A named path that does not
     // exist is an operator error (exit 2), matching `raven lint`.
     let mut operator_error = false;
+    let mut containment = crate::workspace_walk::LinkContainment::for_trust(trust, [root.clone()]);
     let targets = collect_report_targets_with_exclusions(
         &args.paths,
         &root,
         &state.workspace_exclusions,
         &mut operator_error,
+        containment.as_mut(),
     );
+    // One note for the whole run: the index walk and the report walk meet the
+    // same links. A skipped path is not an operator error.
+    if let Some(note) = untrusted_refused_note(
+        "raven check",
+        scan.refused
+            .into_iter()
+            .chain(containment.into_iter().flat_map(|c| c.into_refused())),
+        &root,
+    ) {
+        eprintln_escaped!("{note}");
+    }
 
     // Warm the package-export cache before computing diagnostics, matching the
     // editor's post-scan prefetch (see [`prefetch_reported_packages`]).
@@ -851,13 +864,15 @@ fn build_indexed_state_reporting(
 > {
     let root = setup.root;
     let workspace_url = setup.workspace_url;
+    let mut refused_configs = Vec::new();
     let (project_settings, project_config_path) = resolve_project_config_for(
         setup.command,
         setup.no_config,
         setup.config_path,
         root,
         setup.explicit_config_base,
-        &crate::config_file::DiscoveryOptions::default(),
+        &crate::config_file::DiscoveryOptions::default().with_link_containment(setup.trust),
+        &mut refused_configs,
     )?;
 
     let mut state = crate::state::WorldState::new();
@@ -899,7 +914,10 @@ fn build_indexed_state_reporting(
         max_chain_depth,
         &state.workspace_exclusions,
         &state.box_search_context(),
+        setup.trust,
     );
+    // One note covers what the index walk and config discovery skipped.
+    scan.refused.extend(refused_configs);
     // The scan gives a file a working directory only through its own backward
     // directives. Derive the ones parents pass on (`# raven: cd`, `chdir =
     // TRUE`) as the editor's workspace scan does, so a sourced file resolves
@@ -1036,11 +1054,13 @@ fn resolve_project_config_with_options(
         search_start,
         explicit_config_base,
         discovery_options,
+        &mut Vec::new(),
     )
 }
 
 /// Resolve the project config (`raven.toml` / `.lintr`), naming `command` in
-/// its errors.
+/// its errors. A discovered config file that `discovery_options` skips
+/// (`--untrusted`) is pushed onto `refused`.
 fn resolve_project_config_for(
     command: &str,
     no_config: bool,
@@ -1048,6 +1068,7 @@ fn resolve_project_config_for(
     search_start: &Path,
     explicit_config_base: &Path,
     discovery_options: &crate::config_file::DiscoveryOptions,
+    refused: &mut Vec<PathBuf>,
 ) -> Result<(Option<serde_json::Value>, Option<PathBuf>), i32> {
     if no_config {
         return Ok((None, None));
@@ -1075,7 +1096,10 @@ fn resolve_project_config_for(
     // Discovery (raven.toml beats .lintr) and loading are shared with the LSP
     // server via `config_file::discover_and_load`, so the CLI and editor can't
     // drift on discovery precedence or which loader reads `.lintr`.
-    match crate::config_file::discover_and_load_with_options(search_start, discovery_options) {
+    let (load, skipped) =
+        crate::config_file::discover_and_load_reporting(search_start, discovery_options);
+    refused.extend(skipped);
+    match load {
         crate::config_file::DiscoveredLoad::Loaded {
             path,
             settings,
@@ -2294,24 +2318,40 @@ fn collect_report_targets(
     operator_error: &mut bool,
 ) -> Vec<PathBuf> {
     let exclusions = crate::config_file::CompiledWorkspaceExclusions::default();
-    collect_report_targets_with_exclusions(paths, root, &exclusions, operator_error)
+    collect_report_targets_with_exclusions(paths, root, &exclusions, operator_error, None)
 }
 
+/// With `containment` (`--untrusted`), a named path that resolves outside
+/// the workspace is skipped and recorded, whether a link or a path the
+/// operator spelled outside the root, and so is a named link to a file the
+/// walk wouldn't read (see
+/// [`crate::workspace_walk::LinkContainment::admit_named`]).
 fn collect_report_targets_with_exclusions(
     paths: &[PathBuf],
     root: &Path,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
     operator_error: &mut bool,
+    mut containment: Option<&mut crate::workspace_walk::LinkContainment>,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if paths.is_empty() {
-        collect_check_target_paths_with_exclusions(root, &mut out, exclusions);
+        collect_check_target_paths_with_exclusions(root, &mut out, exclusions, containment);
     } else {
         for p in paths {
-            let abs = absolute_path(root, p);
-            let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
+            let named = absolute_path(root, p);
+            let abs = std::fs::canonicalize(&named).unwrap_or_else(|_| named.clone());
+            if let Some(containment) = containment.as_deref_mut()
+                && !containment.admit_named(&named, Some(exclusions))
+            {
+                continue;
+            }
             if abs.is_dir() {
-                collect_check_target_paths_with_exclusions(&abs, &mut out, exclusions);
+                collect_check_target_paths_with_exclusions(
+                    &abs,
+                    &mut out,
+                    exclusions,
+                    containment.as_deref_mut(),
+                );
             } else if abs.is_file() {
                 if is_r_file(&abs)
                     || is_chunk_file(&abs)
@@ -3252,6 +3292,7 @@ mod tests {
             tmp.path(),
             &exclusions,
             &mut operator_error,
+            None,
         );
 
         assert_eq!(targets.len(), 1, "got {targets:?}");
@@ -3923,6 +3964,7 @@ infixContinuationStyle = "indented"
             &root,
             &state.workspace_exclusions,
             &mut operator_error,
+            None,
         );
         prefetch_reported_packages(&state, &targets).await;
         (state, targets)

@@ -189,7 +189,7 @@ async fn async_main(args: Vec<String>, trust: WorkspaceTrust) -> anyhow::Result<
             let rest = args.into_iter().skip(1);
             match cli::lint::parse_args(rest) {
                 Ok(lint_args) => {
-                    let code = cli::lint::run(lint_args);
+                    let code = cli::lint::run(lint_args, trust);
                     std::process::exit(code);
                 }
                 Err(msg) if msg == "HELP" => {

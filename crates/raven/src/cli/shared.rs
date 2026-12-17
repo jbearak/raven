@@ -261,7 +261,7 @@ pub fn collect_r_file_paths_with_exclusions(
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
 ) {
     let exclusions = exclusions.for_discovery_directory(dir);
-    crate::state::collect_files_matching_for_discovery(dir, out, is_r_file, &exclusions);
+    crate::state::collect_files_matching_for_discovery(dir, out, is_r_file, &exclusions, None);
 }
 
 /// Recursively collect R sources, chunk-bearing documents, and standalone JAGS
@@ -280,10 +280,13 @@ pub fn collect_check_target_paths(dir: &Path, out: &mut Vec<PathBuf>) {
     });
 }
 
-pub fn collect_check_target_paths_with_exclusions(
+/// [`collect_check_target_paths`] with exclusions. `--untrusted` passes
+/// `containment`; see [`crate::workspace_walk::LinkContainment`].
+pub(crate) fn collect_check_target_paths_with_exclusions(
     dir: &Path,
     out: &mut Vec<PathBuf>,
     exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+    containment: Option<&mut crate::workspace_walk::LinkContainment>,
 ) {
     let exclusions = exclusions.for_discovery_directory(dir);
     crate::state::collect_files_matching_for_discovery(
@@ -291,7 +294,42 @@ pub fn collect_check_target_paths_with_exclusions(
         out,
         |p| is_r_file(p) || is_chunk_file(p) || is_jags_file(p) || is_stan_file(p),
         &exclusions,
+        containment,
     );
+}
+
+/// The stderr note for paths an `--untrusted` run did not read because they
+/// resolve outside the workspace or link to a file the walk wouldn't read
+/// (see [`crate::workspace_walk::LinkContainment`]), each named as reached
+/// (relative to `root` when inside it), never by its target. `None` when
+/// nothing was refused. Deduplicated, so a link both the index and the report
+/// walk met is named once.
+pub(crate) fn untrusted_refused_note(
+    command: &str,
+    refused: impl IntoIterator<Item = PathBuf>,
+    root: &Path,
+) -> Option<String> {
+    let refused: std::collections::BTreeSet<PathBuf> = refused.into_iter().collect();
+    if refused.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = refused
+        .iter()
+        .map(|path| {
+            path.strip_prefix(root)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        })
+        .collect();
+    Some(format!(
+        "{command}: untrusted mode skipped {} path{} that lead{} outside the workspace or to a \
+         file Raven doesn't analyze: {}",
+        names.len(),
+        if names.len() == 1 { "" } else { "s" },
+        if names.len() == 1 { "s" } else { "" },
+        names.join(", ")
+    ))
 }
 
 /// Build the reported finding for a target that isn't valid UTF-8. A

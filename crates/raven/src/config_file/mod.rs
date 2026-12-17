@@ -12,6 +12,7 @@ pub mod toml_loader;
 pub use discovery::{
     ConfigFileKind, DiscoveredConfig, DiscoveryOptions, find_config, find_config_with_options,
 };
+pub(crate) use discovery_load::discover_and_load_reporting;
 pub use discovery_load::{
     DiscoveredLoad, LoadedConfig, discover_and_load, discover_and_load_with_options,
     load_explicit_config, load_explicit_config_from_base, resolve_explicit_config_path,

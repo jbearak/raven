@@ -37,7 +37,7 @@ use crate::cli::check::{
 use crate::cli::graph::{display_fs_path, display_path};
 use crate::cli::shared::{
     EXIT_OK, EXIT_OPERATOR_ERROR, absolute_path, eprintln_escaped, is_r_file, output_failed,
-    stdout_writer,
+    stdout_writer, untrusted_refused_note,
 };
 use crate::workspace_trust::WorkspaceTrust;
 
@@ -115,8 +115,10 @@ Options:
 
 Exit codes:
   0   Every requested file has a parsed document (syntax errors included)
-  3   At least one file couldn't be read or decoded; its error document was
-      printed in its place and every other document was still printed
+  3   At least one file couldn't be read or decoded, or (--untrusted) leads
+      outside the workspace or to a file Raven doesn't analyze; its error
+      document was printed in its place and every other document was still
+      printed
   1   A usage error (unknown flag / bad option value)
   2   Operator error while running (config load failure, workspace not a
       directory, a directory that can't be listed, output that couldn't be
@@ -163,11 +165,24 @@ pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
     // scanned file's: a requested file resolves names through what its callers
     // attach.
     maybe_load_sysdata_fallback(&mut prepared.state).await;
-    let (requests, unlisted) = requests(&args.files, &root, &prepared);
+    let mut containment = crate::workspace_walk::LinkContainment::for_trust(trust, [root.clone()]);
+    let (requests, unlisted) = requests(&args.files, &root, &prepared, containment.as_mut());
+    if let Some(note) = untrusted_refused_note(
+        "raven parse",
+        prepared
+            .scan
+            .refused
+            .iter()
+            .cloned()
+            .chain(containment.into_iter().flat_map(|c| c.into_refused())),
+        &root,
+    ) {
+        eprintln_escaped!("{note}");
+    }
     let mut warm: Vec<PathBuf> = prepared.scan.discovered.clone();
     warm.extend(requests.iter().filter_map(|request| match &request.target {
         Target::RFile(path) => Some(path.clone()),
-        Target::Unsupported => None,
+        Target::Unsupported | Target::OutsideWorkspace => None,
     }));
     prefetch_reported_packages(&prepared.state, &warm).await;
 
@@ -183,6 +198,12 @@ pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
             Target::Unsupported => document::error_document(
                 request.path,
                 "only .R and .r files are supported".to_string(),
+            ),
+            Target::OutsideWorkspace => document::error_document(
+                request.path,
+                "untrusted mode doesn't read it: it leads outside the workspace or to a file \
+                 Raven doesn't analyze"
+                    .to_string(),
             ),
         };
         let line = serde_json::to_string(&document).expect("parse document serializes");
@@ -229,6 +250,10 @@ enum Target {
     RFile(PathBuf),
     /// A file that isn't an R script (`.Rmd`, `.qmd`, `.stan`, ...).
     Unsupported,
+    /// `--untrusted` only: a file that resolves outside the workspace, through
+    /// a link or as named, or a link to a file the walk wouldn't read. See
+    /// [`crate::workspace_walk::LinkContainment::admit_named`].
+    OutsideWorkspace,
 }
 
 /// A file's printed path: the graph's path for the file's URI.
@@ -245,8 +270,17 @@ fn printed_path(path: &Path, root: &Path) -> String {
 /// own file list isn't used: it also holds files admitted only to resolve
 /// names (an `import::from()` module outside the root), which aren't
 /// requested. Otherwise each FILE in order; a directory stands for its R files
-/// (discovery walk, with exclusions), sorted by printed path.
-fn requests(files: &[PathBuf], root: &Path, prepared: &PreparedWorkspace) -> (Vec<Request>, bool) {
+/// (discovery walk, with exclusions), sorted by printed path. With
+/// `containment` (`--untrusted`), the walk skips what resolves outside the
+/// workspace, or links to a file the walk wouldn't read, and records it
+/// there; such a FILE is recorded too and becomes
+/// [`Target::OutsideWorkspace`].
+fn requests(
+    files: &[PathBuf],
+    root: &Path,
+    prepared: &PreparedWorkspace,
+    mut containment: Option<&mut crate::workspace_walk::LinkContainment>,
+) -> (Vec<Request>, bool) {
     let workspace = [root.to_path_buf()];
     let files = if files.is_empty() {
         &workspace[..]
@@ -256,6 +290,23 @@ fn requests(files: &[PathBuf], root: &Path, prepared: &PreparedWorkspace) -> (Ve
     let mut out = Vec::new();
     let mut unlisted = false;
     for file in files {
+        // Admission sees the path as spelled: `requested_path` collapses a
+        // `..` that follows a link (`hop/../secret.R`), and the collapsed
+        // path no longer passes through the link it was reached by.
+        let spelled = absolute_path(root, file);
+        if containment.as_deref_mut().is_some_and(|containment| {
+            !containment.admit_named(&spelled, Some(&prepared.state.workspace_exclusions))
+        }) {
+            // A refused FILE still gets its (error) document, under the name
+            // it was given; a refused directory has no files to stand for.
+            if !spelled.is_dir() {
+                out.push(Request {
+                    path: printed_path(&spelled, root),
+                    target: Target::OutsideWorkspace,
+                });
+            }
+            continue;
+        }
         let path = requested_path(file, root);
         if path.is_dir() {
             let mut walked = Vec::new();
@@ -268,6 +319,7 @@ fn requests(files: &[PathBuf], root: &Path, prepared: &PreparedWorkspace) -> (Ve
                 &mut walked,
                 is_r_file,
                 &exclusions,
+                containment.as_deref_mut(),
             );
             for (dir, error) in errors {
                 eprintln_escaped!("raven parse: cannot read dir {}: {error}", dir.display());

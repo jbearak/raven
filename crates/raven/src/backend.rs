@@ -4321,6 +4321,8 @@ struct WorkspaceScanInputs {
     basis: WorkspaceScanInputBasis,
     exclusions: crate::config_file::CompiledWorkspaceExclusions,
     box_context: crate::box_use::search_path::SearchPathContext,
+    /// Restricted Mode contains the scan to the workspace folders.
+    trust: crate::workspace_trust::WorkspaceTrust,
 }
 
 impl WorkspaceScanInputs {
@@ -4331,6 +4333,7 @@ impl WorkspaceScanInputs {
                 basis,
                 box_context: state.box_search_context(),
                 exclusions: state.workspace_exclusions.clone(),
+                trust: state.workspace_trust,
             })
     }
 }
@@ -4934,6 +4937,7 @@ async fn run_workspace_scan_transaction_in(
                 inputs.basis.max_chain_depth,
                 &inputs.exclusions,
                 &inputs.box_context,
+                inputs.trust,
             );
             let scan_duration = scan_start.elapsed();
             let file_count = result.len();
