@@ -15614,34 +15614,42 @@ fn classify_via_delimiter_scan(
     // Node id. Map an opener event's start byte back to a Node by scanning
     // the error subtree, recursing up to two levels deep into nested
     // ERROR children (matches the two-level wrapping pattern tree-sitter
-    // uses for closer-runs like `}}}` — see Task 5 probe finding).
-    fn find_node_by_byte<'a>(root: Node<'a>, target: usize, depth: usize) -> Option<Node<'a>> {
+    // uses for closer-runs like `}}}` — see Task 5 probe finding). The map
+    // holds the first leaf at each start byte in that preorder, which is the
+    // one a search for that byte would find; one pass serves every opener,
+    // where a search per opener was quadratic in the error's width.
+    fn leaf_ids_by_start(
+        root: Node,
+        depth: usize,
+        out: &mut std::collections::HashMap<usize, usize>,
+    ) {
         if depth > 2 {
-            return None;
+            return;
         }
         let mut c = root.walk();
         for ch in root.children(&mut c) {
-            if ch.start_byte() == target && ch.child_count() == 0 {
-                return Some(ch);
+            if ch.child_count() == 0 {
+                out.entry(ch.start_byte()).or_insert(ch.id());
             }
-            if ch.is_error()
-                && let Some(found) = find_node_by_byte(ch, target, depth + 1)
-            {
-                return Some(found);
+            if ch.is_error() {
+                leaf_ids_by_start(ch, depth + 1, out);
             }
         }
-        None
     }
+    let mut leaf_ids: Option<std::collections::HashMap<usize, usize>> = None;
 
     for ev in &events {
         if ev.is_open {
+            let leaf_ids = leaf_ids.get_or_insert_with(|| {
+                let mut ids = std::collections::HashMap::new();
+                leaf_ids_by_start(error, 0, &mut ids);
+                ids
+            });
             stack.push(StackItem {
                 kind: ev.kind,
                 row: ev.row,
                 start_byte: ev.range_bytes.start,
-                node_id: find_node_by_byte(error, ev.range_bytes.start, 0)
-                    .map(|n| n.id())
-                    .unwrap_or(0),
+                node_id: leaf_ids.get(&ev.range_bytes.start).copied().unwrap_or(0),
             });
             continue;
         }
@@ -15702,8 +15710,10 @@ fn classify_via_delimiter_scan(
     // Unclosed openers remaining on the stack: emit "Unclosed X" with
     // the next-opener-on-same-line tie-breaking rule.
     if !stack.is_empty() {
-        let row_of: Vec<u32> = stack.iter().map(|s| s.row).collect();
-        let start_byte_of: Vec<usize> = stack.iter().map(|s| s.start_byte).collect();
+        // Events come in source order and the stack keeps a subsequence of
+        // them, so the stack is in byte order and the next opener at a later
+        // byte on an item's row can only be the next stack entry.
+        debug_assert!(stack.windows(2).all(|w| w[0].start_byte < w[1].start_byte));
 
         for (i, item) in stack.iter().enumerate() {
             let line = crate::utf16::line_at_byte(text, item.start_byte).unwrap_or("");
@@ -15711,9 +15721,10 @@ fn classify_via_delimiter_scan(
             let start_col_utf16 = byte_offset_to_utf16_column(line, item.start_byte - line_start);
 
             // Next opener at a later byte on the SAME row
-            let next_on_row = (i + 1..stack.len())
-                .find(|&j| row_of[j] == item.row && start_byte_of[j] > item.start_byte)
-                .map(|j| byte_offset_to_utf16_column(line, start_byte_of[j] - line_start));
+            let next_on_row = stack
+                .get(i + 1)
+                .filter(|next| next.row == item.row)
+                .map(|next| byte_offset_to_utf16_column(line, next.start_byte - line_start));
 
             let eomc = end_of_meaningful_content(line);
             let mut end_col = next_on_row.unwrap_or(eomc).min(eomc);
@@ -18674,6 +18685,253 @@ mod syntax_error_range_tests {
         assert_eq!(stray[0].range.start.character, 4);
         assert_eq!(stray[0].range.end.character, 5);
     }
+
+    /// Broken files covering each syntax-error classifier and the line
+    /// shapes its range math has to get right: CRLF and bare CR endings, a
+    /// BOM, non-ASCII text before the error, no trailing newline, a MISSING
+    /// after blank and comment lines, a multi-line ERROR, and a `}\n}` leaf.
+    fn golden_corpus() -> Vec<String> {
+        let mut corpus: Vec<String> = [
+            ")\n}\n]\n]]\n",
+            "])\n}}\n]])\n",
+            ")",
+            "x[[1)]]\n",
+            "f(})\n",
+            "c(1, 2]\n",
+            "x <- c(1, 2]",
+            "x => 1\n",
+            "x = > 1\n",
+            "x |> |> f()\n",
+            "f(a, \"b)\n",
+            "{ ) }\n",
+            "( [ ]] \n",
+            "f(x, [y\n",
+            "f(\n\n  # comment\n\n",
+            "x <- c(1, # tail\n\n",
+            "if (TRUE) {\n  x <-\n}\n",
+            "f <- function() {\n  1\n}\n}\n}\n",
+            "\u{FEFF})\n",
+            "z <- \"é漢\"; )\n",
+            "# ünïcödé\nz <- \"日本\"; x[[1)]]\n",
+            "y <- \"😀\"; c(1, 2]\n",
+            "x <- 1\r)\n",
+            "a < b < c\n",
+            "x y\n",
+            "if (x) 1\nelse 2\n",
+            "if (x) {\n  1\n}\nelse 2\n",
+            "if (x) {1} # note\n# more\nelse 2\n",
+            "if (x) {1};\nelse 2\n",
+            "if (x) {1} else 2\nelse 3\n",
+            "f <- function() {\n  if (x) {\n    1\n  }\n  else 2\n}\n",
+            "y <- else\nf(else)\n",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        corpus.push("x <- 1\n".repeat(5) + "  )\n  x[[1)]]\n");
+        let crlf: Vec<String> = corpus
+            .iter()
+            .filter(|s| s.contains('\n') && !s.contains('\r'))
+            .map(|s| s.replace('\n', "\r\n"))
+            .collect();
+        corpus.extend(crlf);
+        corpus
+    }
+
+    fn render_syntax_diagnostics(code: &str) -> String {
+        let tree = parse_r(code);
+        let mut out = format!("{code:?}\n");
+        for d in super::r_syntax_diagnostics(tree.root_node(), code) {
+            let code = match &d.code {
+                Some(tower_lsp::lsp_types::NumberOrString::String(c)) => c.clone(),
+                _ => String::new(),
+            };
+            out.push_str(&format!(
+                "  {}:{}-{}:{} [{code}] {}\n",
+                d.range.start.line,
+                d.range.start.character,
+                d.range.end.line,
+                d.range.end.character,
+                d.message
+            ));
+        }
+        out
+    }
+
+    /// These are the diagnostics the syntax-error pass produced before the
+    /// delimiter scan and the `else` check were made linear, so those changes
+    /// kept every message, range, and order.
+    #[test]
+    fn syntax_diagnostics_match_golden_corpus() {
+        let actual: String = golden_corpus()
+            .iter()
+            .map(|code| render_syntax_diagnostics(code))
+            .collect();
+        let expected = GOLDEN_SYNTAX_DIAGNOSTICS;
+        if actual != expected {
+            panic!("syntax diagnostics changed; actual:\n{actual}");
+        }
+    }
+
+    const GOLDEN_SYNTAX_DIAGNOSTICS: &str = r###"")\n}\n]\n]]\n"
+  0:0-0:1 [syntax-error] Missing opening `(`
+  1:0-1:1 [syntax-error] Missing opening `{`
+  2:0-2:1 [syntax-error] Missing opening `[`
+  3:0-3:2 [syntax-error] Missing opening `[[`
+"])\n}}\n]])\n"
+  0:0-0:1 [syntax-error] Missing opening `[`
+  0:1-0:2 [syntax-error] Missing opening `(`
+  1:0-1:1 [syntax-error] Missing opening `{`
+  1:1-1:2 [syntax-error] Missing opening `{`
+  2:0-2:2 [syntax-error] Missing opening `[[`
+  2:2-2:3 [syntax-error] Missing opening `(`
+")"
+  0:0-0:1 [syntax-error] Missing opening `(`
+"x[[1)]]\n"
+  0:4-0:5 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
+  0:5-0:7 [syntax-error] Missing opening `[[`
+"f(})\n"
+  0:2-0:3 [syntax-error] Mismatched brackets: `(` opened here; close with `)` not `}`.
+  0:3-0:4 [syntax-error] Missing opening `(`
+"c(1, 2]\n"
+  0:6-0:7 [syntax-error] Mismatched brackets: `(` opened here; close with `)` not `]`.
+"x <- c(1, 2]"
+  0:11-0:12 [syntax-error] Mismatched brackets: `(` opened here; close with `)` not `]`.
+"x => 1\n"
+  0:2-0:3 [syntax-error] R code could not be parsed here
+"x = > 1\n"
+  0:2-0:3 [syntax-error] R code could not be parsed here
+"x |> |> f()\n"
+  0:5-0:7 [syntax-error] Consecutive pipe `|>`: expected an expression before this operator.
+"f(a, \"b)\n"
+  0:5-0:6 [syntax-error] Unclosed string literal
+"{ ) }\n"
+  0:2-0:3 [syntax-error] Mismatched brackets: `{` opened here; close with `}` not `)`.
+  0:4-0:5 [syntax-error] Missing opening `{`
+"( [ ]] \n"
+  0:0-0:6 [syntax-error] Unclosed `(`: missing matching `)`
+"f(x, [y\n"
+  0:5-0:7 [syntax-error] Unclosed `[`: missing matching `]`
+  0:1-0:7 [syntax-error] Unclosed `(`: missing matching `)`
+"f(\n\n  # comment\n\n"
+  0:1-0:2 [syntax-error] Unclosed `(`: missing matching `)`
+"x <- c(1, # tail\n\n"
+  0:6-0:9 [syntax-error] Unclosed `(`: missing matching `)`
+"if (TRUE) {\n  x <-\n}\n"
+  1:4-1:6 [syntax-error] R code could not be parsed here
+"f <- function() {\n  1\n}\n}\n}\n"
+  3:0-3:1 [syntax-error] Missing opening `{`
+  4:0-4:1 [syntax-error] Missing opening `{`
+"\u{feff})\n"
+  0:1-0:2 [syntax-error] Missing opening `(`
+"z <- \"é漢\"; )\n"
+  0:11-0:12 [syntax-error] Missing opening `(`
+"# ünïcödé\nz <- \"日本\"; x[[1)]]\n"
+  1:15-1:16 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
+  1:16-1:18 [syntax-error] Missing opening `[[`
+"y <- \"😀\"; c(1, 2]\n"
+  0:17-0:18 [syntax-error] Mismatched brackets: `(` opened here; close with `)` not `]`.
+"x <- 1\r)\n"
+  0:7-0:8 [syntax-error] Missing opening `(`
+"a < b < c\n"
+  0:6-0:7 [chained-comparison] R does not support chained comparisons: `a < b < c` is a parse error. Combine separate comparisons with `&&` for scalar conditions (`x > 0 && x < 1`) or `&` for vectorized expressions (`x > 0 & x < 1`).
+"x y\n"
+  0:2-0:3 [syntax-error] Unexpected expression: R needs a newline or `;` between two expressions on one line
+"if (x) 1\nelse 2\n"
+  1:0-1:4 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"if (x) {\n  1\n}\nelse 2\n"
+  3:0-3:4 [] In R, 'else' must appear on the same line as the closing '}' of the if block
+"if (x) {1} # note\n# more\nelse 2\n"
+  2:0-2:4 [] In R, 'else' must appear on the same line as the closing '}' of the if block
+"if (x) {1};\nelse 2\n"
+  1:0-1:4 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"if (x) {1} else 2\nelse 3\n"
+  1:0-1:4 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"f <- function() {\n  if (x) {\n    1\n  }\n  else 2\n}\n"
+"y <- else\nf(else)\n"
+  0:5-0:9 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+  1:2-1:6 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"x <- 1\nx <- 1\nx <- 1\nx <- 1\nx <- 1\n  )\n  x[[1)]]\n"
+  5:2-5:3 [syntax-error] Missing opening `(`
+  6:6-6:7 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
+  6:7-6:9 [syntax-error] Missing opening `[[`
+")\r\n}\r\n]\r\n]]\r\n"
+  0:0-0:1 [syntax-error] Missing opening `(`
+  1:0-1:1 [syntax-error] Missing opening `{`
+  2:0-2:1 [syntax-error] Missing opening `[`
+  3:0-3:2 [syntax-error] Missing opening `[[`
+"])\r\n}}\r\n]])\r\n"
+  0:0-0:1 [syntax-error] Missing opening `[`
+  0:1-0:2 [syntax-error] Missing opening `(`
+  1:0-1:1 [syntax-error] Missing opening `{`
+  1:1-1:2 [syntax-error] Missing opening `{`
+  2:0-2:2 [syntax-error] Missing opening `[[`
+  2:2-2:3 [syntax-error] Missing opening `(`
+"x[[1)]]\r\n"
+  0:4-0:5 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
+  0:5-0:7 [syntax-error] Missing opening `[[`
+"f(})\r\n"
+  0:2-0:3 [syntax-error] Mismatched brackets: `(` opened here; close with `)` not `}`.
+  0:3-0:4 [syntax-error] Missing opening `(`
+"c(1, 2]\r\n"
+  0:6-0:7 [syntax-error] Mismatched brackets: `(` opened here; close with `)` not `]`.
+"x => 1\r\n"
+  0:2-0:3 [syntax-error] R code could not be parsed here
+"x = > 1\r\n"
+  0:2-0:3 [syntax-error] R code could not be parsed here
+"x |> |> f()\r\n"
+  0:5-0:7 [syntax-error] Consecutive pipe `|>`: expected an expression before this operator.
+"f(a, \"b)\r\n"
+  0:5-0:6 [syntax-error] Unclosed string literal
+"{ ) }\r\n"
+  0:2-0:3 [syntax-error] Mismatched brackets: `{` opened here; close with `}` not `)`.
+  0:4-0:5 [syntax-error] Missing opening `{`
+"( [ ]] \r\n"
+  0:0-0:6 [syntax-error] Unclosed `(`: missing matching `)`
+"f(x, [y\r\n"
+  0:5-0:7 [syntax-error] Unclosed `[`: missing matching `]`
+  0:1-0:7 [syntax-error] Unclosed `(`: missing matching `)`
+"f(\r\n\r\n  # comment\r\n\r\n"
+  0:1-0:2 [syntax-error] Unclosed `(`: missing matching `)`
+"x <- c(1, # tail\r\n\r\n"
+  0:6-0:9 [syntax-error] Unclosed `(`: missing matching `)`
+"if (TRUE) {\r\n  x <-\r\n}\r\n"
+  1:4-1:6 [syntax-error] R code could not be parsed here
+"f <- function() {\r\n  1\r\n}\r\n}\r\n}\r\n"
+  3:0-3:1 [syntax-error] Missing opening `{`
+  4:0-4:1 [syntax-error] Missing opening `{`
+"\u{feff})\r\n"
+  0:1-0:2 [syntax-error] Missing opening `(`
+"z <- \"é漢\"; )\r\n"
+  0:11-0:12 [syntax-error] Missing opening `(`
+"# ünïcödé\r\nz <- \"日本\"; x[[1)]]\r\n"
+  1:15-1:16 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
+  1:16-1:18 [syntax-error] Missing opening `[[`
+"y <- \"😀\"; c(1, 2]\r\n"
+  0:17-0:18 [syntax-error] Mismatched brackets: `(` opened here; close with `)` not `]`.
+"a < b < c\r\n"
+  0:6-0:7 [chained-comparison] R does not support chained comparisons: `a < b < c` is a parse error. Combine separate comparisons with `&&` for scalar conditions (`x > 0 && x < 1`) or `&` for vectorized expressions (`x > 0 & x < 1`).
+"x y\r\n"
+  0:2-0:3 [syntax-error] Unexpected expression: R needs a newline or `;` between two expressions on one line
+"if (x) 1\r\nelse 2\r\n"
+  1:0-1:4 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"if (x) {\r\n  1\r\n}\r\nelse 2\r\n"
+  3:0-3:4 [] In R, 'else' must appear on the same line as the closing '}' of the if block
+"if (x) {1} # note\r\n# more\r\nelse 2\r\n"
+  2:0-2:4 [] In R, 'else' must appear on the same line as the closing '}' of the if block
+"if (x) {1};\r\nelse 2\r\n"
+  1:0-1:4 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"if (x) {1} else 2\r\nelse 3\r\n"
+  1:0-1:4 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"f <- function() {\r\n  if (x) {\r\n    1\r\n  }\r\n  else 2\r\n}\r\n"
+"y <- else\r\nf(else)\r\n"
+  0:5-0:9 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+  1:2-1:6 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"x <- 1\r\nx <- 1\r\nx <- 1\r\nx <- 1\r\nx <- 1\r\n  )\r\n  x[[1)]]\r\n"
+  5:2-5:3 [syntax-error] Missing opening `(`
+  6:6-6:7 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
+  6:7-6:9 [syntax-error] Missing opening `[[`
+"###;
 }
 
 #[cfg(test)]
@@ -19634,77 +19892,73 @@ mod semantic_warning_pipeline_tests {
 /// block R accepts that same binding (verified: `parse(text="{ if (x) {y}\n
 /// else {z} }")` succeeds; the function body `function() { if (x) {y}\nelse
 /// {z} }` runs). Flagging it would be a false positive.
+///
+/// Each `else` is checked from its parent's list of children rather than with
+/// `Node::parent` and the sibling methods, which tree-sitter answers by
+/// searching the parent's children: called for every `else`, they made a file
+/// of `if (x) 1` / `else 2` lines quadratic in its length.
 fn collect_else_newline_errors(node: Node, text: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if node.kind() == "identifier"
-        && node_text(node, text) == "else"
-        && !node.is_error()
-        && let Some(parent) = node.parent()
-        && !parent.is_error()
-    {
-        let mut used_same_line_message = false;
-        let mut prev = node.prev_named_sibling();
-        while let Some(sibling) = prev {
-            if sibling.kind() == "comment" {
-                prev = sibling.prev_named_sibling();
-                continue;
-            }
-            if sibling.kind() == "if_statement"
-                && !if_statement_has_else(sibling)
-                && !has_separator_between(sibling, node, text)
-            {
-                // Only use the brace-specific "same-line as `}`" hint
-                // when the `if`'s body actually has a closing `}`.
-                // For braceless bodies (`if (x) y\nelse z`), fall
-                // through to the orphan message — saying "same line as
-                // `}`" would lie about a brace that isn't there.
-                if let Some(brace_line) = find_closing_brace_line(&sibling, text)
-                    && node.start_position().row > brace_line
-                {
-                    emit_else_newline_diagnostic(node, text, diagnostics);
-                    used_same_line_message = true;
-                }
-            }
-            break;
-        }
-        if !used_same_line_message {
-            emit_orphan_else_diagnostic(node, text, diagnostics);
-        }
-    }
-
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    for (index, &child) in children.iter().enumerate() {
+        if !node.is_error()
+            && child.kind() == "identifier"
+            && node_text(child, text) == "else"
+            && !child.is_error()
+        {
+            check_else(child, &children[..index], text, diagnostics);
+        }
         collect_else_newline_errors(child, text, diagnostics);
     }
 }
 
-/// Returns true if a statement-terminating `;` sits between `prev` and
-/// `next`. tree-sitter-r's `_semicolon` is an anonymous *external* token
-/// that has no visible alias — it does not appear as a sibling node at
-/// all — so we have to look at the source text. To avoid mis-counting a
-/// `;` inside a comment (or any other sibling node's payload), we only
-/// scan the byte ranges *between* siblings, not through them.
-fn has_separator_between(prev: Node, next: Node, text: &str) -> bool {
-    let mut last_end = prev.end_byte();
-    let mut cur = prev.next_sibling();
-    loop {
-        let stop_at = match cur {
-            Some(n) if n.id() != next.id() => n.start_byte(),
-            _ => next.start_byte(),
-        };
-        if let Some(gap) = text.get(last_end..stop_at)
-            && gap.contains(';')
+/// Emit the diagnostic for the `else` identifier `node`, whose earlier
+/// siblings are `before` in order.
+fn check_else(node: Node, before: &[Node], text: &str, diagnostics: &mut Vec<Diagnostic>) {
+    let mut used_same_line_message = false;
+    // The nearest earlier named sibling that is not a comment.
+    let prev = before
+        .iter()
+        .rposition(|sibling| sibling.is_named() && sibling.kind() != "comment");
+    if let Some(prev) = prev {
+        let sibling = before[prev];
+        if sibling.kind() == "if_statement"
+            && !if_statement_has_else(sibling)
+            && !has_separator_between(&before[prev..], node, text)
         {
-            return true;
-        }
-        match cur {
-            Some(n) if n.id() != next.id() => {
-                last_end = n.end_byte();
-                cur = n.next_sibling();
+            // Only use the brace-specific "same-line as `}`" hint
+            // when the `if`'s body actually has a closing `}`.
+            // For braceless bodies (`if (x) y\nelse z`), fall
+            // through to the orphan message — saying "same line as
+            // `}`" would lie about a brace that isn't there.
+            if let Some(brace_line) = find_closing_brace_line(&sibling, text)
+                && node.start_position().row > brace_line
+            {
+                emit_else_newline_diagnostic(node, text, diagnostics);
+                used_same_line_message = true;
             }
-            _ => break,
         }
     }
-    false
+    if !used_same_line_message {
+        emit_orphan_else_diagnostic(node, text, diagnostics);
+    }
+}
+
+/// Returns true if a statement-terminating `;` sits between `siblings[0]` and
+/// `next`, where `siblings` are the consecutive siblings from the first up to
+/// (not including) `next`. tree-sitter-r's `_semicolon` is an anonymous
+/// *external* token that has no visible alias — it does not appear as a
+/// sibling node at all — so we have to look at the source text. To avoid
+/// mis-counting a `;` inside a comment (or any other sibling node's payload),
+/// we only scan the byte ranges *between* siblings, not through them.
+fn has_separator_between(siblings: &[Node], next: Node, text: &str) -> bool {
+    siblings
+        .iter()
+        .zip(siblings[1..].iter().chain(std::iter::once(&next)))
+        .any(|(left, right)| {
+            text.get(left.end_byte()..right.start_byte())
+                .is_some_and(|gap| gap.contains(';'))
+        })
 }
 
 /// Returns true if `if_stmt` (a tree-sitter `if_statement` node) already

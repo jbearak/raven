@@ -2050,3 +2050,75 @@ fn budget_source_5000_case_mismatched_files_in_one_directory_under_cd() {
         .count();
     assert_eq!(mismatches, 5000, "{stdout}");
 }
+
+// ---------------------------------------------------------------------------
+// Many syntax errors
+// ---------------------------------------------------------------------------
+
+/// 1 MB of `)\n`: 500,000 lines, each a stray closer and so a syntax error.
+/// The root has one child per line, so any per-error step that walks the
+/// file or the root's children makes the pass quadratic in the number of
+/// errors. Before the byte-offset line lookups, `raven check` took 4 seconds
+/// at 20,000 lines and 40 at 80,000; at this size it would take about 25
+/// minutes.
+///
+/// `raven check` runs as a child that is killed at the deadline, so a
+/// regression fails within the budget rather than holding CI for minutes.
+/// Every error must still be reported.
+#[test]
+fn budget_check_500000_stray_closers() {
+    const LINES: usize = 500_000;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("closers.R"), ")\n".repeat(LINES)).unwrap();
+    // Package loading off, so the time does not depend on whether R is
+    // installed.
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    let report_path = dir.path().join("report.txt");
+    let deadline = Duration::from_secs_f64(20.0 * ci_factor());
+    let start = Instant::now();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_raven"))
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "--config",
+            "raven.toml",
+            "--color",
+            "never",
+            "--quiet",
+            "closers.R",
+        ])
+        .stdout(std::fs::File::create(&report_path).unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!(
+                "Time budget exceeded for check_500000_stray_closers: still running after {deadline:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let elapsed = start.elapsed();
+    assert_eq!(status.code(), Some(1), "syntax errors fail the check");
+    let report = std::fs::read_to_string(&report_path).unwrap();
+    let stray = report
+        .lines()
+        .filter(|line| line.ends_with("error: Missing opening `(` [syntax-error]"))
+        .count();
+    assert_eq!(stray, LINES, "one diagnostic per line");
+    assert!(
+        report.contains("closers.R:500000:1 error: Missing opening `(` [syntax-error]"),
+        "the last line's error is on its own row"
+    );
+    assert_within_budget("check_500000_stray_closers", elapsed, 10_000);
+}
