@@ -472,6 +472,9 @@ jobs:
   # filter runs all of its budget tests. Its fixtures are self-generated
   # tempdirs, so no checkout is needed. GitHub Actions sets CI=true, which the
   # tests read to apply their relaxation factor (3×) for slower CI hardware.
+  # The tests run one at a time: each measures wall-clock time, and several
+  # run a multi-threaded `raven check`, so running them side by side on the
+  # runner's few cores measures contention, not the code under test.
   time-budgets:
     name: Time-Budget Tests
     needs: build
@@ -494,7 +497,7 @@ jobs:
       - name: Run time-budget tests
         run: |
           chmod +x target/raven-perf-test target/release/raven
-          RAVEN_BIN="$PWD/target/release/raven" target/raven-perf-test
+          RAVEN_BIN="$PWD/target/release/raven" target/raven-perf-test --test-threads=1
 
   # ── Release binary size tracking ───────────────────────────────────────
   binary-size:
