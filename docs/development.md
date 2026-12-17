@@ -1432,7 +1432,20 @@ workspace, outside pruned directories, with a collected extension), through
 `workspace_walk::LinkContainment`; CLI config discovery applies the same rule
 to a linked `raven.toml`/`.lintr`, and a restricted `raven graph` leaves out
 the rows whose call site or directive is in a file containment wouldn't admit
-(an outside `import::from()` module is still read for names). CLI
+(a module reached through such a link is still read for names). Source
+paths also stay inside a restricted workspace: path resolution
+(`path_resolve::resolve_path_rich`) refuses any `source()`, directive,
+`tar_source()`, or `import::from()` target outside the workspace folders before
+probing it, `box_use::path::resolve_local_module` drops outside bases, and path
+completion, Rhino root discovery, and Shiny application discovery stop at the
+workspace folders. All of them ask `workspace_trust::source_boundary`, which
+reads the folders each `WorldState` records in its own
+`WorkspaceFolderRegistration` (`WorldState::register_workspace_folders`) at
+`initialize`, on folder changes, and in the CLI setup. Each caller passes the
+workspace root, so a file in no folder (an open buffer in a removed folder) is
+still confined. The on-demand loaders read stored URIs as they are, so they
+refuse a closed file outside the folders and library paths
+(`WorldState::restricted_read_refused`). CLI
 workspace commands default to trusted. `--untrusted` or [`RAVEN_UNTRUSTED`](cli.md#untrusted-workspaces)
 applies the same restrictions and disables console startup. For `raven --stdio`,
 the client can tighten the startup restriction at initialization but cannot

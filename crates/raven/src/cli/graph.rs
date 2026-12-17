@@ -768,8 +768,9 @@ fn position_sort_key(position: Option<Position>) -> (u8, u32, u32) {
 /// The files whose text the report may quote. Under
 /// [`WorkspaceTrust::Restricted`], those
 /// [`crate::workspace_walk::LinkContainment::admits_named`] admits: an
-/// `import::from()` or `box::use()` module outside the workspace, or reached
-/// through a link the walk refuses, is still read to resolve names, but its
+/// `import::from()` or `box::use()` module reached through a link the walk
+/// refuses is still read to resolve names (one whose path is outside the
+/// workspace is not, see [`crate::workspace_trust`]), but its
 /// `source()` calls, directives, and working directory are its text, so a
 /// restricted report leaves out the rows they make. Trusted: every file.
 struct Quotable<'a> {

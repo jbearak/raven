@@ -55,6 +55,7 @@ pub(crate) struct ShinyExpansion {
 pub(crate) fn discover_shiny_application(
     uri: &Url,
     exclusions: &CompiledWorkspaceExclusions,
+    workspace_root: Option<&Url>,
 ) -> ShinyExpansion {
     if exclusions.is_excluded_uri(uri) {
         return ShinyExpansion::default();
@@ -62,7 +63,7 @@ pub(crate) fn discover_shiny_application(
     let Some(path) = uri.to_file_path().ok() else {
         return ShinyExpansion::default();
     };
-    let Some(application_root) = candidate_application_root(&path) else {
+    let Some(application_root) = candidate_application_root(&path, workspace_root) else {
         return ShinyExpansion::default();
     };
 
@@ -254,7 +255,18 @@ fn canonical_identity_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn candidate_application_root(path: &Path) -> Option<PathBuf> {
+/// The application directory for `path`. In a restricted workspace (found
+/// from `workspace_root`, or else from `path`) a root outside the workspace
+/// folders (the parent of a workspace folder named `R`) is ignored, so its
+/// entry files are never read (see [`crate::workspace_trust`]).
+fn candidate_application_root(path: &Path, workspace_root: Option<&Url>) -> Option<PathBuf> {
+    let root = conventional_application_root(path)?;
+    crate::workspace_trust::source_boundary_for_file(workspace_root, Some(path))
+        .is_none_or(|boundary| boundary.contains(&root))
+        .then_some(root)
+}
+
+fn conventional_application_root(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?;
     if ["app.R", "server.R", "ui.R", "global.R"]
         .iter()
@@ -316,9 +328,12 @@ fn with_conventional_memo<R>(
 /// `DirListingScope` across the opens. Read them all in one scope, then pass
 /// each file's pair to [`seed_application_entries`] inside the scope that opens
 /// it. `None` when `uri` is not a Shiny candidate.
-pub(crate) fn prepare_application_entries(uri: &Url) -> Option<(PathBuf, ApplicationEntries)> {
+pub(crate) fn prepare_application_entries(
+    uri: &Url,
+    workspace_root: Option<&Url>,
+) -> Option<(PathBuf, ApplicationEntries)> {
     let path = uri.to_file_path().ok()?;
-    let root = candidate_application_root(&path)?;
+    let root = candidate_application_root(&path, workspace_root)?;
     let entries = conventional_entries(&root);
     Some((root, ApplicationEntries(entries)))
 }
@@ -525,7 +540,7 @@ mod tests {
     }
 
     fn discover(uri: &Url) -> ShinyExpansion {
-        discover_shiny_application(uri, &CompiledWorkspaceExclusions::default())
+        discover_shiny_application(uri, &CompiledWorkspaceExclusions::default(), None)
     }
 
     fn exclusions(root: &Path, patterns: &[&str]) -> CompiledWorkspaceExclusions {
@@ -631,6 +646,45 @@ mod tests {
             &application,
             Path::new(r"c:\REAL-APP\r\helper.R")
         ));
+    }
+
+    /// A restricted workspace folder named `R` is not a Shiny helper
+    /// directory of its parent, which lies outside: nothing there is read,
+    /// and the outside `server.R` is not offered as the entry to open.
+    #[test]
+    fn restricted_workspace_folder_named_r_has_no_outside_application() {
+        use crate::workspace_trust::{WorkspaceFolderRegistration, WorkspaceTrust};
+        let root = TempDir::new().unwrap();
+        let tree = root.path().canonicalize().unwrap();
+        write(&tree.join("server.R"));
+        write(&tree.join("global.R"));
+        write(&tree.join("R/helper.R"));
+        let helper = uri(&tree.join("R/helper.R"));
+        let trusted = discover(&helper);
+        assert!(trusted.selected_entry.is_some(), "trusted control");
+        assert!(trusted.application_working_directory.is_some());
+
+        let registration = WorkspaceFolderRegistration::new();
+        registration.replace(WorkspaceTrust::Restricted, [&uri(&tree.join("R"))]);
+        let expansion = discover(&helper);
+        assert!(expansion.metadata.is_none(), "{expansion:?}");
+        assert!(expansion.selected_entry.is_none());
+        assert!(expansion.application_working_directory.is_none());
+        assert!(expansion.watch_paths.is_empty());
+        assert!(prepare_application_entries(&helper, None).is_none());
+
+        // A helper in no workspace folder (an open buffer in a removed
+        // folder) is confined through the owning server's root.
+        registration.replace(WorkspaceTrust::Restricted, [&uri(&tree.join("ws"))]);
+        let root = uri(&tree.join("ws"));
+        let expansion = discover_shiny_application(
+            &helper,
+            &CompiledWorkspaceExclusions::default(),
+            Some(&root),
+        );
+        assert!(expansion.application_working_directory.is_none());
+        assert!(prepare_application_entries(&helper, Some(&root)).is_none());
+        assert!(discover(&helper).application_working_directory.is_some());
     }
 
     #[test]
@@ -799,7 +853,8 @@ mod tests {
         write(&root.path().join("R/notes.txt"));
         let exclusions = exclusions(root.path(), &["R/excluded.R"]);
 
-        let expansion = discover_shiny_application(&uri(&root.path().join("app.R")), &exclusions);
+        let expansion =
+            discover_shiny_application(&uri(&root.path().join("app.R")), &exclusions, None);
         assert_eq!(expansion.helpers.len(), MAX_SHINY_HELPERS);
         assert!(!helper_names(&expansion).iter().any(|name| {
             ["directory.R", ".hidden.R", "excluded.R", "notes.txt"].contains(&name.as_str())
@@ -922,7 +977,8 @@ mod tests {
         write(&root.path().join("R/b.R"));
         let exclusions = exclusions(root.path(), &["server.R", "R/_disable_autoload.R", "R/a.R"]);
 
-        let expansion = discover_shiny_application(&uri(&root.path().join("app.R")), &exclusions);
+        let expansion =
+            discover_shiny_application(&uri(&root.path().join("app.R")), &exclusions, None);
         let metadata = expansion.metadata.unwrap();
         assert_eq!(metadata.mode, Some(ShinyApplicationMode::SingleFile));
         assert_eq!(metadata.role, ShinyFileRole::AppEntry);
@@ -942,7 +998,8 @@ mod tests {
         write(&root.path().join("app.R"));
         let exclusions = exclusions(root.path(), &["app.R"]);
 
-        let expansion = discover_shiny_application(&uri(&root.path().join("app.R")), &exclusions);
+        let expansion =
+            discover_shiny_application(&uri(&root.path().join("app.R")), &exclusions, None);
         assert!(expansion.metadata.is_none());
         assert!(expansion.watch_paths.is_empty());
     }
@@ -1047,7 +1104,7 @@ mod tests {
         let discover_all = || -> Vec<Answer> {
             files
                 .iter()
-                .map(|file| answer(discover_shiny_application(&uri(file), &exclusions)))
+                .map(|file| answer(discover_shiny_application(&uri(file), &exclusions, None)))
                 .collect()
         };
         let unscoped = discover_all();
@@ -1060,7 +1117,7 @@ mod tests {
             let _scope = DirListingScope::enter();
             files
                 .iter()
-                .map(|file| prepare_application_entries(&uri(file)))
+                .map(|file| prepare_application_entries(&uri(file), None))
                 .collect()
         };
         for ((file, prepared), unscoped) in files.iter().zip(prepared).zip(&unscoped) {
@@ -1068,7 +1125,7 @@ mod tests {
             let (root, entries) = prepared.expect("every fixture file is a Shiny candidate");
             seed_application_entries(&root, entries);
             assert_eq!(
-                &answer(discover_shiny_application(&uri(file), &exclusions)),
+                &answer(discover_shiny_application(&uri(file), &exclusions, None)),
                 unscoped,
                 "{file:?}"
             );
@@ -1101,7 +1158,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         let helper = uri(&root.path().join("R/h.R"));
         write(&root.path().join("R/h.R"));
-        let (application, entries) = prepare_application_entries(&helper).unwrap();
+        let (application, entries) = prepare_application_entries(&helper, None).unwrap();
         assert_eq!(application, root.path());
         write(&root.path().join("app.R"));
         let mode = || discover(&helper).metadata.unwrap().mode;

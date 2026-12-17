@@ -1521,7 +1521,34 @@ pub fn resolve_base_directory(
 /// below an implicit testthat/testit working-directory anchor can have three:
 /// the anchor-relative directory, the corresponding directory under the
 /// file's own compatibility base, and the workspace-root fallback.
+///
+/// In a restricted workspace a directory outside the workspace folders is
+/// dropped here, before the provider lists it or lets its entries shadow
+/// later bases, so completion never reveals what exists outside (see
+/// [`crate::workspace_trust`]).
 fn resolve_completion_base_directories(
+    context: &FilePathContext,
+    file_uri: &Url,
+    metadata: &CrossFileMetadata,
+    workspace_root: Option<&Url>,
+) -> Vec<PathBuf> {
+    let mut directories =
+        unconfined_completion_base_directories(context, file_uri, metadata, workspace_root);
+    // An untitled buffer has no file path, so its boundary comes from the
+    // root alone (it can still complete `/`-relative paths).
+    let workspace_path = workspace_root.and_then(|url| url.to_file_path().ok());
+    let file_path = file_uri.to_file_path().ok();
+    if let Some(boundary) =
+        crate::workspace_trust::source_boundary(workspace_path.as_deref(), file_path.as_deref())
+    {
+        directories.retain(|directory| boundary.contains(directory));
+    }
+    directories
+}
+
+/// [`resolve_completion_base_directories`] before Restricted Mode's
+/// workspace boundary is applied.
+fn unconfined_completion_base_directories(
     context: &FilePathContext,
     file_uri: &Url,
     metadata: &CrossFileMetadata,
@@ -10569,6 +10596,72 @@ mod file_path_definition_tests {
             resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root)),
             rich.first().cloned()
         );
+    }
+
+    /// In a restricted workspace, completion lists no directory outside the
+    /// workspace and lets no outside entry shadow an inside one: not for a
+    /// `/../` path (also from an untitled buffer), not for an empty prefix
+    /// under a `# raven: cd` above the root, and not for an implicit
+    /// test-directory base that climbs out.
+    #[test]
+    fn restricted_workspace_completion_lists_nothing_outside() {
+        let temp_dir = TempDir::new().unwrap();
+        let tree = temp_dir.path().canonicalize().unwrap();
+        let ws = tree.join("ws");
+        let nested = ws.join("tests/testthat/sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(ws.join("out")).unwrap();
+        fs::create_dir_all(tree.join("out")).unwrap();
+        fs::write(tree.join("out/secret.R"), "").unwrap();
+        let workspace_root = Url::from_file_path(&ws).unwrap();
+        let registration = crate::workspace_trust::WorkspaceFolderRegistration::new();
+        registration.replace(
+            crate::workspace_trust::WorkspaceTrust::Restricted,
+            [&workspace_root],
+        );
+        let cursor = Position::new(0, 8);
+        let source = |partial: &str| FilePathContext::SourceCall {
+            partial_path: partial.to_string(),
+            content_start: cursor,
+            is_sys_source: false,
+        };
+        let main = Url::from_file_path(ws.join("main.R")).unwrap();
+        let untitled = Url::parse("untitled:Untitled-1").unwrap();
+        let mut cd_above_root = CrossFileMetadata::default();
+        cd_above_root.working_directory = Some("..".to_string());
+        let nested_file = Url::from_file_path(nested.join("test-x.R")).unwrap();
+
+        for (file_uri, partial, metadata) in [
+            (&main, "/../", CrossFileMetadata::default()),
+            (&untitled, "/../", CrossFileMetadata::default()),
+            (&main, "", cd_above_root),
+            (&nested_file, "../../../", CrossFileMetadata::default()),
+        ] {
+            let bases = resolve_completion_base_directories(
+                &source(partial),
+                file_uri,
+                &metadata,
+                Some(&workspace_root),
+            );
+            assert!(
+                bases.iter().all(|base| base.starts_with(&ws)),
+                "{file_uri} {partial:?}: lists {bases:?}"
+            );
+        }
+
+        // `ws/tests/testthat/../../..` is the parent of the workspace, whose
+        // `out` must not shadow the workspace's own `out`.
+        let labels: Vec<_> = file_path_completions(
+            &source("../../../"),
+            &nested_file,
+            &CrossFileMetadata::default(),
+            Some(&workspace_root),
+            cursor,
+        )
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+        assert!(labels.contains(&"out".to_string()), "{labels:?}");
     }
 
     #[test]

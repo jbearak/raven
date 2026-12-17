@@ -564,7 +564,7 @@ source("helpers.R")
 
 **Setting**: `raven.crossFile.missingFileSeverity` (default `"warning"`).
 
-An exact optional-source guard, `if (file.exists("path")) source("path")` with the same plain literal path, produces neither `unresolved-source-path` nor `source-path-case-mismatch` when the file is absent. The source still enters the dependency graph and provides symbols when the file exists. Guarded files that exist outside the workspace are still diagnosed.
+An exact optional-source guard, `if (file.exists("path")) source("path")` with the same plain literal path, produces neither `unresolved-source-path` nor `source-path-case-mismatch` when the file is absent. The source still enters the dependency graph and provides symbols when the file exists. Guarded files that exist outside the workspace are still diagnosed. In an [untrusted workspace](cross-file.md#untrusted-workspaces), Raven reports every path outside the workspace, guarded or not, as not read, without checking whether the file exists.
 
 ### `source-path-case-mismatch`
 

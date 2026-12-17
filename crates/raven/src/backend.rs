@@ -19000,9 +19000,13 @@ impl LanguageServer for Backend {
             if !state.workspace_trust.is_trusted() {
                 log::info!(
                     "Workspace is not trusted: ignoring raven.toml executable paths, \
-                     skipping renv activation, and isolating R from the workspace"
+                     skipping renv activation, isolating R from the workspace, and \
+                     reading no source targets outside it"
                 );
             }
+            // Before any source path resolves: the folders bound Restricted
+            // Mode's source-path containment.
+            state.register_workspace_folders();
             state.raw_client_settings = raw_client;
             state.replace_editor_diagnostic_uris(editor_diagnostic_uris);
             apply_project_config_layer(&mut state, project_layer);
@@ -20449,6 +20453,8 @@ impl LanguageServer for Backend {
     /// Reconcile automatic discovery, project configuration, and package
     /// construction authority after workspace folders change.
     async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
+        let folders_removed = !params.event.removed.is_empty();
+        let restricted = !self.state.read().await.workspace_trust.is_trusted();
         let (previous, folders, raw_client) = {
             let mut state = self.state.write().await;
             let previous = ConfigChangeSnapshot::capture(&state);
@@ -20460,6 +20466,7 @@ impl LanguageServer for Backend {
                     state.workspace_folders.push(folder.uri);
                 }
             }
+            state.register_workspace_folders();
             state.begin_discovery_refresh();
             // Removed workspace roots cease to own automatic entries. Preserve
             // only those still consumed from remaining roots or open buffers.
@@ -20493,7 +20500,18 @@ impl LanguageServer for Backend {
                 roots.extend(state.authoritative_revalidation_roots_for_uri(uri));
             }
             let owned = crate::discovery::owned_files(&state.cross_file_graph, roots);
-            for uri in candidates.difference(&owned) {
+            // A restricted workspace reads nothing outside its folders, so a
+            // closed file in a removed folder goes even when a remaining file
+            // sources it; open buffers are re-planned below.
+            let removed: Vec<Url> = if restricted {
+                candidates
+                    .into_iter()
+                    .filter(|uri| !state.documents.contains_key(uri))
+                    .collect()
+            } else {
+                candidates.difference(&owned).cloned().collect()
+            };
+            for uri in &removed {
                 remove_file_from_cross_file_state(&mut state, uri);
             }
             state.recompute_open_neighborhood_pins();
@@ -20503,6 +20521,21 @@ impl LanguageServer for Backend {
                 state.raw_client_settings.clone(),
             )
         };
+        if restricted && folders_removed {
+            // Re-resolve open buffers' sources against the new folders, so
+            // none keeps an edge into a removed one.
+            let source_batch_parents =
+                replay_open_documents_after_workspace_index_apply(&self.state).await;
+            let mut receipts = Vec::new();
+            for parent in source_batch_parents {
+                if let Some(receipt) = self.schedule_open_tar_source_parent_refresh(parent).await {
+                    receipts.push(receipt);
+                }
+            }
+            for receipt in receipts {
+                let _ = receipt.wait(self.routing_tasks.shutdown_token()).await;
+            }
+        }
         let options = self.discovery_options_from_client_settings(&raw_client);
         let layer = folders
             .first()
@@ -21928,7 +21961,7 @@ impl Backend {
     /// fallback scans. Clients without dynamic relative watches retain static
     /// resolution and may forward ordinary watched-file events themselves.
     async fn refresh_box_path_watches(&self) {
-        let (context, folders, previous) = {
+        let (context, folders, previous, trusted) = {
             let state = self.state.read().await;
             if !state.supports_box_path_watches {
                 return;
@@ -21937,10 +21970,13 @@ impl Backend {
                 state.box_search_context(),
                 state.workspace_folders.clone(),
                 state.box_watched_roots.clone(),
+                state.workspace_trust.is_trusted(),
             )
         };
+        // Every root kept below is outside the workspace, which a restricted
+        // workspace never reads modules from, so it watches none.
         let roots = match context.paths() {
-            crate::box_use::search_path::SearchPaths::Known(roots) => roots.clone(),
+            crate::box_use::search_path::SearchPaths::Known(roots) if trusted => roots.clone(),
             _ => Vec::new(),
         };
         let mut roots: Vec<_> = roots
@@ -23704,6 +23740,9 @@ impl Backend {
         log::trace!("On-demand indexing: {}", file_uri);
         {
             let mut state = self.state.write().await;
+            if state.restricted_read_refused(file_uri) {
+                return None;
+            }
             if remove_project_excluded_file_from_cross_file_state(&mut state, file_uri).is_some() {
                 state.recompute_open_neighborhood_pins();
                 return None;
@@ -24259,6 +24298,9 @@ impl Backend {
         );
         {
             let mut state = self.state.write().await;
+            if state.restricted_read_refused(file_uri) {
+                return None;
+            }
             if remove_project_excluded_file_from_cross_file_state(&mut state, file_uri).is_some() {
                 state.recompute_open_neighborhood_pins();
                 return None;
@@ -38440,6 +38482,361 @@ mod project_config_initialize_tests {
         assert_eq!(state.lint_config.line_length, 140, "reload happened");
         assert_eq!(state.workspace_trust, WorkspaceTrust::Restricted);
         assert_eq!(state.cross_file_config.packages_r_path, None);
+    }
+
+    /// An in-process server initialized with `folders` as its workspace
+    /// folders and `trusted` as its trust. Keep the socket alive with it.
+    async fn workspace_server(
+        folders: &[&std::path::Path],
+        trusted: bool,
+    ) -> (tower_lsp::LspService<Backend>, tower_lsp::ClientSocket) {
+        for folder in folders {
+            fs::create_dir_all(folder).unwrap();
+            // `enabled = false` keeps these tests from starting R.
+            fs::write(folder.join("raven.toml"), "[packages]\nenabled = false\n").unwrap();
+        }
+        let (svc, socket) = tower_lsp::LspService::new(Backend::new);
+        svc.inner()
+            .initialize(InitializeParams {
+                workspace_folders: Some(
+                    folders
+                        .iter()
+                        .map(|folder| WorkspaceFolder {
+                            uri: Url::from_file_path(folder).unwrap(),
+                            name: "t".into(),
+                        })
+                        .collect(),
+                ),
+                initialization_options: Some(serde_json::json!({ "workspaceTrusted": trusted })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        (svc, socket)
+    }
+
+    /// Write `file` with `text` and open it in `backend`.
+    async fn open_file(backend: &Backend, file: &std::path::Path, text: &str) -> Url {
+        use tower_lsp::lsp_types::{DidOpenTextDocumentParams, TextDocumentItem};
+        fs::write(file, text).unwrap();
+        let uri = Url::from_file_path(file).unwrap();
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "r".to_string(),
+                    version: 1,
+                    text: text.to_string(),
+                },
+            })
+            .await;
+        uri
+    }
+
+    /// Hover and definition at `position` in `uri`, both rendered as text.
+    async fn hover_and_definition_at(
+        backend: &Backend,
+        uri: &Url,
+        position: Position,
+    ) -> (String, String) {
+        use tower_lsp::lsp_types::{
+            GotoDefinitionParams, HoverParams, TextDocumentIdentifier, TextDocumentPositionParams,
+        };
+        let position = TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position,
+        };
+        let hover = backend
+            .hover(HoverParams {
+                text_document_position_params: position.clone(),
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .map(|hover| serde_json::to_string(&hover.contents).unwrap());
+        let definition = backend
+            .goto_definition(GotoDefinitionParams {
+                text_document_position_params: position,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap();
+        (format!("{hover:?}"), format!("{definition:?}"))
+    }
+
+    /// Hover and definition for `token`, defined only in `../out/secret.R`,
+    /// which `ws/main.R` sources, with the server initialized as `trusted`.
+    async fn hover_and_definition_through_outside_source(trusted: bool) -> (String, String) {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().canonicalize().unwrap();
+        let ws = tree.join("ws");
+        fs::create_dir_all(tree.join("out")).unwrap();
+        fs::write(tree.join("out/secret.R"), "token <- \"s3cr3t-value-123\"\n").unwrap();
+        let (svc, _socket) = workspace_server(&[&ws], trusted).await;
+        let text = "source(\"../out/secret.R\")\nprint(token)\n";
+        let uri = open_file(svc.inner(), &ws.join("main.R"), text).await;
+        hover_and_definition_at(svc.inner(), &uri, Position::new(1, 7)).await
+    }
+
+    /// Restricted Mode does not follow a `source()` path that `..` takes
+    /// outside the workspace: hover and definition never reach that file.
+    /// A trusted workspace still does (a monorepo's `../shared`).
+    #[tokio::test]
+    async fn restricted_workspace_does_not_read_sources_outside_it() {
+        let (hover, definition) = hover_and_definition_through_outside_source(true).await;
+        assert!(
+            hover.contains("s3cr3t-value-123"),
+            "trusted control: {hover}"
+        );
+        assert!(
+            definition.contains("secret.R"),
+            "trusted control: {definition}"
+        );
+
+        let (hover, definition) = hover_and_definition_through_outside_source(false).await;
+        assert!(
+            !hover.contains("s3cr3t"),
+            "restricted hover reached the outside file: {hover}"
+        );
+        assert!(
+            !definition.contains("secret.R"),
+            "restricted definition reached the outside file: {definition}"
+        );
+    }
+
+    /// A folder removed from a restricted workspace is outside it from then
+    /// on: a file in a remaining folder can no longer read it.
+    #[tokio::test]
+    async fn removed_workspace_folder_is_outside_a_restricted_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().canonicalize().unwrap();
+        let (a, b) = (tree.join("a"), tree.join("b"));
+        let (svc, _socket) = workspace_server(&[&a, &b], false).await;
+        fs::write(b.join("x.R"), "token <- \"s3cr3t-value-123\"\n").unwrap();
+        let text = "source(\"../b/x.R\")\nprint(token)\n";
+        let uri = open_file(svc.inner(), &a.join("main.R"), text).await;
+        let (hover, _) = hover_and_definition_at(svc.inner(), &uri, Position::new(1, 7)).await;
+        assert!(
+            hover.contains("s3cr3t-value-123"),
+            "inside control: {hover}"
+        );
+
+        change_workspace_folders(svc.inner(), &[], &[&b]).await;
+        let (hover, definition) =
+            hover_and_definition_at(svc.inner(), &uri, Position::new(1, 7)).await;
+        assert!(!hover.contains("s3cr3t"), "hover after removal: {hover}");
+        assert!(
+            !definition.contains("x.R"),
+            "definition after removal: {definition}"
+        );
+    }
+
+    /// A source target in a folder added to a restricted workspace resolves
+    /// in an open buffer without an edit, graph edge included.
+    #[tokio::test]
+    async fn added_workspace_folder_is_inside_a_restricted_workspace_without_an_edit() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().canonicalize().unwrap();
+        let (a, b) = (tree.join("a"), tree.join("b"));
+        let (svc, _socket) = workspace_server(&[&a], false).await;
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join("x.R"), "token <- \"s3cr3t-value-123\"\n").unwrap();
+        let text = "source(\"../b/x.R\")\nprint(token)\n";
+        let uri = open_file(svc.inner(), &a.join("main.R"), text).await;
+        let (hover, _) = hover_and_definition_at(svc.inner(), &uri, Position::new(1, 7)).await;
+        assert!(!hover.contains("s3cr3t"), "outside control: {hover}");
+        let edge = |state: &WorldState| {
+            let target = Url::from_file_path(b.join("x.R")).unwrap();
+            state
+                .cross_file_graph
+                .get_dependencies(&uri)
+                .iter()
+                .any(|edge| edge.to == target)
+        };
+        assert!(!edge(&*svc.inner().state.read().await), "outside control");
+
+        change_workspace_folders(svc.inner(), &[&b], &[]).await;
+        let (hover, definition) =
+            hover_and_definition_at(svc.inner(), &uri, Position::new(1, 7)).await;
+        assert!(
+            hover.contains("s3cr3t-value-123"),
+            "hover after adding: {hover}"
+        );
+        assert!(
+            definition.contains("x.R"),
+            "definition after adding: {definition}"
+        );
+        assert!(edge(&*svc.inner().state.read().await), "edge after adding");
+    }
+
+    /// An open buffer left in a removed folder lies in no workspace folder,
+    /// yet its `box::use()` modules stay confined like its `source()` paths:
+    /// the owning server is found through its root, not the file.
+    #[tokio::test]
+    async fn open_buffer_in_a_removed_folder_stays_confined() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().canonicalize().unwrap();
+        let (a, b) = (tree.join("a"), tree.join("b"));
+        let (svc, _socket) = workspace_server(&[&a, &b], false).await;
+        fs::write(b.join("mod.R"), "#' @export\nf <- function() 1\n").unwrap();
+        let uri = open_file(svc.inner(), &b.join("main.R"), "box::use(./mod[f])\nf()\n").await;
+        let resolution = |state: &WorldState| {
+            state
+                .get_enriched_metadata(&uri)
+                .and_then(|meta| meta.box_imports.first().cloned())
+                .and_then(|import| import.local_resolution)
+        };
+        assert!(
+            matches!(
+                resolution(&*svc.inner().state.read().await),
+                Some(crate::box_use::LocalModuleResolution::Resolved(_))
+            ),
+            "inside control"
+        );
+
+        change_workspace_folders(svc.inner(), &[], &[&b]).await;
+        assert_eq!(
+            resolution(&*svc.inner().state.read().await),
+            Some(crate::box_use::LocalModuleResolution::Missing)
+        );
+    }
+
+    /// Send `workspace/didChangeWorkspaceFolders` adding `added` and removing
+    /// `removed`.
+    async fn change_workspace_folders(
+        backend: &Backend,
+        added: &[&std::path::Path],
+        removed: &[&std::path::Path],
+    ) {
+        use tower_lsp::lsp_types::{DidChangeWorkspaceFoldersParams, WorkspaceFoldersChangeEvent};
+        let folders = |paths: &[&std::path::Path]| {
+            paths
+                .iter()
+                .map(|path| WorkspaceFolder {
+                    uri: Url::from_file_path(path).unwrap(),
+                    name: "t".into(),
+                })
+                .collect()
+        };
+        backend
+            .did_change_workspace_folders(DidChangeWorkspaceFoldersParams {
+                event: WorkspaceFoldersChangeEvent {
+                    added: folders(added),
+                    removed: folders(removed),
+                },
+            })
+            .await;
+    }
+
+    /// A closed file that no open document reaches resolved a `tar_source()`
+    /// member or `box::use()` module in a folder that is then removed.
+    /// Opening a file that sources it, or the file itself, does not read
+    /// that file again:
+    /// the folder change refreshes the file's resolutions, and the on-demand
+    /// loaders refuse the file anyway (see
+    /// `restricted_on_demand_loaders_read_nothing_outside_the_workspace`).
+    #[tokio::test]
+    async fn stored_resolution_into_a_removed_folder_is_not_read() {
+        for importer in ["targets::tar_source(\"../b\")\n", "box::use(../b/mod)\n"] {
+            let tmp = TempDir::new().unwrap();
+            let tree = tmp.path().canonicalize().unwrap();
+            let (a, b) = (tree.join("a"), tree.join("b"));
+            let (svc, _socket) = workspace_server(&[&a, &b], false).await;
+            fs::write(b.join("mod.R"), "#' @export\ntoken <- 1\n").unwrap();
+            let module = Url::from_file_path(b.join("mod.R")).unwrap();
+            fs::write(a.join("importer.R"), importer).unwrap();
+            let importer_uri = Url::from_file_path(a.join("importer.R")).unwrap();
+            let root = Url::from_file_path(&a).unwrap();
+            // Index it with no open document reaching it.
+            svc.inner().index_file_on_demand(&importer_uri).await;
+            svc.inner()
+                .index_forward_chain(&importer_uri, 10, Some(&root))
+                .await;
+            let indexed = |state: &WorldState| state.workspace_index.enrichment_status(&module);
+            assert!(
+                indexed(&*svc.inner().state.read().await).is_some(),
+                "{importer}: inside control"
+            );
+
+            change_workspace_folders(svc.inner(), &[], &[&b]).await;
+            let text = "source(\"importer.R\")\n";
+            open_file(svc.inner(), &a.join("other.R"), text).await;
+            open_file(svc.inner(), &a.join("importer.R"), importer).await;
+            assert_eq!(
+                indexed(&*svc.inner().state.read().await),
+                None,
+                "{importer}: the removed folder's file was read again"
+            );
+        }
+    }
+
+    /// The on-demand loaders read no closed file outside a restricted
+    /// workspace's folders, whatever URI a stored resolution hands them, but
+    /// still read one in a library path (a `source(system.file())` target).
+    #[tokio::test]
+    async fn restricted_on_demand_loaders_read_nothing_outside_the_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().canonicalize().unwrap();
+        let ws = tree.join("ws");
+        let (svc, _socket) = workspace_server(&[&ws], false).await;
+        let backend = svc.inner();
+        for dir in ["out", "lib/pkg"] {
+            fs::create_dir_all(tree.join(dir)).unwrap();
+            fs::write(tree.join(dir).join("x.R"), "token <- 1\n").unwrap();
+        }
+        let mut library = crate::package_library::PackageLibrary::new_empty();
+        library.set_lib_paths(vec![tree.join("lib")]);
+        backend.state.write().await.package_library = std::sync::Arc::new(library);
+        let outside = Url::from_file_path(tree.join("out/x.R")).unwrap();
+        let installed = Url::from_file_path(tree.join("lib/pkg/x.R")).unwrap();
+
+        assert!(backend.index_file_on_demand(&outside).await.is_none());
+        assert!(
+            backend
+                .index_file_on_demand_with_inherited_wd_and_effect_sink(&outside, &ws, None)
+                .await
+                .is_none()
+        );
+        let state = backend.state.read().await;
+        assert_eq!(state.workspace_index.enrichment_status(&outside), None);
+        drop(state);
+        assert!(backend.index_file_on_demand(&installed).await.is_some());
+    }
+
+    /// Two servers in one process keep their own boundaries: a restricted
+    /// server is not lent a trusted server's folder, and a trusted server
+    /// whose folder contains the restricted one is not confined by it.
+    #[tokio::test]
+    async fn in_process_servers_keep_their_own_workspace_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().canonicalize().unwrap();
+        let restricted_ws = tree.join("r");
+        let (restricted, _restricted_socket) = workspace_server(&[&restricted_ws], false).await;
+        let (trusted, _trusted_socket) = workspace_server(&[&tree], true).await;
+        fs::create_dir_all(tree.join("out")).unwrap();
+        fs::write(tree.join("out/secret.R"), "token <- \"s3cr3t-value-123\"\n").unwrap();
+        let text = "source(\"../out/secret.R\")\nprint(token)\n";
+
+        // The trusted server follows `..` from a file inside the restricted
+        // server's folder.
+        let uri = open_file(trusted.inner(), &restricted_ws.join("main.R"), text).await;
+        let (hover, _) = hover_and_definition_at(trusted.inner(), &uri, Position::new(1, 7)).await;
+        assert!(
+            hover.contains("s3cr3t-value-123"),
+            "trusted server: {hover}"
+        );
+
+        // The restricted server does not, though the target is inside the
+        // trusted server's folder.
+        let uri = open_file(restricted.inner(), &restricted_ws.join("main.R"), text).await;
+        let (hover, definition) =
+            hover_and_definition_at(restricted.inner(), &uri, Position::new(1, 7)).await;
+        assert!(!hover.contains("s3cr3t"), "restricted server: {hover}");
+        assert!(
+            !definition.contains("secret.R"),
+            "restricted server: {definition}"
+        );
     }
 
     #[tokio::test]

@@ -24,6 +24,9 @@ pub(crate) fn enrich_local_imports(
         };
         let requested = requested_path(path, directory.as_deref());
         import.local_resolution = Some(match context.as_ref() {
+            Some(context) if outside_restricted_workspace(&requested, context) => {
+                LocalScriptResolution::Missing
+            }
             Some(context) => {
                 let context = import_path_context(&requested, context);
                 let outcome = resolve_source_path_rich(&requested, &context);
@@ -105,6 +108,19 @@ fn import_path_context(path: &str, context: &PathContext) -> PathContext {
         context.workspace_root = Some(PathBuf::from(std::path::MAIN_SEPARATOR.to_string()));
     }
     context
+}
+
+/// Whether Restricted Mode refuses the absolute module path `path`. The
+/// resolver anchors an absolute path at `/` (see [`import_path_context`]),
+/// which names no workspace, so the boundary is judged on the importing
+/// file's own context, whose root finds the owning server even for a file in
+/// no workspace folder.
+fn outside_restricted_workspace(path: &str, context: &PathContext) -> bool {
+    Path::new(path).is_absolute()
+        && context.source_boundary().is_some_and(|boundary| {
+            crate::cross_file::path_resolve::normalize_path_public(Path::new(path))
+                .is_none_or(|path| !boundary.contains(&path))
+        })
 }
 
 fn candidate_paths(path: &str, context: &PathContext) -> Vec<PathBuf> {
@@ -190,6 +206,42 @@ mod tests {
         enrich_local_imports(&importer, &snapshot, &mut metadata.import_calls, None);
         assert!(matches!(
             metadata.import_calls[0].local_resolution,
+            Some(LocalScriptResolution::Resolved(_))
+        ));
+    }
+
+    /// An absolute module path is anchored at `/`, so the owning restricted
+    /// server is found from the importing file's root: a file in no
+    /// workspace folder (an open buffer in a removed folder) is still
+    /// confined.
+    #[test]
+    fn restricted_absolute_module_from_a_file_in_no_folder_is_not_read() {
+        use crate::workspace_trust::{WorkspaceFolderRegistration, WorkspaceTrust};
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().canonicalize().unwrap();
+        let ws = Url::from_file_path(tree.join("ws")).unwrap();
+        let registration = WorkspaceFolderRegistration::new();
+        registration.replace(WorkspaceTrust::Restricted, [&ws]);
+        std::fs::create_dir_all(tree.join("out")).unwrap();
+        let module = tree.join("out/imp.R");
+        std::fs::write(&module, "g <- 1\n").unwrap();
+        let importer = Url::from_file_path(tree.join("removed/main.R")).unwrap();
+        let resolve = |root: Option<&Url>| {
+            let mut metadata = crate::cross_file::CrossFileMetadata::default();
+            metadata
+                .import_calls
+                .push(local_call(module.to_str().unwrap()));
+            let snapshot = metadata.clone();
+            enrich_local_imports(&importer, &snapshot, &mut metadata.import_calls, root);
+            metadata.import_calls.remove(0).local_resolution
+        };
+        assert!(matches!(
+            resolve(Some(&ws)),
+            Some(LocalScriptResolution::Missing)
+        ));
+        // Without the root no owner is found; callers always pass it.
+        assert!(matches!(
+            resolve(None),
             Some(LocalScriptResolution::Resolved(_))
         ));
     }
