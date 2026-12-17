@@ -3770,7 +3770,7 @@ mod tests {
     fn workspace_package_probes_share_one_file_budget() {
         let dir = cyclic_workspace(6);
         let code = "library(pacman)\nsource(\"f0.R\")\n".to_owned()
-            + &"p_load(firstpkg)\n".repeat(60)
+            + &"p_load(firstpkg)\n".repeat(120)
             + "p_load(lastpkg)\n";
         std::fs::write(dir.path().join("main.R"), code).unwrap();
         let names =
