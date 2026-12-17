@@ -339,6 +339,128 @@ pub fn encoding_diagnostic(offset: usize, byte: u8) -> Diagnostic {
     }
 }
 
+/// Make repository text safe to write to a terminal: every control character
+/// except tab (C0 `U+0000`–`U+001F`, DEL `U+007F`, and C1 `U+0080`–`U+009F`,
+/// i.e. `char::is_control`) becomes its visible Rust escape, `\u{1b}`,
+/// `\u{7}`, `\u{9b}`, one form for all of them. Line breaks are escaped too
+/// (`\u{a}`, `\u{d}`), because the text is one field of a line Raven
+/// composes: a diagnostic's message, path, or rule, or a path in a graph row.
+/// Other characters, backslash included, pass through unchanged.
+///
+/// Raw, such bytes drive the reader's terminal: an R identifier holding
+/// `ESC ] 0 ; ... BEL` sets the window title, `ESC ] 8 ;;` plants a hyperlink,
+/// `ESC [ 2 J` clears the screen and hides the findings above it. Escape each
+/// repository-controlled field before Raven adds its own styling (see
+/// [`colorize_level`]), never the finished line, so Raven's colors survive.
+/// `json` and `sarif` don't use this: their serializer escapes C0 itself and
+/// the strings stay exact.
+pub(crate) fn escape_controls(text: &str) -> std::borrow::Cow<'_, str> {
+    escape_controls_except(text, &['\t'])
+}
+
+/// [`escape_controls`] for a block Raven composed across several lines, which
+/// today is only the `raven check` footer: `\n` is kept so the block keeps its
+/// layout; every other control but tab, `\r` included, is escaped.
+///
+/// This is a second line of defense, not the escaping itself. A `\n` the
+/// repository supplies would survive it and start a line of its own (a
+/// `::error` workflow command at column 0, say), so every repository value in
+/// the block must already have gone through [`escape_controls`] when the block
+/// was composed. A one-line message never uses this.
+pub(crate) fn escape_controls_in_block(text: &str) -> std::borrow::Cow<'_, str> {
+    escape_controls_except(text, &['\t', '\n'])
+}
+
+fn escape_controls_except<'a>(text: &'a str, keep: &[char]) -> std::borrow::Cow<'a, str> {
+    let escaped = |c: char| c.is_control() && !keep.contains(&c);
+    if !text.chars().any(escaped) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if escaped(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// `eprintln!` for the CLI's one-line notes, warnings, and errors on stderr:
+/// the formatted line goes through [`escape_controls`], so a path, config key,
+/// or package name taken from the repository can't write a terminal control
+/// sequence or, with a `\n`, start a line of its own. Every message printed
+/// through it is one line; a multi-line block escapes its repository values
+/// field by field and prints with [`escape_controls_in_block`] instead.
+macro_rules! eprintln_escaped {
+    ($($arg:tt)*) => {
+        eprintln!(
+            "{}",
+            $crate::cli::shared::escape_controls(&format!($($arg)*))
+        )
+    };
+}
+pub(crate) use eprintln_escaped;
+
+/// Install the CLI's logger: `env_logger` configured from `RUST_LOG` as
+/// before, but each record's message goes through `escape_controls` first.
+/// A log record is one line, and messages such as the package-database load
+/// notes carry repository text (a package name in `.raven/packages.json`).
+/// The LSP (`--stdio`) keeps plain `env_logger`: its stderr goes to the
+/// editor's log, not a terminal.
+pub fn init_cli_logger() {
+    // Escape in the formatter, after `RUST_LOG` (including any `/regex`
+    // filter) has matched the original message.
+    env_logger::Builder::from_default_env()
+        .format(|buf, record| {
+            let escaped = escape_controls(&record.args().to_string()).into_owned();
+            env_logger::fmt::ConfigurableFormat::default().format(
+                buf,
+                &log::Record::builder()
+                    .args(format_args!("{escaped}"))
+                    .metadata(record.metadata().clone())
+                    .module_path(record.module_path())
+                    .file(record.file())
+                    .line(record.line())
+                    .build(),
+            )
+        })
+        .init();
+}
+
+/// The text `raven` prints on stderr when a subcommand returns an error to
+/// `main`: the layout Rust prints for `main`'s `Err` (`Error: {err:?}`), with
+/// the message and each cause escaped by `escape_controls`. The message can
+/// carry repository text (a duplicate package name in `.raven/packages.json`,
+/// a path), so it gets the same treatment as every other one-line message.
+pub fn render_cli_error(err: &anyhow::Error) -> String {
+    let mut out = format!("Error: {}", escape_controls(&err.to_string()));
+    let causes: Vec<String> = err
+        .chain()
+        .skip(1)
+        .map(|cause| escape_controls(&cause.to_string()).into_owned())
+        .collect();
+    match causes.as_slice() {
+        [] => {}
+        [only] => {
+            out.push_str("\n\nCaused by:\n    ");
+            out.push_str(only);
+        }
+        many => {
+            out.push_str("\n\nCaused by:");
+            for (i, cause) in many.iter().enumerate() {
+                out.push_str(&format!("\n    {i}: {cause}"));
+            }
+        }
+    }
+    let backtrace = err.backtrace();
+    if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+        out.push_str(&format!("\n\nStack backtrace:\n{backtrace}"));
+    }
+    out
+}
+
 /// Wrap a severity word in a minimal ANSI style span when `use_color` is set,
 /// returning it unchanged otherwise. Only the severity word is colorized (per
 /// the design); the path, location, message, and `[rule]` stay uncolored so the
@@ -418,14 +540,16 @@ fn print_text(diags: &[(PathBuf, Diagnostic)], root: &Path, quiet: bool, use_col
             Some(NumberOrString::String(s)) => s.as_str(),
             _ => "",
         };
+        // Escape the repository's text field by field, before the severity
+        // word gets Raven's own color (see `escape_controls`).
         println!(
             "{}:{}:{} {}: {} [{}]",
-            rel.display(),
+            escape_controls(&rel.display().to_string()),
             line,
             col,
             colorize_level(level, use_color),
-            d.message,
-            rule
+            escape_controls(&d.message),
+            escape_controls(rule)
         );
     }
     if !quiet {
@@ -536,6 +660,41 @@ mod tests {
             severity: Some(severity),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn escape_controls_writes_c0_del_and_c1_as_unicode_escapes() {
+        assert_eq!(
+            escape_controls("foo\u{1b}]0;title\u{7}bar"),
+            "foo\\u{1b}]0;title\\u{7}bar"
+        );
+        assert_eq!(escape_controls("\u{1b}[2J"), "\\u{1b}[2J");
+        assert_eq!(escape_controls("a\u{0}b\u{7f}c"), "a\\u{0}b\\u{7f}c");
+        // C1: U+0080, U+009B (CSI), U+009F; U+00A0 is not a control.
+        assert_eq!(
+            escape_controls("\u{80}\u{9b}\u{9f}\u{a0}"),
+            "\\u{80}\\u{9b}\\u{9f}\u{a0}"
+        );
+        assert_eq!(escape_controls("a\nb\rc"), "a\\u{a}b\\u{d}c");
+    }
+
+    #[test]
+    fn escape_controls_keeps_tab_backslash_and_plain_text_borrowed() {
+        assert_eq!(escape_controls("a\tb"), "a\tb");
+        for plain in ["main.R", r"C:\work\a.R", "`x y` is not defined", "é漢字"] {
+            assert!(matches!(
+                escape_controls(plain),
+                std::borrow::Cow::Borrowed(s) if s == plain
+            ));
+        }
+    }
+
+    #[test]
+    fn escape_controls_in_block_keeps_line_breaks_only() {
+        assert_eq!(
+            escape_controls_in_block("note:\n  pkg\u{1b}[2J\r\tx\u{9b}"),
+            "note:\n  pkg\\u{1b}[2J\\u{d}\tx\\u{9b}"
+        );
     }
 
     #[test]

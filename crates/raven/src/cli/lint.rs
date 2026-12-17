@@ -7,8 +7,8 @@ use tower_lsp::lsp_types::Diagnostic;
 
 use crate::cli::shared::{
     ColorChoice, EXIT_LINT_FAILED, EXIT_OK, EXIT_OPERATOR_ERROR, OutputFormat, SeverityLevel,
-    absolute_path, encoding_diagnostic, is_chunk_file, is_r_file, parse_color_choice,
-    parse_output_format, parse_severity_level, render, resolve_color_from_env,
+    absolute_path, encoding_diagnostic, eprintln_escaped, is_chunk_file, is_r_file,
+    parse_color_choice, parse_output_format, parse_severity_level, render, resolve_color_from_env,
 };
 
 #[derive(Debug, PartialEq, Clone)]
@@ -154,7 +154,7 @@ fn resolve_lint_config_with_options(
         return match crate::config_file::load_explicit_config_from_base(cwd, explicit) {
             Some((explicit_abs, l)) => {
                 for w in l.warnings {
-                    eprintln!("{w}");
+                    eprintln_escaped!("{w}");
                 }
                 let is_lintr = crate::config_file::ConfigFileKind::is_lintr_path(&explicit_abs);
                 // `raven.toml` and project-local `.lintr` files are
@@ -194,7 +194,7 @@ fn resolve_lint_config_with_options(
                 Ok((root, Some(l.settings), lintr_discovered))
             }
             None => {
-                eprintln!("raven lint: failed to load --config {}", explicit.display());
+                eprintln_escaped!("raven lint: failed to load --config {}", explicit.display());
                 Err(EXIT_OPERATOR_ERROR)
             }
         };
@@ -207,7 +207,7 @@ fn resolve_lint_config_with_options(
             warnings,
         } => {
             for w in warnings {
-                eprintln!("{w}");
+                eprintln_escaped!("{w}");
             }
             // A discovered `.lintr` opts into linting only when it expresses
             // linting config; a blank/empty one must not (shared policy with the
@@ -217,7 +217,7 @@ fn resolve_lint_config_with_options(
             Ok((root, Some(settings), lintr_discovered))
         }
         crate::config_file::DiscoveredLoad::LoadFailed { path } => {
-            eprintln!("raven lint: failed to load {}", path.display());
+            eprintln_escaped!("raven lint: failed to load {}", path.display());
             Err(EXIT_OPERATOR_ERROR)
         }
         crate::config_file::DiscoveredLoad::None => Ok((cwd.to_path_buf(), None, false)),
@@ -228,7 +228,7 @@ pub fn run(args: LintArgs) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("raven lint: cannot read current directory: {e}");
+            eprintln_escaped!("raven lint: cannot read current directory: {e}");
             return EXIT_OPERATOR_ERROR;
         }
     };
@@ -285,7 +285,7 @@ fn run_with_cwd_and_options(
                 &exclusions,
             );
             for (path, error) in errors {
-                eprintln!("raven lint: cannot read dir {}: {error}", path.display());
+                eprintln_escaped!("raven lint: cannot read dir {}: {error}", path.display());
                 operator_error = true;
             }
         } else {
@@ -378,7 +378,7 @@ fn walk(
         let text = match crate::state::read_source(path) {
             Ok(t) => t,
             Err(crate::state::SourceReadError::Io(e)) => {
-                eprintln!("raven lint: cannot read {}: {e}", path.display());
+                eprintln_escaped!("raven lint: cannot read {}: {e}", path.display());
                 *operator_error = true;
                 return;
             }
@@ -452,7 +452,7 @@ fn walk(
         let entries = match std::fs::read_dir(path) {
             Ok(it) => it,
             Err(e) => {
-                eprintln!("raven lint: cannot read dir {}: {e}", path.display());
+                eprintln_escaped!("raven lint: cannot read dir {}: {e}", path.display());
                 *operator_error = true;
                 return;
             }
@@ -473,7 +473,7 @@ fn walk(
             );
         }
     } else {
-        eprintln!("raven lint: path does not exist: {}", path.display());
+        eprintln_escaped!("raven lint: path does not exist: {}", path.display());
         *operator_error = true;
     }
 }

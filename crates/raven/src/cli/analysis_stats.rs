@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
+use crate::cli::shared::eprintln_escaped;
 use crate::cross_file;
 use crate::parser_pool;
 use crate::perf::TimingGuard;
@@ -368,12 +369,12 @@ fn discover_r_files(root: &Path) -> Vec<(PathBuf, String)> {
             warnings,
         } => {
             for warning in warnings {
-                eprintln!("{warning}");
+                eprintln_escaped!("{warning}");
             }
             (path.parent().unwrap_or(root).to_path_buf(), settings)
         }
         crate::config_file::DiscoveredLoad::LoadFailed { path } => {
-            eprintln!(
+            eprintln_escaped!(
                 "raven analysis-stats: failed to load {}; using default discovery settings",
                 path.display()
             );

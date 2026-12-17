@@ -36,7 +36,8 @@ use crate::cli::check::{
 };
 use crate::cli::graph::{display_fs_path, display_path};
 use crate::cli::shared::{
-    EXIT_OK, EXIT_OPERATOR_ERROR, absolute_path, is_r_file, output_failed, stdout_writer,
+    EXIT_OK, EXIT_OPERATOR_ERROR, absolute_path, eprintln_escaped, is_r_file, output_failed,
+    stdout_writer,
 };
 use crate::workspace_trust::WorkspaceTrust;
 
@@ -129,7 +130,7 @@ pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(path) => path,
         Err(e) => {
-            eprintln!("raven parse: cannot read current directory: {e}");
+            eprintln_escaped!("raven parse: cannot read current directory: {e}");
             return EXIT_OPERATOR_ERROR;
         }
     };
@@ -154,7 +155,7 @@ pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
         Err(code) => return code,
     };
     for note in &prepared.startup_notes {
-        eprintln!("{note}");
+        eprintln_escaped!("{note}");
     }
     // The rest of `raven check`'s setup before it resolves names: package-mode
     // data loaded through R, and the attached packages' exports warmed. Unlike
@@ -269,7 +270,7 @@ fn requests(files: &[PathBuf], root: &Path, prepared: &PreparedWorkspace) -> (Ve
                 &exclusions,
             );
             for (dir, error) in errors {
-                eprintln!("raven parse: cannot read dir {}: {error}", dir.display());
+                eprintln_escaped!("raven parse: cannot read dir {}: {error}", dir.display());
                 unlisted = true;
             }
             let mut found: Vec<Request> = walked

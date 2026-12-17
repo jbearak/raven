@@ -7,7 +7,9 @@
 //! call sites Raven detected and dropped, with the reason it recorded.
 //!
 //! `--format json` is the contract (`schema_version` 1; see `docs/cli.md`).
-//! `--format text` renders the same model for people and may change.
+//! `--format text` renders the same model for people and may change; it
+//! writes the repository's control characters as visible escapes (see
+//! `cli::shared::escape_controls`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,7 +20,9 @@ use tower_lsp::lsp_types::Url;
 use crate::cli::check::{
     PreparedWorkspace, WorkspaceSetup, prepare_workspace, resolve_workspace_root,
 };
-use crate::cli::shared::{EXIT_OK, EXIT_OPERATOR_ERROR, stdout_writer, write_output};
+use crate::cli::shared::{
+    EXIT_OK, EXIT_OPERATOR_ERROR, eprintln_escaped, escape_controls, stdout_writer, write_output,
+};
 use crate::cross_file::dependency::DependencyEdge;
 use crate::cross_file::dependency::DependencyEdgeKind;
 use crate::cross_file::dependency::export::TracedGraph;
@@ -123,7 +127,7 @@ pub async fn run(args: GraphArgs, trust: WorkspaceTrust) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(path) => path,
         Err(e) => {
-            eprintln!("raven graph: cannot read current directory: {e}");
+            eprintln_escaped!("raven graph: cannot read current directory: {e}");
             return EXIT_OPERATOR_ERROR;
         }
     };
@@ -171,7 +175,7 @@ pub(crate) async fn build_graph_report(
     })
     .await?;
     for note in &prepared.startup_notes {
-        eprintln!("{note}");
+        eprintln_escaped!("{note}");
     }
     Ok(report_from_prepared(&prepared, &root))
 }
@@ -1113,9 +1117,9 @@ pub(crate) fn render_text(report: &GraphReport) -> String {
         }
         out.push_str(&format!(
             "{}:{} -> {} ({})\n",
-            edge.caller,
+            escape_controls(&edge.caller),
             position,
-            edge.target,
+            escape_controls(&edge.target),
             details.join(", ")
         ));
     }
@@ -1129,9 +1133,9 @@ pub(crate) fn render_text(report: &GraphReport) -> String {
                 .unwrap_or_default();
             out.push_str(&format!(
                 "{}:{} {} ({})\n",
-                row.caller,
+                escape_controls(&row.caller),
                 text_position(row.position),
-                what,
+                escape_controls(&what),
                 row.reason
             ));
         }
@@ -1139,7 +1143,7 @@ pub(crate) fn render_text(report: &GraphReport) -> String {
     if !report.warnings.is_empty() {
         out.push_str("\nWarnings:\n");
         for warning in &report.warnings {
-            out.push_str(&format!("{warning}\n"));
+            out.push_str(&format!("{}\n", escape_controls(warning)));
         }
     }
     out.push_str(&format!(

@@ -21,9 +21,10 @@ use tower_lsp::lsp_types::{Diagnostic, Url};
 
 use crate::cli::shared::{
     ColorChoice, EXIT_LINT_FAILED, EXIT_OK, EXIT_OPERATOR_ERROR, OutputFormat, SeverityLevel,
-    absolute_path, collect_check_target_paths_with_exclusions, encoding_diagnostic, is_chunk_file,
-    is_jags_file, is_r_file, is_stan_file, parse_color_choice, parse_output_format,
-    parse_severity_level, render, resolve_color_from_env,
+    absolute_path, collect_check_target_paths_with_exclusions, encoding_diagnostic,
+    eprintln_escaped, escape_controls, escape_controls_in_block, is_chunk_file, is_jags_file,
+    is_r_file, is_stan_file, parse_color_choice, parse_output_format, parse_severity_level, render,
+    resolve_color_from_env,
 };
 use crate::handlers::MissingFileChecks;
 use crate::workspace_trust::WorkspaceTrust;
@@ -444,7 +445,7 @@ pub async fn run(args: CheckArgs, trust: WorkspaceTrust) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("raven check: cannot read current directory: {e}");
+            eprintln_escaped!("raven check: cannot read current directory: {e}");
             return EXIT_OPERATOR_ERROR;
         }
     };
@@ -486,7 +487,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
         Err(code) => return code,
     };
     for note in startup_notes {
-        eprintln!("{note}");
+        eprintln_escaped!("{note}");
     }
 
     // CI default: suppress generic missing-package diagnostics because CI
@@ -565,7 +566,14 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
     // `text`, where a merged terminal/CI consumer would otherwise interleave
     // them with the findings; stderr for json/sarif, which reserve stdout for
     // the machine document). See `footer_stream`.
-    let mut footer = db_load_notes;
+    // The footer is a block Raven composes across several lines, so each
+    // repository value in it (a path or package name in a load note, a package
+    // name, an NSE callee or formal) is escaped where the note is built, `\n`
+    // included; the block print below then keeps Raven's own line breaks.
+    let mut footer: Vec<String> = db_load_notes
+        .iter()
+        .map(|note| escape_controls(note).into_owned())
+        .collect();
     if !missing_export_metadata_packages.is_empty() {
         footer.push(format_missing_export_metadata_warning(
             &missing_export_metadata_packages,
@@ -602,10 +610,10 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
                 // Lock + flush so the footer lands after the diagnostics already
                 // written by `render` and is fully drained before process exit.
                 let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{body}");
+                let _ = writeln!(out, "{}", escape_controls_in_block(&body));
                 let _ = out.flush();
             }
-            FooterStream::Stderr => eprintln!("{body}"),
+            FooterStream::Stderr => eprintln!("{}", escape_controls_in_block(&body)),
         }
     }
 
@@ -653,7 +661,7 @@ fn build_indexed_state(
         trace_graph: false,
     })?;
     for note in notes {
-        eprintln!("{note}");
+        eprintln_escaped!("{note}");
     }
     Ok(state)
 }
@@ -673,14 +681,14 @@ pub(crate) fn resolve_workspace_root(
     };
     let root = std::fs::canonicalize(&abs_workspace).unwrap_or(abs_workspace);
     if !root.is_dir() {
-        eprintln!(
+        eprintln_escaped!(
             "{command}: workspace is not a directory: {}",
             root.display()
         );
         return Err(EXIT_OPERATOR_ERROR);
     }
     let Ok(workspace_url) = Url::from_file_path(&root) else {
-        eprintln!("{command}: invalid workspace path: {}", root.display());
+        eprintln_escaped!("{command}: invalid workspace path: {}", root.display());
         return Err(EXIT_OPERATOR_ERROR);
     };
     Ok((root, workspace_url))
@@ -997,7 +1005,7 @@ fn resolve_project_config_for(
     // settings with the config path they came from.
     let loaded = |warnings: Vec<String>, settings: serde_json::Value, path: PathBuf| {
         for w in warnings {
-            eprintln!("{w}");
+            eprintln_escaped!("{w}");
         }
         Ok((Some(settings), Some(path)))
     };
@@ -1008,7 +1016,7 @@ fn resolve_project_config_for(
         ) {
             Some((explicit_abs, l)) => loaded(l.warnings, l.settings, explicit_abs),
             None => {
-                eprintln!("{command}: failed to load --config {}", explicit.display());
+                eprintln_escaped!("{command}: failed to load --config {}", explicit.display());
                 Err(EXIT_OPERATOR_ERROR)
             }
         };
@@ -1023,7 +1031,7 @@ fn resolve_project_config_for(
             warnings,
         } => loaded(warnings, settings, path),
         crate::config_file::DiscoveredLoad::LoadFailed { path } => {
-            eprintln!("{command}: failed to load {}", path.display());
+            eprintln_escaped!("{command}: failed to load {}", path.display());
             Err(EXIT_OPERATOR_ERROR)
         }
         crate::config_file::DiscoveredLoad::None => Ok((None, None)),
@@ -1067,7 +1075,7 @@ async fn maybe_init_r(
 ) -> (crate::package_library::ShippedDbLoad, Vec<String>) {
     let (shipped_db_load, load_notes, degraded_note, _) = init_r(state, root).await;
     if let Some(note) = degraded_note {
-        eprintln!("raven check: {note}");
+        eprintln_escaped!("raven check: {note}");
     }
     (shipped_db_load, load_notes)
 }
@@ -1707,7 +1715,11 @@ fn format_missing_export_metadata_warning(
     names.dedup();
     let n = names.len();
     names.truncate(8);
-    let names = names.join(", ");
+    let names = names
+        .iter()
+        .map(|name| escape_controls(name))
+        .collect::<Vec<_>>()
+        .join(", ");
 
     // Count-aware nouns/pronouns so a single package reads naturally.
     let (noun, obj, inst) = if n == 1 {
@@ -1840,7 +1852,14 @@ fn format_nse_hint_footer(diags: &[(PathBuf, Diagnostic)]) -> Option<String> {
     for (_, d) in diags {
         if let Some(hint) = crate::diagnostic_code::undefined_variable_nse_hint(&d.data) {
             count += 1;
-            hints.push(hint);
+            // Escape the repository's callee and formal here, field by field:
+            // a positional suggestion is two directives joined by Raven's own
+            // `\n`, which must survive.
+            hints.push(crate::diagnostic_code::NseHint {
+                callee: escape_controls(&hint.callee).into_owned(),
+                dir: escape_controls(&hint.dir).into_owned(),
+                formal: hint.formal.map(|f| escape_controls(&f).into_owned()),
+            });
         }
     }
     if count == 0 {
@@ -2106,7 +2125,7 @@ async fn collect_target_diagnostics(
     // is preserved verbatim, so behavior for these is unchanged.
     for path in targets {
         let Ok(uri) = Url::from_file_path(path) else {
-            eprintln!(
+            eprintln_escaped!(
                 "raven check: cannot convert path to URL: {}",
                 path.display()
             );
@@ -2137,7 +2156,7 @@ async fn collect_target_diagnostics(
         let text = match crate::state::read_source(path) {
             Ok(t) => t,
             Err(crate::state::SourceReadError::Io(e)) => {
-                eprintln!("raven check: cannot read {}: {e}", path.display());
+                eprintln_escaped!("raven check: cannot read {}: {e}", path.display());
                 operator_error = true;
                 continue;
             }
@@ -2226,7 +2245,7 @@ fn collect_report_targets_with_exclusions(
                 }
                 // Other file types: silently ignored, matching lint's walk.
             } else {
-                eprintln!("raven check: path does not exist: {}", p.display());
+                eprintln_escaped!("raven check: path does not exist: {}", p.display());
                 *operator_error = true;
             }
         }
@@ -2525,6 +2544,56 @@ mod tests {
                 && footer
                     .contains("https://github.com/jbearak/raven/blob/main/docs/diagnostics.md"),
             "docs URLs present: {footer}"
+        );
+    }
+
+    /// The footer is a block Raven composes, so its own line breaks stay, but
+    /// a callee or formal from the repository is escaped field by field: a
+    /// `\n` in it must not start a line (a `::error` workflow command).
+    #[test]
+    fn nse_footer_escapes_repository_callee_and_formal() {
+        let footer = super::format_nse_hint_footer(&[
+            nse_diag("evil\n::error::callee\u{1b}[2J", None),
+            nse_diag("g", Some("x\n::error::formal")),
+        ])
+        .expect("footer present");
+        assert!(
+            !footer.lines().any(|line| line.starts_with("::")) && !footer.contains('\u{1b}'),
+            "{}",
+            footer.escape_debug()
+        );
+        assert!(
+            footer.contains(
+                "# raven: func evil\\u{a}::error::callee\\u{1b}[2J(<formals>)\n  \
+                 # raven: nse evil\\u{a}::error::callee\\u{1b}[2J(<nse-formals>)"
+            ),
+            "{}",
+            footer.escape_debug()
+        );
+        assert!(
+            footer.contains("# raven: nse g(x\\u{a}::error::formal)"),
+            "{}",
+            footer.escape_debug()
+        );
+    }
+
+    /// Package names from `library()` calls are escaped in the
+    /// missing-export warning, which is part of the same block.
+    #[test]
+    fn missing_export_warning_escapes_package_names() {
+        let warning = super::format_missing_export_metadata_warning(
+            &["ok".to_string(), "bad\n::error::pkg\u{9b}".to_string()],
+            crate::package_library::ShippedDbLoad::Absent,
+        );
+        assert!(
+            !warning.lines().any(|line| line.starts_with("::")) && !warning.contains('\u{9b}'),
+            "{}",
+            warning.escape_debug()
+        );
+        assert!(
+            warning.contains("bad\\u{a}::error::pkg\\u{9b}, ok"),
+            "{}",
+            warning.escape_debug()
         );
     }
 
