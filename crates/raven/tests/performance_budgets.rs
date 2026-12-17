@@ -1745,6 +1745,263 @@ fn budget_lint_2100_step_pipeline() {
     assert_within_budget("lint_2100_step_pipeline", elapsed, 5000);
 }
 
+/// Declarations are comments, and two passes cost time for each comment in
+/// proportion to the file: looking up the comment's line by scanning from the
+/// top, and the `box` export scan walking up from each comment through all
+/// those above it. About 21 seconds for 50,000 `var` lines (and 25 to 60 for
+/// 50,000 `source` lines, which take the same passes), under one now.
+#[test]
+fn budget_50000_var_directives() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    let mut code = String::new();
+    for i in 0..50_000 {
+        writeln!(code, "# raven: var v{i}").unwrap();
+    }
+    code.push_str("print(v49999)\nprint(undeclared)\n");
+    std::fs::write(dir.path().join("main.R"), code).unwrap();
+    let start = Instant::now();
+    let output = std::process::Command::new(raven_bin())
+        .current_dir(dir.path())
+        .args(["check", "--no-color", "."])
+        .output()
+        .unwrap();
+    assert_within_budget("50000 var directives", start.elapsed(), 3_000);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("v49999"), "{stdout}");
+    assert!(stdout.contains("undeclared is not defined"), "{stdout}");
+}
+
+/// Forward directives, each checked for a missing file and a case mismatch:
+/// to one file, to a case-mismatched spelling of it, to distinct missing
+/// files, and with a `line=N` call site that has no call. About 2.5 seconds
+/// for 5,000 of each, and twice that for twice as many.
+#[test]
+fn budget_20000_forward_directives() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("s.R"), "s <- 1\n").unwrap();
+    let mut code = String::new();
+    for i in 0..5_000 {
+        writeln!(code, "# raven: source s.R").unwrap();
+        writeln!(code, "# raven: source S.R").unwrap();
+        writeln!(code, "# raven: source m{i}.R").unwrap();
+        writeln!(code, "# raven: source s.R line={}", i + 1).unwrap();
+    }
+    code.push_str("print(s)\nprint(undeclared)\n");
+    std::fs::write(dir.path().join("main.R"), code).unwrap();
+    let start = Instant::now();
+    let output = std::process::Command::new(raven_bin())
+        .current_dir(dir.path())
+        .args(["check", "--no-color", "."])
+        .output()
+        .unwrap();
+    assert_within_budget("20000 forward directives", start.elapsed(), 10_000);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let count = |code: &str| stdout.lines().filter(|line| line.ends_with(code)).count();
+    assert_eq!(
+        count("[source-path-case-mismatch]"),
+        5_000,
+        "{stdout:.2000}"
+    );
+    assert_eq!(count("[unresolved-source-path]"), 5_000, "{stdout:.2000}");
+    assert!(
+        stdout.contains("undeclared is not defined"),
+        "{stdout:.2000}"
+    );
+}
+
+/// A temporary directory holding `p.R` and `s.R`, with the URIs of its
+/// `main.R` and of the directory itself.
+fn directive_graph_workspace() -> (
+    tempfile::TempDir,
+    tower_lsp::lsp_types::Url,
+    tower_lsp::lsp_types::Url,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.R"), "p <- 1\n").unwrap();
+    std::fs::write(dir.path().join("s.R"), "s <- 1\n").unwrap();
+    let uri = tower_lsp::lsp_types::Url::from_file_path(dir.path().join("main.R")).unwrap();
+    let root = tower_lsp::lsp_types::Url::from_directory_path(dir.path()).unwrap();
+    (dir, uri, root)
+}
+
+/// Each backward directive is a graph edge into the file. Updating the file
+/// again (as `raven check` does after indexing) removed each old edge with
+/// its own pass over all of them: minutes for 50,000, about a second now.
+#[test]
+fn budget_graph_reupdate_50000_sourced_by_directives() {
+    use raven::cross_file::{BackwardDirective, CallSiteSpec, CrossFileMetadata, DependencyGraph};
+
+    let (_dir, uri, root) = directive_graph_workspace();
+    let meta = CrossFileMetadata {
+        sourced_by: (0..50_000)
+            .map(|line| BackwardDirective {
+                path: "p.R".to_owned(),
+                call_site: CallSiteSpec::Line(line + 1),
+                directive_line: line,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut graph = DependencyGraph::new();
+    let start = Instant::now();
+    graph.update_file(&uri, &meta, Some(&root), |_| None);
+    graph.update_file(&uri, &meta, Some(&root), |_| None);
+    assert_within_budget("50000 sourced-by directives, twice", start.elapsed(), 6_000);
+    assert_eq!(graph.get_dependents(&uri).len(), 50_000);
+}
+
+/// A backward directive without `line=` finds its call site by reading the
+/// parent. Repeated directives naming one parent read and scanned it once
+/// each: about 30 seconds for 20,000 of them and a 20,000-line parent, and
+/// once in all now.
+#[test]
+fn budget_graph_update_20000_inferred_sourced_by_directives() {
+    use raven::cross_file::{BackwardDirective, CallSiteSpec, CrossFileMetadata, DependencyGraph};
+
+    let (_dir, uri, root) = directive_graph_workspace();
+    let meta = CrossFileMetadata {
+        sourced_by: (0..20_000)
+            .map(|line| BackwardDirective {
+                path: "p.R".to_owned(),
+                call_site: CallSiteSpec::Default,
+                directive_line: line,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut parent = "x <- 1\n".repeat(20_000);
+    parent.push_str("source(\"main.R\")\n");
+    let mut graph = DependencyGraph::new();
+    let start = Instant::now();
+    graph.update_file(&uri, &meta, Some(&root), |_| Some(parent.clone()));
+    assert_within_budget(
+        "20000 inferred sourced-by directives",
+        start.elapsed(),
+        2_000,
+    );
+    // The directives repeat one relationship, so one edge stays, at the call.
+    let dependents = graph.get_dependents(&uri);
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0].call_site_line, Some(20_000));
+}
+
+/// Each `source()` call compared itself with every directive naming the same
+/// file, cloning both URLs per comparison: about 30 seconds for one graph
+/// update of 50,000 directives and 10,000 calls, about one now.
+/// Measured on the graph alone, since checking the file also costs time for
+/// each call that this doesn't cover.
+#[test]
+fn budget_graph_update_50000_directives_and_10000_calls_to_one_file() {
+    use raven::cross_file::{CrossFileMetadata, DependencyGraph, ForwardSource};
+
+    let (_dir, uri, root) = directive_graph_workspace();
+    let source = |line: u32, is_directive: bool| ForwardSource {
+        path: "s.R".to_owned(),
+        line,
+        is_directive,
+        ..Default::default()
+    };
+    let meta = CrossFileMetadata {
+        sources: (0..50_000)
+            .map(|line| source(line, true))
+            .chain((50_000..60_000).map(|line| source(line, false)))
+            .collect(),
+        ..Default::default()
+    };
+    let mut graph = DependencyGraph::new();
+    let start = Instant::now();
+    graph.update_file(&uri, &meta, Some(&root), |_| None);
+    assert_within_budget("50000 directives and 10000 calls", start.elapsed(), 6_000);
+    // A directive covers only a call at its own site, so every edge stays.
+    assert_eq!(graph.get_dependencies(&uri).len(), 60_000);
+}
+
+/// The missing-file and case-mismatch checks compared every `source()` call
+/// with every `line=N` directive in the file: about 20 seconds for 40,000 of
+/// each (so over a minute for 80,000), about 5 for 80,000 now that each call
+/// is looked up by line. Measured on the diagnostics alone, since checking
+/// the file also costs time for each call that this doesn't cover.
+#[test]
+fn budget_source_path_diagnostics_80000_calls_and_line_directives() {
+    use raven::cross_file::{CaseMismatchSeverity, CrossFileMetadata, ForwardSource};
+
+    let (dir, uri, root) = directive_graph_workspace();
+    std::fs::write(dir.path().join("t.R"), "t <- 1\n").unwrap();
+    let source = |path: &str, line: u32, is_directive: bool| ForwardSource {
+        path: path.to_owned(),
+        line,
+        is_directive,
+        explicit_line: is_directive,
+        ..Default::default()
+    };
+    // Directive `i` names `s.R` at call `i`'s line and the call sources
+    // `t.R`, so no directive covers a call.
+    let meta = CrossFileMetadata {
+        sources: (0..80_000)
+            .map(|line| source("s.R", line, true))
+            .chain((0..80_000).map(|line| source("t.R", line, false)))
+            .collect(),
+        ..Default::default()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let diagnostics = runtime.block_on(raven::handlers::diagnostics_async_standalone(
+        &uri,
+        Vec::new(),
+        &meta,
+        Some(&root),
+        Some(tower_lsp::lsp_types::DiagnosticSeverity::WARNING),
+        CaseMismatchSeverity::Auto,
+        u32::MAX,
+    ));
+    assert_within_budget("80000 calls and line=N directives", start.elapsed(), 12_000);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.first());
+}
+
+/// An open buffer the project excludes keeps its edges to the files it
+/// sources, marked so they lend it nothing. Marking each edge scanned all of
+/// the target's incoming edges: about 25 seconds for 20,000 directives naming
+/// one helper, milliseconds now.
+#[test]
+fn budget_excluded_buffer_with_20000_directives_to_one_helper() {
+    use raven::cross_file::{CrossFileMetadata, DependencyGraph, ForwardSource};
+
+    let (dir, uri, root) = directive_graph_workspace();
+    let meta = CrossFileMetadata {
+        sources: (0..20_000)
+            .map(|line| ForwardSource {
+                path: "s.R".to_owned(),
+                line,
+                is_directive: true,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut graph = DependencyGraph::new();
+    graph.update_file(&uri, &meta, Some(&root), |_| None);
+    let start = Instant::now();
+    assert!(graph.make_forward_edges_non_lending_for_test(&uri));
+    assert_within_budget("excluded buffer, 20000 directives", start.elapsed(), 1_000);
+    let helper = tower_lsp::lsp_types::Url::from_file_path(dir.path().join("s.R")).unwrap();
+    let dependents = graph.get_dependents(&helper);
+    assert_eq!(dependents.len(), 20_000);
+    assert!(dependents.iter().all(|edge| edge.non_lending));
+}
+
 // ---------------------------------------------------------------------------
 // Per-node line lookups
 // ---------------------------------------------------------------------------

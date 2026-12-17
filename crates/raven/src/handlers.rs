@@ -7205,11 +7205,17 @@ async fn collect_missing_file_diagnostics_standalone(
     // What each `line=N` forward directive resolves to. A call on that line to
     // the same file is the directive's own call site, which the dependency
     // graph drops as superseded; the directive's finding stands for both.
-    let line_directive_targets: Vec<_> = meta
+    // Indexed by (line, target) so a file of many calls and directives isn't
+    // checked pairwise.
+    let line_directive_targets: Vec<(u32, std::path::PathBuf)> = meta
         .sources
         .iter()
-        .filter(|source| source.is_directive && source.explicit_line)
-        .filter_map(|directive| Some((directive, resolve_forward(directive)?.path?)))
+        .filter(|source| source.is_line_directive())
+        .filter_map(|directive| Some((directive.line, resolve_forward(directive)?.path?)))
+        .collect();
+    let line_directive_targets: HashSet<(u32, &std::path::Path)> = line_directive_targets
+        .iter()
+        .map(|(line, target)| (*line, target.as_path()))
         .collect();
 
     for source in &meta.sources {
@@ -7232,14 +7238,11 @@ async fn collect_missing_file_diagnostics_standalone(
             }
         };
         let outcome = resolve_forward(source);
-        if outcome
-            .as_ref()
-            .and_then(|outcome| outcome.path.as_ref())
-            .is_some_and(|path| {
-                line_directive_targets.iter().any(|(directive, target)| {
-                    directive.is_line_directive_at_call(source) && target == path
-                })
-            })
+        if source.can_be_covered_by_line_directive()
+            && outcome
+                .as_ref()
+                .and_then(|outcome| outcome.path.as_ref())
+                .is_some_and(|path| line_directive_targets.contains(&(source.line, path.as_path())))
         {
             continue;
         }
@@ -7398,6 +7401,14 @@ fn collect_case_mismatch_diagnostics_standalone(
         return diagnostics;
     };
 
+    // The (line, spelling) of each `line=N` directive, for the check below.
+    let line_directive_spellings: HashSet<(u32, &str)> = meta
+        .sources
+        .iter()
+        .filter(|source| source.is_line_directive())
+        .map(|directive| (directive.line, directive.path.as_str()))
+        .collect();
+
     for source in &meta.sources {
         // `system.file()` sources are out of scope (non-goal). Skip them all —
         // including branch-1 self-package entries, which are not exempt.
@@ -7411,9 +7422,9 @@ fn collect_case_mismatch_diagnostics_standalone(
         // resolves to the same file and already reports the same finding on
         // the same line (issue #814 keeps the call in `meta.sources`). A
         // differently spelled call keeps its own finding.
-        if meta.sources.iter().any(|directive| {
-            directive.is_line_directive_at_call(source) && directive.path == source.path
-        }) {
+        if source.can_be_covered_by_line_directive()
+            && line_directive_spellings.contains(&(source.line, source.path.as_str()))
+        {
             continue;
         }
         let outcome = crate::cross_file::path_resolve::resolve_source_path_rich(&source.path, &ctx);
