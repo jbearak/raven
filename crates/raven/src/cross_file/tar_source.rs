@@ -469,7 +469,7 @@ fn expand_with_search_limit(
     entry_limit: usize,
 ) -> TarSourceExpansion {
     let _listings = DirListingScope::enter();
-    let shiny = super::shiny::discover_shiny_application(uri, exclusions);
+    let shiny = super::shiny::discover_shiny_application(uri, exclusions, workspace_root);
     let mut effective_metadata = metadata.clone();
     effective_metadata.application_working_directory = shiny
         .application_working_directory

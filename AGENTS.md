@@ -71,6 +71,7 @@ Each item below either spans multiple systems or is a discipline that applies in
 - **Workspace Trust**
   - The server reads the client-only `workspaceTrusted` initialization option once, at `initialize` (absent means trusted), never from `didChangeConfiguration` or `raven.toml`. A startup `--untrusted` flag or `RAVEN_UNTRUSTED` sets a floor that the client can only tighten. The VS Code extension restarts the server when trust is granted.
   - A restricted server must not run workspace code: no R process in the workspace directory, no `renv/activate.R`, no workspace `.Rprofile`/`.Renviron`, no `raven.toml` executable paths, no R deserializing workspace files. Any new R spawn or project-layer executable path must be gated; the module doc of `crates/raven/src/workspace_trust.rs` lists every gated site.
+  - A restricted workspace also reads no source target outside its folders. `path_resolve::resolve_path_rich` is the single choke point for `source()`, directives, `tar_source()`, and `import::from()`; a resolver that bypasses it (as `box_use::path::resolve_local_module` does) must check `workspace_trust::source_boundary` itself. Each `WorldState` registers its own folders and trust (`WorldState::register_workspace_folders`); the module doc of `crates/raven/src/workspace_trust.rs` lists every confined site.
 
 - **LRU caches under locks**
   - Read locks: `peek()` (no promotion). Write locks: `push()` (eviction/promotion).

@@ -1293,6 +1293,11 @@ pub struct WorldState {
     /// See [`crate::workspace_trust`] for everything it gates.
     pub workspace_trust: crate::workspace_trust::WorkspaceTrust,
 
+    /// This state's entry in the folder registry that bounds Restricted
+    /// Mode's source-path containment. Written only by
+    /// [`Self::register_workspace_folders`]; dropped with the state.
+    folder_registration: crate::workspace_trust::WorkspaceFolderRegistration,
+
     /// Resolved path of the project config currently in effect, if any.
     /// Reported via `raven/projectConfigLoaded` to the client.
     pub project_config_path: Option<PathBuf>,
@@ -7544,6 +7549,31 @@ impl Default for WorldState {
 }
 
 impl WorldState {
+    /// Record `workspace_folders` under `workspace_trust` in the folder
+    /// registry, replacing what this state recorded before. Call after
+    /// either changes (`initialize`, `workspace/didChangeWorkspaceFolders`,
+    /// the CLI's workspace setup) and before any source path resolves; see
+    /// [`crate::workspace_trust::source_boundary`].
+    pub(crate) fn register_workspace_folders(&self) {
+        self.folder_registration
+            .replace(self.workspace_trust, &self.workspace_folders);
+    }
+
+    /// Whether Restricted Mode forbids an on-demand loader to read the closed
+    /// file `uri` because it lies outside this state's current workspace
+    /// folders and library paths; see
+    /// [`crate::workspace_trust::restricted_read_refused`].
+    pub(crate) fn restricted_read_refused(&self, uri: &Url) -> bool {
+        uri.to_file_path().is_ok_and(|path| {
+            crate::workspace_trust::restricted_read_refused(
+                self.workspace_trust,
+                &self.workspace_folders,
+                self.package_library.lib_paths(),
+                &path,
+            )
+        })
+    }
+
     /// Absolute ceiling on the multi-seed neighborhood-traversal budget,
     /// independent of the configured `max_transitive_dependents_visited`. Both
     /// multi-seed walks (`build_package_scope_snapshot` and
@@ -7823,6 +7853,7 @@ impl WorldState {
             raw_client_settings: serde_json::Value::Object(serde_json::Map::new()),
             raw_project_settings: None,
             workspace_trust: crate::workspace_trust::WorkspaceTrust::Trusted,
+            folder_registration: Default::default(),
             project_config_path: None,
             box_search_paths: Default::default(),
             box_search_generation: 0,
@@ -12143,7 +12174,9 @@ impl WorldState {
         let mut tar_watch_parents = Vec::new();
 
         for uri in external_uris {
-            if self.workspace_index.enrichment_status(&uri).is_some() {
+            if self.workspace_index.enrichment_status(&uri).is_some()
+                || self.restricted_read_refused(&uri)
+            {
                 continue;
             }
             let Some(path) = uri.to_file_path().ok() else {
@@ -19427,6 +19460,46 @@ tarchetypes::tar_render(nested, "nested.Rmd")
             .workspace_index
             .abort_enrichment(&claim)
             .expect("original worker still owns Pending");
+    }
+
+    /// A restricted workspace's cross-package indexer reads a stored target
+    /// in a library path but not one outside every folder (a `tar_source()`
+    /// member resolved before its folder was removed).
+    #[test]
+    fn restricted_cross_package_indexer_reads_only_library_targets() {
+        use crate::cross_file::types::{CrossFileMetadata, ForwardSource};
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let mut targets = Vec::new();
+        for dir in ["out", "lib/pkg"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+            std::fs::write(tmp.path().join(dir).join("x.R"), "token <- 1\n").unwrap();
+            targets.push(Url::from_file_path(tmp.path().join(dir).join("x.R")).unwrap());
+        }
+        let mut state = WorldState::new();
+        state.workspace_trust = crate::workspace_trust::WorkspaceTrust::Restricted;
+        state.workspace_folders = vec![Url::from_file_path(&ws).unwrap()];
+        let mut library = PackageLibrary::new_empty();
+        library.set_lib_paths(vec![tmp.path().join("lib")]);
+        state.package_library = Arc::new(library);
+        let entry = tar_watch_test_entry(CrossFileMetadata {
+            sources: targets
+                .iter()
+                .map(|target| ForwardSource {
+                    resolved_uri: Some(target.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        state
+            .workspace_index
+            .insert(Url::from_file_path(ws.join("main.R")).unwrap(), entry);
+
+        state.index_cross_package_resolved_files();
+
+        assert!(state.workspace_index.get(&targets[0]).is_none(), "outside");
+        assert!(state.workspace_index.get(&targets[1]).is_some(), "library");
     }
 
     /// Open buffers are authoritative for their canonical alias roots too. When

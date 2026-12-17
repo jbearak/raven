@@ -150,7 +150,7 @@ Reading paths from `.Rprofile` is independent of `packages.enabled` and `package
 <details markdown="1">
 <summary>How changes to roots and modules are picked up</summary>
 
-Reloading the config, and opening, editing, closing, or changing `.Rprofile` on disk, refreshes imports. Raven loads referenced files outside the workspace without scanning entire search roots.
+Reloading the config, and opening, editing, closing, or changing `.Rprofile` on disk, refreshes imports. Raven loads referenced files outside the workspace without scanning entire search roots. In an [untrusted workspace](cross-file.md#untrusted-workspaces) it reads and watches no module outside the workspace folders, and looks for `rhino.yml` only inside them.
 
 In editors that support dynamic file watches, including VS Code, Raven watches external roots for R files being created, changed, or deleted. Other editors must forward those events for live updates. Creating a module in a higher-priority root, or deleting the selected module, retargets the import.
 

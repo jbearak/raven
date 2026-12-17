@@ -346,12 +346,18 @@ pub(crate) fn enrich_selective_import_resolutions_with_context(
     workspace_root: Option<&tower_lsp::lsp_types::Url>,
     box_context: &crate::box_use::search_path::SearchPathContext,
 ) {
-    crate::box_use::path::enrich_local_imports(importing_uri, &mut meta.box_imports, box_context);
+    crate::box_use::path::enrich_local_imports(
+        importing_uri,
+        &mut meta.box_imports,
+        box_context,
+        workspace_root,
+    );
     if let Some(exports) = &mut meta.box_exports {
         crate::box_use::path::enrich_local_imports(
             importing_uri,
             &mut exports.reexports,
             box_context,
+            workspace_root,
         );
     }
     let metadata_snapshot = meta.clone();

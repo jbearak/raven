@@ -7346,6 +7346,9 @@ enum SourcePathProblem {
     Unresolvable,
     /// The path resolves outside the workspace root.
     OutsideWorkspace,
+    /// The path resolves outside a restricted workspace, so Raven does not
+    /// read it (see [`crate::workspace_trust`]).
+    OutsideRestrictedWorkspace,
     /// The path resolves inside the workspace but no file exists there.
     NotFound,
 }
@@ -7381,6 +7384,11 @@ fn source_path_diagnostic(
             match problem {
                 Unresolvable => format!("Cannot resolve path: '{path}'"),
                 OutsideWorkspace => format!("Path is outside workspace: '{path}'"),
+                OutsideRestrictedWorkspace => {
+                    format!(
+                        "Path is outside workspace and is not read in restricted mode: '{path}'"
+                    )
+                }
                 NotFound => format!("File not found: '{path}'"),
             },
         ),
@@ -7391,6 +7399,10 @@ fn source_path_diagnostic(
                 OutsideWorkspace => {
                     format!("File '{path}' referenced by source directive is outside workspace")
                 }
+                OutsideRestrictedWorkspace => format!(
+                    "File '{path}' referenced by source directive is outside workspace \
+                     and is not read in restricted mode"
+                ),
                 NotFound => format!("File '{path}' referenced by source directive not found"),
             },
         ),
@@ -7402,6 +7414,11 @@ fn source_path_diagnostic(
             match problem {
                 Unresolvable => format!("Cannot resolve parent path: '{path}'"),
                 OutsideWorkspace => format!("Path is outside workspace: '{path}'"),
+                OutsideRestrictedWorkspace => {
+                    format!(
+                        "Path is outside workspace and is not read in restricted mode: '{path}'"
+                    )
+                }
                 NotFound => format!("Parent file not found: '{path}'"),
             },
         ),
@@ -7420,6 +7437,10 @@ fn source_path_diagnostic(
 /// Every `unresolved-source-path` finding for a file's `source()` calls and
 /// source directives: unresolvable paths, paths outside the workspace, and
 /// missing files, checked against the disk on a blocking thread.
+///
+/// In a restricted workspace a path outside it is never resolved (see
+/// `path_resolve::resolve_path_rich`); it is reported as not read, guarded
+/// by `file.exists()` or not, without checking whether the file exists.
 ///
 /// This is the only producer of these findings; the sync snapshot phase emits
 /// none, so nothing upstream needs replacing.
@@ -7465,7 +7486,13 @@ async fn collect_missing_file_diagnostics_standalone(
         .sources
         .iter()
         .filter(|source| source.is_line_directive())
-        .filter_map(|directive| Some((directive.line, resolve_forward(directive)?.path?)))
+        .filter_map(|directive| {
+            let outcome = resolve_forward(directive)?;
+            Some((
+                directive.line,
+                outcome.path.or(outcome.outside_restricted_workspace)?,
+            ))
+        })
         .collect();
     let line_directive_targets: HashSet<(u32, &std::path::Path)> = line_directive_targets
         .iter()
@@ -7495,9 +7522,21 @@ async fn collect_missing_file_diagnostics_standalone(
         if source.can_be_covered_by_line_directive()
             && outcome
                 .as_ref()
-                .and_then(|outcome| outcome.path.as_ref())
+                .and_then(|outcome| {
+                    outcome
+                        .path
+                        .as_ref()
+                        .or(outcome.outside_restricted_workspace.as_ref())
+                })
                 .is_some_and(|path| line_directive_targets.contains(&(source.line, path.as_path())))
         {
+            continue;
+        }
+        if outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.outside_restricted_workspace.is_some())
+        {
+            diagnostics.push(finding(site, SourcePathProblem::OutsideRestrictedWorkspace));
             continue;
         }
         if source.guarded_by_file_exists
@@ -7535,10 +7574,17 @@ async fn collect_missing_file_diagnostics_standalone(
             line: directive.directive_line,
             path: &directive.path,
         };
-        let resolved = backward_ctx
+        let outcome = backward_ctx.as_ref().map(|ctx| {
+            crate::cross_file::path_resolve::resolve_backward_path_rich(&directive.path, ctx)
+        });
+        if outcome
             .as_ref()
-            .and_then(|ctx| crate::cross_file::path_resolve::resolve_path(&directive.path, ctx));
-        match resolved {
+            .is_some_and(|outcome| outcome.outside_restricted_workspace.is_some())
+        {
+            diagnostics.push(finding(site, SourcePathProblem::OutsideRestrictedWorkspace));
+            continue;
+        }
+        match outcome.and_then(|outcome| outcome.path) {
             Some(path)
                 if workspace_root
                     .as_ref()

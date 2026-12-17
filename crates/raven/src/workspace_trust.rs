@@ -71,15 +71,65 @@
 //!   (`workspace_walk::admits_config_file`). The
 //!   language server doesn't set this; its config warnings go to its log.
 //!
-//! Files reached through `source()`, `# raven: source`, `import::from()`, and
-//! `box::use()` are still read: only the names they define reach another
-//! file's diagnostics, never their text. `raven graph` leaves out the rows
+//! A file that `source()`, `# raven: source`, `import::from()`, or
+//! `box::use()` reaches through a link is still read when its path lies
+//! inside the workspace (see below): only the names it defines reach another
+//! file's diagnostics, never its text. `raven graph` leaves out the rows
 //! whose call site or directive is in a file `admit_named` would refuse, so a
 //! path an outside module spells isn't printed (`cli::graph::Quotable`); a
 //! `# raven: cd` in such a file still reaches the resolved paths of a
 //! workspace file that names it with `# raven: sourced-by`. A
 //! named path is admitted as spelled, before `raven parse` collapses its
 //! `..`. Trusted walks follow every link, as monorepo layouts need.
+//!
+//! Restricted Mode also keeps source paths inside the workspace folders, so
+//! hover, definition, completion, `raven check`, and `raven graph` cannot
+//! reveal the contents or existence of files outside them. Each site that
+//! could read, list, or probe outside checks the boundary
+//! (`source_boundary`):
+//!
+//! - Path resolution (`path_resolve::resolve_path_rich`, through
+//!   `PathContext::source_boundary`) for `source()`, forward and backward
+//!   directives, `tar_source()`, and `import::from()`: a target outside is
+//!   never probed or returned. `source()` paths and directives report it as
+//!   `unresolved-source-path` ("not read in restricted mode"); an
+//!   `import::from()` module is `import-module-not-found`, and a
+//!   `tar_source()` directory adds nothing.
+//! - `box::use()` (`box_use::path::resolve_local_module`): an outside base
+//!   is skipped unless the spec names a workspace folder below it; the import
+//!   is `box-module-not-found`. Rhino root discovery
+//!   (`box_use::path::rhino_root`) stops at the workspace folder, and no
+//!   outside box search root is watched (`Backend::refresh_box_path_watches`).
+//! - Shiny application discovery (`cross_file::shiny`,
+//!   `candidate_application_root`) ignores an application root outside, such
+//!   as the parent of a workspace folder named `R`.
+//! - Path completion (`file_path_intellisense`,
+//!   `resolve_completion_base_directories`) drops an outside directory before
+//!   listing it.
+//! - The on-demand loaders (`Backend::index_file_on_demand` and its
+//!   inherited-working-directory variant, and
+//!   `WorldState::index_cross_package_resolved_files`) read a stored URI as
+//!   is, so they refuse a closed file outside the state's current folders and
+//!   library paths (`WorldState::restricted_read_refused`). A closed file
+//!   keeps what it resolved before a folder was removed.
+//!
+//! The boundary is decided on the normalized path before any filesystem
+//! probe. Without a workspace folder there is none. Each `WorldState` (a
+//! server or a CLI run) records its folders and trust in a
+//! `WorkspaceFolderRegistration` through
+//! `WorldState::register_workspace_folders`, at `initialize`, on
+//! `workspace/didChangeWorkspaceFolders`, and in the CLI's workspace setup
+//! (`cli::check::build_indexed_state_reporting`). A folder change replaces the
+//! record, and in a restricted workspace also drops closed files in a removed
+//! folder and re-resolves open buffers, so a removed folder counts as outside.
+//! Each site above finds its owner from the workspace root its caller passes
+//! (the server's first folder), so a file in no folder (an open buffer in a
+//! removed folder, or one opened from outside every folder) is confined like
+//! the rest.
+//!
+//! `source(system.file(...))` is not confined: it reads an installed package,
+//! which Restricted Mode reads statically anyway (NAMESPACE, DESCRIPTION),
+//! from library paths the workspace cannot choose.
 
 /// Whether the workspace is trusted to influence code Raven executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,6 +158,199 @@ impl WorkspaceTrust {
     pub fn is_trusted(self) -> bool {
         self == Self::Trusted
     }
+}
+
+/// One registration's folders: a language server's workspace folders, or a
+/// CLI run's workspace, with whether it is restricted.
+struct FolderEntry {
+    id: u64,
+    restricted: bool,
+    folders: Vec<std::path::PathBuf>,
+}
+
+/// Every live [`WorkspaceFolderRegistration`] in this process.
+///
+/// Path resolution builds its contexts from a bare workspace root and file,
+/// far from the `WorldState` that knows the trust mode, so it finds the
+/// boundary here by path (see [`source_boundary`]). A process normally holds
+/// one entry; in-process tests hold one per live server or state.
+static FOLDER_REGISTRY: std::sync::RwLock<Vec<FolderEntry>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether [`FOLDER_REGISTRY`] has a restricted entry with a folder, so
+/// trusted processes skip the lock.
+static ANY_RESTRICTED_FOLDER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static NEXT_REGISTRATION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn update_registry(f: impl FnOnce(&mut Vec<FolderEntry>)) {
+    let mut registry = FOLDER_REGISTRY
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut registry);
+    let any_restricted = registry
+        .iter()
+        .any(|entry| entry.restricted && !entry.folders.is_empty());
+    ANY_RESTRICTED_FOLDER.store(any_restricted, std::sync::atomic::Ordering::Release);
+}
+
+/// One owner's entry in the process's folder registry: each `WorldState`
+/// (a language server, or a CLI run) holds one. [`Self::replace`] records
+/// the owner's current folders and trust, replacing what it recorded before,
+/// so a folder removed by `workspace/didChangeWorkspaceFolders` stops
+/// counting as inside. Dropping the registration removes the entry.
+///
+/// Trusted owners register too, so that a file under a trusted server's own
+/// workspace root is judged by that server, not by a restricted server in
+/// the same process whose folders overlap.
+pub(crate) struct WorkspaceFolderRegistration {
+    id: u64,
+}
+
+impl WorkspaceFolderRegistration {
+    /// A registration with no entry yet.
+    pub(crate) fn new() -> Self {
+        Self {
+            id: NEXT_REGISTRATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Record `folders` (their `file:` paths) under `trust`, replacing this
+    /// owner's previous entry. Call wherever the owner's folders become known
+    /// or change: `initialize`, `workspace/didChangeWorkspaceFolders`, and the
+    /// CLI's workspace setup.
+    pub(crate) fn replace<'a>(
+        &self,
+        trust: WorkspaceTrust,
+        folders: impl IntoIterator<Item = &'a tower_lsp::lsp_types::Url>,
+    ) {
+        let paths = folder_paths(folders);
+        update_registry(|registry| {
+            registry.retain(|entry| entry.id != self.id);
+            registry.push(FolderEntry {
+                id: self.id,
+                restricted: !trust.is_trusted(),
+                folders: paths,
+            });
+        });
+    }
+}
+
+impl Default for WorkspaceFolderRegistration {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for WorkspaceFolderRegistration {
+    fn drop(&mut self) {
+        update_registry(|registry| registry.retain(|entry| entry.id != self.id));
+    }
+}
+
+/// The `file:` paths of `folders`, without duplicates.
+fn folder_paths<'a>(
+    folders: impl IntoIterator<Item = &'a tower_lsp::lsp_types::Url>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for folder in folders {
+        if let Ok(path) = folder.to_file_path()
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Whether an owner with `trust` and `folders` must not read the closed file
+/// `path` on demand: the owner is restricted and has a folder, and `path`
+/// lies in none of its folders and in no library path in `lib_paths`.
+///
+/// Path resolution already refuses such targets, but a closed file keeps the
+/// URIs it resolved before a folder was removed (`tar_source()` members,
+/// `box::use()` modules), and on-demand loaders read those URIs as stored.
+/// The library paths stay readable because a `source(system.file())` target
+/// lies there.
+pub(crate) fn restricted_read_refused(
+    trust: WorkspaceTrust,
+    folders: &[tower_lsp::lsp_types::Url],
+    lib_paths: &[std::path::PathBuf],
+    path: &std::path::Path,
+) -> bool {
+    let folders = folder_paths(folders);
+    !trust.is_trusted()
+        && !folders.is_empty()
+        && !SourceBoundary(folders).contains(path)
+        && !SourceBoundary(lib_paths.to_vec()).contains(path)
+}
+
+/// The folders a source target must stay inside, for a context whose
+/// Restricted Mode confinement applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceBoundary(Vec<std::path::PathBuf>);
+
+impl SourceBoundary {
+    /// Whether `path` lies inside one of the folders. A lexical test, so a
+    /// path with a `..` component is never inside: resolve it first.
+    pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
+        !path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+            && self.0.iter().any(|folder| path.starts_with(folder))
+    }
+}
+
+/// The boundary for resolving source targets from `file` against
+/// `workspace_root`, or `None` when nothing confines them.
+///
+/// The owners are the registrations that list `workspace_root` as a folder,
+/// or, when none does (or there is no root), those with a folder containing
+/// `file` (if there is one: an untitled buffer has none), so a caller that
+/// passes no root or a different one still fails closed. If any owner is restricted, the boundary is the folders of the
+/// restricted owners; otherwise there is none. Two owners can only tie when
+/// two in-process servers share a folder, and then restriction wins.
+pub(crate) fn source_boundary(
+    workspace_root: Option<&std::path::Path>,
+    file: Option<&std::path::Path>,
+) -> Option<SourceBoundary> {
+    if !ANY_RESTRICTED_FOLDER.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let registry = FOLDER_REGISTRY
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lists_root = |entry: &&FolderEntry| {
+        workspace_root.is_some_and(|root| entry.folders.iter().any(|folder| folder == root))
+    };
+    let contains_file = |entry: &&FolderEntry| {
+        file.is_some_and(|file| entry.folders.iter().any(|folder| file.starts_with(folder)))
+    };
+    let owners: Vec<&FolderEntry> = if registry.iter().any(|entry| lists_root(&entry)) {
+        registry.iter().filter(lists_root).collect()
+    } else {
+        registry.iter().filter(contains_file).collect()
+    };
+    let folders: Vec<_> = owners
+        .into_iter()
+        .filter(|entry| entry.restricted)
+        .flat_map(|entry| entry.folders.iter().cloned())
+        .collect();
+    (!folders.is_empty()).then_some(SourceBoundary(folders))
+}
+
+/// [`source_boundary`] for a resolver handed the importing file and the
+/// owning server's workspace root as a URL (box modules, Shiny application
+/// roots, Rhino root discovery). Pass the root wherever the caller has it:
+/// without it, a file in no registered folder (an open buffer in a removed
+/// folder, or one opened from outside every folder) has no owner and is not
+/// confined.
+pub(crate) fn source_boundary_for_file(
+    workspace_root: Option<&tower_lsp::lsp_types::Url>,
+    file: &std::path::Path,
+) -> Option<SourceBoundary> {
+    let root = workspace_root.and_then(|root| root.to_file_path().ok());
+    source_boundary(root.as_deref(), Some(file))
 }
 
 /// Create a fresh, owner-only directory for an R process started on behalf of
@@ -189,6 +432,82 @@ pub(crate) fn fake_r_calls(log: &std::path::Path) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn url(path: &std::path::Path) -> tower_lsp::lsp_types::Url {
+        tower_lsp::lsp_types::Url::from_file_path(path).unwrap()
+    }
+
+    /// A registration replaces its own folders: a folder it no longer lists
+    /// is outside, and dropping it lifts its boundary.
+    #[test]
+    fn a_registration_replaces_its_folders_and_drops_them() {
+        let tree = tempfile::tempdir().unwrap();
+        let (a, b) = (tree.path().join("a"), tree.path().join("b"));
+        let file = a.join("main.R");
+        let registration = WorkspaceFolderRegistration::new();
+        registration.replace(WorkspaceTrust::Restricted, [&url(&a), &url(&b)]);
+        let boundary = source_boundary(Some(&a), Some(&file)).unwrap();
+        assert!(boundary.contains(&b.join("x.R")));
+
+        registration.replace(WorkspaceTrust::Restricted, [&url(&a)]);
+        let boundary = source_boundary(Some(&a), Some(&file)).unwrap();
+        assert!(boundary.contains(&a.join("x.R")));
+        assert!(!boundary.contains(&b.join("x.R")), "removed folder");
+        assert!(!boundary.contains(&a.join("../b/x.R")), "unresolved `..`");
+
+        drop(registration);
+        assert_eq!(source_boundary(Some(&a), Some(&file)), None);
+    }
+
+    /// Each registration's folders bound only the files it owns, so in-process
+    /// servers neither lend each other folders nor confine a trusted one,
+    /// whichever way their folders nest. Only an identical folder ties, and
+    /// then the restriction wins.
+    #[test]
+    fn registrations_do_not_affect_each_other() {
+        let tree = tempfile::tempdir().unwrap();
+        let (restricted, trusted) = (tree.path().join("r"), tree.path().join("t"));
+        let r = WorkspaceFolderRegistration::new();
+        r.replace(WorkspaceTrust::Restricted, [&url(&restricted)]);
+        let t = WorkspaceFolderRegistration::new();
+        t.replace(WorkspaceTrust::Trusted, [&url(&trusted)]);
+
+        // Disjoint: the restricted server is not lent the trusted folder,
+        // and the trusted server is not confined.
+        let boundary =
+            source_boundary(Some(&restricted), Some(&restricted.join("main.R"))).unwrap();
+        assert!(!boundary.contains(&trusted.join("x.R")));
+        assert_eq!(
+            source_boundary(Some(&trusted), Some(&trusted.join("main.R"))),
+            None
+        );
+
+        // Nested, trusted outside: a trusted server whose root contains the
+        // restricted folder judges its own files, even inside that folder.
+        t.replace(WorkspaceTrust::Trusted, [&url(tree.path())]);
+        assert_eq!(
+            source_boundary(Some(tree.path()), Some(&restricted.join("main.R"))),
+            None
+        );
+        assert!(source_boundary(Some(&restricted), Some(&restricted.join("main.R"))).is_some());
+
+        // Nested, trusted inside: the trusted server's own root wins there.
+        let inner = restricted.join("inner");
+        r.replace(WorkspaceTrust::Restricted, [&url(&restricted)]);
+        t.replace(WorkspaceTrust::Trusted, [&url(&inner)]);
+        assert_eq!(
+            source_boundary(Some(&inner), Some(&inner.join("main.R"))),
+            None
+        );
+
+        // No root (or an unregistered one): judged by the file, fail closed.
+        assert!(source_boundary(None, Some(&restricted.join("main.R"))).is_some());
+        assert!(source_boundary(Some(tree.path()), Some(&restricted.join("x.R"))).is_some());
+
+        // Identical folder: restriction wins.
+        t.replace(WorkspaceTrust::Trusted, [&url(&restricted)]);
+        assert!(source_boundary(Some(&restricted), Some(&restricted.join("main.R"))).is_some());
+    }
 
     #[test]
     fn only_explicit_false_restricts() {

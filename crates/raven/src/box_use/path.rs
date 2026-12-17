@@ -123,14 +123,37 @@ impl std::error::Error for BoxResolveError {}
 /// Returns [`BoxResolveError::NotLocalModule`] for a package or unsupported
 /// spec, including a qualified path without a known root. See the module docs
 /// for base selection, case checks, candidate order, and working-directory rules.
+///
+/// For an importing file in a restricted workspace (found from
+/// `workspace_root`, the owning server's first folder, or else from the file),
+/// nothing outside the workspace folders is probed (see
+/// [`crate::workspace_trust`]). A base
+/// inside them is used as is. A base outside them (`../` above the root, or a
+/// search root elsewhere) is used only when the spec's leading components
+/// name a workspace folder below it, as `box::use(../B/mod)` names sibling
+/// folder `B`; matching then starts at that folder, so the outside base is
+/// never listed. Module components are plain directory entry names, so they
+/// cannot climb out of an allowed base.
 pub fn resolve_local_module(
     importing_uri: &Url,
     spec: &BoxSpec,
+    workspace_root: Option<&Url>,
 ) -> Result<ResolvedModule, BoxResolveError> {
     let (bases, components) = module_bases(importing_uri, spec)?;
+    let boundary = importing_uri
+        .to_file_path()
+        .ok()
+        .and_then(|path| crate::workspace_trust::source_boundary_for_file(workspace_root, &path));
+    let bases: Vec<(PathBuf, &[String])> = match &boundary {
+        None => bases.into_iter().map(|base| (base, components)).collect(),
+        Some(boundary) => bases
+            .into_iter()
+            .filter_map(|base| confine_base(base, components, boundary))
+            .collect(),
+    };
     let mut mismatch = None;
     let mut searched = Vec::new();
-    for base in bases {
+    for (base, components) in bases {
         match resolve_at_base(&base, components) {
             Ok(resolved) => return Ok(resolved),
             Err(error @ BoxResolveError::CaseMismatch { .. }) => {
@@ -145,6 +168,42 @@ pub fn resolve_local_module(
         }
     }
     Err(mismatch.unwrap_or(BoxResolveError::NotFound { searched }))
+}
+
+/// The base and components to resolve `components` below `base` without
+/// probing outside `boundary`: `base` itself when it is inside, else the
+/// workspace folder that the leading components name below `base` (compared
+/// case-exactly, as box is case-sensitive), with those components dropped.
+/// At least the module name must remain. `None` when the module would lie
+/// outside.
+fn confine_base<'a>(
+    base: PathBuf,
+    components: &'a [String],
+    boundary: &crate::workspace_trust::SourceBoundary,
+) -> Option<(PathBuf, &'a [String])> {
+    if boundary.contains(&base) {
+        return Some((base, components));
+    }
+    let mut folder = base;
+    for (n, part) in components
+        .iter()
+        .enumerate()
+        .take(components.len().saturating_sub(1))
+    {
+        // Only a plain entry name, as `resolve_suffix` matches it.
+        let mut parts = Path::new(part).components();
+        if !matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return None;
+        }
+        folder.push(part);
+        if boundary.contains(&folder) {
+            return Some((folder, &components[n + 1..]));
+        }
+    }
+    None
 }
 
 /// Select a base using only persisted inputs. Root discovery belongs to
@@ -210,6 +269,7 @@ pub(crate) fn enrich_local_imports(
     importing_uri: &Url,
     imports: &mut [BoxImport],
     context: &super::search_path::SearchPathContext,
+    workspace_root: Option<&Url>,
 ) {
     // One ancestor walk per import batch, and none for ordinary package or
     // explicit-relative imports. Never cache across edits or watcher events:
@@ -228,7 +288,7 @@ pub(crate) fn enrich_local_imports(
                 Some(paths)
             }
             super::search_path::SearchPaths::Absent => {
-                rhino_root(importing_uri).map(|root| vec![root])
+                rhino_root(importing_uri, workspace_root).map(|root| vec![root])
             }
             super::search_path::SearchPaths::Unknown => None,
         })
@@ -242,16 +302,18 @@ pub(crate) fn enrich_local_imports(
         {
             import_roots.clone_from(&roots);
         }
-        import.local_resolution = Some(match resolve_local_module(importing_uri, &import.spec) {
-            Ok(resolved) => LocalModuleResolution::Resolved(resolved.uri),
-            Err(BoxResolveError::CaseMismatch { expected, found }) => {
-                LocalModuleResolution::CaseMismatch { expected, found }
-            }
-            Err(BoxResolveError::NotFound { .. }) | Err(BoxResolveError::NoParentDirectory) => {
-                LocalModuleResolution::Missing
-            }
-            Err(BoxResolveError::NotLocalModule) => continue,
-        });
+        import.local_resolution = Some(
+            match resolve_local_module(importing_uri, &import.spec, workspace_root) {
+                Ok(resolved) => LocalModuleResolution::Resolved(resolved.uri),
+                Err(BoxResolveError::CaseMismatch { expected, found }) => {
+                    LocalModuleResolution::CaseMismatch { expected, found }
+                }
+                Err(BoxResolveError::NotFound { .. }) | Err(BoxResolveError::NoParentDirectory) => {
+                    LocalModuleResolution::Missing
+                }
+                Err(BoxResolveError::NotLocalModule) => continue,
+            },
+        );
     }
 }
 
@@ -259,10 +321,19 @@ pub(crate) fn enrich_local_imports(
 /// with a regular `rhino.yml` file identifies that root, even when the editor
 /// opens a parent monorepo or an application subdirectory. The marker's contents
 /// do not affect this convention. No R code or runtime search path is evaluated.
-fn rhino_root(importing_uri: &Url) -> Option<PathBuf> {
+///
+/// In a restricted workspace the walk stops at the workspace folder: no
+/// `rhino.yml` above it is probed (see [`crate::workspace_trust`]).
+fn rhino_root(importing_uri: &Url, workspace_root: Option<&Url>) -> Option<PathBuf> {
     let file = importing_uri.to_file_path().ok()?;
+    let boundary = crate::workspace_trust::source_boundary_for_file(workspace_root, &file);
     file.parent()?
         .ancestors()
+        .take_while(|dir| {
+            boundary
+                .as_ref()
+                .is_none_or(|boundary| boundary.contains(dir))
+        })
         .find(|dir| dir.join("rhino.yml").is_file())
         .map(Path::to_path_buf)
 }
@@ -472,7 +543,7 @@ mod tests {
         ] {
             let context = SearchPathContext::new(&paths, &SearchPaths::Absent, None);
             let mut metadata = crate::cross_file::extract_metadata("box::use(org/math)");
-            enrich_local_imports(&importer, &mut metadata.box_imports, &context);
+            enrich_local_imports(&importer, &mut metadata.box_imports, &context, None);
             assert_eq!(
                 metadata.box_imports[0]
                     .resolved_source()
@@ -501,7 +572,7 @@ mod tests {
             None,
         );
         let mut metadata = crate::cross_file::extract_metadata("box::use(org/math, ./org/math)");
-        enrich_local_imports(&importer, &mut metadata.box_imports, &context);
+        enrich_local_imports(&importer, &mut metadata.box_imports, &context, None);
         assert_eq!(
             metadata.box_imports[0].local_resolution,
             Some(LocalModuleResolution::Resolved(
@@ -522,7 +593,7 @@ mod tests {
             &first
         ));
         std::fs::write(&first, "").unwrap();
-        enrich_local_imports(&importer, &mut metadata.box_imports, &context);
+        enrich_local_imports(&importer, &mut metadata.box_imports, &context, None);
         assert_eq!(
             metadata.box_imports[0].local_resolution,
             Some(LocalModuleResolution::Resolved(
@@ -531,7 +602,7 @@ mod tests {
         );
         std::fs::remove_file(&first).unwrap();
         std::fs::write(dir.path().join("first/org/Math.R"), "").unwrap();
-        enrich_local_imports(&importer, &mut metadata.box_imports, &context);
+        enrich_local_imports(&importer, &mut metadata.box_imports, &context, None);
         assert_eq!(
             metadata.box_imports[0].local_resolution,
             Some(LocalModuleResolution::Resolved(
@@ -554,8 +625,102 @@ mod tests {
 
     fn enriched(importer: &Url, code: &str) -> Vec<BoxImport> {
         let mut metadata = crate::cross_file::extract_metadata(code);
-        enrich_local_imports(importer, &mut metadata.box_imports, &Default::default());
+        enrich_local_imports(
+            importer,
+            &mut metadata.box_imports,
+            &Default::default(),
+            None,
+        );
         metadata.box_imports
+    }
+
+    /// In a restricted workspace a module outside the folders is not read,
+    /// but `../` may cross from one workspace folder into a sibling one,
+    /// and a trusted server's files elsewhere are not confined.
+    #[test]
+    fn restricted_box_modules_stay_inside_all_workspace_folders() {
+        use crate::workspace_trust::{WorkspaceFolderRegistration, WorkspaceTrust};
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().canonicalize().unwrap();
+        for folder in ["a", "b", "out", "trusted"] {
+            fs::create_dir_all(tree.join(folder)).unwrap();
+            fs::write(tree.join(folder).join("mod.R"), "").unwrap();
+        }
+        let restricted = WorkspaceFolderRegistration::new();
+        restricted.replace(
+            WorkspaceTrust::Restricted,
+            [&uri(&tree.join("a")), &uri(&tree.join("b"))],
+        );
+        let trusted = WorkspaceFolderRegistration::new();
+        trusted.replace(WorkspaceTrust::Trusted, [&uri(&tree.join("trusted"))]);
+        let importer = uri(&tree.join("a/main.R"));
+        let resolve = |importer: &Url, components: &[&str]| {
+            resolve_local_module(importer, &local(1, components), None).map(|module| module.uri)
+        };
+
+        assert_eq!(
+            resolve(&importer, &["b", "mod"]),
+            Ok(uri(&tree.join("b/mod.R")))
+        );
+        assert_eq!(
+            resolve(&importer, &["a", "mod"]),
+            Ok(uri(&tree.join("a/mod.R")))
+        );
+        assert_eq!(
+            resolve(&importer, &["out", "mod"]),
+            Err(BoxResolveError::NotFound { searched: vec![] })
+        );
+        // The module name alone never names a folder below an outside base.
+        assert_eq!(
+            resolve(&importer, &["b"]),
+            Err(BoxResolveError::NotFound { searched: vec![] })
+        );
+        assert_eq!(
+            resolve(&uri(&tree.join("trusted/main.R")), &["out", "mod"]),
+            Ok(uri(&tree.join("out/mod.R")))
+        );
+
+        // A file in no workspace folder (an open buffer in a removed folder)
+        // is confined through the owning server's root; without one, no
+        // owner is found.
+        let stray = uri(&tree.join("out/main.R"));
+        let root = uri(&tree.join("a"));
+        assert_eq!(
+            resolve_local_module(&stray, &local(0, &["mod"]), Some(&root)),
+            Err(BoxResolveError::NotFound { searched: vec![] })
+        );
+        assert_eq!(
+            resolve_local_module(&stray, &local(0, &["mod"]), None).map(|module| module.uri),
+            Ok(uri(&tree.join("out/mod.R")))
+        );
+    }
+
+    /// In a restricted workspace, Rhino root discovery stops at the workspace
+    /// folder, so a `rhino.yml` above it changes nothing.
+    #[test]
+    fn restricted_rhino_root_discovery_stops_at_the_workspace_folder() {
+        use crate::workspace_trust::{WorkspaceFolderRegistration, WorkspaceTrust};
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().canonicalize().unwrap();
+        let ws = tree.join("ws");
+        fs::create_dir_all(ws.join("app/logic")).unwrap();
+        fs::write(ws.join("app/logic/math.R"), "").unwrap();
+        fs::write(tree.join("rhino.yml"), "").unwrap();
+        let registration = WorkspaceFolderRegistration::new();
+        registration.replace(WorkspaceTrust::Restricted, [&uri(&ws)]);
+        let importer = uri(&ws.join("app/main.R"));
+        assert_eq!(rhino_root(&importer, None), None);
+        let imports = enriched(&importer, "box::use(app/logic/math)\n");
+        assert_eq!(imports[0].local_resolution, None);
+
+        // A file in no workspace folder, through the owning server's root.
+        let stray = uri(&tree.join("app/main.R"));
+        assert_eq!(rhino_root(&stray, Some(&uri(&ws))), None);
+        assert_eq!(rhino_root(&stray, None), Some(tree.clone()));
+
+        // A marker inside the workspace is still found.
+        fs::write(ws.join("rhino.yml"), "").unwrap();
+        assert_eq!(rhino_root(&importer, None), Some(ws.clone()));
     }
 
     #[test]
@@ -668,7 +833,7 @@ mod tests {
         fs::write(dir.path().join("helpers.r"), "x <- 1\n").unwrap();
         let importer = uri(&dir.path().join("main.R"));
 
-        let resolved = resolve_local_module(&importer, &local(0, &["helpers"])).unwrap();
+        let resolved = resolve_local_module(&importer, &local(0, &["helpers"]), None).unwrap();
         assert_eq!(resolved.kind, ModuleKind::File);
         assert_eq!(resolved.uri, uri(&dir.path().join("helpers.r")));
     }
@@ -681,7 +846,7 @@ mod tests {
         fs::write(dir.path().join("mod/__init__.r"), "y <- 2\n").unwrap();
         let importer = uri(&dir.path().join("main.R"));
 
-        let resolved = resolve_local_module(&importer, &local(0, &["mod"])).unwrap();
+        let resolved = resolve_local_module(&importer, &local(0, &["mod"]), None).unwrap();
         assert_eq!(resolved.kind, ModuleKind::File);
         assert_eq!(resolved.uri, uri(&dir.path().join("mod.r")));
     }
@@ -694,7 +859,7 @@ mod tests {
         fs::write(dir.path().join("mod/__init__.r"), "y <- 2\n").unwrap();
         let importer = uri(&dir.path().join("main.R"));
 
-        let resolved = resolve_local_module(&importer, &local(0, &["mod"])).unwrap();
+        let resolved = resolve_local_module(&importer, &local(0, &["mod"]), None).unwrap();
         assert_eq!(resolved.kind, ModuleKind::Package);
         assert_eq!(resolved.uri, uri(&dir.path().join("mod/__init__.r")));
     }
@@ -706,7 +871,7 @@ mod tests {
         fs::write(dir.path().join("pkg/__init__.R"), "y <- 2\n").unwrap();
         let importer = uri(&dir.path().join("main.R"));
 
-        let resolved = resolve_local_module(&importer, &local(0, &["pkg"])).unwrap();
+        let resolved = resolve_local_module(&importer, &local(0, &["pkg"]), None).unwrap();
         assert_eq!(resolved.kind, ModuleKind::Package);
         assert_eq!(resolved.uri, uri(&dir.path().join("pkg/__init__.R")));
     }
@@ -720,7 +885,7 @@ mod tests {
         // both truly coexist (case-sensitive FS).
         if dir.path().join("m.r").exists() && dir.path().join("m.R").exists() {
             let importer = uri(&dir.path().join("main.R"));
-            let resolved = resolve_local_module(&importer, &local(0, &["m"])).unwrap();
+            let resolved = resolve_local_module(&importer, &local(0, &["m"]), None).unwrap();
             assert_eq!(resolved.uri, uri(&dir.path().join("m.r")));
         }
     }
@@ -734,7 +899,8 @@ mod tests {
         let importer = uri(&dir.path().join("here/main.R"));
 
         // `../lib/sub/util` from here/main.R
-        let resolved = resolve_local_module(&importer, &local(1, &["lib", "sub", "util"])).unwrap();
+        let resolved =
+            resolve_local_module(&importer, &local(1, &["lib", "sub", "util"]), None).unwrap();
         assert_eq!(resolved.uri, uri(&dir.path().join("lib/sub/util.r")));
     }
 
@@ -742,7 +908,7 @@ mod tests {
     fn missing_module_reports_searched_candidates() {
         let dir = tempfile::tempdir().unwrap();
         let importer = uri(&dir.path().join("main.R"));
-        let err = resolve_local_module(&importer, &local(0, &["nope"])).unwrap_err();
+        let err = resolve_local_module(&importer, &local(0, &["nope"]), None).unwrap_err();
         match err {
             BoxResolveError::NotFound { searched } => {
                 assert_eq!(searched.len(), 4);
@@ -760,7 +926,7 @@ mod tests {
         let importer = uri(&dir.path().join("main.R"));
 
         // Spec `./helpers` (lowercase) must NOT silently resolve to `Helpers.r`.
-        let result = resolve_local_module(&importer, &local(0, &["helpers"]));
+        let result = resolve_local_module(&importer, &local(0, &["helpers"]), None);
         // On a case-insensitive FS `helpers.r` would exact-match `Helpers.r`'s
         // inode; only assert the mismatch path when the FS is case-sensitive.
         if !dir.path().join("helpers.r").exists() {
@@ -778,11 +944,11 @@ mod tests {
     fn package_and_unsupported_specs_are_not_local() {
         let importer = Url::parse("file:///proj/main.R").unwrap();
         assert_eq!(
-            resolve_local_module(&importer, &BoxSpec::Package("dplyr".into())),
+            resolve_local_module(&importer, &BoxSpec::Package("dplyr".into()), None),
             Err(BoxResolveError::NotLocalModule)
         );
         assert_eq!(
-            resolve_local_module(&importer, &BoxSpec::Unsupported("foo/bar".into())),
+            resolve_local_module(&importer, &BoxSpec::Unsupported("foo/bar".into()), None),
             Err(BoxResolveError::NotLocalModule)
         );
         assert!(candidate_paths(&importer, &BoxSpec::Package("dplyr".into())).is_empty());

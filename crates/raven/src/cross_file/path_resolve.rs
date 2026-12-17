@@ -194,6 +194,36 @@ impl PathContext {
         Some(ctx)
     }
 
+    /// The folders Restricted Mode confines this context's source targets
+    /// to, or `None` when nothing confines them. The owning registration is
+    /// found from the workspace root, or, when no registration lists the root
+    /// (or there is none), from the file itself, so a caller that passes no
+    /// root or a different one is still confined when the file lies in a
+    /// restricted folder (see [`crate::workspace_trust::source_boundary`]).
+    /// A trusted owner, or a file in no registered folder with no registered
+    /// root, is not confined.
+    ///
+    /// A confined resolution never reads, probes, or selects a target
+    /// outside the boundary, so a repository cannot use `source("../x.R")`
+    /// (or a `# raven: cd` above its root) to pull an outside file into
+    /// scope, hover, or definition. One step may still list an outside
+    /// directory: when a `# raven: cd` above the root puts the base outside
+    /// and the target lands back inside, case correction starts from that
+    /// base, so it can list the directory names along the path to fix the
+    /// case of the in-workspace target. Nothing outside is read or returned.
+    /// Trusted workspaces keep following `..` (a monorepo's `../shared`).
+    pub(crate) fn source_boundary(&self) -> Option<crate::workspace_trust::SourceBoundary> {
+        crate::workspace_trust::source_boundary(
+            self.workspace_root.as_deref(),
+            Some(&self.file_path),
+        )
+    }
+
+    /// Whether `source_boundary` confines this context.
+    pub fn confined_to_workspace(&self) -> bool {
+        self.source_boundary().is_some()
+    }
+
     /// Get the effective working directory for path resolution
     pub fn effective_working_directory(&self) -> PathBuf {
         // Priority: explicit Raven override > Shiny application > inherited >
@@ -473,6 +503,11 @@ pub struct ResolveOutcome {
     /// `Some` iff the path resolved to an existing file via a case-only
     /// difference from the typed spelling.
     pub case_mismatch: Option<CaseMismatchRegime>,
+    /// The normalized target that Restricted Mode refused because it lies
+    /// outside the workspace (see [`PathContext::confined_to_workspace`]).
+    /// `path` is `None` then, so no consumer reads, links, or watches it; this
+    /// field exists only for the diagnostic that says so.
+    pub outside_restricted_workspace: Option<PathBuf>,
 }
 
 impl ResolveOutcome {
@@ -480,12 +515,21 @@ impl ResolveOutcome {
         Self {
             path: Some(path),
             case_mismatch,
+            outside_restricted_workspace: None,
         }
     }
     fn unresolved(path: Option<PathBuf>) -> Self {
         Self {
             path,
             case_mismatch: None,
+            outside_restricted_workspace: None,
+        }
+    }
+    fn outside_restricted_workspace(target: PathBuf) -> Self {
+        Self {
+            path: None,
+            case_mismatch: None,
+            outside_restricted_workspace: Some(target),
         }
     }
 }
@@ -499,15 +543,21 @@ impl ResolveOutcome {
 /// absolute paths have only the workspace tier. Relative paths use the
 /// effective working directory, the nested test compatibility directory, and
 /// finally the forward-only workspace fallback when no explicit or inherited
-/// `# raven: cd` pins resolution.
+/// `# raven: cd` pins resolution. A context confined to its workspace
+/// ([`PathContext::confined_to_workspace`]) omits tiers outside it, as the
+/// resolver never selects them.
 pub(crate) fn forward_path_candidate_tiers(path: &str, context: &PathContext) -> Vec<PathBuf> {
     if path.is_empty() || is_network_path(path) {
         return Vec::new();
     }
 
     let mut candidates = Vec::new();
+    let boundary = context.source_boundary();
     let mut push_normalized = |candidate: PathBuf| {
         if let Some(candidate) = normalize_path(&candidate)
+            && boundary
+                .as_ref()
+                .is_none_or(|boundary| boundary.contains(&candidate))
             && !candidates.contains(&candidate)
         {
             candidates.push(candidate);
@@ -673,6 +723,15 @@ fn case_mismatch_if_corrected(
 /// direction independent. The public `resolve_path` wrapper discards the
 /// `case_mismatch` signal; `resolve_backward_path_rich` carries it for the
 /// backward diagnostic.
+///
+/// This is the single choke point for Restricted Mode's source containment,
+/// in both directions: a context [`PathContext::confined_to_workspace`]
+/// skips every candidate outside the workspace folders before probing it, and
+/// a typed path that normalizes outside comes back with `path: None` and
+/// `outside_restricted_workspace` set. Every forward consumer (dependency
+/// graph, scope, missing-file diagnostics, go-to-definition, completion,
+/// `tar_source()`, `import::from()`) and every backward-directive parent read
+/// resolves through here, so they agree.
 fn resolve_path_rich(
     path: &str,
     context: &PathContext,
@@ -692,6 +751,26 @@ fn resolve_path_with_probe(
         return ResolveOutcome::unresolved(None);
     }
 
+    // Restricted Mode: a candidate outside the workspace folders is neither
+    // probed nor selected, and if the typed path lands there, it is reported
+    // as refused rather than returned. Decided on the normalized path, so
+    // the outcome is the same whether or not the outside file exists.
+    let boundary = context.source_boundary();
+    let allowed = |candidate: &Path| {
+        boundary
+            .as_ref()
+            .is_none_or(|boundary| boundary.contains(candidate))
+    };
+    // Case correction only rewrites spelling below an allowed prefix, so a
+    // corrected path stays inside; recheck it anyway before returning it.
+    let accept = |corrected: PathBuf, mismatch| {
+        if allowed(&corrected) {
+            ResolveOutcome::resolved(corrected, mismatch)
+        } else {
+            ResolveOutcome::outside_restricted_workspace(corrected)
+        }
+    };
+
     let base = context.effective_working_directory();
 
     // If path starts with /, it's explicitly workspace-root-relative.
@@ -705,6 +784,9 @@ fn resolve_path_with_probe(
         };
         let resolved = workspace_root.join(stripped);
         return match normalize_path(&resolved) {
+            Some(canonical) if !allowed(&canonical) => {
+                ResolveOutcome::outside_restricted_workspace(canonical)
+            }
             // Case-correct below the workspace-root prefix when the file exists, so
             // the edge target URI matches the index key on case-insensitive
             // filesystems (issue #476). This also covers a workspace-package
@@ -716,7 +798,7 @@ fn resolve_path_with_probe(
                     &corrected,
                     CaseMismatchRegime::CaseInsensitiveFs,
                 );
-                ResolveOutcome::resolved(corrected, mismatch)
+                accept(corrected, mismatch)
             }
             // Missing as typed: single-case-insensitive-match leniency. Direction
             // independent (issue #535) — a `/`-path needs a workspace root to reach
@@ -725,7 +807,7 @@ fn resolve_path_with_probe(
             // directives too.
             Some(canonical) => {
                 if let Some(corrected) = resolve_single_ci_match(workspace_root, &canonical) {
-                    ResolveOutcome::resolved(corrected, Some(CaseMismatchRegime::CaseSensitiveFs))
+                    accept(corrected, Some(CaseMismatchRegime::CaseSensitiveFs))
                 } else {
                     // Return the lexical path for missing-file diagnostics.
                     ResolveOutcome::unresolved(Some(canonical))
@@ -759,16 +841,17 @@ fn resolve_path_with_probe(
     // that normalizes above `base` but still lands inside the workspace. Both
     // are registered/trusted prefixes taken verbatim (issue #476).
     let scan_prefix = case_scan_prefix(&canonical, &base, context.workspace_root.as_deref());
+    let canonical_allowed = allowed(&canonical);
 
     // Step 1: file-relative exact match (with #476 case-correction).
-    if exists(&canonical) {
+    if canonical_allowed && exists(&canonical) {
         let corrected = canonicalize_case_below(scan_prefix.unwrap_or(&base), &canonical);
         let mismatch = case_mismatch_if_corrected(
             &canonical,
             &corrected,
             CaseMismatchRegime::CaseInsensitiveFs,
         );
-        return ResolveOutcome::resolved(corrected, mismatch);
+        return accept(corrected, mismatch);
     }
 
     // Step 1b: file-directory compatibility fallback for the implicit
@@ -781,7 +864,9 @@ fn resolve_path_with_probe(
     let mut implicit_file_dir_candidate = None;
     if let Some(file_dir) = context.implicit_wd_file_dir_fallback() {
         let fallback_resolved = file_dir.join(path);
-        if let Some(fallback_canonical) = normalize_path(&fallback_resolved) {
+        if let Some(fallback_canonical) = normalize_path(&fallback_resolved)
+            && allowed(&fallback_canonical)
+        {
             if exists(&fallback_canonical) {
                 let corrected = canonicalize_case_below(&file_dir, &fallback_canonical);
                 let mismatch = case_mismatch_if_corrected(
@@ -789,7 +874,7 @@ fn resolve_path_with_probe(
                     &corrected,
                     CaseMismatchRegime::CaseInsensitiveFs,
                 );
-                return ResolveOutcome::resolved(corrected, mismatch);
+                return accept(corrected, mismatch);
             }
             implicit_file_dir_candidate = Some((file_dir, fallback_canonical));
         }
@@ -809,6 +894,7 @@ fn resolve_path_with_probe(
     if let Some(workspace_root) = workspace_fallback_root {
         let workspace_resolved = workspace_root.join(path);
         if let Some(workspace_canonical) = normalize_path(&workspace_resolved)
+            && allowed(&workspace_canonical)
             && exists(&workspace_canonical)
         {
             let corrected = canonicalize_case_below(workspace_root, &workspace_canonical);
@@ -817,7 +903,7 @@ fn resolve_path_with_probe(
                 &corrected,
                 CaseMismatchRegime::CaseInsensitiveFs,
             );
-            return ResolveOutcome::resolved(corrected, mismatch);
+            return accept(corrected, mismatch);
         }
     }
 
@@ -828,10 +914,11 @@ fn resolve_path_with_probe(
     // is NOT the workspace-root fallback — `scan_prefix` is the file's own `base`
     // (or the workspace root only as the case-correction *prefix* for a `../`
     // path), never an alternate resolution base.
-    if let Some(prefix) = scan_prefix
+    if canonical_allowed
+        && let Some(prefix) = scan_prefix
         && let Some(corrected) = resolve_single_ci_match(prefix, &canonical)
     {
-        return ResolveOutcome::resolved(corrected, Some(CaseMismatchRegime::CaseSensitiveFs));
+        return accept(corrected, Some(CaseMismatchRegime::CaseSensitiveFs));
     }
 
     // Step 3b: file-directory compatibility single-case-insensitive-match.
@@ -840,19 +927,23 @@ fn resolve_path_with_probe(
     if let Some((file_dir, fallback_canonical)) = implicit_file_dir_candidate
         && let Some(corrected) = resolve_single_ci_match(&file_dir, &fallback_canonical)
     {
-        return ResolveOutcome::resolved(corrected, Some(CaseMismatchRegime::CaseSensitiveFs));
+        return accept(corrected, Some(CaseMismatchRegime::CaseSensitiveFs));
     }
 
     // Step 4: workspace-root fallback single-case-insensitive-match (forward only).
     if let Some(workspace_root) = workspace_fallback_root {
         let workspace_resolved = workspace_root.join(path);
         if let Some(workspace_canonical) = normalize_path(&workspace_resolved)
+            && allowed(&workspace_canonical)
             && let Some(corrected) = resolve_single_ci_match(workspace_root, &workspace_canonical)
         {
-            return ResolveOutcome::resolved(corrected, Some(CaseMismatchRegime::CaseSensitiveFs));
+            return accept(corrected, Some(CaseMismatchRegime::CaseSensitiveFs));
         }
     }
 
+    if !canonical_allowed {
+        return ResolveOutcome::outside_restricted_workspace(canonical);
+    }
     // Unresolved: return the lexical path so callers can report a missing file.
     ResolveOutcome::unresolved(Some(canonical))
 }
@@ -2159,6 +2250,75 @@ mod tests {
             assert!(forward_path_candidate_tiers(path, &ctx).is_empty());
             assert_eq!(resolve_working_directory(path, &ctx), None);
         }
+    }
+
+    /// Restricted Mode decides on the normalized path, before any probe: a
+    /// target outside the workspace is never checked for existence, never
+    /// returned, and reported as refused. Inside targets still resolve, and
+    /// a trusted root keeps following `..`.
+    #[test]
+    fn restricted_workspace_never_probes_or_returns_outside_targets() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().join("ws");
+        let restricted = Url::from_file_path(&root).unwrap();
+        let registration = crate::workspace_trust::WorkspaceFolderRegistration::new();
+        registration.replace(
+            crate::workspace_trust::WorkspaceTrust::Restricted,
+            [&restricted],
+        );
+        let main = root.join("src/main.R");
+        let ctx = make_context(main.to_str().unwrap(), root.to_str());
+        assert!(ctx.confined_to_workspace());
+        let mut cd_above_root = ctx.clone();
+        cd_above_root.working_directory = Some(tree.path().to_path_buf());
+
+        for (path, ctx, outside) in [
+            ("../../out/secret.R", &ctx, tree.path().join("out/secret.R")),
+            ("/../out/secret.R", &ctx, tree.path().join("out/secret.R")),
+            (
+                "out/secret.R",
+                &cd_above_root,
+                tree.path().join("out/secret.R"),
+            ),
+        ] {
+            for forward in [true, false] {
+                let outcome = resolve_path_with_probe(path, ctx, forward, |candidate| {
+                    assert!(
+                        candidate.starts_with(&root),
+                        "{path}: probed {} outside the workspace",
+                        candidate.display()
+                    );
+                    true
+                });
+                assert_eq!(outcome.path, None, "{path}");
+                assert_eq!(
+                    outcome.outside_restricted_workspace.as_deref(),
+                    Some(outside.as_path()),
+                    "{path}"
+                );
+            }
+            assert!(
+                forward_path_candidate_tiers(path, ctx)
+                    .iter()
+                    .all(|tier| tier.starts_with(&root)),
+                "{path}"
+            );
+        }
+
+        // `..` that stays inside the workspace is unaffected.
+        let outcome = resolve_path_with_probe("../lib/util.R", &ctx, true, |_| true);
+        assert_eq!(outcome.path, Some(root.join("lib/util.R")));
+        assert_eq!(outcome.outside_restricted_workspace, None);
+
+        // A trusted root (never registered) still follows `..` out.
+        let trusted_root = tree.path().join("trusted");
+        let trusted = make_context(
+            trusted_root.join("main.R").to_str().unwrap(),
+            trusted_root.to_str(),
+        );
+        assert!(!trusted.confined_to_workspace());
+        let outcome = resolve_path_with_probe("../out/secret.R", &trusted, true, |_| true);
+        assert_eq!(outcome.path, Some(tree.path().join("out/secret.R")));
     }
 
     #[test]

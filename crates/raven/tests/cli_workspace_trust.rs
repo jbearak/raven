@@ -730,9 +730,10 @@ fn untrusted_note_names_links_to_pruned_and_ancestor_directories() {
 }
 
 /// An `import::from()` module outside the workspace, reached by a relative
-/// path, an absolute path, or a committed link, is read to resolve names, but
-/// its own `source()` calls are its text: `raven graph` must not print their
-/// paths in either format.
+/// path, an absolute path, or a committed link, has its own `source()` calls
+/// as its text: `raven graph` must not print their paths in either format.
+/// A restricted run reads the linked module to resolve names and doesn't read
+/// the relative one at all.
 #[test]
 fn untrusted_graph_leaves_out_what_an_outside_module_sources() {
     use std::os::unix::fs::symlink;
@@ -776,12 +777,127 @@ fn untrusted_graph_leaves_out_what_an_outside_module_sources() {
                 "{args:?} leaked {marker}:\n{stdout}\n{stderr}"
             );
         }
-        // The workspace's own import edges stay.
-        assert!(stdout.contains("relative.R"), "{args:?}: {stdout}");
+        // The workspace's own import edge through the link stays; the
+        // relative path leads outside, so it is not read.
+        assert!(stdout.contains("linked.R"), "{args:?}: {stdout}");
+        assert!(!stdout.contains("relative.R"), "{args:?}: {stdout}");
     }
     // The fixture is meaningful: a trusted graph prints each module's calls.
     let (stdout, _) = run_in(&repo, &["graph", "--no-config", "--format", "json"]);
     for marker in markers {
         assert!(stdout.contains(marker), "{marker}: {stdout}");
+    }
+}
+
+/// Run `raven <args>` in `ws/` of a tree with workspace files `ws_files` and
+/// files `outside` in the sibling `out/` directory.
+fn run_with_outside_files(
+    ws_files: &[(&str, &str)],
+    outside: &[(&str, &str)],
+    args: &[&str],
+) -> String {
+    let tree = tempfile::tempdir().unwrap();
+    let ws = tree.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(tree.path().join("out")).unwrap();
+    fs::write(ws.join("raven.toml"), "[packages]\nenabled = false\n").unwrap();
+    for (name, text) in ws_files {
+        fs::write(ws.join(name), text).unwrap();
+    }
+    for (name, text) in outside {
+        let path = tree.path().join("out").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_raven"))
+        .current_dir(&ws)
+        .args(args)
+        .env_remove("RAVEN_UNTRUSTED")
+        .output()
+        .unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Run `raven <args>` in `ws/` of a tree where `ws/main.R` sources
+/// `../out/secret.R`, a file outside the workspace that defines `token`.
+fn run_in_outside_source_workspace(args: &[&str]) -> String {
+    run_with_outside_files(
+        &[("main.R", "source(\"../out/secret.R\")\nprint(token)\n")],
+        &[("secret.R", "token <- \"s3cr3t-value-123\"\n")],
+        args,
+    )
+}
+
+/// An untrusted run does not read a `source()` target that `..` takes outside
+/// the workspace: its names stay undefined and the graph has no edge to it.
+#[test]
+fn untrusted_runs_do_not_read_sources_outside_the_workspace() {
+    let check = run_in_outside_source_workspace(&["--untrusted", "check", "main.R"]);
+    assert!(check.contains("token is not defined"), "{check}");
+    assert!(
+        check.contains("Path is outside workspace and is not read in restricted mode"),
+        "{check}"
+    );
+    let graph = run_in_outside_source_workspace(&["--untrusted", "graph"]);
+    assert!(!graph.contains("-> "), "{graph}");
+    assert!(graph.contains("0 edge(s), 1 dropped"), "{graph}");
+}
+
+/// Trusted runs keep following `..` out of the workspace (a monorepo's
+/// `../shared`), with the outside-workspace warning.
+#[test]
+fn trusted_runs_still_read_sources_outside_the_workspace() {
+    let check = run_in_outside_source_workspace(&["check", "main.R"]);
+    assert!(!check.contains("token is not defined"), "{check}");
+    assert!(check.contains("Path is outside workspace: "), "{check}");
+    assert!(!check.contains("not read"), "{check}");
+    let graph = run_in_outside_source_workspace(&["graph"]);
+    assert!(
+        graph.contains("-> ") && graph.contains("secret.R"),
+        "{graph}"
+    );
+}
+
+/// A source directive, `tar_source()`, `box::use()`, `import::from()`, and
+/// `# raven: sourced-by` reach outside files by other routes; an untrusted
+/// run reads none of them.
+#[test]
+fn untrusted_runs_do_not_read_modules_or_parents_outside_the_workspace() {
+    let ws_files = [
+        (
+            "main.R",
+            "# raven: source ../out/b.R\nb()\ntargets::tar_source(\"../out/R\")\ntarget_helper()\n\
+             box::use(../out/mod[f])\nf()\nimport::from(\"../out/imp.R\", g)\ng()\n",
+        ),
+        ("child.R", "# raven: sourced-by ../out/parent.R\nh()\n"),
+    ];
+    let outside = [
+        ("b.R", "b <- function() 0\n"),
+        ("R/t.R", "target_helper <- function() 0\n"),
+        ("mod.R", "#' @export\nf <- function() 1\n"),
+        ("imp.R", "g <- function() 2\n"),
+        ("parent.R", "h <- function() 3\nsource(\"../ws/child.R\")\n"),
+    ];
+    let trusted = run_with_outside_files(&ws_files, &outside, &["graph"]);
+    assert_eq!(trusted.matches("-> ").count(), 5, "{trusted}");
+    let graph = run_with_outside_files(&ws_files, &outside, &["--untrusted", "graph"]);
+    assert!(!graph.contains("-> "), "{graph}");
+    let check = run_with_outside_files(&ws_files, &outside, &["--untrusted", "check"]);
+    for name in ["b", "target_helper", "f", "g", "h"] {
+        assert!(
+            check.contains(&format!(" {name} is not defined")),
+            "{check}"
+        );
+    }
+    for message in [
+        "File '../out/b.R' referenced by source directive is outside workspace \
+         and is not read in restricted mode",
+        "Path is outside workspace and is not read in restricted mode: '../out/parent.R'",
+    ] {
+        assert!(check.contains(message), "{check}");
     }
 }

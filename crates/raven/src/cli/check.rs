@@ -330,7 +330,10 @@ impl PreparedDiskOpen {
                 uri,
                 workspace_folders,
             ),
-            shiny_application: crate::cross_file::shiny::prepare_application_entries(uri),
+            shiny_application: crate::cross_file::shiny::prepare_application_entries(
+                uri,
+                workspace_folders.first(),
+            ),
         }
     }
 }
@@ -881,6 +884,7 @@ fn build_indexed_state_reporting(
     // the workspace build's plans are kept.
     state.cross_file_graph.set_tracing(setup.trace_graph);
     state.workspace_folders = vec![workspace_url.clone()];
+    state.register_workspace_folders();
     state.raw_project_settings = project_settings;
     state.project_config_path = project_config_path;
     // `recompute_parsed_configs` is the only writer of the parsed config fields.
@@ -2419,7 +2423,7 @@ mod tests {
             .map(|uri| {
                 (
                     crate::state::WorldState::resolve_open_alias_candidates(uri, &folders),
-                    crate::cross_file::shiny::prepare_application_entries(uri),
+                    crate::cross_file::shiny::prepare_application_entries(uri, folders.first()),
                 )
             })
             .collect();
