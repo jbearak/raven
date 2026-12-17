@@ -9664,7 +9664,14 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     // nodes in document order; the sort is a defensive guarantee.
     let mut usages: Vec<(String, u32, u32, Node)> = Vec::new();
     let mut utf16 = Utf16Cursor::new(text);
-    collect_identifier_usages_utf16(node, text, &line_starts, &mut utf16, &mut usages);
+    collect_identifier_usages_utf16(
+        node,
+        text,
+        &line_starts,
+        &mut utf16,
+        &FormalNames::default(),
+        &mut usages,
+    );
     usages.sort_by_key(|(_, l, c, _)| (*l, *c));
 
     // Pre-compute the names of test-attached packages (testthat under
@@ -11831,20 +11838,54 @@ fn is_structural_non_reference_in(identifier: Lineage, text: &str) -> bool {
 /// locally defined: `function(x = missing)` must still allow
 /// undefined-variable diagnostics, and `function(a = x)` must still allow
 /// source-order diagnostics when `x` is only provided by a later `source()`.
-fn default_expression_exemption(node: Node, text: &str) -> bool {
-    default_expression_exemption_in(Lineage::new(&lineage_chain(node)), text)
+///
+/// `formals` holds the formal names of the parameter lists already seen in
+/// this walk; pass the same one for every identifier of one tree.
+fn default_expression_exemption(node: Node, text: &str, formals: &FormalNames) -> bool {
+    default_expression_exemption_in(Lineage::new(&lineage_chain(node)), text, formals)
 }
 
 /// [`default_expression_exemption`] for an identifier whose ancestors are
 /// known.
-fn default_expression_exemption_in(identifier: Lineage, text: &str) -> bool {
+fn default_expression_exemption_in(identifier: Lineage, text: &str, formals: &FormalNames) -> bool {
     let node = identifier.node();
     debug_assert_eq!(node.kind(), "identifier");
     let Some(parameter) = default_value_parameter(identifier) else {
         return false;
     };
-    default_references_sibling_formal(identifier, parameter, text)
+    default_references_sibling_formal(identifier, parameter, text, formals)
         || default_of_defused_formal(identifier, parameter, text)
+}
+
+/// The formal names of each parameter list that a default expression has been
+/// checked against, keyed by the `parameters` node's id and read once per
+/// list. Each default expression's identifier used to scan its function's
+/// formals, so one function with 20,000 formals that each default to the one
+/// before took 44 seconds to check.
+///
+/// Node ids are unique only within one tree, so a `FormalNames` serves one
+/// tree, for as long as that tree is alive.
+#[derive(Default)]
+struct FormalNames(std::cell::RefCell<HashMap<usize, HashSet<String>>>);
+
+impl FormalNames {
+    /// Whether `name` is the name of one of `parameters`' formals, as
+    /// [`parameter_node_name`] reads it: raw text, `...` included.
+    fn contains(&self, parameters: Node, text: &str, name: &str) -> bool {
+        self.0
+            .borrow_mut()
+            .entry(parameters.id())
+            .or_insert_with(|| {
+                let mut cursor = parameters.walk();
+                parameters
+                    .children(&mut cursor)
+                    .filter(|child| child.is_named())
+                    .filter_map(|child| parameter_node_name(child, text))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .contains(name)
+    }
 }
 
 /// The parameter node whose **default expression** contains the lineage's
@@ -11865,27 +11906,19 @@ fn default_value_parameter<'a>(lineage: Lineage<'_, 'a>) -> Option<Node<'a>> {
 /// True when the default-expression identifier `node` (inside `parameter`'s
 /// default) names one of the containing function's formals. See
 /// [`default_expression_exemption`] for the semantics.
-fn default_references_sibling_formal(identifier: Lineage, parameter: Node, text: &str) -> bool {
-    let node = identifier.node();
+fn default_references_sibling_formal(
+    identifier: Lineage,
+    parameter: Node,
+    text: &str,
+    formals: &FormalNames,
+) -> bool {
     let Some(parameters) = identifier
         .parent_of(parameter)
         .filter(|n| n.kind() == "parameters")
     else {
         return false;
     };
-
-    let name = node_text(node, text);
-    let mut cursor = parameters.walk();
-    for child in parameters.children(&mut cursor) {
-        if !child.is_named() {
-            continue;
-        }
-        if parameter_node_name(child, text).is_some_and(|param_name| param_name == name) {
-            return true;
-        }
-    }
-
-    false
+    formals.contains(parameters, text, node_text(identifier.node(), text))
 }
 
 /// Issue #433: true when the default-expression identifier `node` (inside
@@ -12274,6 +12307,7 @@ fn collect_identifier_usages_utf16<'a, 't>(
     text: &'t str,
     line_starts: &[usize],
     utf16: &mut Utf16Cursor<'t>,
+    formals: &FormalNames,
     usages: &mut Vec<(String, u32, u32, Node<'a>)>,
 ) {
     // O(1) line text lookup from pre-computed offsets
@@ -12313,7 +12347,7 @@ fn collect_identifier_usages_utf16<'a, 't>(
             return;
         }
 
-        if default_expression_exemption(node, text) {
+        if default_expression_exemption(node, text, formals) {
             return;
         }
 
@@ -12327,7 +12361,7 @@ fn collect_identifier_usages_utf16<'a, 't>(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_identifier_usages_utf16(child, text, line_starts, utf16, usages);
+        collect_identifier_usages_utf16(child, text, line_starts, utf16, formals, usages);
     }
 }
 
@@ -21682,6 +21716,24 @@ pub(crate) struct NseAnalysis<'a> {
     /// `require()` calls, DESCRIPTION `Imports`, `importFrom`, and test-attached
     /// packages. A loaded package shadows base when classifying a bare callee.
     in_play_packages: Vec<String>,
+    /// The members of `in_play_packages`, in the same order, that
+    /// [`package_arg_policy`] may return a policy for: every in-play package
+    /// except those with no built-in table
+    /// ([`crate::nse::has_package_policy_table`]) that the package library
+    /// knows declare no `[[function]]` policy
+    /// ([`crate::package_library::PackageLibrary::packages_without_nse_policies`]).
+    /// Step 2 of [`table_verb_policy`] scans these instead of every in-play
+    /// package: with 20,000 distinct `library()` calls, each call scanning
+    /// all of them made `raven check` take seconds. Its step 3.5, step 4 of
+    /// [`resolve_call_arg_policy`], and [`declared_infix_operator`] still
+    /// scan every in-play package.
+    ///
+    /// Computed once, when the analysis is built. A package not yet cached
+    /// stays in the list, so its policies apply to every call visited after a
+    /// prefetch caches it during the pass, as when step 2 scanned every
+    /// package. A package that was cached without policies when the analysis
+    /// was built stays out for the pass.
+    policy_packages: Vec<String>,
     /// Issue #431: the name of the package under development, set only when the
     /// queried file belongs to that package's own tree (any `.R`/`.Rmd`/`.qmd`
     /// file under the workspace root — `R/`, `tests/`, vignettes, `man/`,
@@ -21778,6 +21830,9 @@ pub(crate) struct NseAnalysis<'a> {
     /// of the name runs (see [`stable_callees`]). The suppression added in
     /// issue #900 requires the alias's name here.
     stable_callees: HashSet<String>,
+    /// Formal names per parameter list, for the default-expression exemption
+    /// in [`collect_usages_with_analysis`].
+    formal_names: FormalNames,
 }
 
 /// What a declarable infix operator (`:=`, `%op%`) reaches at one call
@@ -21953,6 +22008,24 @@ impl<'a> NseAnalysis<'a> {
         // it (Phase 3). data.table is always a member; declared packages join
         // through the package library.
         let bracket_nse_in_play = bracket_nse.any_in_play(&in_play_packages, &qualified_packages);
+        let policy_packages = match package_library {
+            Some(lib) => {
+                let without = lib.packages_without_nse_policies(&in_play_packages);
+                in_play_packages
+                    .iter()
+                    .filter(|package| {
+                        crate::nse::has_package_policy_table(package)
+                            || !without.contains(package.as_str())
+                    })
+                    .cloned()
+                    .collect()
+            }
+            None => in_play_packages
+                .iter()
+                .filter(|package| crate::nse::has_package_policy_table(package))
+                .cloned()
+                .collect(),
+        };
         // Phase 2.5 baseline: the context-free per-function capture inference.
         // Derived from the deduplicated definition map, so a name redefined
         // several times walks only the surviving (last) definition's body.
@@ -21968,6 +22041,7 @@ impl<'a> NseAnalysis<'a> {
             local_callee_aliases,
             local_callee_bindings,
             in_play_packages,
+            policy_packages,
             self_nse_package,
             bracket_nse_in_play,
             data_table_objects,
@@ -21983,6 +22057,7 @@ impl<'a> NseAnalysis<'a> {
             infix_sites: None,
             uncached_alias_policies: Arc::default(),
             stable_callees: HashSet::new(),
+            formal_names: FormalNames::default(),
         };
         // Issue #433, second (context-aware) inference pass: a local function
         // that forwards its `...` directly into a covered verb's data-mask
@@ -23354,8 +23429,9 @@ fn table_verb_policy(
     // so the built-in policy tables, keyed on bare names, are reached.
     let name = crate::r_names::canonical_use_name(node_text(func, text));
 
-    // 2. A loaded/imported package's NSE policy shadows base.
-    for pkg in &analysis.in_play_packages {
+    // 2. A loaded/imported package's NSE policy shadows base. Only the
+    //    in-play packages that have a policy can contribute one.
+    for pkg in &analysis.policy_packages {
         if let Some(policy) = package_arg_policy(pkg, name, analysis) {
             return Some(policy);
         }
@@ -24347,7 +24423,7 @@ fn collect_usages_with_analysis<'a>(
         if is_destructuring_assignment_target_in(identifier, text) {
             return;
         }
-        if default_expression_exemption_in(identifier, text) {
+        if default_expression_exemption_in(identifier, text, &analysis.formal_names) {
             return;
         }
         // Magrittr exposition operator: `lhs %$% rhs` evaluates `rhs` in a
@@ -34229,7 +34305,24 @@ mod tests {
         sidecar: Option<&str>,
     ) -> (tempfile::TempDir, crate::package_library::PackageLibrary) {
         let lib_root = tempfile::tempdir().unwrap();
-        let pkg_dir = lib_root.path().join(pkg);
+        install_fake_package(lib_root.path(), pkg, exports, sidecar);
+        let mut lib = crate::package_library::PackageLibrary::with_subprocess(None);
+        lib.set_lib_paths(vec![lib_root.path().to_path_buf()]);
+        // Warm the cache: `declared_nse_policy` and
+        // `declared_bracket_nse_packages` are cached-only by design.
+        lib.get_package(pkg).await;
+        (lib_root, lib)
+    }
+
+    /// Write a fake package into the library root `lib_root`, optionally with
+    /// a `raven/nse.toml` sidecar.
+    fn install_fake_package(
+        lib_root: &std::path::Path,
+        pkg: &str,
+        exports: &[&str],
+        sidecar: Option<&str>,
+    ) {
+        let pkg_dir = lib_root.join(pkg);
         std::fs::create_dir_all(&pkg_dir).unwrap();
         std::fs::write(
             pkg_dir.join("DESCRIPTION"),
@@ -34246,13 +34339,6 @@ mod tests {
             std::fs::create_dir_all(&raven_dir).unwrap();
             std::fs::write(raven_dir.join("nse.toml"), toml).unwrap();
         }
-
-        let mut lib = crate::package_library::PackageLibrary::with_subprocess(None);
-        lib.set_lib_paths(vec![lib_root.path().to_path_buf()]);
-        // Warm the cache: `declared_nse_policy` and
-        // `declared_bracket_nse_packages` are cached-only by design.
-        lib.get_package(pkg).await;
-        (lib_root, lib)
     }
 
     const DTATOOLS_SIDECAR: &str = r#"
@@ -34299,6 +34385,123 @@ mod tests {
         assert!(was_collected(&used, "survey"), "`data` stays checked");
         assert!(!was_collected(&used, "adjusted"));
         assert!(!was_collected(&used, "income"));
+    }
+
+    /// A package cached with its declared policy after the analysis is built
+    /// (a prefetch finishing partway through a pass) applies to the calls
+    /// visited after that, as it did when step 2 scanned every in-play
+    /// package. Building the analysis must not drop a package just because it
+    /// is not cached yet. The package overrides base's `subset`, so neither
+    /// base's table nor the owner lookup after it can stand in for step 2:
+    /// under base's policy `missing_data`, bound to `x`, is checked.
+    #[tokio::test]
+    async fn declared_policy_cached_after_build_applies_to_later_calls() {
+        const SIDECAR: &str = r#"
+            schema = 1
+            [[function]]
+            name = "subset"
+            policy = "whole-call"
+        "#;
+        let lib_root = tempfile::tempdir().unwrap();
+        install_fake_package(lib_root.path(), "subsetter", &["subset"], Some(SIDECAR));
+        let mut lib = crate::package_library::PackageLibrary::with_subprocess(None);
+        lib.set_lib_paths(vec![lib_root.path().to_path_buf()]);
+        let code = "subset(missing_data, keep)";
+        let tree = parse_r_code(code);
+        let analysis = NseAnalysis::build(
+            tree.root_node(),
+            code,
+            true,
+            true,
+            vec!["subsetter".to_string()],
+            None,
+            Some(&lib),
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let collect = || {
+            let mut used = Vec::new();
+            collect_usages_with_analysis(
+                tree.root_node(),
+                code,
+                &analysis,
+                &UsageContext::default(),
+                &mut used,
+            );
+            used
+        };
+        let before = collect();
+        assert!(
+            was_collected(&before, "missing_data"),
+            "base's `x` is checked"
+        );
+        assert!(
+            !was_collected(&before, "keep"),
+            "base's `subset` is captured"
+        );
+        lib.get_package("subsetter").await;
+        let after = collect();
+        assert!(
+            !was_collected(&after, "missing_data"),
+            "the package's whole-call policy after the load"
+        );
+    }
+
+    /// Which in-play packages step 2 scans: built-in tables, cached
+    /// declarations, and uncached packages stay, in in-play order; a package
+    /// cached without a declared policy is dropped. With no library paths,
+    /// nothing can be cached later, so an uncached package is dropped too.
+    #[tokio::test]
+    async fn policy_packages_drop_only_packages_known_to_have_no_policy() {
+        let lib_root = tempfile::tempdir().unwrap();
+        install_fake_package(lib_root.path(), "plain", &["f"], None);
+        install_fake_package(
+            lib_root.path(),
+            "dtatools",
+            &["gen"],
+            Some(DTATOOLS_SIDECAR),
+        );
+        install_fake_package(lib_root.path(), "later", &["g"], None);
+        let mut lib = crate::package_library::PackageLibrary::with_subprocess(None);
+        lib.set_lib_paths(vec![lib_root.path().to_path_buf()]);
+        lib.get_package("plain").await;
+        lib.get_package("dtatools").await;
+        let in_play: Vec<String> = ["later", "plain", "dplyr", "dtatools", "absent"]
+            .map(String::from)
+            .into();
+        let code = "f()";
+        let tree = parse_r_code(code);
+        let build = |lib: &crate::package_library::PackageLibrary| {
+            NseAnalysis::build(
+                tree.root_node(),
+                code,
+                true,
+                true,
+                in_play.clone(),
+                None,
+                Some(lib),
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .policy_packages
+        };
+        assert_eq!(build(&lib), ["later", "dplyr", "dtatools", "absent"]);
+
+        let pathless = crate::package_library::PackageLibrary::new_empty();
+        pathless
+            .insert_package(lib.get_package("dtatools").await.unwrap().as_ref().clone())
+            .await;
+        assert_eq!(build(&pathless), ["dplyr", "dtatools"]);
     }
 
     /// Without the sidecar the same call is unchanged, which is what makes the
@@ -72548,6 +72751,7 @@ source(\"helpers.R\")
             code,
             &line_starts,
             &mut crate::utf16::Utf16Cursor::new(code),
+            &crate::handlers::FormalNames::default(),
             &mut usages,
         );
 
@@ -72592,6 +72796,7 @@ source(\"helpers.R\")
             code,
             &line_starts,
             &mut crate::utf16::Utf16Cursor::new(code),
+            &crate::handlers::FormalNames::default(),
             &mut usages,
         );
 
