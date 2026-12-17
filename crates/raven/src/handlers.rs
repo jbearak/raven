@@ -2678,14 +2678,25 @@ fn diagnostics_from_snapshot_counting(
         let line = out.call_site_line.unwrap_or(0);
         let col = out.call_site_column.unwrap_or(0);
         let max_line = snapshot.text.lines().count().saturating_sub(1) as u32;
-        let line = line.min(max_line);
+        // A `line=eof` edge's line is the `u32::MAX` sentinel, and a backward
+        // directive's column is `u32::MAX` (end of line): keep both in range.
+        let (line, col) = if line > max_line {
+            (max_line, 0)
+        } else {
+            (line, col.min(LSP_EOL_CHARACTER))
+        };
 
         let closing_file = close
             .from
             .path_segments()
             .and_then(|mut s| s.next_back().map(|s| s.to_string()))
             .unwrap_or_default();
-        let closing_line_1based = close.call_site_line.map(|l| l + 1);
+        // A `line=eof` closing edge carries the `u32::MAX` sentinel, which
+        // names no line; such a cycle is reported without one.
+        let closing_line_1based = close
+            .call_site_line
+            .filter(|&l| l != u32::MAX)
+            .map(|l| l + 1);
 
         let message = match (
             closing_line_1based,
@@ -7194,7 +7205,7 @@ async fn collect_missing_file_diagnostics_standalone(
         }
         let site = if source.is_directive {
             SourcePathSite::ForwardDirective {
-                line: source.line,
+                line: source.report_line(),
                 column: source.column,
                 path: &source.path,
             }
@@ -7417,11 +7428,12 @@ fn collect_case_mismatch_diagnostics_standalone(
         // missing-file diagnostic (handlers.rs ~5002): start at the path's
         // line/column, extend by the byte length plus a small pad. Forward
         // directives also live in `meta.sources` and use this same form.
+        let line = source.report_line();
         diagnostics.push(Diagnostic {
             range: Range {
-                start: Position::new(source.line, source.column),
+                start: Position::new(line, source.column),
                 end: Position::new(
-                    source.line,
+                    line,
                     source
                         .column
                         .saturating_add(source.path.len() as u32)
@@ -8256,12 +8268,22 @@ fn collect_max_depth_diagnostics_from_snapshot(
     );
 
     {
-        for (exceeded_uri, line, col) in &scope_result.depth_exceeded {
+        // A cutoff at a `line=eof` call site carries the `u32::MAX` line
+        // sentinel (and, from a backward directive, a `u32::MAX` column).
+        // Report it at the start of the file's last line, as the cycle
+        // diagnostic clamps its line.
+        let max_line = snapshot.text.lines().count().saturating_sub(1) as u32;
+        for &(ref exceeded_uri, line, col) in &scope_result.depth_exceeded {
             if exceeded_uri == uri {
+                let (line, col) = if line > max_line {
+                    (max_line, 0)
+                } else {
+                    (line, col.min(LSP_EOL_CHARACTER))
+                };
                 diagnostics.push(Diagnostic {
                     range: Range {
-                        start: Position::new(*line, *col),
-                        end: Position::new(*line, col.saturating_add(1)),
+                        start: Position::new(line, col),
+                        end: Position::new(line, col.saturating_add(1)),
                     },
                     severity: Some(severity),
                     message: format!(
@@ -9148,6 +9170,21 @@ fn collect_redundant_directive_diagnostics_from_snapshot(
         return;
     };
 
+    // Only a directive without `line=` can be redundant: its edge's call site
+    // is the directive's own line. A `line=N` / `line=eof` directive moves
+    // where the file's symbols arrive, so it is never reported, and its edge
+    // line (`N - 1`, or the `u32::MAX` EOF sentinel) is no place for a hint.
+    let plain_directive_lines: HashSet<u32> = snapshot
+        .directive_meta
+        .sources
+        .iter()
+        .filter(|s| s.is_directive && !s.explicit_line)
+        .map(|s| s.line)
+        .collect();
+    if plain_directive_lines.is_empty() {
+        return;
+    }
+
     let deps = snapshot.cross_file_graph.get_dependencies(uri);
     let ast_targets: HashSet<&Url> = deps
         .iter()
@@ -9157,7 +9194,12 @@ fn collect_redundant_directive_diagnostics_from_snapshot(
 
     for edge in &deps {
         if edge.is_directive && !edge.is_backward_directive && ast_targets.contains(&edge.to) {
-            let line = edge.call_site_line.unwrap_or(0);
+            let Some(line) = edge
+                .call_site_line
+                .filter(|line| plain_directive_lines.contains(line))
+            else {
+                continue;
+            };
             let target_name = edge
                 .to
                 .path_segments()
@@ -9628,11 +9670,16 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
                         end: Position::new(usage_node.end_position().row as u32, end_col),
                     },
                     severity: Some(severity),
-                    message: format!(
-                        "'{}' is used before it's available (sourced on line {})",
-                        name,
-                        source.line + 1
-                    ),
+                    message: if source.line == u32::MAX {
+                        // A `line=eof` directive: the sentinel is no line.
+                        format!("'{name}' is used before it's available (sourced at end of file)")
+                    } else {
+                        format!(
+                            "'{}' is used before it's available (sourced on line {})",
+                            name,
+                            source.line + 1
+                        )
+                    },
                     code: Some(NumberOrString::String(
                         crate::diagnostic_code::UNDEFINED_VARIABLE.to_string(),
                     )),
@@ -65566,6 +65613,155 @@ pacman::p_load(__qualified_missing_package__)";
             diagnostics.len(),
             0,
             "Should not emit diagnostic when directive is earlier than source()"
+        );
+    }
+
+    /// The published diagnostics for `main` in a workspace of `files`, with
+    /// every file indexed and in the dependency graph. Asserts each range is a
+    /// real position in `main`: `line=eof` is stored as the `u32::MAX` line
+    /// sentinel, which once reached the client as a diagnostic line.
+    fn eof_directive_published_diagnostics(
+        files: &[(&str, &str)],
+        main: &str,
+        configure: impl FnOnce(&mut WorldState),
+    ) -> Vec<Diagnostic> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = WorldState::new();
+        state
+            .workspace_folders
+            .push(Url::from_file_path(dir.path()).unwrap());
+        configure(&mut state);
+        for (name, code) in files {
+            let path = dir.path().join(name);
+            std::fs::write(&path, code).unwrap();
+            let file_uri = Url::from_file_path(&path).unwrap();
+            let meta = crate::cross_file::extract_metadata(code);
+            state
+                .cross_file_graph
+                .update_file(&file_uri, &meta, None, |_| None);
+            state.documents.insert(file_uri, Document::new(code, None));
+        }
+        let main_uri = Url::from_file_path(dir.path().join(main)).unwrap();
+        let main_code = files.iter().find(|(name, _)| *name == main).unwrap().1;
+        let lines = main_code.lines().count().max(1) as u32;
+        let diagnostics = diagnostics_via_snapshot(&state, &main_uri, &DiagCancelToken::never());
+        for d in &diagnostics {
+            for position in [d.range.start, d.range.end] {
+                assert!(
+                    position.line < lines && position.character <= LSP_EOL_CHARACTER,
+                    "{main}: {:?} is outside the document: {}",
+                    d.range,
+                    d.message
+                );
+            }
+            assert!(
+                !d.message.contains("line 0") && !d.message.contains("4294967"),
+                "{main}: message names the EOF sentinel as a line: {}",
+                d.message
+            );
+        }
+        diagnostics
+    }
+
+    #[test]
+    fn line_eof_directive_is_not_redundant_and_stays_in_range() {
+        let x = ("x.R", "f <- function() 1\n");
+        let redundant = |main: &str| {
+            eof_directive_published_diagnostics(&[x, ("main.R", main)], "main.R", |_| {})
+                .into_iter()
+                .filter(|d| d.message.starts_with("Redundant source directive"))
+                .map(|d| d.range.start.line)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            redundant("source(\"x.R\")\n# raven: source x.R line=eof\nf()\n"),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            redundant("source(\"x.R\")\n# raven: source x.R line=3\nf()\ny <- 1\n"),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            redundant("source(\"x.R\")\n# raven: source x.R\nf()\n"),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn line_eof_directive_findings_stay_in_range() {
+        // Missing and case-mismatched targets (the async path-check pass):
+        // reported on the directive's own line.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Helpers.R"), "h <- 1\n").unwrap();
+        let workspace = Url::from_file_path(dir.path()).unwrap();
+        let main_uri = Url::from_file_path(dir.path().join("main.R")).unwrap();
+        for target in ["nothere.R", "helpers.R"] {
+            let code = format!("x <- 1\n# raven: source {target} line=eof\ny <- 2\n");
+            let meta = crate::cross_file::extract_metadata(&code);
+            let found = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(diagnostics_async_standalone(
+                    &main_uri,
+                    Vec::new(),
+                    &meta,
+                    Some(&workspace),
+                    Some(DiagnosticSeverity::WARNING),
+                    crate::cross_file::CaseMismatchSeverity::Fixed(DiagnosticSeverity::WARNING),
+                ));
+            let lines: Vec<_> = found.iter().map(|d| d.range.start.line).collect();
+            assert_eq!(lines, [1], "{target}: {found:?}");
+        }
+
+        // A use before the directive's EOF call site.
+        let used = eof_directive_published_diagnostics(
+            &[
+                ("x.R", "f <- function() 1\n"),
+                ("main.R", "# raven: source x.R line=eof\nf()\n"),
+            ],
+            "main.R",
+            |_| {},
+        );
+        assert!(
+            used.iter()
+                .any(|d| d.message == "'f' is used before it's available (sourced at end of file)"),
+            "{:?}",
+            used.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+
+        // Cycles closed by forward and backward `line=eof` directives.
+        for files in [
+            [
+                ("a.R", "# raven: source b.R line=eof\nx <- 1\n"),
+                ("b.R", "source(\"a.R\")\n"),
+            ],
+            [
+                ("a.R", "# raven: sourced-by b.R line=eof\nx <- 1\n"),
+                ("b.R", "y <- 1\nsource(\"a.R\")\n"),
+            ],
+        ] {
+            for main in ["a.R", "b.R"] {
+                eof_directive_published_diagnostics(&files, main, |_| {});
+            }
+        }
+
+        // A chain cut off at a `line=eof` directive.
+        let depth = eof_directive_published_diagnostics(
+            &[
+                ("a.R", "# raven: source b.R line=eof\nx <- 1\n"),
+                ("b.R", "source(\"c.R\")\n"),
+                ("c.R", "z <- 1\n"),
+            ],
+            "a.R",
+            |state| state.cross_file_config.max_chain_depth = 1,
+        );
+        assert!(
+            depth
+                .iter()
+                .any(|d| d.message.starts_with("Maximum chain depth")),
+            "{:?}",
+            depth.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
     }
 

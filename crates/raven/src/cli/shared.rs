@@ -412,8 +412,8 @@ fn print_text(diags: &[(PathBuf, Diagnostic)], root: &Path, quiet: bool, use_col
                 "note"
             }
         };
-        let line = d.range.start.line + 1;
-        let col = d.range.start.character + 1;
+        let line = d.range.start.line.saturating_add(1);
+        let col = d.range.start.character.saturating_add(1);
         let rule = match &d.code {
             Some(NumberOrString::String(s)) => s.as_str(),
             _ => "",
@@ -501,10 +501,10 @@ fn print_sarif(diags: &[(PathBuf, Diagnostic)], root: &Path) {
                     "physicalLocation": {
                         "artifactLocation": { "uri": rel.display().to_string() },
                         "region": {
-                            "startLine": d.range.start.line + 1,
-                            "startColumn": d.range.start.character + 1,
-                            "endLine": d.range.end.line + 1,
-                            "endColumn": d.range.end.character + 1,
+                            "startLine": d.range.start.line.saturating_add(1),
+                            "startColumn": d.range.start.character.saturating_add(1),
+                            "endLine": d.range.end.line.saturating_add(1),
+                            "endColumn": d.range.end.character.saturating_add(1),
                         }
                     }
                 }]

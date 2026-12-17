@@ -296,7 +296,7 @@ analysis.R:2:17 warning: scroes is not defined [undefined-variable]
 1 issues (0 errors, 1 warnings, 0 infos, 0 hints, 0 notes)
 ```
 
-If the name is defined later in the same file at top level, the message says so, for example `total_count is used before it is defined (defined on line 7)`. R does not hoist top-level bindings, so the use is still flagged, but you can tell a forward reference from a typo. A name that comes from a file sourced later reads `'helper_value' is used before it's available (sourced on line 2)`; this out-of-scope variant has its own severity setting.
+If the name is defined later in the same file at top level, the message says so, for example `total_count is used before it is defined (defined on line 7)`. R does not hoist top-level bindings, so the use is still flagged, but you can tell a forward reference from a typo. A name that comes from a file sourced later reads `'helper_value' is used before it's available (sourced on line 2)`, or `(sourced at end of file)` when a `# raven: source` directive with `line=eof` brings it in; this out-of-scope variant has its own severity setting.
 
 **Fix**
 
@@ -1016,7 +1016,7 @@ These dependency-graph diagnostics carry no code, so `raven check` prints empty 
 |---|---|---|---|
 | Circular dependency | error | Two files source each other, directly or through other files | `raven.crossFile.circularDependencySeverity` |
 | Max chain depth exceeded | warning | A source chain is deeper than `raven.crossFile.maxChainDepth` | `raven.crossFile.maxChainDepthSeverity` |
-| Redundant directive | hint | A `# raven: source` directive names a file an earlier `source()` call already brings in | `raven.crossFile.redundantDirectiveSeverity` |
+| Redundant directive | hint | A `# raven: source` directive without `line=` names a file an earlier `source()` call already brings in | `raven.crossFile.redundantDirectiveSeverity` |
 
 **Example**
 
