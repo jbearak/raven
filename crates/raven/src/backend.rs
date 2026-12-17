@@ -64180,6 +64180,7 @@ infixContinuationStyle = "aligned"
             workspace_folder.as_ref(),
             missing_file_severity,
             crate::cross_file::CaseMismatchSeverity::Auto,
+            u32::MAX,
         )
         .await;
 

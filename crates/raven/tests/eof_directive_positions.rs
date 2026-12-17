@@ -119,6 +119,51 @@ fn redundant_hint_only_for_directives_without_line() {
     assert_eq!((hints[0].0.as_str(), hints[0].1), ("plain.R", 1));
 }
 
+/// A plain directive is redundant only with a `source()` call of its own
+/// target: a `line=N` directive to that file whose call site lands on the
+/// plain directive's line does not make it redundant.
+#[test]
+fn redundant_hint_matches_the_directive_target() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "x.R", "f <- function() 1\n");
+    write(dir.path(), "y.R", "g <- function() 2\n");
+    write(
+        dir.path(),
+        "mixed.R",
+        "source(\"x.R\")\n# raven: source y.R\n# raven: source x.R line=2\n",
+    );
+
+    let rows = check(dir.path());
+    assert_eq!(redundant(&rows), Vec::<&Row>::new(), "{rows:?}");
+}
+
+/// A `line=N` directive whose call site is past the file's last line reports
+/// a missing target on the directive's own line.
+#[test]
+fn past_eof_directive_path_findings_sit_on_the_directive() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "huge.R",
+        "# raven: source nothere.R line=4294967295\n",
+    );
+    write(
+        dir.path(),
+        "past.R",
+        "x <- 1\n# raven: source nothere.R line=99\n",
+    );
+
+    let rows = check(dir.path());
+    for (path, line) in [("huge.R", 0), ("past.R", 1)] {
+        let found: Vec<_> = rows
+            .iter()
+            .filter(|(p, _, message)| p == path && message.contains("nothere.R"))
+            .collect();
+        assert_eq!(found.len(), 1, "{path}: {rows:?}");
+        assert_eq!(found[0].1, line, "{path}: {rows:?}");
+    }
+}
+
 /// A missing or case-mismatched `line=eof` directive target is reported on
 /// the directive's own line.
 #[test]
