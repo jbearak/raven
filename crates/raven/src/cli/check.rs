@@ -5946,4 +5946,277 @@ infixContinuationStyle = "indented"
             with_profile
         );
     }
+
+    // ── tar_source() batches: cheaper member paths match the full prefix ─────
+
+    /// Diagnostics for every file, plus each file's scope at every line start
+    /// and at EOF, for the workspace at `root`.
+    fn tar_batch_observations(root: &Path) -> (Vec<(PathBuf, Diagnostic)>, Vec<String>) {
+        let diagnostics = collect_diagnostics_parallel_blocking(&base_args(root));
+        let scopes = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut state, targets) = setup_check_state_and_targets(&base_args(root)).await;
+            let mut scopes = Vec::new();
+            for path in &targets {
+                let uri = Url::from_file_path(path).unwrap();
+                if !state.workspace_index.contains(&uri) {
+                    continue;
+                }
+                let plan = prepare_cli_contextual_providers(&mut state, &uri);
+                let entry = state.workspace_index.get(&uri).unwrap();
+                let doc = crate::state::document_from_workspace_entry(
+                    &uri,
+                    &entry,
+                    crate::chunks::classify_chunk_document(uri.path()),
+                );
+                let lines = doc.text().lines().count() as u32;
+                let mut open_documents = crate::open_document_store::OpenDocumentStore::new();
+                open_documents.open_prepared(
+                    uri.clone(),
+                    doc,
+                    entry.metadata.clone(),
+                    entry.artifacts.clone(),
+                    None,
+                );
+                let snapshot =
+                    crate::handlers::DiagnosticsSnapshot::build_with_open_documents_and_extra_providers(
+                        &state,
+                        &uri,
+                        &open_documents,
+                        &plan.extras,
+                        plan.divergence,
+                    )
+                    .unwrap();
+                let cancel = crate::handlers::DiagCancelToken::never();
+                for (line, column) in (0..lines)
+                    .map(|line| (line, 0))
+                    .chain([(lines, 0), (u32::MAX, u32::MAX)])
+                {
+                    let scope = snapshot.get_scope(&uri, line, column, &cancel);
+                    scopes.push(format!(
+                        "{}:{line}:{column}\n{}",
+                        path.display(),
+                        scope.equivalence_fingerprint()
+                    ));
+                }
+            }
+            scopes
+        });
+        (diagnostics, scopes)
+    }
+
+    /// Check `root` with every batch member forced to the full rolling prefix
+    /// (how members resolved before `TarMemberInputs`) and normally; the two
+    /// must agree on every diagnostic and every scope field. Returns how many
+    /// members took a cheaper path and how many revisits were reused, so a
+    /// caller can show the oracle ran.
+    fn assert_tar_batch_paths_match_full_prefix(root: &Path) -> (usize, usize) {
+        use crate::cross_file::scope::tar_member_oracle;
+        let prefix = Url::from_directory_path(fs::canonicalize(root).unwrap())
+            .unwrap()
+            .to_string();
+        tar_member_oracle::register(&prefix);
+        let normal = tar_batch_observations(root);
+        let cheaper = tar_member_oracle::non_full(&prefix);
+        let reuses = tar_member_oracle::revisit_reuses(&prefix);
+        let mismatches = tar_member_oracle::revisit_mismatches(&prefix);
+        tar_member_oracle::set_force_full(&prefix, true);
+        let full = tar_batch_observations(root);
+        tar_member_oracle::unregister(&prefix);
+        assert_eq!(mismatches, 0, "a reused revisit differs from a fresh one");
+        assert_eq!(normal.0, full.0, "diagnostics differ from the full prefix");
+        assert_eq!(normal.1.len(), full.1.len());
+        for (normal, full) in normal.1.iter().zip(&full.1) {
+            assert_eq!(normal, full, "scope differs from the full prefix");
+        }
+        (cheaper, reuses)
+    }
+
+    #[test]
+    fn tar_batch_member_paths_match_full_prefix_on_mixed_targets_project() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for dir in ["R/helpers", "R/sub", "drivers", "data"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let files: &[(&str, &str)] = &[
+            (
+                "_targets.R",
+                "pre_value <- 1\n\
+                 targets::tar_source(\"R\")\n\
+                 total <- c(f01(pre_value), v02, v03, g07(), f99(), v50)\n\
+                 still_removed <- v01\n",
+            ),
+            (
+                "drivers/run.R",
+                "shadow <- \"driver\"\n\
+                 v02 <- \"driver-v02\"\n\
+                 library(tools)\n\
+                 targets::tar_source(\"../R\")\n\
+                 shadow\n\
+                 toTitleCase(\"x\")\n",
+            ),
+            (
+                "drivers/partial.R",
+                "targets::tar_source(c(\"../R/01_fun.R\", \"../R/04_rm.R\", \"../R/99_last.R\"))\n\
+                 f01(1)\n\
+                 v02\n",
+            ),
+            (
+                "R/01_fun.R",
+                "f01 <- function(a) {\n  a + shadow_late\n}\nv01 <- f01(1)\n",
+            ),
+            (
+                "R/02_uses_prev.R",
+                "v02 <- f01(2)\nearly <- f99()\nseen_driver <- shadow\n",
+            ),
+            ("R/03_lib.R", "library(stats)\nv03 <- median(c(1, 2))\n"),
+            (
+                "R/03a_standalone.R",
+                "# raven: standalone\nlibrary(tools)\nlibrary(stats)\nsa <- 1\n",
+            ),
+            (
+                "R/03b_tools.R",
+                "library(tools)\nv03b <- toTitleCase(\"a\")\n",
+            ),
+            (
+                "R/12_stats_again.R",
+                "library(stats)\nlibrary(tools)\nv12 <- sd(1)\n",
+            ),
+            ("R/04_rm.R", "tmp <- 1\nrm(tmp)\nrm(v01)\nafter_rm <- tmp\n"),
+            ("R/05_src.R", "source(\"R/helpers/h.R\")\nv05 <- h1()\n"),
+            ("R/helpers/h.R", "h1 <- function() v03\n"),
+            (
+                "R/06_decl.R",
+                "# raven: var declared_thing\n# raven: var v03\nv06 <- declared_thing\n",
+            ),
+            (
+                "R/07_fn_lib.R",
+                "g07 <- function() {\n  library(utils)\n  head(v02)\n}\n",
+            ),
+            ("R/08_uses_removed.R", "x08 <- v01\ny08 <- tmp\n"),
+            ("R/09_data.R", "data(mtcars)\nv09 <- mtcars\n"),
+            (
+                "R/10_options.R",
+                "targets::tar_option_set(packages = \"utils\")\nv10 <- head(1)\n",
+            ),
+            ("R/11_value.R", "v11 <- v10 + v06 + v05\n"),
+            ("R/99_last.R", "f99 <- function() v02 + v11\n"),
+            ("R/sub/50_nested.R", "v50 <- v03 + f01(3)\nv02 <- v50\n"),
+            ("data/notes.R", "not_a_member <- 1\n"),
+        ];
+        for (path, code) in files {
+            fs::write(root.join(path), code).unwrap();
+        }
+        let (cheaper, _) = assert_tar_batch_paths_match_full_prefix(root);
+        assert!(cheaper > 0, "no member took a cheaper path");
+    }
+
+    #[test]
+    fn tar_batch_member_paths_match_full_prefix_with_shiny_list_files_and_cycle() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for dir in ["app/R", "functions", "cyc"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let files: &[(&str, &str)] = &[
+            (
+                "app/app.R",
+                "helper_total <- a_helper() + b_helper()\nshinyApp(ui, server)\n",
+            ),
+            ("app/global.R", "global_value <- 1\nshared <- \"global\"\n"),
+            (
+                "app/R/a_helper.R",
+                "a_helper <- function() global_value\nshared <- \"helper\"\n",
+            ),
+            (
+                "app/R/b_helper.R",
+                "rm(shared)\nb_helper <- function() shared\n",
+            ),
+            (
+                "loop.R",
+                "for (file in list.files(\"functions\", pattern = \"[.]R$\", full.names = TRUE)) {\n  source(file)\n}\nlf_one() + lf_two()\n",
+            ),
+            ("functions/one.R", "lf_one <- function() 1\n"),
+            ("functions/two.R", "lf_two <- function() lf_one()\n"),
+            (
+                "cyc/driver.R",
+                "targets::tar_source(\"members\")\nc_one + c_two\n",
+            ),
+            (
+                "cyc/members/one.R",
+                "c_one <- 1\nif (FALSE) source(\"cyc/driver.R\")\n",
+            ),
+            ("cyc/members/two.R", "c_two <- c_one + 1\n"),
+        ];
+        fs::create_dir_all(root.join("cyc/members")).unwrap();
+        for (path, code) in files {
+            fs::write(root.join(path), code).unwrap();
+        }
+        let (cheaper, _) = assert_tar_batch_paths_match_full_prefix(root);
+        assert!(cheaper > 0, "no member took a cheaper path");
+    }
+
+    /// Scripts under `R/` that each `source()` one helper, run by
+    /// `tar_source()`. `call` is the helper call each script makes.
+    fn write_shared_helper_project(root: &Path, call: &str, helper: &str, scripts: usize) {
+        fs::create_dir_all(root.join("R")).unwrap();
+        fs::write(root.join("R/utils.R"), helper).unwrap();
+        fs::write(root.join("R/other.R"), "other <- function() 1\n").unwrap();
+        for i in 1..=scripts {
+            let mut code = format!(
+                "{call}\nf{i} <- function(x) helper(x) + f{}(x)\n",
+                i.max(2) - 1
+            );
+            match i {
+                2 => code.push_str("library(tools)\nlate <- toTitleCase(\"a\")\n"),
+                3 => code.push_str("rm(f1)\nuses_removed <- f1\n"),
+                4 => code.push_str("helper <- function(x) x\n"),
+                5 => code.insert_str(0, "# raven: sourced-by ../_targets.R\n"),
+                _ => {}
+            }
+            if i == scripts / 2 {
+                code.push_str("bad <- undefined_thing\nearly <- f99()\n");
+            }
+            fs::write(root.join(format!("R/s{i:02}.R")), code).unwrap();
+        }
+        fs::write(
+            root.join("_targets.R"),
+            "library(targets)\ntar_source()\nlist(tar_target(a, f1(1) + late))\n",
+        )
+        .unwrap();
+    }
+
+    // Each script's `source()` of the helper walks the helper's parents, every
+    // script, back into the batch, where all earlier scripts are revisits.
+    // Reusing those revisits must not change any diagnostic or scope.
+    #[test]
+    fn tar_batch_shared_helper_revisits_match_full_prefix() {
+        for (call, helper) in [
+            (
+                "source(\"R/utils.R\")",
+                "helper <- function(x) x + 1\nhelper2 <- function(x) helper(x)\n",
+            ),
+            (
+                "source(file.path(\"R\", \"utils.R\"))",
+                "helper <- function(x) x + 1\n",
+            ),
+            (
+                "source(\"R/utils.R\")",
+                "library(stats)\nlibrary(utils)\nhelper <- function(x) median(x)\n",
+            ),
+            // The first helper's walk reaches revisits whose second helper is
+            // not yet on the path; the second helper's walk reaches the same
+            // revisits with it there.
+            (
+                "source(\"R/other.R\")\nsource(\"R/utils.R\")",
+                "helper <- function(x) x + 1\n",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            write_shared_helper_project(tmp.path(), call, helper, 8);
+            let (cheaper, reuses) = assert_tar_batch_paths_match_full_prefix(tmp.path());
+            assert!(cheaper > 0, "{call}: no member took a cheaper path");
+            assert!(reuses > 0, "{call}: no revisit was reused");
+        }
+    }
 }
