@@ -1934,6 +1934,7 @@ mod tests {
         items
     }
 
+    #[cfg(unix)]
     fn edit_new_text(item: &CompletionItem) -> &str {
         match &item.text_edit {
             Some(tower_lsp::lsp_types::CompletionTextEdit::Edit(edit)) => &edit.new_text,
