@@ -58,6 +58,10 @@ const BODY: &str = concat!(
     "😀 line'\n",
     "'thisIsAVeryLongStringTargetNameOver\n",
     "😀ThirtyCharactersLong' <- 1\n",
+    // An ASCII string target whose second line is longer than its first, so
+    // the end column is measured on the end line.
+    "'shortFirst\n",
+    "andAMuchLongerSecondLineThanTheFirst' <- 1\n",
     // Suppression markers.
     "x = 1 # nolint\n",
     "y = 2 # nolint: assignment_operator\n",
