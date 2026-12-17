@@ -1623,7 +1623,8 @@ impl PackageLibrary {
     /// # Performance - Tiered Prefetch Strategy
     ///
     /// 1. **Static packages (94%)**: Loaded immediately via NAMESPACE parsing (~1-5ms each)
-    /// 2. **Pattern packages (6%)**: Batched into single R subprocess call (~100-500ms total)
+    /// 2. **Pattern packages (6%)**: Batched into one R subprocess call (~100-500ms total);
+    ///    a very long list is split across a few calls to fit R's `-e` limit
     ///
     /// This approach eliminates R subprocess calls for most packages while still
     /// providing accurate exports for packages using `exportPattern()`.
@@ -1674,11 +1675,11 @@ impl PackageLibrary {
 
         // Issue #429: warm not just the requested packages but the transitive
         // dependency closure that `warm_all_exports` traverses, loading it one
-        // dependency level at a time so each level enumerates datasets in a
-        // SINGLE batched R call. Loading transitive deps lazily via
-        // `get_package` during the recursion would otherwise spawn one `data()`
-        // subprocess per data-bearing dependency (75-350ms each, serially) on
-        // this synchronous did_open path. Discovery reads the just-cached
+        // dependency level at a time so each level enumerates datasets in
+        // batched R calls (one, unless the level is very large). Loading
+        // transitive deps lazily via `get_package` during the recursion would
+        // otherwise spawn one `data()` subprocess per data-bearing dependency
+        // (75-350ms each, serially) on this synchronous did_open path. Discovery reads the just-cached
         // packages' `depends` (plus meta-package `attached_packages`), mirroring
         // `collect_exports_recursive`'s traversal, and skips anything already
         // scheduled or cached so cycles terminate.
@@ -1718,8 +1719,10 @@ impl PackageLibrary {
 
     /// Load one level of uncached packages into the per-package cache: parse the
     /// static (no-`exportPattern`) packages, batch the `exportPattern` packages
-    /// into a single R export call, and enumerate every data-bearing package's
-    /// `data()` objects in one batched R call (issue #429). Does NOT recurse
+    /// (and those with no directory on disk) into one R export query, and
+    /// enumerate every data-bearing package's `data()` objects in one batched
+    /// query (issue #429). Each query is one R call unless its list must be
+    /// split to fit R's `-e` limit. Does NOT recurse
     /// into dependencies or populate `combined_entries` — [`Self::prefetch_packages`]
     /// drives the transitive closure and the combined warm-up.
     async fn prefetch_uncached_level(
@@ -8778,6 +8781,55 @@ pub(crate) mod tests {
         assert!(lib.is_cached("dplyr").await);
         assert!(lib.is_symbol_from_loaded_packages("mutate", &["dplyr".to_string()]));
         assert!(!lib.is_cached("ggplot2").await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_export_batch_is_not_retried_by_next_prefetch() {
+        use crate::package_db::PackageMetadataProvider;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Fake;
+        impl PackageMetadataProvider for Fake {
+            fn lookup(&self, name: &str) -> Option<PackageInfo> {
+                (name == "dplyr")
+                    .then(|| PackageInfo::new("dplyr".into(), HashSet::from(["mutate".into()])))
+            }
+        }
+
+        // A stand-in R that records each spawn and fails, like a batch that
+        // timed out or crashed.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("spawns.log");
+        let fake_r = dir.path().join("fake-R");
+        std::fs::write(
+            &fake_r,
+            format!("#!/bin/sh\necho spawn >> '{}'\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_r, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spawns = || {
+            std::fs::read_to_string(&log)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+
+        // No lib paths, so neither package has an on-disk directory and both
+        // go to the R batch.
+        let mut lib = PackageLibrary::with_subprocess(Some(RSubprocess::new_for_test(fake_r)));
+        lib.set_providers(vec![Box::new(Fake)]);
+        let packages = ["ravenmissingpkg".to_string(), "dplyr".to_string()];
+
+        assert!(lib.prefetch_packages(&packages).await);
+        assert_eq!(spawns(), 1, "the first prefetch runs one failed batch");
+        // The combined warm-up caches an (empty) entry for each requested
+        // package, which the next prefetch's uncached filter honors.
+        assert!(lib.prefetch_packages(&packages).await);
+        assert_eq!(spawns(), 1, "a second prefetch must not re-run the batch");
+        // A provider-known package keeps its provider metadata.
+        assert!(lib.is_symbol_from_loaded_packages("mutate", &["dplyr".to_string()]));
+        // The miss is not install status: package_exists stays disk-only.
+        assert!(!lib.package_exists("ravenmissingpkg"));
     }
 
     #[tokio::test]

@@ -36,6 +36,16 @@
 //    files. Build restricted subprocesses with `with_private_working_dir` and
 //    pass the same directory as `new_for_routing`'s `probe_dir`. The full list
 //    of gated sites is in the `workspace_trust` module doc.
+// 7. **R never reads Raven's stdin.** Every spawn gets a null stdin. In LSP
+//    mode stdin is the JSON-RPC stream; in `raven check` it may be a terminal
+//    or an open pipe. R reads stdin when it has no `-e` code, so an inherited
+//    stdin would block until the timeout or consume protocol bytes.
+// 8. **Keep `-e` code within R's limit.** R's Unix launcher writes each space,
+//    newline, and tab as a three-byte escape, and R drops an `-e` argument
+//    longer than `R_E_ARG_LIMIT` encoded bytes with only a warning.
+//    `execute_r_code_with_timeout` refuses such code up front. Queries that
+//    grow with their input must split it: the batched package queries go
+//    through `query_package_batches`.
 
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
@@ -500,6 +510,7 @@ impl RSubprocess {
         // piped. Inheriting them would leak `R --version` into the LSP/CLI
         // protocol stream (notably corrupting `raven check --format json`).
         command
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -630,6 +641,7 @@ impl RSubprocess {
         // Try to run R --version to verify it's a working R installation
         let result = std::process::Command::new(path)
             .args(["--version"])
+            .stdin(std::process::Stdio::null())
             .output();
 
         match result {
@@ -689,6 +701,15 @@ impl RSubprocess {
         r_code: &str,
         timeout: std::time::Duration,
     ) -> Result<String> {
+        // R would drop this code with only a warning and then read stdin, so
+        // refuse it before queueing (module doc, invariant 8).
+        let encoded_len = encoded_e_arg_len(r_code);
+        if encoded_len > R_E_ARG_LIMIT {
+            return Err(anyhow!(
+                "R code is too long for `R -e` ({encoded_len} encoded bytes, limit {R_E_ARG_LIMIT})"
+            ));
+        }
+
         // Bound the number of R processes running at once (see
         // `r_subprocess_semaphore`). Acquired before — and held across — the
         // timeout below so queue-wait is excluded from the per-call timeout
@@ -712,7 +733,8 @@ impl RSubprocess {
             cmd.current_dir(wd);
         }
 
-        cmd.stdout(std::process::Stdio::piped())
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
 
@@ -971,10 +993,13 @@ impl RSubprocess {
         Ok(exports)
     }
 
-    /// Retrieve exports for multiple packages in a single R subprocess call.
+    /// Retrieve exports for multiple packages, batching many packages into
+    /// each R subprocess call.
     ///
     /// This is significantly faster than calling `get_package_exports` multiple times,
     /// as it eliminates the overhead of spawning multiple R processes (~75-350ms each).
+    /// Long lists are split so each call's code fits R's `-e` limit (see
+    /// `query_package_batches`); a typical request is still one call.
     ///
     /// # Parameters
     ///
@@ -984,47 +1009,17 @@ impl RSubprocess {
     ///
     /// A HashMap mapping package name to its exports. Packages that couldn't be loaded
     /// (not installed, errors) will have empty export lists.
-    ///
-    /// # Performance
-    ///
-    /// This method replaces N R subprocess calls with a single call, saving
-    /// approximately (N-1) * 75-350ms on typical systems.
     pub async fn get_multiple_package_exports(
         &self,
         packages: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>> {
-        if packages.is_empty() {
-            return Ok(std::collections::HashMap::new());
-        }
-
-        // Validate every name and build the quoted `c(...)` body (single-sources
-        // the R code-injection guard this module's safety contract requires).
-        let packages_vector = validate_and_join_package_names(packages)?;
-
-        let r_code = format!(
-            r#"
-pkgs <- c({})
-cat("__RAVEN_MULTI_EXPORTS__\n")
-for (pkg in pkgs) {{
-    cat(paste0("__PKG:", pkg, "__\n"))
-    tryCatch(
-        cat(getNamespaceExports(asNamespace(pkg)), sep="\n"),
-        error = function(e) {{}}
-    )
-}}
-cat("__RAVEN_END__\n")
-"#,
-            packages_vector
-        );
-
-        let output = self.execute_r_code(&r_code).await?;
-
-        // Parse the structured output
-        parse_multi_exports_output(&output)
+        self.query_package_batches(packages, multi_exports_code, parse_multi_exports_output)
+            .await
     }
 
-    /// Enumerate dataset objects for multiple packages in one R call via
-    /// `data(package = "pkg")$results[, "Item"]` (issue #429).
+    /// Enumerate dataset objects for multiple packages via
+    /// `data(package = "pkg")$results[, "Item"]` (issue #429), batching many
+    /// packages into each R call like [`Self::get_multiple_package_exports`].
     ///
     /// Items are `name` or `name (stem)`; both halves are preserved in
     /// [`DataObject`] so callers can map file stems to bound object names.
@@ -1033,27 +1028,33 @@ cat("__RAVEN_END__\n")
         &self,
         packages: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<DataObject>>> {
-        if packages.is_empty() {
-            return Ok(std::collections::HashMap::new());
+        self.query_package_batches(packages, multi_datasets_code, parse_multi_datasets_output)
+            .await
+    }
+
+    /// Run a per-package query over `packages`, one R call per batch from
+    /// [`package_name_batches`], and merge the per-package results.
+    ///
+    /// Every name is validated before anything is spawned, so one invalid name
+    /// still rejects the whole request. The batches run one after another and
+    /// the first failure is returned unchanged: callers fall back as they did
+    /// for a single failed call, and some downcast the error (for example to
+    /// [`OuterDeadlineExpired`]). Stopping there also keeps a hung R to one
+    /// timeout rather than one per batch.
+    async fn query_package_batches<T>(
+        &self,
+        packages: &[String],
+        build_code: fn(&str) -> String,
+        parse: fn(&str) -> Result<std::collections::HashMap<String, Vec<T>>>,
+    ) -> Result<std::collections::HashMap<String, Vec<T>>> {
+        validate_package_names(packages)?;
+        let mut merged = std::collections::HashMap::new();
+        for batch in package_name_batches(packages, build_code) {
+            let r_code = build_code(&validate_and_join_package_names(batch)?);
+            let output = self.execute_r_code(&r_code).await?;
+            merged.extend(parse(&output)?);
         }
-        let packages_vector = validate_and_join_package_names(packages)?;
-        let r_code = format!(
-            r#"
-pkgs <- c({})
-cat("__RAVEN_MULTI_DATASETS__\n")
-for (pkg in pkgs) {{
-    cat(paste0("__PKG:", pkg, "__\n"))
-    tryCatch({{
-        items <- suppressWarnings(data(package = pkg)$results)
-        if (length(items)) writeLines(items[, "Item"])
-    }}, error = function(e) {{}})
-}}
-cat("__RAVEN_END__\n")
-"#,
-            packages_vector
-        );
-        let output = self.execute_r_code(&r_code).await?;
-        parse_multi_datasets_output(&output)
+        Ok(merged)
     }
 
     /// Query function parameters using `formals()`.
@@ -1165,11 +1166,96 @@ cat("__RAVEN_END__\n")
     }
 }
 
-/// Validate every package name against the R code-injection guard
-/// ([`is_valid_package_name`]) and build the quoted, comma-joined body for an
-/// R `c(...)` vector. Single source for the validate-then-interpolate idiom the
-/// `r_subprocess` module doc requires of every caller that names packages.
-fn validate_and_join_package_names(packages: &[String]) -> Result<String> {
+/// Longest `-e` argument R accepts, in bytes after its Unix launcher's
+/// escaping (see [`encoded_e_arg_len`]). Measured on R 4.6.2: 9,998 encoded
+/// bytes run and 9,999 are dropped with "WARNING: '-e ...' omitted as input is
+/// too long", after which R reads stdin. The Windows front end applies the same
+/// limit without the escaping, so the encoded count is conservative there.
+const R_E_ARG_LIMIT: usize = 9_998;
+
+/// Target size, in encoded bytes, for the code of one batched package query.
+/// Well under [`R_E_ARG_LIMIT`] so R builds with a smaller limit or different
+/// escaping still accept it.
+const PACKAGE_BATCH_CODE_BUDGET: usize = 8_000;
+
+/// Length of `code` as R's Unix launcher (`bin/R`) passes it on: each space,
+/// newline, and tab becomes a three-byte `~+~`, `~n~`, or `~t~` escape, and R
+/// checks its length limit against that form.
+fn encoded_e_arg_len(code: &str) -> usize {
+    let escaped = code
+        .bytes()
+        .filter(|byte| matches!(byte, b' ' | b'\n' | b'\t'))
+        .count();
+    code.len() + 2 * escaped
+}
+
+/// Split `packages` into consecutive batches whose query code, as built by
+/// `build_code` from the joined name vector, stays within
+/// [`PACKAGE_BATCH_CODE_BUDGET`] encoded bytes. Order is preserved. A name too
+/// long to fit even alone gets a batch of its own, which
+/// `execute_r_code_with_timeout` then rejects.
+fn package_name_batches(packages: &[String], build_code: fn(&str) -> String) -> Vec<&[String]> {
+    let budget = PACKAGE_BATCH_CODE_BUDGET.saturating_sub(encoded_e_arg_len(&build_code("")));
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (index, name) in packages.iter().enumerate() {
+        // Each name adds `"name", ` to the vector body.
+        let cost = name.len() + 2 + encoded_e_arg_len(", ");
+        if index > start && used + cost > budget {
+            batches.push(&packages[start..index]);
+            start = index;
+            used = 0;
+        }
+        used += cost;
+    }
+    if start < packages.len() {
+        batches.push(&packages[start..]);
+    }
+    batches
+}
+
+/// R code for [`RSubprocess::get_multiple_package_exports`], given the quoted,
+/// comma-joined name vector body.
+fn multi_exports_code(packages_vector: &str) -> String {
+    format!(
+        r#"
+pkgs <- c({packages_vector})
+cat("__RAVEN_MULTI_EXPORTS__\n")
+for (pkg in pkgs) {{
+    cat(paste0("__PKG:", pkg, "__\n"))
+    tryCatch(
+        cat(getNamespaceExports(asNamespace(pkg)), sep="\n"),
+        error = function(e) {{}}
+    )
+}}
+cat("__RAVEN_END__\n")
+"#
+    )
+}
+
+/// R code for [`RSubprocess::get_multiple_package_datasets`], given the
+/// quoted, comma-joined name vector body.
+fn multi_datasets_code(packages_vector: &str) -> String {
+    format!(
+        r#"
+pkgs <- c({packages_vector})
+cat("__RAVEN_MULTI_DATASETS__\n")
+for (pkg in pkgs) {{
+    cat(paste0("__PKG:", pkg, "__\n"))
+    tryCatch({{
+        items <- suppressWarnings(data(package = pkg)$results)
+        if (length(items)) writeLines(items[, "Item"])
+    }}, error = function(e) {{}})
+}}
+cat("__RAVEN_END__\n")
+"#
+    )
+}
+
+/// Reject any name that fails the R code-injection guard
+/// ([`is_valid_package_name`]).
+fn validate_package_names(packages: &[String]) -> Result<()> {
     for pkg in packages {
         if !is_valid_package_name(pkg) {
             return Err(anyhow!(
@@ -1178,6 +1264,15 @@ fn validate_and_join_package_names(packages: &[String]) -> Result<String> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Validate every package name against the R code-injection guard
+/// ([`is_valid_package_name`]) and build the quoted, comma-joined body for an
+/// R `c(...)` vector. Single source for the validate-then-interpolate idiom the
+/// `r_subprocess` module doc requires of every caller that names packages.
+fn validate_and_join_package_names(packages: &[String]) -> Result<String> {
+    validate_package_names(packages)?;
     Ok(packages
         .iter()
         .map(|p| format!("\"{}\"", p))
@@ -2992,6 +3087,110 @@ __RAVEN_END__
             sub.get_multiple_package_datasets(&["bad; system('x')".to_string()])
                 .await
                 .is_err()
+        );
+    }
+
+    /// Write an executable `/bin/sh` script standing in for R.
+    #[cfg(unix)]
+    fn fake_r(dir: &std::path::Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-R");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn many_package_names(count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("ravenNoSuchPkg{i}")).collect()
+    }
+
+    #[test]
+    fn encoded_e_arg_len_counts_launcher_escapes() {
+        // R's Unix launcher rewrites space, newline, and tab as three-byte
+        // `~+~`, `~n~`, `~t~` sequences before the 10,000-byte check.
+        assert_eq!(encoded_e_arg_len("cat(1)"), 6);
+        assert_eq!(encoded_e_arg_len("a b"), 5);
+        assert_eq!(encoded_e_arg_len("a\nb\tc"), 9);
+    }
+
+    #[test]
+    fn package_batches_keep_each_query_under_the_e_limit() {
+        let names = many_package_names(1_000);
+        let batches = package_name_batches(&names, multi_exports_code);
+        assert!(
+            batches.len() > 1,
+            "1,000 names must not fit in one `-e` query"
+        );
+        for batch in &batches {
+            let code = multi_exports_code(&validate_and_join_package_names(batch).unwrap());
+            let encoded = encoded_e_arg_len(&code);
+            assert!(
+                encoded <= PACKAGE_BATCH_CODE_BUDGET,
+                "batch of {} names encodes to {encoded} bytes",
+                batch.len()
+            );
+        }
+        let rejoined: Vec<String> = batches.concat();
+        assert_eq!(rejoined, names, "batching must keep every name, in order");
+        // Datasets queries use the same splitter with their own template.
+        for batch in package_name_batches(&names, multi_datasets_code) {
+            let code = multi_datasets_code(&validate_and_join_package_names(batch).unwrap());
+            assert!(encoded_e_arg_len(&code) <= PACKAGE_BATCH_CODE_BUDGET);
+        }
+        assert!(package_name_batches(&[], multi_exports_code).is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_r_code_rejects_code_r_would_drop() {
+        // R silently drops an over-long `-e` and reads stdin instead, so the
+        // guard must refuse before spawning. The path does not exist: reaching
+        // the spawn would fail with a different error.
+        let sub = RSubprocess::new_for_test(PathBuf::from("/nonexistent/raven-test-R"));
+        let code = format!("cat(1)#{}", "x".repeat(R_E_ARG_LIMIT));
+        let err = sub
+            .execute_r_code(&code)
+            .await
+            .expect_err("over-long code must be rejected");
+        assert!(
+            err.to_string().contains("too long"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_r_code_gives_r_a_null_stdin() {
+        // A child that reads stdin must see EOF at once. Inheriting stdin would
+        // block it on the terminal, or on the LSP's own JSON-RPC stream.
+        let dir = tempfile::tempdir().unwrap();
+        let sub = RSubprocess::new_for_test(fake_r(dir.path(), "cat; printf done"));
+        let out = sub
+            .execute_r_code_with_timeout("cat(1)", std::time::Duration::from_secs(5))
+            .await
+            .expect("child must not wait on stdin");
+        assert_eq!(out, "done");
+    }
+
+    #[tokio::test]
+    async fn get_multiple_package_exports_handles_1000_uninstalled_names() {
+        // Regression: one 1,000-name query passed ~12 KB of `-e` code; R
+        // dropped it and waited on stdin until the 30 s timeout.
+        let Some(sub) = RSubprocess::new(None) else {
+            eprintln!("R not available, skipping");
+            return;
+        };
+        let names = many_package_names(1_000);
+        let start = std::time::Instant::now();
+        let exports = sub
+            .get_multiple_package_exports(&names)
+            .await
+            .expect("batched query must succeed");
+        let elapsed = start.elapsed();
+        assert_eq!(exports.len(), names.len(), "every name must come back");
+        assert!(exports.values().all(Vec::is_empty));
+        assert!(
+            elapsed < std::time::Duration::from_secs(25),
+            "took {elapsed:?}"
         );
     }
 }

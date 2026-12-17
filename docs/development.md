@@ -1571,6 +1571,8 @@ All R subprocess calls must:
 - validate user-controlled inputs (package names, paths)
 - use timeouts to avoid hangs
 - route through `RSubprocess::execute_r_code{,_with_timeout}` rather than spawning `R` directly
+- give R a null stdin (the helpers do), so R never reads the terminal or the LSP's JSON-RPC stream
+- keep `-e` code short: R drops an `-e` argument longer than 9,998 bytes, counting each space, newline, and tab as three, and then reads stdin. `execute_r_code_with_timeout` rejects longer code. The batched package queries (`get_multiple_package_exports` / `get_multiple_package_datasets`) split long name lists into several calls.
 
 Each `R` spawn is CPU-heavy — loading the base packages alone is 6–11s and pins a core. A global semaphore (`r_subprocess_semaphore` in `r_subprocess.rs`, sized to the available parallelism clamped to the range 2–8) caps how many R processes run at once, so a burst of callers (a 16-way test run, or many documents warming packages at once) cannot oversubscribe every core and starve the latency-sensitive 5s `formals()` queries past their timeout. For ordinary calls the permit is taken outside the per-call timeout, so queue-wait does not consume that child-execution budget. Package-routing calls additionally carry one outer wall deadline across semaphore queueing and child execution. `get_lib_paths()` may degrade ordinary R execution or semantic failures to fallback paths, but it must propagate a typed `OuterDeadlineExpired` unchanged; caching fallback paths after an expired routing authority would let stale work look successfully initialized. If you see ordinary R-gated tests time out only under heavy machine load, suspect spawn volume, not the child timeout value.
 
