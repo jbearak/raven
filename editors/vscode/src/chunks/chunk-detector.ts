@@ -65,25 +65,64 @@ export interface Chunk {
     executable_code?: string;
 }
 
-const FENCE_HEADER_RE = /^(`{3,}|~{3,})\s*\{([A-Za-z0-9_+.\-]+)([^}]*)\}\s*$/;
+// Groups: fence, language tag, and the rest of the braces. The rest must not
+// start with a language-tag character, which pins the tag to its longest run
+// (the only split that could match) instead of retrying every shorter one, a
+// quadratic search on an unclosed header such as "```{aaaa…".
+const FENCE_HEADER_RE = /^(`{3,}|~{3,})\s*\{([A-Za-z0-9_+.\-]+)((?![A-Za-z0-9_+.\-])[^}]*)\}\s*$/;
 const FENCE_CLOSE_RE = /^(`{3,}|~{3,})\s*$/;
 // Cell marker: a comment line that starts with `# %%` (any number of leading `#`),
 // followed by end-of-line or whitespace. This avoids matching `# %%%` (three or
 // more `%`) or `# %%inline-text` which are not cell delimiters in VS Code's
 // interactive-cell convention. Note: `# %%----` (no space) is NOT a cell marker —
-// it falls through to SECTION_DIVIDER_RE and acts as a cell-end boundary instead.
+// it falls through to `is_section_divider` and acts as a cell-end boundary instead.
 const CELL_MARKER_RE = /^#+\s*%%(?!%)(?:\s.*)?$/;
-// RStudio-style section divider: a comment line ending in 4+ consecutive
-// boundary characters from the set { - # + = * }, with optional title text
-// in between. Examples: "# Title ====", "# Setup ----", "## Section #####".
-// Recognized as a cell-END marker only when mixing with `# %%` cells in `.R`
-// files (parity with vscode-R). A line that matches both `CELL_MARKER_RE` and
-// this regex is treated as a cell marker — `CELL_MARKER_RE` is tested first.
-//
-// The `(?!')` negative lookahead excludes roxygen doc comments (which begin
-// with `#'`), so a line like `#' @param x A value -----` doesn't accidentally
-// terminate the surrounding cell.
-const SECTION_DIVIDER_RE = /^#+(?!')\s*.*[-#+=*]{4,}\s*$/;
+/** Match a fenced chunk header: groups are fence, language tag, and the rest of the braces. */
+export function match_fence_header(line: string): RegExpExecArray | null {
+    return FENCE_HEADER_RE.exec(line);
+}
+
+const SECTION_DIVIDER_BOUNDARY = '-#+=*';
+const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
+
+/**
+ * Whether `line` is an RStudio-style section divider: a comment line ending in
+ * 4+ consecutive boundary characters from the set { - # + = * }, with optional
+ * title text in between. Examples: "# Title ====", "# Setup ----",
+ * "## Section #####". Recognized as a cell-END marker only when mixing with
+ * `# %%` cells in `.R` files (parity with vscode-R). A line that matches both
+ * `CELL_MARKER_RE` and this test is treated as a cell marker —
+ * `CELL_MARKER_RE` is tested first.
+ *
+ * Accepts exactly the lines `/^#+(?!')\s*.*[-#+=*]{4,}\s*$/` accepts. That
+ * regex backtracked cubically (a 4,000-character line of `#` took 26 s on the
+ * extension host), so the same rule is written out here:
+ *
+ * - `\s*$`: the boundary run ends at the last non-whitespace character, and
+ *   `trimEnd` strips the same characters as `\s`.
+ * - The run cannot use the first `#`, so `####` is not a divider but `#####` is.
+ * - `(?!')` excludes roxygen doc comments (`#' @param x A value -----`). Only a
+ *   single leading `#` followed by `'` is excluded: with two or more, `#+` can
+ *   stop before the last `#`, so `##' x ----` is a divider.
+ * - Between `#+` and the run, `\s*` may cross a line terminator (VS Code keeps
+ *   U+2028 inside a line) but `.*` may not.
+ */
+export function is_section_divider(line: string): boolean {
+    const body = line.trimEnd();
+    const run_start = body.length - 4;
+    let hashes = 0;
+    while (hashes < body.length && body[hashes] === '#') hashes++;
+    if (hashes === 0 || run_start < 1) return false;
+    for (let i = run_start; i < body.length; i++) {
+        if (!SECTION_DIVIDER_BOUNDARY.includes(body[i])) return false;
+    }
+    // `#+` stops before the last leading `#`: nothing for `\s*`, all text for `.*`.
+    if (hashes >= 2 && !LINE_TERMINATOR_RE.test(body.slice(hashes, run_start))) return true;
+    // `#+` takes every leading `#`.
+    return hashes <= run_start
+        && body[hashes] !== "'"
+        && !LINE_TERMINATOR_RE.test(body.slice(hashes, run_start).trimStart());
+}
 
 /**
  * Classify a document path (or URI string) by file extension.
@@ -331,7 +370,7 @@ function detect_rmd_chunks(lines: string[]): Chunk[] {
     const chunks: Chunk[] = [];
     let i = 0;
     while (i < lines.length) {
-        const header_match = FENCE_HEADER_RE.exec(lines[i]);
+        const header_match = match_fence_header(lines[i]);
         if (!header_match) {
             i++;
             continue;
@@ -429,14 +468,14 @@ function detect_r_cells(lines: string[]): Chunk[] {
 
     // Pass 1: enumerate cell markers (cell-START lines) and section dividers
     // (cell-END-only lines). A line that matches CELL_MARKER_RE is always a
-    // marker even if it would also match SECTION_DIVIDER_RE — that lets users
+    // marker even if `is_section_divider` would also accept it — that lets users
     // write headers like `# %% ====` without losing the cell-start meaning.
     const marker_lines: number[] = [];
     const divider_lines = new Set<number>();
     for (let i = 0; i < lines.length; i++) {
         if (CELL_MARKER_RE.test(lines[i])) {
             marker_lines.push(i);
-        } else if (SECTION_DIVIDER_RE.test(lines[i])) {
+        } else if (is_section_divider(lines[i])) {
             divider_lines.add(i);
         }
     }
