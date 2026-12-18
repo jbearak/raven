@@ -27366,15 +27366,74 @@ fn literal_kind_at(
     line_idx: usize,
     cursor_byte: usize,
 ) -> Option<LiteralKind> {
-    let check_byte = cursor_byte.saturating_sub(1);
-    let point = Point::new(line_idx, check_byte);
-    let node = tree.root_node().descendant_for_point_range(point, point)?;
-    let kind_of = |node: tree_sitter::Node| match node.kind() {
-        "comment" => Some(LiteralKind::Comment),
-        kind if kind.contains("string") => Some(LiteralKind::String),
+    literal_at(tree, line_idx, cursor_byte).map(|(kind, _)| kind)
+}
+
+/// [`literal_kind_at`], with the innermost string- or comment-kind node that
+/// holds the byte before `cursor_byte`.
+fn literal_at<'tree>(
+    tree: &'tree tree_sitter::Tree,
+    line_idx: usize,
+    cursor_byte: usize,
+) -> Option<(LiteralKind, tree_sitter::Node<'tree>)> {
+    let node = node_before(tree, line_idx, cursor_byte)?;
+    let kind_of = |node: tree_sitter::Node<'tree>| match node.kind() {
+        "comment" => Some((LiteralKind::Comment, node)),
+        kind if kind.contains("string") => Some((LiteralKind::String, node)),
         _ => None,
     };
     kind_of(node).or_else(|| crate::parser_pool::ancestors(node).find_map(kind_of))
+}
+
+/// The smallest node holding the byte before `cursor_byte` on line `line_idx`.
+fn node_before(
+    tree: &tree_sitter::Tree,
+    line_idx: usize,
+    cursor_byte: usize,
+) -> Option<tree_sitter::Node<'_>> {
+    let point = Point::new(line_idx, cursor_byte.saturating_sub(1));
+    tree.root_node().descendant_for_point_range(point, point)
+}
+
+/// Whether a string literal around `node` ends at `cursor` with a closing
+/// quote, so the cursor is just past the string. A raw string (`r"(a)"`) is
+/// one token with no children, closed when the parser reads it as a string.
+fn string_closed_at(node: tree_sitter::Node<'_>, cursor: Point) -> bool {
+    let Some(string) = std::iter::once(node)
+        .chain(crate::parser_pool::ancestors(node))
+        .find(|node| node.kind() == "string")
+    else {
+        return false;
+    };
+    let mut walk = string.walk();
+    let closed = string
+        .children(&mut walk)
+        .last()
+        .is_none_or(|last| matches!(last.kind(), "\"" | "'") && !last.is_missing());
+    closed && string.end_position() == cursor
+}
+
+/// Whether the cursor follows a quote the parser couldn't close: an unclosed
+/// string inside a call (`` f(x, "zz ``, or one begun on an earlier line) is an
+/// error node with the opening quote as a direct child. A closed string inside
+/// the error is a `string` node, so its quotes don't count. `before` is the
+/// byte before the cursor, which at the start of a line is the previous
+/// line's break.
+fn after_unclosed_quote(tree: &tree_sitter::Tree, before: Point, cursor: Point) -> bool {
+    let Some(node) = tree.root_node().descendant_for_point_range(before, before) else {
+        return false;
+    };
+    std::iter::once(node)
+        .chain(crate::parser_pool::ancestors(node))
+        .filter(|node| node.is_error())
+        .any(|error| {
+            let mut walk = error.walk();
+            error.children(&mut walk).any(|child| {
+                matches!(child.kind(), "\"" | "'")
+                    && !child.is_missing()
+                    && child.start_position() < cursor
+            })
+        })
 }
 
 fn is_r_identifier_start_byte(byte: u8) -> bool {
@@ -27425,7 +27484,9 @@ fn scope_symbol_inserts_bare(name: &str) -> bool {
 /// Insert text for a `pkg::name` or `pkg:::name` symbol (a
 /// `# raven: func pkg::name` declaration): the qualifier as it is, with the
 /// member quoted by [`accessor_member_insert_text`]. `None` unless the package
-/// part is a syntactic name and the member can be spelled safely.
+/// part is a syntactic name and the member can be spelled safely. Only a
+/// declared function is spelled this way: any other name holding `::` (a
+/// `# raven: var "pkg::name"` declaration) names one variable.
 fn qualified_symbol_insert_text(name: &str) -> Option<String> {
     let (package, separator, member) = match name.split_once(":::") {
         Some((package, member)) => (package, ":::", member),
@@ -27459,54 +27520,71 @@ enum SymbolInsertContext {
 }
 
 impl SymbolInsertContext {
-    /// Classify the cursor. The syntax tree decides whether the cursor, or a
-    /// backtick before it on the line, is in a string or a comment, so a quote
-    /// on an earlier line of a multi-line string isn't mistaken for code. The
-    /// backticks and quotes left on the line before the cursor then pair up in
-    /// order (a backslash inside a name or a string escapes the next
-    /// character); the cursor may be left inside a backtick name or after an
-    /// unclosed quote. A backtick name or string that starts on an earlier
-    /// line isn't seen.
+    /// Classify the cursor. The syntax tree decides whether the cursor is in a
+    /// string or a comment (just past a string's closing quote is code), or
+    /// after a quote the parser couldn't close ([`after_unclosed_quote`]),
+    /// which may be on an earlier line. The backticks left on the line before
+    /// the cursor then pair up in order (a backslash inside a name escapes the
+    /// next character), so the cursor may be left inside a backtick name. A
+    /// backtick opens a name only where the tree starts a node, so the
+    /// closing backtick of a name begun on an earlier line, or one inside a
+    /// string, opens nothing; the cursor inside such a name isn't seen.
     ///
     /// The result only chooses between inserting a name quoted or bare, and
     /// never sets an edit range, so a misclassification can't replace code.
     fn at(tree: &tree_sitter::Tree, text: &str, position: Position) -> Self {
         let line_idx = position.line as usize;
-        let Some(line) = text.lines().nth(line_idx) else {
-            return Self::Code;
-        };
+        // `lines` yields nothing for the empty line after a final newline.
+        let line = text.lines().nth(line_idx).unwrap_or("");
         let cursor_byte = utf16_column_to_byte_offset(line, position.character).min(line.len());
-        match literal_kind_at(tree, line_idx, cursor_byte) {
-            Some(LiteralKind::String) => return Self::String,
-            Some(LiteralKind::Comment) => return Self::Comment,
-            None => {}
+        match literal_at(tree, line_idx, cursor_byte) {
+            Some((LiteralKind::String, node))
+                if !string_closed_at(node, Point::new(line_idx, cursor_byte)) =>
+            {
+                return Self::String;
+            }
+            Some((LiteralKind::Comment, _)) => return Self::Comment,
+            _ => {}
+        }
+        let before = match (cursor_byte, line_idx.checked_sub(1)) {
+            (0, Some(previous)) => {
+                Point::new(previous, text.lines().nth(previous).map_or(0, str::len))
+            }
+            _ => Point::new(line_idx, cursor_byte.saturating_sub(1)),
+        };
+        if after_unclosed_quote(tree, before, Point::new(line_idx, cursor_byte)) {
+            return Self::UnclosedQuote;
         }
         let bytes = line.as_bytes();
-        // The delimiter of the backtick name or string the scan is inside.
-        let mut open: Option<u8> = None;
+        let mut in_backticks = false;
         let mut index = 0;
         while index < cursor_byte {
-            let byte = bytes[index];
-            match open {
-                Some(_) if byte == b'\\' => index += 1,
-                Some(delimiter) if byte == delimiter => open = None,
-                Some(_) => {}
-                // Inspects the byte before its argument: the delimiter itself.
-                None if matches!(byte, b'`' | b'"' | b'\'')
-                    && literal_kind_at(tree, line_idx, index + 1).is_none() =>
-                {
-                    open = Some(byte);
-                }
-                None => {}
+            match bytes[index] {
+                b'\\' if in_backticks => index += 1,
+                b'`' if in_backticks => in_backticks = false,
+                b'`' => in_backticks = opens_backtick_name(tree, line_idx, index),
+                _ => {}
             }
             index += 1;
         }
-        match open {
-            Some(b'`') => Self::OpenBacktick,
-            Some(_) => Self::UnclosedQuote,
-            None => Self::Code,
+        if in_backticks {
+            Self::OpenBacktick
+        } else {
+            Self::Code
         }
     }
+}
+
+/// Whether the backtick at byte `index` of line `line_idx` opens a name: it is
+/// outside any string or comment and starts the smallest node holding it.
+fn opens_backtick_name(tree: &tree_sitter::Tree, line_idx: usize, index: usize) -> bool {
+    let start = Point::new(line_idx, index);
+    // Inspects the byte before its argument: the backtick itself.
+    literal_kind_at(tree, line_idx, index + 1).is_none()
+        && tree
+            .root_node()
+            .descendant_for_point_range(start, Point::new(line_idx, index + 1))
+            .is_some_and(|node| node.start_position() == start)
 }
 
 /// How an offered symbol is spelled in the buffer.
@@ -27557,10 +27635,15 @@ impl SymbolInsert {
 ///   spelling is worth guessing at.
 /// - After an opening backtick, the name is inserted bare, as typed text
 ///   inside the backticks.
-/// - Otherwise a bare-insertable name ([`scope_symbol_inserts_bare`]) or a
-///   valid `pkg::name` ([`qualified_symbol_insert_text`]) is inserted as it
-///   is, and any other name backtick-quoted.
-fn scope_symbol_insert_text(name: &str, context: SymbolInsertContext) -> Option<SymbolInsert> {
+/// - Otherwise a bare-insertable name ([`scope_symbol_inserts_bare`]) or, for
+///   a `declared_function`, a valid `pkg::name`
+///   ([`qualified_symbol_insert_text`]) is inserted as it is, and any other
+///   name backtick-quoted.
+fn scope_symbol_insert_text(
+    name: &str,
+    context: SymbolInsertContext,
+    declared_function: bool,
+) -> Option<SymbolInsert> {
     let inner = unquote_backtick_name(name).unwrap_or(name);
     if inner.chars().any(char::is_control) {
         return None;
@@ -27576,7 +27659,7 @@ fn scope_symbol_insert_text(name: &str, context: SymbolInsertContext) -> Option<
         }
         SymbolInsertContext::Code | SymbolInsertContext::OpenBacktick => {}
     }
-    if context == SymbolInsertContext::Code {
+    if context == SymbolInsertContext::Code && declared_function {
         // Before the backtick rule: the member may be quoted (`pkg::`my fn``).
         if let Some(text) = qualified_symbol_insert_text(inner) {
             return Some(SymbolInsert::of(&text, name));
@@ -27665,7 +27748,9 @@ fn push_scoped_symbol_completion(
     if seen_names.contains(name) {
         return;
     }
-    let Some(insert) = scope_symbol_insert_text(name, insert_context) else {
+    let declared_function =
+        symbol.is_declared && symbol.kind == crate::cross_file::scope::SymbolKind::Function;
+    let Some(insert) = scope_symbol_insert_text(name, insert_context, declared_function) else {
         return;
     };
 
@@ -28021,7 +28106,7 @@ pub fn completion(
             }
             // Export names are untrusted too: a load_all() internal comes from
             // the workspace's own R/ files.
-            let Some(insert) = scope_symbol_insert_text(&export_name, insert_context) else {
+            let Some(insert) = scope_symbol_insert_text(&export_name, insert_context, false) else {
                 continue;
             };
             seen_names.insert(export_name.clone());
@@ -85260,7 +85345,7 @@ mod scope_symbol_completion_quoting_tests {
         use SymbolInsertContext::{Code, Comment, OpenBacktick};
         let text = |text: &str| Some(SymbolInsert::Text(text.to_string()));
         let label = Some(SymbolInsert::Label);
-        let insert = scope_symbol_insert_text;
+        let insert = |name, context| scope_symbol_insert_text(name, context, false);
         assert_eq!(insert("zz", Code), label);
         assert_eq!(insert("%in%", Code), label);
         assert_eq!(insert("%x", Code), text("`%x`"));
@@ -85275,13 +85360,17 @@ mod scope_symbol_completion_quoting_tests {
         assert_eq!(insert("`a`b`", Code), None);
         assert_eq!(insert("`a\nb`", Code), None);
         // A `# raven: func pkg::name` declaration.
-        assert_eq!(insert("zzpkg::zzfoo", Code), label);
-        assert_eq!(insert("zzpkg:::zzfoo", Code), label);
-        assert_eq!(insert("zzpkg::`my fn`", Code), label);
-        assert_eq!(insert("zzpkg::my fn", Code), text("zzpkg::`my fn`"));
-        assert_eq!(insert("zzpkg::%+%", Code), text("zzpkg::`%+%`"));
-        assert_eq!(insert("zz pkg::zzfoo", Code), text("`zz pkg::zzfoo`"));
-        assert_eq!(insert("zzpkg::`a`b`", Code), None);
+        let declared = |name| scope_symbol_insert_text(name, Code, true);
+        assert_eq!(declared("zzpkg::zzfoo"), label);
+        assert_eq!(declared("zzpkg:::zzfoo"), label);
+        assert_eq!(declared("zzpkg::`my fn`"), label);
+        assert_eq!(declared("zzpkg::my fn"), text("zzpkg::`my fn`"));
+        assert_eq!(declared("zzpkg::%+%"), text("zzpkg::`%+%`"));
+        assert_eq!(declared("zz pkg::zzfoo"), text("`zz pkg::zzfoo`"));
+        assert_eq!(declared("zzpkg::`a`b`"), None);
+        // Any other name holding `::` is one name.
+        assert_eq!(insert("zzpkg::zzfoo", Code), text("`zzpkg::zzfoo`"));
+        assert_eq!(insert("`zzpkg::zzfoo`", Code), label);
         assert_eq!(insert("%ab`cd%", Code), None);
         assert_eq!(insert("%ab`cd%", OpenBacktick), None);
         assert_eq!(insert("%a\\%", Code), None);
@@ -85565,6 +85654,107 @@ mod scope_symbol_completion_quoting_tests {
     fn an_escaped_backslash_before_a_backtick_closes_the_name() {
         let code = "`zz b` <- 1\nx <- `a\\\\` + zz";
         assert_eq!(accept_label(code, 1, 15, "zz b"), "x <- `a\\\\` + `zz b`");
+    }
+
+    /// [`SymbolInsertContext::at`] with the cursor at (`line`, `column`).
+    fn context_at(code: &str, line: u32, column: u32) -> SymbolInsertContext {
+        let tree = crate::parser_pool::parse_r(code).unwrap();
+        SymbolInsertContext::at(&tree, code, Position::new(line, column))
+    }
+
+    /// Right after a string's closing quote the cursor is back in code.
+    #[test]
+    fn after_a_closed_string_the_cursor_is_in_code() {
+        use SymbolInsertContext::Code;
+        for quote in ['"', '\''] {
+            let code = format!("assign(\"zz; system(1)\", 1)\nx <- {quote}a{quote}");
+            let items = items_at(&mut WorldState::new(), &code, 1, 8);
+            assert_eq!(
+                inserted(&items, "zz; system(1)"),
+                "`zz; system(1)`",
+                "{code:?}"
+            );
+        }
+        for code in ["x <- \"a\"", "x <- 'a'", "x <- \"\"", "x <- r\"(a)\""] {
+            assert_eq!(context_at(code, 0, code.len() as u32), Code, "{code:?}");
+        }
+        assert_eq!(context_at("y <- 1\nx <- \"a\"", 1, 8), Code);
+        assert_eq!(context_at("x <- \"a\\\"\"", 0, 10), Code);
+        // The closing quote is missing: still in the string.
+        assert_eq!(context_at("x <- \"a", 0, 7), SymbolInsertContext::String);
+    }
+
+    /// A string left open inside a call is an error node holding the opening
+    /// quote, whether it started on the cursor's line or an earlier one.
+    #[test]
+    fn a_string_left_open_in_a_call_is_an_unclosed_quote() {
+        let name = "`zz\", system(1), \"` <- 1\n";
+        for code in [
+            format!("{name}f(x, \"first line\nzz"),
+            format!("{name}f(x, \"zz"),
+        ] {
+            let line = code.lines().count() as u32 - 1;
+            let column = code.lines().last().unwrap().len() as u32;
+            let items = items_at(&mut WorldState::new(), &code, line, column);
+            assert!(
+                items.iter().all(|item| !item.label.contains("system")),
+                "{code:?}"
+            );
+        }
+        let unclosed = SymbolInsertContext::UnclosedQuote;
+        assert_eq!(context_at("f(x, \"first line\nzz", 1, 2), unclosed);
+        assert_eq!(context_at("f(x, 'first line\nzz", 1, 2), unclosed);
+        assert_eq!(context_at("f(x, \"", 0, 6), unclosed);
+        assert_eq!(context_at("f(x, \"a\", 'zz", 0, 13), unclosed);
+        // A backtick after the quote is part of the string.
+        assert_eq!(context_at("f(x, \"a `zz", 0, 11), unclosed);
+    }
+
+    /// After a quote nothing has closed, the cursor is never taken for code,
+    /// whatever brackets hold the string.
+    #[test]
+    fn an_open_quote_in_any_bracket_is_not_code() {
+        for (code, line, column) in [
+            ("f(g(\"zz", 0, 7),
+            ("x[[\"zz", 0, 6),
+            ("x[\"zz", 0, 5),
+            ("if (x == \"zz", 0, 12),
+            ("{\n  f(\"zz", 1, 7),
+            ("function(a = \"zz", 0, 16),
+            ("a$b(\"zz", 0, 7),
+            ("f(a = \"zz", 0, 9),
+            ("f(\"a\", \"zz", 0, 10),
+            ("get(\"zz ", 0, 8),
+            ("f(x, \"first\n  ", 1, 2),
+            ("f(x, \"first\n", 1, 0),
+            ("x[[\"first\nzz", 1, 2),
+            ("if (x == \"first\nzz", 1, 2),
+        ] {
+            let context = context_at(code, line, column);
+            assert_ne!(context, SymbolInsertContext::Code, "{code:?}");
+        }
+    }
+
+    /// A `# raven: var` declaration spelled like `pkg::name` names one
+    /// variable, not a package export.
+    #[test]
+    fn a_declared_variable_named_like_a_package_member_is_quoted() {
+        let code = "# raven: var \"zzpkg::zzfoo\"\nzz";
+        assert_eq!(accept_label(code, 1, 2, "`zzpkg::zzfoo`"), "`zzpkg::zzfoo`");
+    }
+
+    /// The backtick that closes a name begun on an earlier line opens nothing.
+    #[test]
+    fn the_closing_backtick_of_a_multi_line_name_opens_nothing() {
+        let code = "assign(\"zz; system(1)\", 1)\n`multi\nline` <- 1; zz";
+        assert_eq!(
+            accept_label(code, 2, 14, "zz; system(1)"),
+            "line` <- 1; `zz; system(1)`"
+        );
+        assert_eq!(
+            context_at("`multi\nline` <- 1; zz", 1, 14),
+            SymbolInsertContext::Code
+        );
     }
 
     #[test]
