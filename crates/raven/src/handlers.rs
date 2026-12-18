@@ -27366,17 +27366,16 @@ fn literal_kind_at(
     line_idx: usize,
     cursor_byte: usize,
 ) -> Option<LiteralKind> {
-    literal_at(tree, line_idx, cursor_byte).map(|(kind, _)| kind)
+    literal_at(tree, Point::new(line_idx, cursor_byte.saturating_sub(1))).map(|(kind, _)| kind)
 }
 
-/// [`literal_kind_at`], with the innermost string- or comment-kind node that
-/// holds the byte before `cursor_byte`.
+/// The innermost string- or comment-kind node holding the byte at `point`,
+/// and which kind it is.
 fn literal_at<'tree>(
     tree: &'tree tree_sitter::Tree,
-    line_idx: usize,
-    cursor_byte: usize,
+    point: Point,
 ) -> Option<(LiteralKind, tree_sitter::Node<'tree>)> {
-    let node = node_before(tree, line_idx, cursor_byte)?;
+    let node = tree.root_node().descendant_for_point_range(point, point)?;
     let kind_of = |node: tree_sitter::Node<'tree>| match node.kind() {
         "comment" => Some((LiteralKind::Comment, node)),
         kind if kind.contains("string") => Some((LiteralKind::String, node)),
@@ -27385,18 +27384,9 @@ fn literal_at<'tree>(
     kind_of(node).or_else(|| crate::parser_pool::ancestors(node).find_map(kind_of))
 }
 
-/// The smallest node holding the byte before `cursor_byte` on line `line_idx`.
-fn node_before(
-    tree: &tree_sitter::Tree,
-    line_idx: usize,
-    cursor_byte: usize,
-) -> Option<tree_sitter::Node<'_>> {
-    let point = Point::new(line_idx, cursor_byte.saturating_sub(1));
-    tree.root_node().descendant_for_point_range(point, point)
-}
-
-/// Whether a string literal around `node` ends at `cursor` with a closing
-/// quote, so the cursor is just past the string. A raw string (`r"(a)"`) is
+/// Whether a string literal around `node` is closed by a quote at or before
+/// `cursor`, so the cursor is past the string (just past it, or at the start
+/// of the next line). A raw string (`r"(a)"`) is
 /// one token with no children, closed when the parser reads it as a string.
 fn string_closed_at(node: tree_sitter::Node<'_>, cursor: Point) -> bool {
     let Some(string) = std::iter::once(node)
@@ -27410,7 +27400,7 @@ fn string_closed_at(node: tree_sitter::Node<'_>, cursor: Point) -> bool {
         .children(&mut walk)
         .last()
         .is_none_or(|last| matches!(last.kind(), "\"" | "'") && !last.is_missing());
-    closed && string.end_position() == cursor
+    closed && string.end_position() <= cursor
 }
 
 /// Whether the cursor follows a quote the parser couldn't close: an unclosed
@@ -27537,22 +27527,27 @@ impl SymbolInsertContext {
         // `lines` yields nothing for the empty line after a final newline.
         let line = text.lines().nth(line_idx).unwrap_or("");
         let cursor_byte = utf16_column_to_byte_offset(line, position.character).min(line.len());
-        match literal_at(tree, line_idx, cursor_byte) {
-            Some((LiteralKind::String, node))
-                if !string_closed_at(node, Point::new(line_idx, cursor_byte)) =>
-            {
+        let cursor = Point::new(line_idx, cursor_byte);
+        // The byte before the cursor: at the start of a line, the previous
+        // line's break; at the start of the file, none.
+        let before = match (cursor_byte, line_idx.checked_sub(1)) {
+            (0, Some(previous)) => Some(Point::new(
+                previous,
+                text.lines().nth(previous).map_or(0, str::len),
+            )),
+            (0, None) => None,
+            _ => Some(Point::new(line_idx, cursor_byte - 1)),
+        };
+        match before.and_then(|before| literal_at(tree, before)) {
+            Some((LiteralKind::String, node)) if !string_closed_at(node, cursor) => {
                 return Self::String;
             }
-            Some((LiteralKind::Comment, _)) => return Self::Comment,
+            // A comment ends at its line break, so it never holds a cursor
+            // at the start of a line.
+            Some((LiteralKind::Comment, _)) if cursor_byte > 0 => return Self::Comment,
             _ => {}
         }
-        let before = match (cursor_byte, line_idx.checked_sub(1)) {
-            (0, Some(previous)) => {
-                Point::new(previous, text.lines().nth(previous).map_or(0, str::len))
-            }
-            _ => Point::new(line_idx, cursor_byte.saturating_sub(1)),
-        };
-        if after_unclosed_quote(tree, before, Point::new(line_idx, cursor_byte)) {
+        if before.is_some_and(|before| after_unclosed_quote(tree, before, cursor)) {
             return Self::UnclosedQuote;
         }
         let bytes = line.as_bytes();
@@ -85682,6 +85677,35 @@ mod scope_symbol_completion_quoting_tests {
         assert_eq!(context_at("x <- \"a\\\"\"", 0, 10), Code);
         // The closing quote is missing: still in the string.
         assert_eq!(context_at("x <- \"a", 0, 7), SymbolInsertContext::String);
+    }
+
+    /// At the start of a line the cursor follows the previous line's break,
+    /// not the comment or string that starts at the cursor.
+    #[test]
+    fn at_the_start_of_a_line_the_cursor_is_in_code() {
+        use SymbolInsertContext::Code;
+        let name = "assign(\"sales-total\", 1)\n";
+        // At the start of the file nothing is defined yet; check the context.
+        assert_eq!(context_at("# notes\nx <- 1", 0, 0), Code);
+        assert_eq!(context_at("\"abc\"", 0, 0), Code);
+        for code in [
+            format!("{name}\n# notes"),
+            format!("{name}\n\"abc\""),
+            format!("{name}x <- \"a\"\n# notes"),
+        ] {
+            let line = code
+                .lines()
+                .position(|l| l.starts_with(['#', '"']))
+                .unwrap() as u32;
+            assert_eq!(context_at(&code, line, 0), Code, "{code:?}");
+            let items = items_at(&mut WorldState::new(), &code, line, 0);
+            assert_eq!(inserted(&items, "sales-total"), "`sales-total`", "{code:?}");
+        }
+        // A string that spans the line break still holds the cursor.
+        assert_eq!(
+            context_at("x <- \"first\nsecond\"", 1, 0),
+            SymbolInsertContext::String
+        );
     }
 
     /// A string left open inside a call is an error node holding the opening
