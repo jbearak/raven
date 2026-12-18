@@ -25,6 +25,7 @@ pub(crate) mod bounded_read;
 pub mod box_use;
 pub mod builtins;
 pub mod chunks;
+pub(crate) mod client_message;
 pub mod completion_context;
 pub mod config_file;
 #[cfg(any(unix, windows))]

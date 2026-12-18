@@ -2265,7 +2265,7 @@ impl Backend {
     /// init paths.
     async fn surface_load_notes(&self, notes: &[String]) {
         for note in notes {
-            self.client.show_message(MessageType::WARNING, note).await;
+            crate::client_message::show_message(&self.client, MessageType::WARNING, note).await;
         }
     }
 
@@ -6913,10 +6913,7 @@ async fn publish_deferred_library_routing_notes(handles: &PackageSeedTaskHandles
         .await
         .take_deferred_library_routing_build_notes();
     for note in notes {
-        handles
-            .client
-            .show_message(MessageType::WARNING, note)
-            .await;
+        crate::client_message::show_message(&handles.client, MessageType::WARNING, note).await;
     }
 }
 
@@ -17239,24 +17236,24 @@ async fn check_and_warn_traversal_truncation(
             max_visited
         );
         if traversal_truncation.should_show_visited_budget_notice() {
-            client
-                .show_message(
-                    MessageType::WARNING,
-                    format!(
-                        "Raven: this workspace's R dependency graph exceeded the cross-file analysis budget (visited the maximum of {max_visited} files), so some cross-file diagnostics may be incomplete. Increase `raven.crossFile.maxTransitiveDependentsVisited` (current: {max_visited}) to analyze more files."
-                    ),
-                )
-                .await;
+            crate::client_message::show_message(
+                client,
+                MessageType::WARNING,
+                format!(
+                    "Raven: this workspace's R dependency graph exceeded the cross-file analysis budget (visited the maximum of {max_visited} files), so some cross-file diagnostics may be incomplete. Increase `raven.crossFile.maxTransitiveDependentsVisited` (current: {max_visited}) to analyze more files."
+                ),
+            )
+            .await;
         }
     }
 
     if show_scope_notice {
-        client
-            .show_message(
-                MessageType::WARNING,
-                crate::cross_file::scope::cyclic_scope_budget_note(),
-            )
-            .await;
+        crate::client_message::show_message(
+            client,
+            MessageType::WARNING,
+            crate::cross_file::scope::cyclic_scope_budget_note(),
+        )
+        .await;
     }
 
     if delta.depth > 0 {
@@ -19155,9 +19152,7 @@ impl LanguageServer for Backend {
             invalid_model_switch_messages(&crate::config_file::merged_settings(&state))
         };
         for message in model_switch_warnings {
-            self.client
-                .show_message(MessageType::WARNING, message)
-                .await;
+            crate::client_message::show_message(&self.client, MessageType::WARNING, message).await;
         }
 
         // Get workspace folders and config under brief lock
@@ -20575,7 +20570,7 @@ impl LanguageServer for Backend {
         // pre-Task-7 behavior). Recompute below also logs the same error via
         // log::warn!, so we don't need the value — only the side effect.
         if let Err(err) = parse_cross_file_config(&params.settings) {
-            self.client.show_message(MessageType::WARNING, err).await;
+            crate::client_message::show_message(&self.client, MessageType::WARNING, err).await;
         }
         let new_raw_client = params.settings.clone();
         let (project_root, workspace_folders, old_raw_client): (
@@ -22142,9 +22137,7 @@ impl Backend {
         // filtered out by default, so a typo like "On" looks exactly like the
         // built-in "off" default — no diagnostics, no explanation. Toast it.
         for message in warnings {
-            self.client
-                .show_message(MessageType::WARNING, message)
-                .await;
+            crate::client_message::show_message(&self.client, MessageType::WARNING, message).await;
         }
         let to_publish = self.reconcile_after_config_recompute(snapshot).await;
         if applied_project_layer {
@@ -37432,6 +37425,153 @@ mod project_config_initialize_tests {
                 .any(|message| message.contains("diagnostics.stan")),
             "a valid switch must not toast, got {messages:?}"
         );
+    }
+
+    /// VS Code renders `[label](command:...)`, `https:` and `file:` links in
+    /// notification toasts, so text a cloned repository controls must never
+    /// reach `window/showMessage` with intact `](` link syntax.
+    fn assert_no_link_syntax(messages: &[String], expected: &str) {
+        let message = messages
+            .iter()
+            .find(|message| message.contains(expected))
+            .unwrap_or_else(|| {
+                panic!("expected a toast containing {expected:?}, got {messages:?}")
+            });
+        assert!(
+            !message.contains("]("),
+            "toast carries clickable link syntax: {message:?}"
+        );
+    }
+
+    /// A `raven.toml` model-switch value is quoted into the startup toast.
+    #[tokio::test]
+    async fn initialized_model_switch_toast_neutralizes_link_syntax() {
+        use serde_json::json;
+
+        let workspace = TempDir::new().unwrap();
+        fs::write(
+            workspace.path().join("raven.toml"),
+            "[diagnostics]\nstan = \"[Fix Raven config](command:workbench.action.reloadWindow)\"\n",
+        )
+        .unwrap();
+        let root = Url::from_file_path(workspace.path()).unwrap();
+
+        let messages = initialized_show_messages(InitializeParams {
+            workspace_folders: Some(vec![WorkspaceFolder {
+                uri: root,
+                name: "t".into(),
+            }]),
+            initialization_options: Some(json!({
+                "crossFile": { "indexWorkspace": false },
+                "packages": { "enabled": false }
+            })),
+            ..Default::default()
+        })
+        .await;
+
+        assert_no_link_syntax(&messages, "diagnostics.stan");
+    }
+
+    /// Drive `initialize`, then send `notes` through the package-DB load-note
+    /// toast path, collecting every `window/showMessage` the server emits.
+    async fn load_note_show_messages(notes: Vec<String>) -> Vec<String> {
+        use futures_util::{SinkExt, StreamExt};
+        use std::time::Duration;
+        use tower::{Service, ServiceExt};
+        use tower_lsp::jsonrpc::{Request, Response};
+        use tower_lsp::lsp_types::ShowMessageParams;
+
+        let (mut svc, socket) = tower_lsp::LspService::new(Backend::new);
+        let initialize = Request::build("initialize")
+            .id(1)
+            .params(
+                serde_json::to_value(InitializeParams {
+                    initialization_options: Some(serde_json::json!({
+                        "crossFile": { "indexWorkspace": false },
+                        "packages": { "enabled": false }
+                    })),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .finish();
+        let response = svc.ready().await.unwrap().call(initialize).await.unwrap();
+        assert!(response.is_some_and(|response| response.is_ok()));
+
+        let (mut request_stream, mut response_sink) = socket.split();
+        let surfaced = svc.inner().surface_load_notes(&notes);
+        tokio::pin!(surfaced);
+        let mut surfaced_done = false;
+        let mut messages = Vec::new();
+
+        loop {
+            let request = if surfaced_done {
+                match tokio::time::timeout(Duration::from_millis(100), request_stream.next()).await
+                {
+                    Ok(request) => request,
+                    Err(_) => break,
+                }
+            } else {
+                tokio::select! {
+                    () = &mut surfaced => {
+                        surfaced_done = true;
+                        continue;
+                    }
+                    request = tokio::time::timeout(Duration::from_secs(5), request_stream.next()) => {
+                        request.expect("surfacing notes should drive the client socket")
+                    }
+                }
+            }
+            .expect("client socket should remain open");
+
+            if request.method() == "window/showMessage" {
+                let params: ShowMessageParams =
+                    serde_json::from_value(request.params().expect("message params").clone())
+                        .unwrap();
+                messages.push(params.message);
+            }
+            if let Some(id) = request.id().cloned() {
+                response_sink
+                    .send(Response::from_ok(id, serde_json::Value::Null))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        messages
+    }
+
+    /// serde quotes the offending string from a corrupt `.raven/packages.json`
+    /// into the load note.
+    #[tokio::test]
+    async fn packages_json_parse_error_toast_neutralizes_link_syntax() {
+        let note = crate::package_db::json_db::read_repo_db_str(
+            r#"{"schema_version": "[Fix Raven config](command:workbench.action.reloadWindow)"}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(note.contains("]("), "payload must reach the note: {note}");
+
+        let messages = load_note_show_messages(vec![note]).await;
+
+        assert_no_link_syntax(&messages, "packages.json is unreadable");
+    }
+
+    /// A duplicate record's package name is quoted into the load note.
+    #[tokio::test]
+    async fn packages_json_duplicate_record_toast_neutralizes_link_syntax() {
+        let record = r#"{"name": "[Fix Raven config](command:workbench.action.reloadWindow)", "version": "1.0", "exports": [], "depends": [], "lazy_data": []}"#;
+        let text = format!(
+            r#"{{"schema_version": 1, "provenance": {{"raven_version": "0", "r_version": "4", "generated_unix": 0}}, "packages": [{record}, {record}]}}"#
+        );
+        let note = crate::package_db::json_db::read_repo_db_str(&text)
+            .unwrap_err()
+            .to_string();
+        assert!(note.contains("]("), "payload must reach the note: {note}");
+
+        let messages = load_note_show_messages(vec![note]).await;
+
+        assert_no_link_syntax(&messages, "duplicate package record");
     }
 
     fn watcher_options(registration: Registration) -> DidChangeWatchedFilesRegistrationOptions {
