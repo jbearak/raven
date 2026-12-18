@@ -1,0 +1,6 @@
+# Toasts must go through `crate::client_message::show_message`, which strips
+# Markdown link syntax from repository-controlled text (see that module's doc).
+disallowed-methods = [
+    { path = "tower_lsp::Client::show_message", reason = "use crate::client_message::show_message, which neutralizes link syntax" },
+    { path = "tower_lsp::Client::show_message_request", reason = "pass the text through crate::client_message::neutralize_client_message first" },
+]

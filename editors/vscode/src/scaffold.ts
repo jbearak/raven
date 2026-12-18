@@ -849,8 +849,11 @@ async function runLintingSettingsScaffold(
             return undefined;
         }
         if (classification.kind === 'unsupportedValue') {
+            // The key comes from the workspace's settings file; break `](` so
+            // VS Code can't render it as a clickable (command:) link in the toast.
+            const key = classification.key.replace(/[\p{Cc}]/gu, ' ').replace(/\]\(/g, '] (');
             void vscode.window.showErrorMessage(
-                `Raven: ${displayName} sets ${classification.key} to an unsupported structured value. Project-scoped raven.linting.* settings must be scalars or arrays of scalars; please correct the value before re-running this command.`,
+                `Raven: ${displayName} sets ${key} to an unsupported structured value. Project-scoped raven.linting.* settings must be scalars or arrays of scalars; please correct the value before re-running this command.`,
             );
             return undefined;
         }
