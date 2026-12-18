@@ -10,10 +10,13 @@ import {
     extract_chunk_code,
     has_chunk_anchor,
     is_runnable_chunk,
+    is_section_divider,
+    match_fence_header,
     next_runnable_chunk,
     previous_runnable_chunk,
     Chunk,
 } from '../../editors/vscode/src/chunks/chunk-detector';
+import { all_strings, disagreements, random_strings, timed } from './_helpers/regex-equivalence';
 
 function lines(text: string): string[] {
     return text.split('\n');
@@ -926,5 +929,104 @@ describe('is_runnable_chunk', () => {
     test('non-r chunks are not runnable', () => {
         const c: Chunk = { header_line: 0, end_line: 1, closing_fence_line: 2, language: 'python', label: null, options: {}, is_eval_false: false, kind: 'rmd' };
         expect(is_runnable_chunk(c)).toBe(false);
+    });
+});
+
+// The patterns these matchers used before they were rewritten to run in
+// linear time. Kept as oracles: the rewrite must accept exactly the same lines.
+const OLD_SECTION_DIVIDER_RE = /^#+(?!')\s*.*[-#+=*]{4,}\s*$/;
+const OLD_FENCE_HEADER_RE = /^(`{3,}|~{3,})\s*\{([A-Za-z0-9_+.\-]+)([^}]*)\}\s*$/;
+
+describe('is_section_divider', () => {
+    test('accepts RStudio divider styles', () => {
+        for (const line of [
+            '# ----',
+            '#----',
+            '#####',
+            '#### Title ####',
+            '# Section ====',
+            '## Setup ----  ',
+            '# Plots ****\t',
+            '# Model ++++\r',
+            '# a - b ----',
+            // `#+` can give back a `#`, so the roxygen lookahead only rejects a
+            // single leading `#` followed by `'`.
+            "##' x ----",
+        ]) {
+            expect([line, is_section_divider(line)]).toEqual([line, true]);
+        }
+    });
+
+    test('rejects roxygen, short runs, and trailing text', () => {
+        for (const line of [
+            "#' @param x A value -----------",
+            "#'----",
+            '####',
+            '# Title ===',
+            '# ---- x',
+            'x <- 1 # ----',
+            ' # ----',
+            '',
+        ]) {
+            expect([line, is_section_divider(line)]).toEqual([line, false]);
+        }
+    });
+
+    test('matches the original pattern on every short line', () => {
+        const old = (s: string) => OLD_SECTION_DIVIDER_RE.test(s);
+        expect(disagreements(all_strings(['#', "'", ' ', '\r', '-', 'x'], 7), is_section_divider, old)).toEqual([]);
+        const alphabet = ['#', '#', '#', "'", ' ', '\t', '\n', '\r', '\u2028', '\u00a0', '\ufeff', '-', '=', '+', '*', 'x', '%'];
+        expect(disagreements(random_strings(1, 100_000, alphabet, 24), is_section_divider, old)).toEqual([]);
+    });
+
+    test('a long run of # finishes quickly', () => {
+        // The original pattern took about 26 s on this line (cubic backtracking).
+        const { result, ms } = timed(() => detect_chunks(['# %% a', '#'.repeat(4_000) + 'x', 'y <- 1'], 'r'));
+        expect(result[0].end_line).toBe(2);
+        expect(ms).toBeLessThan(1_000);
+    });
+
+    test('a long run of spaces finishes quickly', () => {
+        const { result, ms } = timed(() => detect_chunks(['# %% a', '#' + ' '.repeat(300_000) + 'x', 'y <- 1'], 'r'));
+        expect(result[0].end_line).toBe(2);
+        expect(ms).toBeLessThan(1_000);
+    });
+});
+
+describe('match_fence_header', () => {
+    test('captures fence, language, and options', () => {
+        const groups = (line: string) => {
+            const m = match_fence_header(line);
+            return m ? [...m] : null;
+        };
+        expect(groups('```{r}')).toEqual(['```{r}', '```', 'r', '']);
+        expect(groups('```{r setup, eval=FALSE}')).toEqual(['```{r setup, eval=FALSE}', '```', 'r', ' setup, eval=FALSE']);
+        expect(groups('```{r, fig.cap="A plot"}')).toEqual(['```{r, fig.cap="A plot"}', '```', 'r', ', fig.cap="A plot"']);
+        expect(groups('~~~~{python}  ')).toEqual(['~~~~{python}  ', '~~~~', 'python', '']);
+        expect(groups('``` {r label}\r')).toEqual(['``` {r label}\r', '```', 'r', ' label']);
+        expect(groups('```{r.data-1+x}')).toEqual(['```{r.data-1+x}', '```', 'r.data-1+x', '']);
+        for (const line of ['```{r', '```r', '``{r}', '```{r}x', '```{}', '```{r, fig.cap="a}b"}', ' ```{r}']) {
+            expect([line, groups(line)]).toEqual([line, null]);
+        }
+    });
+
+    test('matches the original pattern on every short line', () => {
+        const old = (s: string) => OLD_FENCE_HEADER_RE.exec(s);
+        const tail = ['{', '}', 'a', ' ', '-', '`', ','];
+        const short = [
+            ...all_strings(['`', '~', '{', '}', 'a', ' '], 6),
+            ...all_strings(tail, 6).map(s => '```' + s),
+        ];
+        expect(disagreements(short, match_fence_header, old)).toEqual([]);
+        const alphabet = ['`', '~', ' ', '\t', '{', '}', '{', '}', 'a', 'Z', '9', '_', '.', '-', '+', ',', '=', '"', '\r', '\u2028'];
+        const fuzz = random_strings(2, 100_000, alphabet, 20).map((s, i) => ['```', '~~~', '````', '``', ''][i % 5] + s);
+        expect(disagreements(fuzz, match_fence_header, old)).toEqual([]);
+    });
+
+    test('an unclosed header with a long language tag finishes quickly', () => {
+        // The original pattern took about 35 s on this line (quadratic backtracking).
+        const { result, ms } = timed(() => detect_chunks(['```{' + 'a'.repeat(300_000), 'x <- 1'], 'rmd'));
+        expect(result).toEqual([]);
+        expect(ms).toBeLessThan(1_000);
     });
 });

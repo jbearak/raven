@@ -19,8 +19,16 @@ import * as vscode from 'vscode';
 
 export const IS_R_PACKAGE_CONTEXT = 'raven.isRPackage';
 
-const PACKAGE_FIELD_RE = /^Package:\s*(\S.*?)\s*$/m;
+// `\s*` may cross a newline, so a value on a continuation line counts. This
+// once ended in `(\S.*?)\s*$`, a tail that always matched after `\S` but
+// backtracked quadratically on a long run of spaces (90 s for 300,000).
+const PACKAGE_FIELD_RE = /^Package:\s*\S/m;
 const MAX_DESCRIPTION_BYTES = 1024 * 1024;
+
+/** Whether DESCRIPTION text declares a non-empty `Package:` field. */
+export function has_package_field(text: string): boolean {
+    return PACKAGE_FIELD_RE.test(text);
+}
 
 export async function detect_r_package(): Promise<boolean> {
     const mode = vscode.workspace
@@ -40,7 +48,7 @@ export async function detect_r_package(): Promise<boolean> {
         if (!(stat.type & vscode.FileType.File) || stat.size > MAX_DESCRIPTION_BYTES) return false;
         const bytes = await vscode.workspace.fs.readFile(description_uri);
         const text = Buffer.from(bytes).toString('utf8');
-        return PACKAGE_FIELD_RE.test(text);
+        return has_package_field(text);
     } catch {
         return false;
     }

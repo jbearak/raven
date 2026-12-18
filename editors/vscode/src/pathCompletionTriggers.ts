@@ -14,6 +14,10 @@ const SOURCE_POSITIONAL_PATH_TRIGGER_RE =
     /\b(?:source|sys\.source)\s*\(\s*(?:file\s*=\s*)?["'][^"'\\]*(?:\\.[^"'\\]*)*\/$/;
 const SOURCE_NAMED_FILE_PATH_TRIGGER_RE =
     /\b(?:source|sys\.source)\s*\([^)]*?\bfile\s*=\s*["'][^"'\\]*(?:\\.[^"'\\]*)*\/$/;
+// Path completion is for short `source()` and directive lines. The nested-path
+// patterns backtrack quadratically on long input (a paste into a 300,000-char
+// line took 38 s on the extension host), so longer prefixes never trigger.
+const MAX_NESTED_TRIGGER_PREFIX_LENGTH = 4096;
 
 export function shouldTriggerDirectivePathSuggest(
     insertedText: string,
@@ -30,7 +34,11 @@ export function shouldTriggerNestedPathSuggest(
     insertedText: string,
     linePrefix: string,
 ): boolean {
-    if (!insertedText.endsWith('/') || insertedText.length <= 1) {
+    if (
+        !insertedText.endsWith('/') ||
+        insertedText.length <= 1 ||
+        linePrefix.length > MAX_NESTED_TRIGGER_PREFIX_LENGTH
+    ) {
         return false;
     }
 
