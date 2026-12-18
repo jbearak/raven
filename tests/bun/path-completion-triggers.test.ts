@@ -17,6 +17,14 @@ describe('path completion triggers on long lines', () => {
         expect(shouldTriggerNestedPathSuggest('R/', padded)).toBe(true);
     });
 
+    test('a nested trigger works up to a 4096-character line prefix', () => {
+        const tail = "source('R/";
+        const at = (length: number) => 'x'.repeat(length - tail.length - 1) + ';' + tail;
+        expect(at(4096)).toHaveLength(4096);
+        expect(shouldTriggerNestedPathSuggest('R/', at(4096))).toBe(true);
+        expect(shouldTriggerNestedPathSuggest('R/', at(4097))).toBe(false);
+    });
+
     test('a paste into a very long directive line finishes quickly', () => {
         // The original pattern took about 38 s on this line in V8 (quadratic backtracking).
         const line = '# raven: source' + ' '.repeat(300_000) + '"a"/';
