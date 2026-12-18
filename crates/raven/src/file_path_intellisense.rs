@@ -42,6 +42,9 @@ pub enum FilePathContext {
         content_start: Position,
         /// Whether this is sys.source (vs regular source)
         is_sys_source: bool,
+        /// The string's delimiter (`"` or `'`); completion escapes it in
+        /// the text it inserts.
+        quote: char,
     },
     /// After an LSP directive keyword
     Directive {
@@ -51,6 +54,8 @@ pub enum FilePathContext {
         partial_path: String,
         /// Start position of the path (after directive keyword and optional colon/quote)
         path_start: Position,
+        /// The opening quote of a quoted path, or `None` for an unquoted path.
+        quote: Option<char>,
     },
     /// Not in a file path context
     None,
@@ -114,37 +119,16 @@ impl FilePathNavigationTarget {
 /// # Returns
 /// A `FilePathContext` indicating the detected context type
 pub fn detect_file_path_context(tree: &Tree, content: &str, position: Position) -> FilePathContext {
-    // 1. Check source call context first via is_source_call_string_context()
-    if let Some((partial_path, content_start, is_sys_source)) =
-        is_source_call_string_context(tree, content, position)
-    {
-        log::trace!(
-            "detect_file_path_context: Found source call context, partial_path='{}', content_start={:?}",
-            partial_path,
-            content_start
-        );
-        return FilePathContext::SourceCall {
-            partial_path,
-            content_start,
-            is_sys_source,
-        };
+    // 1. Check source call context first
+    if let Some(context) = source_call_string_context(tree, content, position) {
+        log::trace!("detect_file_path_context: Found source call context {context:?}");
+        return context;
     }
 
-    // 2. Then check directive context via is_directive_path_context()
-    if let Some((directive_type, partial_path, path_start)) =
-        is_directive_path_context(content, position)
-    {
-        log::trace!(
-            "detect_file_path_context: Found directive context, type={:?}, partial_path='{}', path_start={:?}",
-            directive_type,
-            partial_path,
-            path_start
-        );
-        return FilePathContext::Directive {
-            directive_type,
-            partial_path,
-            path_start,
-        };
+    // 2. Then check directive context
+    if let Some(context) = directive_path_context(content, position) {
+        log::trace!("detect_file_path_context: Found directive context {context:?}");
+        return context;
     }
 
     // 3. Return FilePathContext::None if neither matches
@@ -244,19 +228,21 @@ enum SourceFileArgumentValue<'tree> {
 
 #[derive(Clone, Copy)]
 struct SourceStringAtCursor {
+    /// The opening delimiter, `"` or `'`.
+    quote: char,
     content_start: Position,
     content_end: Position,
     content_start_byte: usize,
     content_end_byte: usize,
 }
 
-/// Check if the cursor is inside the matched string-valued `file` argument of
-/// a bare `source()` or `sys.source()` call.
-fn is_source_call_string_context(
+/// Return the completion context when the cursor is inside the matched
+/// string-valued `file` argument of a bare `source()` or `sys.source()` call.
+fn source_call_string_context(
     tree: &Tree,
     content: &str,
     position: Position,
-) -> Option<(String, Position, bool)> {
+) -> Option<FilePathContext> {
     let argument = source_file_argument_at_cursor(tree, content, position)?;
     let SourceFileArgumentValue::String(string) = argument.value else {
         return None;
@@ -268,7 +254,31 @@ fn is_source_call_string_context(
         position.character.min(string.content_end.character),
     );
 
-    Some((partial_path, string.content_start, argument.is_sys_source))
+    Some(FilePathContext::SourceCall {
+        partial_path,
+        content_start: string.content_start,
+        is_sys_source: argument.is_sys_source,
+        quote: string.quote,
+    })
+}
+
+/// [`source_call_string_context`] as a `(partial_path, content_start,
+/// is_sys_source)` tuple.
+#[cfg(test)]
+fn is_source_call_string_context(
+    tree: &Tree,
+    content: &str,
+    position: Position,
+) -> Option<(String, Position, bool)> {
+    match source_call_string_context(tree, content, position)? {
+        FilePathContext::SourceCall {
+            partial_path,
+            content_start,
+            is_sys_source,
+            ..
+        } => Some((partial_path, content_start, is_sys_source)),
+        _ => None,
+    }
 }
 
 /// Locate the matched source-file actual at `position` using only tree-sitter
@@ -440,6 +450,7 @@ fn recover_source_file_argument_from_error<'tree>(
     let content_start_byte = quote_end.column;
     let content_end_byte = error_end.column;
     let string = SourceStringAtCursor {
+        quote: quote_char,
         content_start: Position {
             line: quote_end.row as u32,
             character: byte_offset_to_utf16_column(line_text, content_start_byte),
@@ -485,7 +496,8 @@ fn source_string_at_cursor(
     point: tree_sitter::Point,
 ) -> Option<SourceStringAtCursor> {
     let string_text = node_text(string_node, content);
-    if !matches!(string_text.chars().next(), Some('"' | '\'')) {
+    let quote = string_text.chars().next()?;
+    if !matches!(quote, '"' | '\'') {
         return None;
     }
 
@@ -526,6 +538,7 @@ fn source_string_at_cursor(
         end.column
     };
     Some(SourceStringAtCursor {
+        quote,
         content_start,
         content_end: Position {
             line: end.row as u32,
@@ -659,6 +672,8 @@ fn node_text<'a>(node: Node<'a>, content: &'a str) -> &'a str {
 struct DirectivePathAtCursor<'a> {
     line_text: &'a str,
     directive_type: DirectiveType,
+    /// The opening quote of a quoted path; `None` when unquoted.
+    quote: Option<char>,
     path_start_byte: usize,
     path_end_byte: usize,
     cursor_byte: usize,
@@ -722,6 +737,7 @@ fn directive_path_at_cursor(
     Some(DirectivePathAtCursor {
         line_text,
         directive_type,
+        quote: quote_char,
         path_start_byte,
         path_end_byte,
         cursor_byte,
@@ -732,18 +748,36 @@ fn directive_path_at_cursor(
     })
 }
 
-/// Check if cursor is after an LSP directive where a path is expected.
-///
-/// Returns the directive kind, the partial path through the cursor, and the
-/// UTF-16 position where the path starts.
+/// Return the completion context when the cursor is after an LSP directive
+/// where a path is expected. The partial path runs through the cursor.
+fn directive_path_context(content: &str, position: Position) -> Option<FilePathContext> {
+    let directive = directive_path_at_cursor(content, position)?;
+    let partial_path = directive.line_text[directive.path_start_byte..directive.cursor_byte].into();
+
+    Some(FilePathContext::Directive {
+        directive_type: directive.directive_type,
+        partial_path,
+        path_start: directive.path_start,
+        quote: directive.quote,
+    })
+}
+
+/// [`directive_path_context`] as a `(directive_type, partial_path,
+/// path_start)` tuple.
+#[cfg(test)]
 fn is_directive_path_context(
     content: &str,
     position: Position,
 ) -> Option<(DirectiveType, String, Position)> {
-    let directive = directive_path_at_cursor(content, position)?;
-    let partial_path = directive.line_text[directive.path_start_byte..directive.cursor_byte].into();
-
-    Some((directive.directive_type, partial_path, directive.path_start))
+    match directive_path_context(content, position)? {
+        FilePathContext::Directive {
+            directive_type,
+            partial_path,
+            path_start,
+            ..
+        } => Some((directive_type, partial_path, path_start)),
+        _ => None,
+    }
 }
 
 /// Extract the partial path from string start to cursor position
@@ -926,18 +960,29 @@ pub fn file_path_completions(
         return Vec::new();
     }
 
-    // Extract path_start and partial_path from context for text_edit
-    let (path_start, partial_path) = match context {
+    // Extract path_start, partial_path, and the insert syntax from context
+    // for text_edit
+    let (path_start, partial_path, syntax) = match context {
         FilePathContext::SourceCall {
             content_start,
             partial_path,
+            quote,
             ..
-        } => (*content_start, partial_path.as_str()),
+        } => (
+            *content_start,
+            partial_path.as_str(),
+            PathInsertSyntax::RString { quote: *quote },
+        ),
         FilePathContext::Directive {
             path_start,
             partial_path,
+            quote,
             ..
-        } => (*path_start, partial_path.as_str()),
+        } => (
+            *path_start,
+            partial_path.as_str(),
+            PathInsertSyntax::Directive { quote: *quote },
+        ),
         FilePathContext::None => return Vec::new(),
     };
 
@@ -963,9 +1008,14 @@ pub fn file_path_completions(
         .as_deref()
         .and_then(|workspace| workspace.canonicalize().ok());
 
-    // 4. List, filter, and merge entries in base-precedence order. Index names
-    // before workspace filtering: a higher-precedence external symlink must
-    // still shadow a lower entry because resolution would select that symlink.
+    // 4. Extract the directory prefix from partial_path (everything up to and
+    // including the last /). It is prepended to completion items.
+    let dir_prefix = extract_directory_component(partial_path);
+
+    // 5. List, filter, and merge entries in base-precedence order. Index names
+    // before workspace and spelling filtering: a higher-precedence external
+    // symlink, or a name the insert syntax can't spell, must still shadow a
+    // lower entry because resolution would select it.
     let mut entry_index = CompletionEntryIndex::default();
     let mut filtered_entries = Vec::new();
     for (base_index, base_dir) in base_dirs.iter().enumerate() {
@@ -989,15 +1039,14 @@ pub fn file_path_completions(
                 continue;
             }
             let shadowed = entry_index.is_shadowed_or_record(&entry.name, base_index, &base_dirs);
-            if !shadowed && entry.is_within_workspace {
+            if !shadowed
+                && entry.is_within_workspace
+                && syntax.can_spell_name(&dir_prefix, &entry.name)
+            {
                 filtered_entries.push((entry.name, entry.is_directory));
             }
         }
     }
-
-    // 5. Extract the directory prefix from partial_path (everything up to and including last /)
-    // This prefix will be prepended to completion items
-    let dir_prefix = extract_directory_component(partial_path);
 
     // 6. Create completion items for each entry
     filtered_entries
@@ -1007,6 +1056,7 @@ pub fn file_path_completions(
                 name,
                 *is_directory,
                 &dir_prefix,
+                syntax,
                 path_start,
                 cursor_position,
             )
@@ -1161,17 +1211,93 @@ fn is_r_file_or_directory(name: &str, is_directory: bool) -> bool {
     }
 }
 
+/// How a completed path is spelled in the text it replaces.
+///
+/// File names come from the workspace, so they are untrusted: written into the
+/// buffer verbatim, a name containing a quote or a newline would end the string
+/// or the comment and turn the rest of the name into R code. Each syntax either
+/// spells a name so it reads back as exactly that path, or rejects it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathInsertSyntax {
+    /// The content of an R string literal delimited by `quote`. `partial_path`
+    /// is the unescaped content, so the whole inserted text (directory prefix
+    /// included) is re-escaped with [`escape_string_content`].
+    RString { quote: char },
+    /// A `# raven:` directive path. The directive grammar
+    /// (`cross_file/directive.rs`) has no escapes: a quoted path runs to the
+    /// next `quote`, and an unquoted one to the next whitespace. `partial_path`
+    /// is the raw text, so the inserted text is verbatim.
+    Directive { quote: Option<char> },
+}
+
+impl PathInsertSyntax {
+    /// Whether a directory entry named `name`, inserted after `dir_prefix`, can
+    /// be spelled in this syntax and read back unchanged. A control character
+    /// (newline included) is never offered: in a directive it would end the
+    /// comment line, and no ordinary R file name contains one.
+    fn can_spell_name(self, dir_prefix: &str, name: &str) -> bool {
+        if name.chars().any(char::is_control) {
+            return false;
+        }
+        match self {
+            Self::RString { .. } => true,
+            Self::Directive { quote: Some(quote) } => !name.contains(quote),
+            // A quote at the start of the path would make the directive parser
+            // read a quoted path, and a colon there would be read as the
+            // optional separator after the keyword (`# raven: source: a.R`).
+            Self::Directive { quote: None } => {
+                let misread_start = dir_prefix.is_empty() && name.starts_with(['"', '\'', ':']);
+                !name.contains(char::is_whitespace) && !misread_start
+            }
+        }
+    }
+
+    /// Spell `path` (directory prefix plus entry name) as inserted text.
+    fn spell(self, path: &str) -> String {
+        match self {
+            Self::RString { quote } => escape_string_content(path, quote),
+            Self::Directive { .. } => path.to_string(),
+        }
+    }
+}
+
+/// Escape `s` as the content of an R string literal delimited by `quote`: the
+/// inverse of [`unescape_string`] for every character that function decodes
+/// (`\\`, the delimiter, `\n`, `\r`, `\t`). The other quote kind is left as is,
+/// which R reads unchanged.
+fn escape_string_content(s: &str, quote: char) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c == quote => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 /// Create a completion item for a file or directory
 ///
 /// - Sets CompletionItemKind::FILE or FOLDER
 /// - Appends trailing '/' to directory insert_text
 /// - Uses forward slashes for all paths (R convention)
 /// - Sets text_edit to replace from path_start to cursor position
+/// - Spells the inserted (and filter) text for `syntax`; the label stays the
+///   plain name
 ///
 /// # Arguments
 /// * `name` - The file or directory name
 /// * `is_directory` - Whether this is a directory
 /// * `dir_prefix` - The directory prefix from the partial path (e.g., "../" or "subdir/")
+/// * `syntax` - Where the path is inserted; the caller has already checked
+///   `syntax.can_spell_name(dir_prefix, name)`
 /// * `path_start` - The position where the path starts (for text_edit range)
 /// * `cursor_position` - The cursor position (end of text_edit range)
 ///
@@ -1181,15 +1307,16 @@ fn create_path_completion_item(
     name: &str,
     is_directory: bool,
     dir_prefix: &str,
+    syntax: PathInsertSyntax,
     path_start: Position,
     cursor_position: Position,
 ) -> CompletionItem {
     // Build the full insert text with directory prefix
-    let insert_text = if is_directory {
+    let insert_text = syntax.spell(&if is_directory {
         format!("{}{}/", dir_prefix, name)
     } else {
         format!("{}{}", dir_prefix, name)
-    };
+    });
 
     // Create text_edit that replaces from path_start to cursor position
     // This ensures the completion replaces the entire partial path typed so far
@@ -1391,10 +1518,12 @@ fn extract_file_path_at_position(
     if let Some((full_path, content_start, is_sys_source)) =
         extract_full_source_call_path(tree, content, position)
     {
+        // Navigation never spells an insert, so the quote is a placeholder.
         let context = FilePathContext::SourceCall {
             partial_path: full_path.clone(),
             content_start,
             is_sys_source,
+            quote: '"',
         };
         return Some((full_path, context));
     }
@@ -1407,6 +1536,8 @@ fn extract_file_path_at_position(
             directive_type,
             partial_path: full_path.clone(),
             path_start,
+            // Navigation never spells an insert, so the quote is a placeholder.
+            quote: None,
         };
         return Some((full_path, context));
     }
@@ -1463,7 +1594,7 @@ fn extract_full_source_call_path(
 
 /// Extract the full path string from an LSP directive at the cursor position.
 ///
-/// Unlike [`is_directive_path_context`], which slices through the cursor, this
+/// Unlike [`directive_path_context`], which slices through the cursor, this
 /// function slices through the complete path end for navigation.
 fn extract_full_directive_path(
     content: &str,
@@ -1753,6 +1884,8 @@ mod tests {
     use super::*;
     use tree_sitter::Parser;
 
+    const R_STRING: PathInsertSyntax = PathInsertSyntax::RString { quote: '"' };
+
     fn parse_r(code: &str) -> Tree {
         let mut parser = Parser::new();
         parser
@@ -1778,6 +1911,159 @@ mod tests {
 
     // Unit tests will be added in subsequent tasks
 
+    /// Collect path completions at the end of the one-line `code`, sorted by label.
+    #[cfg(unix)]
+    fn completions_at_end(dir: &std::path::Path, code: &str) -> Vec<CompletionItem> {
+        let root = Url::from_file_path(dir).unwrap();
+        let file = Url::from_file_path(dir.join("main.R")).unwrap();
+        let tree = parse_r(code);
+        let cursor = Position::new(0, code.len() as u32);
+        let context = detect_file_path_context(&tree, code, cursor);
+        let mut items = file_path_completions(
+            &context,
+            &file,
+            &CrossFileMetadata::default(),
+            Some(&root),
+            cursor,
+        );
+        items.sort_by(|a, b| a.label.cmp(&b.label));
+        items
+    }
+
+    #[cfg(unix)]
+    fn edit_new_text(item: &CompletionItem) -> &str {
+        match &item.text_edit {
+            Some(tower_lsp::lsp_types::CompletionTextEdit::Edit(edit)) => &edit.new_text,
+            other => panic!("expected a text edit, got {other:?}"),
+        }
+    }
+
+    /// Workspace file names are untrusted (L10-1). Completing one inside
+    /// `source("...")` must produce a single string that reads back as that
+    /// name: the delimiter and backslashes are escaped, and a name with a
+    /// newline is not offered.
+    #[cfg(unix)]
+    #[test]
+    fn source_string_completion_escapes_workspace_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let injected = r#"x"); system("echo pwned"); (".R"#;
+        for name in [injected, r"back\slash.R", "it's.R", "a\nb.R"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join(r#"q"d"#)).unwrap();
+
+        for (code, quote) in [(r#"source(""#, '"'), ("source('", '\'')] {
+            let items = completions_at_end(dir.path(), code);
+            let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                [r"back\slash.R", "it's.R", r#"q"d"#, injected],
+                "{code}"
+            );
+            for item in &items {
+                assert_eq!(item.filter_text.as_deref(), Some(edit_new_text(item)));
+                let completed = format!("{}{quote})", apply_ascii_completion_edit(code, item));
+                let tree = parse_r(&completed);
+                let root = tree.root_node();
+                assert!(!root.has_error(), "{completed}");
+                assert_eq!(root.named_child_count(), 1, "{completed}");
+                let (path, _, _) =
+                    extract_full_source_call_path(&tree, &completed, Position::new(0, 8))
+                        .unwrap_or_else(|| panic!("no source path in {completed}"));
+                assert_eq!(path.trim_end_matches('/'), item.label, "{completed}");
+            }
+        }
+    }
+
+    /// The typed directory prefix is unescaped to list the directory, so it
+    /// must be escaped again when the completion rewrites it (L10-1).
+    #[cfg(unix)]
+    #[test]
+    fn source_string_completion_escapes_typed_directory_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(r#"q"d"#)).unwrap();
+        std::fs::write(dir.path().join(r#"q"d"#).join("c.R"), "").unwrap();
+
+        let code = r#"source("q\"d/"#;
+        let items = completions_at_end(dir.path(), code);
+        assert_eq!(items.len(), 1);
+        assert_eq!(edit_new_text(&items[0]), r#"q\"d/c.R"#);
+        let completed = format!("{}\")", apply_ascii_completion_edit(code, &items[0]));
+        let tree = parse_r(&completed);
+        let (path, _, _) =
+            extract_full_source_call_path(&tree, &completed, Position::new(0, 8)).unwrap();
+        assert_eq!(path, r#"q"d/c.R"#);
+    }
+
+    /// Directive paths have no escapes (L10-1): a quoted path ends at its
+    /// quote and an unquoted one at whitespace, and a newline would end the
+    /// comment. Completion offers only names the directive reads back
+    /// unchanged, and inserts them verbatim.
+    #[cfg(unix)]
+    #[test]
+    fn directive_completion_offers_only_names_the_directive_can_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "a\nsystem(\"echo pwned2\")\n#.R",
+            "my file.R",
+            r"back\slash.R",
+            r#"q"t.R"#,
+            "'lead.R",
+            ":colon.R",
+            "ok.R",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+
+        for (code, close, expected) in [
+            (
+                "# raven: source ",
+                "",
+                vec![r"back\slash.R", "ok.R", r#"q"t.R"#],
+            ),
+            (
+                "# raven: source \"",
+                "\"",
+                vec!["'lead.R", ":colon.R", r"back\slash.R", "my file.R", "ok.R"],
+            ),
+            (
+                "# raven: source '",
+                "'",
+                vec![":colon.R", r"back\slash.R", "my file.R", "ok.R", r#"q"t.R"#],
+            ),
+        ] {
+            let items = completions_at_end(dir.path(), code);
+            let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+            assert_eq!(labels, expected, "{code}");
+            for item in &items {
+                assert_eq!(edit_new_text(item), item.label);
+                let completed = format!("{}{close}", apply_ascii_completion_edit(code, item));
+                let metadata = crate::cross_file::extract_metadata(&completed);
+                assert_eq!(metadata.sources.len(), 1, "{completed}");
+                assert_eq!(metadata.sources[0].path, item.label, "{completed}");
+            }
+        }
+    }
+
+    /// Only a quote at the start of an unquoted directive path opens a quoted
+    /// one, so a name with a leading quote is offered after a directory.
+    #[cfg(unix)]
+    #[test]
+    fn unquoted_directive_offers_a_leading_quote_name_after_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join("dir").join("'lead.R"), "").unwrap();
+
+        let code = "# raven: source dir/";
+        let items = completions_at_end(dir.path(), code);
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["'lead.R"]);
+        let completed = apply_ascii_completion_edit(code, &items[0]);
+        let metadata = crate::cross_file::extract_metadata(&completed);
+        assert_eq!(metadata.sources.len(), 1, "{completed}");
+        assert_eq!(metadata.sources[0].path, "dir/'lead.R", "{completed}");
+    }
+
     #[test]
     fn test_file_path_context_none() {
         assert_eq!(FilePathContext::None, FilePathContext::None);
@@ -1797,6 +2083,7 @@ mod tests {
                 directive_type,
                 partial_path,
                 path_start,
+                ..
             } => {
                 assert_eq!(directive_type, DirectiveType::Source);
                 assert_eq!(partial_path, "foo");
@@ -1824,7 +2111,8 @@ mod tests {
             line: 0,
             character: 8,
         };
-        let item = create_path_completion_item("utils.R", false, "", path_start, cursor_pos);
+        let item =
+            create_path_completion_item("utils.R", false, "", R_STRING, path_start, cursor_pos);
         assert_eq!(item.label, "utils.R");
         assert_eq!(item.kind, Some(CompletionItemKind::FILE));
         assert_eq!(item.filter_text.as_deref(), Some("utils.R"));
@@ -1846,7 +2134,8 @@ mod tests {
             line: 0,
             character: 8,
         };
-        let item = create_path_completion_item("subdir", true, "", path_start, cursor_pos);
+        let item =
+            create_path_completion_item("subdir", true, "", R_STRING, path_start, cursor_pos);
         assert_eq!(item.label, "subdir");
         assert_eq!(item.kind, Some(CompletionItemKind::FOLDER));
         assert_eq!(item.filter_text.as_deref(), Some("subdir/"));
@@ -1875,7 +2164,8 @@ mod tests {
             line: 0,
             character: 8,
         };
-        let item = create_path_completion_item("utils.R", false, "", path_start, cursor_pos);
+        let item =
+            create_path_completion_item("utils.R", false, "", R_STRING, path_start, cursor_pos);
         assert_eq!(item.label, "utils.R");
         assert_eq!(item.kind, Some(CompletionItemKind::FILE));
         // File completions should NOT have a command
@@ -1895,7 +2185,8 @@ mod tests {
             line: 0,
             character: 11,
         }; // After typing "../"
-        let item = create_path_completion_item("utils.R", false, "../", path_start, cursor_pos);
+        let item =
+            create_path_completion_item("utils.R", false, "../", R_STRING, path_start, cursor_pos);
         assert_eq!(item.label, "utils.R");
         assert_eq!(item.filter_text.as_deref(), Some("../utils.R"));
         // Check text_edit range and content
@@ -1918,6 +2209,7 @@ mod tests {
                 partial_path: path.into(),
                 content_start: Position::default(),
                 is_sys_source: false,
+                quote: '"',
             };
             assert!(
                 resolve_completion_base_directories(
@@ -3105,6 +3397,7 @@ mod tests {
                 partial_path,
                 content_start,
                 is_sys_source,
+                ..
             } => {
                 assert_eq!(partial_path, "uti");
                 assert_eq!(content_start.line, 0);
@@ -3153,6 +3446,7 @@ mod tests {
                 directive_type,
                 partial_path,
                 path_start,
+                ..
             } => {
                 assert_eq!(directive_type, DirectiveType::SourcedBy);
                 assert_eq!(partial_path, "../");
@@ -3178,6 +3472,7 @@ mod tests {
                 directive_type,
                 partial_path,
                 path_start,
+                ..
             } => {
                 assert_eq!(directive_type, DirectiveType::Source);
                 assert_eq!(partial_path, "uti");
@@ -3274,6 +3569,7 @@ mod tests {
                 directive_type,
                 partial_path,
                 path_start,
+                ..
             } => {
                 assert_eq!(directive_type, DirectiveType::SourcedBy);
                 assert_eq!(partial_path, "../");
@@ -3347,6 +3643,7 @@ mod tests {
                 directive_type,
                 partial_path,
                 path_start,
+                ..
             } => {
                 assert_eq!(directive_type, DirectiveType::SourcedBy);
                 assert_eq!(partial_path, "../");
@@ -4091,7 +4388,14 @@ mod tests {
                 line: 0,
                 character: 0,
             };
-            create_path_completion_item(name, is_directory, "", default_pos, default_pos)
+            create_path_completion_item(
+                name,
+                is_directory,
+                "",
+                PathInsertSyntax::RString { quote: '"' },
+                default_pos,
+                default_pos,
+            )
         }
 
         /// Helper to extract the new_text from a completion item's text_edit
@@ -8486,6 +8790,7 @@ mod tests {
                     partial_path: invalid_dir_path.clone(),
                     content_start: Position { line: 0, character: 8 },
                     is_sys_source: false,
+                    quote: '"',
                 };
 
                 // Completions should return empty vec without panicking
@@ -8756,6 +9061,7 @@ mod tests {
                     partial_path: partial_path.clone(),
                     content_start: Position { line: 0, character: 8 },
                     is_sys_source: false,
+                    quote: '"',
                 };
 
                 let file_uri = Url::from_file_path(&main_file).unwrap();
@@ -9295,6 +9601,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9317,6 +9624,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9343,6 +9651,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9365,6 +9674,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9388,6 +9698,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9411,6 +9722,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 18,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9434,6 +9746,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 18,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9457,6 +9770,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 14,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9487,6 +9801,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 14,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9521,6 +9836,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 14,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9559,6 +9875,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9582,6 +9899,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9604,6 +9922,7 @@ mod resolve_base_directory_tests {
                 character: 12,
             },
             is_sys_source: true,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9634,6 +9953,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9660,6 +9980,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 18,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9683,6 +10004,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 18,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9706,6 +10028,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 14,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9729,6 +10052,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 18,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9752,6 +10076,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 18,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9776,6 +10101,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9805,6 +10131,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9829,6 +10156,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, Some(&workspace_root));
@@ -9853,6 +10181,7 @@ mod resolve_base_directory_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, None);
@@ -9874,6 +10203,7 @@ mod resolve_base_directory_tests {
                 line: 0,
                 character: 18,
             },
+            quote: None,
         };
 
         let result = resolve_base_directory(&context, &file_uri, &metadata, None);
@@ -10534,6 +10864,7 @@ mod file_path_definition_tests {
                 character: 8,
             },
             is_sys_source: false,
+            quote: '"',
         };
 
         let completions = file_path_completions(
@@ -10580,6 +10911,7 @@ mod file_path_definition_tests {
             partial_path: "data/".to_string(),
             content_start: Position::new(0, 8),
             is_sys_source: false,
+            quote: '"',
         };
 
         let rich = resolve_completion_base_directories(
@@ -10624,6 +10956,7 @@ mod file_path_definition_tests {
             partial_path: partial.to_string(),
             content_start: cursor,
             is_sys_source: false,
+            quote: '"',
         };
         let main = Url::from_file_path(ws.join("main.R")).unwrap();
         let untitled = Url::parse("untitled:Untitled-1").unwrap();
@@ -10696,11 +11029,13 @@ mod file_path_definition_tests {
             partial_path: String::new(),
             content_start: cursor,
             is_sys_source: false,
+            quote: '"',
         };
         let directive = FilePathContext::Directive {
             directive_type: DirectiveType::Source,
             partial_path: String::new(),
             path_start: cursor,
+            quote: None,
         };
 
         let source_labels: Vec<_> =
@@ -10750,6 +11085,7 @@ mod file_path_definition_tests {
             partial_path: "data/".to_string(),
             content_start: cursor,
             is_sys_source: false,
+            quote: '"',
         };
         let prefixed_labels: Vec<_> = file_path_completions(
             &prefixed,
@@ -10793,6 +11129,7 @@ mod file_path_definition_tests {
             partial_path: String::new(),
             content_start: cursor,
             is_sys_source: false,
+            quote: '"',
         };
 
         let explicit_metadata = CrossFileMetadata {
@@ -10868,6 +11205,7 @@ mod file_path_definition_tests {
             partial_path: String::new(),
             content_start: cursor,
             is_sys_source: false,
+            quote: '"',
         };
 
         let labels: Vec<_> = file_path_completions(
@@ -10913,6 +11251,7 @@ mod file_path_definition_tests {
             partial_path: String::new(),
             content_start: cursor,
             is_sys_source: false,
+            quote: '"',
         };
 
         let labels: Vec<_> = file_path_completions(
@@ -10957,6 +11296,7 @@ mod file_path_definition_tests {
             partial_path: String::new(),
             content_start: cursor,
             is_sys_source: false,
+            quote: '"',
         };
 
         let completions = file_path_completions(
@@ -11003,6 +11343,7 @@ mod file_path_definition_tests {
             partial_path: String::new(),
             content_start: cursor,
             is_sys_source: false,
+            quote: '"',
         };
         let labels: Vec<_> = file_path_completions(
             &context,
@@ -11045,6 +11386,7 @@ mod file_path_definition_tests {
             directive_type: DirectiveType::SourcedBy,
             partial_path: String::new(),
             path_start: cursor,
+            quote: None,
         };
         let labels: Vec<_> = file_path_completions(
             &context,

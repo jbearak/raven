@@ -29,6 +29,10 @@ A name is offered only where it would exist when the line runs. A variable assig
 | File paths | `.R` and `.r` files and directories inside `source()` strings and path directives |
 | `$` members | Known members after `$`, from assignments and constructors |
 
+A name that isn't a valid bare name, such as `` `zz b` <- 2 ``, is inserted in backticks, so accepting it produces `` `zz b` ``. This covers symbols, package functions, `$` members, and `pkg::` names. Operators such as `%+%` are inserted as they are, except after `$` or `pkg::`. A function declared as `# raven: func pkg::name` is inserted as `pkg::name`. A variable declared as `# raven: var "pkg::name"` is one name, so it's inserted as `` `pkg::name` ``. If you've already typed an opening backtick, as in `` `zz ``, a name is inserted without backticks.
+
+Some names aren't offered where they could break the code around them. Inside a string, a name with a quote or a backslash isn't offered. After a quote that isn't closed yet, as in `get("zz`, only valid bare names without quotes or backslashes are offered. A name isn't offered if it holds a line break. Outside strings and comments, a name also isn't offered if it holds a backtick or backslash other than the backticks that quote it. Parameter names are offered only when they're valid bare names, `...`, or one backtick-quoted name.
+
 ## Position-aware filtering
 
 Completions follow execution order. A symbol is offered only if it would be defined at the cursor when the code runs:
@@ -114,6 +118,8 @@ source("utils/  # Offers: utils/helpers.R, utils/config.R, ...
 ```
 
 Path completion uses the same rules as path resolution. `source()` calls and forward directives (`# raven: source`, `# raven: run`, `# raven: include`) respect `# raven: cd` and fall back to the workspace root. Backward directives (`# raven: sourced-by`, `# raven: run-by`, `# raven: included-by`) resolve relative to the file's own directory. See [Cross-file analysis](cross-file.md) for the full rules.
+
+A file name is inserted so that it reads back as that name. Inside a `source()` string, a backslash or the string's own quote character is escaped: in `source("`, the file `it"s.R` completes as `it\"s.R`. Directive paths have no escapes, so a path directive offers only names it can hold. An unquoted path can't contain spaces or start with a quote or a colon, and a quoted path can't contain its own quote character. Names with line breaks aren't offered in either place.
 
 In files under `tests/testthat/` or `tests/testit/`, forward-path completion starts from that test directory. For files nested deeper, Raven also lists entries from the file's own directory; a name in both places appears once, from the test directory. An explicit or inherited `# raven: cd` overrides both.
 
