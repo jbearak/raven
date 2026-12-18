@@ -10956,6 +10956,7 @@ mod file_path_definition_tests {
             partial_path: partial.to_string(),
             content_start: cursor,
             is_sys_source: false,
+            quote: '"',
         };
         let main = Url::from_file_path(ws.join("main.R")).unwrap();
         let untitled = Url::parse("untitled:Untitled-1").unwrap();
