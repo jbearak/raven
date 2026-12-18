@@ -33,12 +33,12 @@ pub(crate) async fn show_message(client: &Client, typ: MessageType, message: imp
 ///
 /// In order:
 /// 1. Each control character (including newlines) and each bidirectional
-///    embedding, override, or isolate character becomes a space. Replacing
+///    mark, embedding, override, or isolate character becomes a space. Replacing
 ///    rather than deleting keeps `]\u{0}(` from collapsing into `](`.
 /// 2. Every `](` becomes `] (`. VS Code's link pattern needs `]` and `(`
 ///    adjacent, so this breaks every Markdown link.
 /// 3. The text is capped at [`MAX_CLIENT_MESSAGE_CHARS`] chars, on a char
-///    boundary, with a trailing `…`. Cutting a suffix cannot create a `](`,
+///    boundary, the last of them a trailing `…`. Cutting a suffix cannot create a `](`,
 ///    and capping last keeps the result within the cap.
 ///
 /// The result is a fixed point: applying it again changes nothing.
@@ -48,7 +48,12 @@ pub(crate) fn neutralize_client_message(text: &str) -> String {
         .map(|c| if is_unsafe_char(c) { ' ' } else { c })
         .collect();
     let mut cleaned = cleaned.replace("](", "] (");
-    if let Some((cut, _)) = cleaned.char_indices().nth(MAX_CLIENT_MESSAGE_CHARS) {
+    if cleaned.chars().count() > MAX_CLIENT_MESSAGE_CHARS {
+        // Leave room for the ellipsis so the result stays within the cap.
+        let (cut, _) = cleaned
+            .char_indices()
+            .nth(MAX_CLIENT_MESSAGE_CHARS - 1)
+            .expect("more than the cap's chars");
         cleaned.truncate(cut);
         cleaned.push('…');
     }
@@ -56,7 +61,11 @@ pub(crate) fn neutralize_client_message(text: &str) -> String {
 }
 
 fn is_unsafe_char(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 #[cfg(test)]
@@ -81,6 +90,8 @@ mod tests {
             "[a]\u{0}(command:x)",
             "[a]\n(command:x)",
             "[a]\u{202E}(command:x)",
+            "[a]\u{200F}(command:x)",
+            "[a]\u{061C}(command:x)",
         ] {
             let out = neutralize_client_message(text);
             assert!(!out.contains("]("), "{text:?} -> {out:?}");
@@ -93,7 +104,7 @@ mod tests {
         // Multibyte chars straddle every byte offset near the cap.
         let text = "é".repeat(MAX_CLIENT_MESSAGE_CHARS + 50);
         let out = neutralize_client_message(&text);
-        assert_eq!(out.chars().count(), MAX_CLIENT_MESSAGE_CHARS + 1);
+        assert_eq!(out.chars().count(), MAX_CLIENT_MESSAGE_CHARS);
         assert!(out.ends_with('…'));
 
         let exact = "é".repeat(MAX_CLIENT_MESSAGE_CHARS);
