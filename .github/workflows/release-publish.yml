@@ -163,13 +163,13 @@ jobs:
       contents: write
     steps:
       - name: Download LSP artifacts
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-lsp-artifacts
           path: lsp-artifacts
 
       - name: Download VSIX artifacts
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-vscode-artifacts
           path: vscode-artifacts
@@ -227,7 +227,7 @@ jobs:
           node-version: '24'
 
       - name: Download VSIX artifacts
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-vscode-artifacts
           path: vscode-artifacts
