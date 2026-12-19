@@ -114,7 +114,7 @@ fn prev_token_exempts_space_before(node: Node<'_>) -> bool {
         // `switch(op, x = , y = bar)` — the missing-value argument node ends
         // with its `=` token.
         "argument" => prev
-            .child(prev.child_count().saturating_sub(1) as u32)
+            .child(prev.child_count().saturating_sub(1))
             .is_some_and(|last| last.kind() == "="),
         _ => false,
     }

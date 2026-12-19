@@ -178,7 +178,7 @@ fn check_bracketed(
                 if !is_subset
                     && prev.kind() == "argument"
                     && prev
-                        .child(prev.child_count().saturating_sub(1) as u32)
+                        .child(prev.child_count().saturating_sub(1))
                         .is_some_and(|last| last.kind() == "=")
                 {
                     return;

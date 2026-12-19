@@ -2064,6 +2064,23 @@ fn check_one_file(name: &str, code: &str) -> (Duration, String) {
     (elapsed, String::from_utf8(output.stdout).unwrap())
 }
 
+/// `f(if)` repeated 128,000 times. tree-sitter 0.27 recovers from it in
+/// linear time, as one `ERROR` node with about 500,000 children, so the file
+/// is no longer refused as too costly to parse. Walking the children with
+/// `node.child(i)`, which starts from the first child each time, was
+/// quadratic: at half this size, `raven check` took 8 seconds, and about 1.5
+/// with a cursor. The syntax error must still be reported, so the file is
+/// really analysed.
+#[test]
+fn budget_check_128000_recovered_calls() {
+    let (elapsed, report) = check_one_file("calls.R", &"f(if)".repeat(128_000));
+    assert!(
+        report.contains("calls.R:1:3 error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget("check_128000_recovered_calls", elapsed, 8000);
+}
+
 /// 100,000 comment lines. Classifying each comment for `# raven: ignore`
 /// looked its line up with `lines().nth(row)`, and the `#' @export` check for
 /// box modules scanned back over every earlier comment, so `raven check` took

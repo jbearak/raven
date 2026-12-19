@@ -196,7 +196,7 @@ fn leftmost_leaf(mut node: Node) -> Node {
 }
 
 fn rightmost_leaf(mut node: Node) -> Node {
-    while let Some(child) = node.child(node.child_count().saturating_sub(1) as u32) {
+    while let Some(child) = node.child(node.child_count().saturating_sub(1)) {
         node = child;
     }
     node

@@ -90,26 +90,31 @@ pub(crate) fn parse_r_with_old_tree(
 /// would reread past [`raw_string_budget`] ([`check_raw_strings`]), and any
 /// parse that outgrows [`work_budget`].
 ///
-/// After a syntax error, tree-sitter-r can skip a closer without popping its
-/// opener, so text whose every line nests one bracket deep can still fill the
-/// parser's bracket stack, which the pre-scan cannot see. Error recovery past
-/// that is quadratic: `f(if)` repeated 16,000 times took 7 seconds to parse
-/// in a release build, and `raven check`, which parses a file several times,
-/// 44. Each step of that recovery copies the children of an ever larger error
-/// node into a new one, and counts as a single operation, so tree-sitter's
-/// operation count, which its progress callback reports in steps of 100,
-/// grows only linearly. The bytes those copies reallocate grow with the real
-/// cost. The budget is on those bytes, counted by the allocator
-/// [`install_allocation_counter`] installs, so the cutoff does not depend on
-/// the machine or its load.
+/// Some error recovery is quadratic. Before tree-sitter 0.27, `f(if)`
+/// repeated 16,000 times took 7 seconds to parse in a release build, and
+/// `raven check`, which parses a file several times, 44. Each step of that
+/// recovery copied the children of an ever larger error node into a new one,
+/// and counted as a single operation, so tree-sitter's operation count, which
+/// its progress callback reports in steps of 100, grew only linearly. The
+/// bytes those copies reallocate grow with the real cost. The budget is on
+/// those bytes, counted by the allocator [`install_allocation_counter`]
+/// installs, so the cutoff does not depend on the machine or its load.
 ///
-/// Nor does it depend on what the thread parsed before. A parser keeps the
-/// arrays it grew, and a reused one reallocates less for the same text. For
-/// `f(if)` repeated 1,798 times, a reused parser stayed under the budget at
-/// every progress checkpoint (where the budget is checked), while a new one
-/// passed it. So each budgeted parse gets a new parser, at a cost
-/// too small to show in the parse or on-type indentation benchmarks, and a
-/// given text and old tree always count the same.
+/// tree-sitter 0.27 parses that text in 0.03 seconds. Recovery from `@next=`
+/// repeated is still quadratic, but it reallocates nearly all its bytes
+/// between two progress checkpoints at the end of the text, so the budget
+/// refuses its tree only when the parse is done: 21,845 repetitions take 6
+/// seconds with or without it. The budget keeps such a tree from analysis,
+/// but no known text now has its parse stopped early.
+///
+/// Nor does the cutoff depend on what the thread parsed before. A parser
+/// keeps the arrays it grew, and a reused one reallocates less for the same
+/// text. With tree-sitter 0.26, for `f(if)` repeated 1,798 times, a reused
+/// parser stayed under the budget at every progress checkpoint (where the
+/// budget is checked), while a new one passed it. So each budgeted parse gets
+/// a new parser, at a cost too small to show in the parse or on-type
+/// indentation benchmarks, and a given text and old tree always count the
+/// same.
 pub(crate) fn parse_within_budget(
     text: &str,
     old_tree: Option<&Tree>,
@@ -146,12 +151,13 @@ pub(crate) fn parse_within_budget(
 /// and at most 14 with an unclosed bracket or quote typed in: every R file in
 /// the repository's corpora and in the sources of mgcv, data.table, survival,
 /// Matrix, ggplot2, dplyr, shiny, and other CRAN packages, and the largest of
-/// them with such an edit. A call with 400,000 arguments counts 1.3. The
-/// most measured is 170, for 200,000 lines of `x <- )`, a syntax error on
-/// every line. Quadratic recovery passes 4,096 bytes per byte early: the
-/// parse of `f(if)` repeated 16,000 times is stopped after about 0.2
-/// seconds, and of `x <- f(})` on 16,000 lines after about 0.5, where they
-/// took 7 and 2 seconds to finish.
+/// them with such an edit. A call with 400,000 arguments counts 1.3, and
+/// 200,000 lines of `x <- )`, a syntax error on every line, 170. With
+/// tree-sitter 0.27, `x <- f(})` on 16,000 lines counts 220 and `f(if)`
+/// repeated 16,000 times 20; tree-sitter 0.26 recovered from both in
+/// quadratic time, and the budget stopped them. Quadratic recovery still
+/// passes 4,096 bytes per byte: `@next=` repeated counts 5,900 at 16 KB and
+/// 44,000 at 128 KB.
 /// `ordinary_code_parses_identically_far_inside_the_work_budget` holds the
 /// corpus and the dense shapes to an eighth of this.
 fn work_budget(len: usize) -> u64 {
@@ -215,20 +221,25 @@ unsafe extern "C" fn counting_realloc(ptr: *mut c_void, size: usize) -> *mut c_v
 /// freed correctly after it.
 ///
 /// tree-sitter keeps the allocator in process-wide function pointers that
-/// every thread reads without synchronization, and the binding writes its
-/// own copy of `free` to a `static mut`. Writing them while another thread
-/// is inside tree-sitter would be a data race, so they are written once, by
-/// [`INSTALL_ALLOCATION_COUNTER`], as the process starts: before `main`, and
-/// so before any thread the server, a test harness, or a bench starts. That
-/// covers every executable linking this crate, whatever constructs its
-/// parsers and queries.
+/// every thread reads without synchronization. Writing them while another
+/// thread is inside tree-sitter would be a data race, so they are written
+/// once, by [`INSTALL_ALLOCATION_COUNTER`], as the process starts: before
+/// `main`, and so before any thread the server, a test harness, or a bench
+/// starts. That covers every executable linking this crate, whatever
+/// constructs its parsers and queries.
 extern "C" fn install_allocation_counter() {
     // SAFETY: the process has one thread, and the defaults stay for
     // `malloc`, `calloc`, and `free`. The new `realloc` resizes blocks with
     // the C runtime's `realloc`, as the default does, so every block is
     // resized and freed by the heap it came from.
+    //
+    // The C entry point is called because it takes each function on its own
+    // and keeps tree-sitter's default, aborting `malloc` and `calloc` for a
+    // `None`. The safe `set_allocator` takes all four or none, and libc's
+    // `malloc` in their place would return null where tree-sitter expects an
+    // abort.
     unsafe {
-        tree_sitter::set_allocator(None, None, Some(counting_realloc), None);
+        tree_sitter::ffi::ts_set_allocator(None, None, Some(counting_realloc), None);
     }
 }
 
@@ -1201,20 +1212,18 @@ mod tests {
         assert!(parse_r(&quoted).is_ok());
     }
 
-    /// After a syntax error, tree-sitter-r can skip `)` without popping its
-    /// `(`, so `f(if)` repeated fills the scanner's bracket stack while every
-    /// line nests one bracket deep. The pre-scan cannot see that, and error
-    /// recovery past it is quadratic: 16,000 repetitions took 7 seconds to
-    /// parse in a release build. The parse is stopped by its work budget
-    /// instead.
+    /// Error recovery from `@next=` repeated is quadratic, and the parse
+    /// tree stays shallow, so no other check refuses it: 21,845 repetitions
+    /// took 6 seconds to parse in a release build. Its work budget refuses
+    /// the tree.
     #[test]
     fn parse_past_its_work_budget_is_stopped() {
-        let text = "f(if)".repeat(4000);
+        let text = "@next=".repeat(4000);
         assert!(check_brackets(&text).is_ok());
         let error = parse_r(&text).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "File is too costly to parse (parse work over the limit for a file of 20000 bytes)"
+            "File is too costly to parse (parse work over the limit for a file of 24000 bytes)"
         );
 
         // An incremental reparse, as on-type indentation runs, is held to
@@ -1242,7 +1251,7 @@ mod tests {
     /// from scratch.
     #[test]
     fn a_stopped_parse_does_not_leak_into_the_next() {
-        let slow = "f(if)".repeat(4000);
+        let slow = "@next=".repeat(4000);
         let ordinary = "f <- function(x) {\n  g(x, y = 1)[[2]]\n}\n";
         let fresh = || {
             let mut parser = Parser::new();
@@ -1256,15 +1265,17 @@ mod tests {
     }
 
     /// A parser keeps the arrays it grew, so a reused one reallocates less
-    /// for the same text. With the thread's parser, `f(if)` repeated 1,798
-    /// times was refused on a new thread and accepted once the thread had
-    /// parsed it, or a longer run of it. Whatever the thread parsed before, the same text must count
-    /// the same bytes and get the same answer, on both sides of the cutoff.
+    /// for the same text. With the thread's parser and tree-sitter 0.26,
+    /// `f(if)` repeated 1,798 times was refused on a new thread and accepted
+    /// once the thread had parsed it, or a longer run of it. Whatever the
+    /// thread parsed before, the same text must count the same bytes and get
+    /// the same answer, on both sides of the cutoff, which `@next=` passes
+    /// between 2,005 and 2,006 repetitions.
     #[test]
     fn the_work_budget_does_not_depend_on_what_the_thread_parsed_before() {
-        const SIZES: [usize; 5] = [1792, 1794, 1796, 1798, 1800];
+        const SIZES: [usize; 5] = [2001, 2003, 2005, 2007, 2009];
         let parse = |repeats: usize| {
-            let text = "f(if)".repeat(repeats);
+            let text = "@next=".repeat(repeats);
             let before = reallocated();
             let accepted = parse_r(&text).is_ok();
             (accepted, reallocated() - before)
@@ -1272,7 +1283,7 @@ mod tests {
         let on_new_threads =
             SIZES.map(|repeats| std::thread::spawn(move || parse(repeats)).join().unwrap());
         let after_parsing_each = std::thread::spawn(move || {
-            assert!(parse_r(&"f(if)".repeat(4000)).is_err());
+            assert!(parse_r(&"@next=".repeat(4000)).is_err());
             SIZES.map(|repeats| {
                 parse(repeats);
                 parse(repeats)

@@ -41,7 +41,7 @@ fn main() {
         }
 
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32) {
+            if let Some(child) = node.child(i) {
                 print_node(child, text, depth + 1);
             }
         }

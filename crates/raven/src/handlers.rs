@@ -3215,7 +3215,7 @@ fn collect_r_function_semantic_tokens(
     } {
         let mut function_node = None;
         let mut value_node = None;
-        for capture in query_match.captures {
+        for capture in query_match.captures() {
             if capture.index == function_capture {
                 function_node = Some(capture.node);
             } else if capture.index == value_capture {
@@ -14388,7 +14388,9 @@ fn classify_foreign_error_delimiter(
         let Some(parent) = error.parent() else {
             return Some(ForeignDelimiterClassification::Ambiguous);
         };
-        let child_count = parent.child_count();
+        let Ok(child_count) = usize::try_from(parent.child_count()) else {
+            return Some(ForeignDelimiterClassification::Ambiguous);
+        };
         let child_at = |index| parent.child(u32::try_from(index).ok()?);
         let mut low = 0usize;
         let mut high = child_count;
@@ -17637,7 +17639,7 @@ mod syntax_error_range_tests {
     }
 
     /// Collect all ERROR nodes in the tree with their (child_count, start_row).
-    fn collect_all_errors(node: Node, out: &mut Vec<(usize, usize)>) {
+    fn collect_all_errors(node: Node, out: &mut Vec<(u32, usize)>) {
         if node.is_error() {
             out.push((node.child_count(), node.start_position().row));
             let mut cursor = node.walk();
@@ -18136,7 +18138,7 @@ mod syntax_error_range_tests {
             let tree = parse_r(&code);
             let root = tree.root_node();
 
-            let mut all_errors: Vec<(usize, usize)> = Vec::new();
+            let mut all_errors: Vec<(u32, usize)> = Vec::new();
             collect_all_errors(root, &mut all_errors);
 
             // We need at least one ERROR node to test
@@ -19233,7 +19235,10 @@ mod syntax_error_range_tests {
     /// These are the diagnostics the syntax-error pass produced before the
     /// delimiter scan and the `else` check were made linear, and before its
     /// columns were counted with a `Utf16Cursor`, so those changes kept every
-    /// message, range, and order.
+    /// message, range, and order. One entry has changed since, with the
+    /// parser: tree-sitter 0.27 recovers the dense error line repeated three
+    /// times as one root `ERROR`, not a `program` holding a call with a
+    /// `MISSING` `)`, so that line reports only its unclosed brackets.
     #[test]
     fn syntax_diagnostics_match_golden_corpus() {
         let actual: String = golden_corpus()
@@ -19329,25 +19334,9 @@ mod syntax_error_range_tests {
   6:6-6:7 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
   6:7-6:9 [syntax-error] Missing opening `[[`
 "é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ \n"
-  0:15-0:16 [syntax-error] R code could not be parsed here
-  0:26-0:28 [syntax-error] Consecutive pipe `|>`: expected an expression before this operator.
-  0:45-0:47 [syntax-error] R code could not be parsed here
-  0:50-0:51 [syntax-error] Missing opening `{`
-  0:69-0:78 [syntax-error] R code could not be parsed here
-  0:97-0:99 [syntax-error] R code could not be parsed here
-  0:108-0:110 [syntax-error] R code could not be parsed here
-  0:129-0:130 [syntax-error] R code could not be parsed here
-  0:65-0:236 [syntax-error] Unclosed `(`: missing matching `)`
-  0:148-0:157 [syntax-error] R code could not be parsed here
-  0:176-0:178 [syntax-error] R code could not be parsed here
-  0:187-0:189 [syntax-error] R code could not be parsed here
-  0:208-0:209 [syntax-error] R code could not be parsed here
-  0:144-0:236 [syntax-error] Unclosed `(`: missing matching `)`
+  0:65-0:144 [syntax-error] Unclosed `(`: missing matching `)`
+  0:144-0:223 [syntax-error] Unclosed `(`: missing matching `)`
   0:223-0:236 [syntax-error] Unclosed `(`: missing matching `)`
-  0:56-0:60 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
-  0:135-0:139 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
-  0:214-0:218 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
-  0:38-0:39 [chained-comparison] R does not support chained comparisons: `a < b < c` is a parse error. Combine separate comparisons with `&&` for scalar conditions (`x > 0 && x < 1`) or `&` for vectorized expressions (`x > 0 & x < 1`).
 "(é [ ]] 😀 ( [[ é\n"
   0:0-0:17 [syntax-error] Unclosed `(`: missing matching `)`
 "é => 1; é => 1; é => 1; é => 1; \nif (x) {1}\nelse 2; é; else 3\n"
@@ -19443,25 +19432,9 @@ mod syntax_error_range_tests {
   6:6-6:7 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
   6:7-6:9 [syntax-error] Missing opening `[[`
 "é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ é <- \"日本😀\"; x => 1; x |> |> y; a < b < c; 1 }; f(} y); else 1; c(1, 2]; rÐ¢Ð¨ \r\n"
-  0:15-0:16 [syntax-error] R code could not be parsed here
-  0:26-0:28 [syntax-error] Consecutive pipe `|>`: expected an expression before this operator.
-  0:45-0:47 [syntax-error] R code could not be parsed here
-  0:50-0:51 [syntax-error] Missing opening `{`
-  0:69-0:78 [syntax-error] R code could not be parsed here
-  0:97-0:99 [syntax-error] R code could not be parsed here
-  0:108-0:110 [syntax-error] R code could not be parsed here
-  0:129-0:130 [syntax-error] R code could not be parsed here
-  0:65-0:236 [syntax-error] Unclosed `(`: missing matching `)`
-  0:148-0:157 [syntax-error] R code could not be parsed here
-  0:176-0:178 [syntax-error] R code could not be parsed here
-  0:187-0:189 [syntax-error] R code could not be parsed here
-  0:208-0:209 [syntax-error] R code could not be parsed here
-  0:144-0:236 [syntax-error] Unclosed `(`: missing matching `)`
+  0:65-0:144 [syntax-error] Unclosed `(`: missing matching `)`
+  0:144-0:223 [syntax-error] Unclosed `(`: missing matching `)`
   0:223-0:236 [syntax-error] Unclosed `(`: missing matching `)`
-  0:56-0:60 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
-  0:135-0:139 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
-  0:214-0:218 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
-  0:38-0:39 [chained-comparison] R does not support chained comparisons: `a < b < c` is a parse error. Combine separate comparisons with `&&` for scalar conditions (`x > 0 && x < 1`) or `&` for vectorized expressions (`x > 0 & x < 1`).
 "(é [ ]] 😀 ( [[ é\r\n"
   0:0-0:17 [syntax-error] Unclosed `(`: missing matching `)`
 "é => 1; é => 1; é => 1; é => 1; \r\nif (x) {1}\r\nelse 2; é; else 3\r\n"
