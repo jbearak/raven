@@ -216,7 +216,12 @@ impl WalkFunctionScope {
 
     /// The scope of `node`'s children.
     pub(crate) fn enter(self, node: Node) -> Self {
-        if node.kind() == "function_definition" {
+        self.enter_kind(node, node.kind())
+    }
+
+    /// [`enter`](Self::enter), with `node`'s kind already read.
+    pub(crate) fn enter_kind(self, node: Node, kind: &str) -> Self {
+        if kind == "function_definition" {
             Self {
                 runtime: self.runtime.enter_function(),
                 enclosing_function: Some(LexicalScope::of(node)),

@@ -475,14 +475,17 @@ impl<'tree> SourceWalkPlace<'tree> {
         }
     }
 
-    /// The place of `child`, a child of `node`, which is at `self`.
-    fn child(self, node: Node<'tree>, child: Node<'tree>, content: &str) -> Self {
-        let immediate = match node.kind() {
+    /// The places of `node`'s children, where `node` is at `self` and its
+    /// kind is `kind`. Everything but the guarding `if` is the same for every
+    /// child, so it is found once per node: the walk visits every node of
+    /// every file.
+    fn children(self, node: Node<'tree>, kind: &str, content: &str) -> ChildPlaces<'tree> {
+        let immediate = match kind {
             "program" => true,
             "braced_expression" | "parenthesized_expression" => self.immediate,
             _ => false,
         };
-        let in_file_frame = match node.kind() {
+        let in_file_frame = match kind {
             "program" => true,
             "braced_expression"
             | "parenthesized_expression"
@@ -493,33 +496,66 @@ impl<'tree> SourceWalkPlace<'tree> {
             "binary_operator" => self.in_file_frame && is_assignment(node, content),
             _ => false,
         };
-        let guarding_if = match (node.kind(), self.guarding_if) {
-            ("if_statement", _)
-                if node
-                    .child_by_field_name("consequence")
-                    .is_some_and(|consequence| consequence.id() == child.id()) =>
-            {
-                if child.kind() == "braced_expression" {
-                    GuardingIf::BracedConsequence(
-                        node,
-                        self.immediate,
-                        only_braced_expression(child).map(|expression| expression.id()),
+        let guard = match (kind, self.guarding_if) {
+            ("if_statement", _) => match node.child_by_field_name("consequence") {
+                Some(consequence) if consequence.kind() == "braced_expression" => {
+                    ChildGuard::Consequence(
+                        consequence.id(),
+                        GuardingIf::BracedConsequence(
+                            node,
+                            self.immediate,
+                            only_braced_expression(consequence).map(|expression| expression.id()),
+                        ),
                     )
-                } else {
-                    GuardingIf::Consequence(node, self.immediate)
                 }
-            }
-            ("braced_expression", GuardingIf::BracedConsequence(if_node, immediate, only))
-                if only == Some(child.id()) =>
-            {
-                GuardingIf::Consequence(if_node, immediate)
-            }
-            _ => GuardingIf::None,
+                Some(consequence) => ChildGuard::Consequence(
+                    consequence.id(),
+                    GuardingIf::Consequence(node, self.immediate),
+                ),
+                None => ChildGuard::None,
+            },
+            (
+                "braced_expression",
+                GuardingIf::BracedConsequence(if_node, immediate, Some(only)),
+            ) => ChildGuard::Consequence(only, GuardingIf::Consequence(if_node, immediate)),
+            _ => ChildGuard::None,
         };
-        Self {
-            scope: self.scope.enter(node),
+        ChildPlaces {
+            scope: self.scope.enter_kind(node, kind),
             immediate,
             in_file_frame,
+            guard,
+        }
+    }
+}
+
+/// The places of one node's children, as [`SourceWalkPlace::children`]
+/// finds them.
+#[derive(Clone, Copy)]
+struct ChildPlaces<'tree> {
+    scope: WalkFunctionScope,
+    immediate: bool,
+    in_file_frame: bool,
+    guard: ChildGuard<'tree>,
+}
+
+/// The one child of a node an `if` guards, by id, and how.
+#[derive(Clone, Copy)]
+enum ChildGuard<'tree> {
+    None,
+    Consequence(usize, GuardingIf<'tree>),
+}
+
+impl<'tree> ChildPlaces<'tree> {
+    fn of(self, child: Node<'tree>) -> SourceWalkPlace<'tree> {
+        let guarding_if = match self.guard {
+            ChildGuard::Consequence(id, guarding_if) if id == child.id() => guarding_if,
+            _ => GuardingIf::None,
+        };
+        SourceWalkPlace {
+            scope: self.scope,
+            immediate: self.immediate,
+            in_file_frame: self.in_file_frame,
             guarding_if,
         }
     }
@@ -534,7 +570,8 @@ fn visit_node<'tree, 'text>(
     scope_orderable: bool,
     sources: &mut Vec<FramedSource>,
 ) {
-    if node.kind() == "call" {
+    let kind = node.kind();
+    if kind == "call" {
         if let Some(mut source) =
             try_parse_source_call(node, content, capture_bindings, evaluation_frame, place)
         {
@@ -589,20 +626,21 @@ fn visit_node<'tree, 'text>(
         }
     }
 
-    let child_frame = if node.kind() == "function_definition" {
+    let child_frame = if kind == "function_definition" {
         // Closure creation happens in the surrounding capture frame, while
         // formals, defaults, and the body execute later in the function frame.
         CaptureEvaluationFrame::Caller
     } else {
         evaluation_frame
     };
+    let places = place.children(node, kind, content);
     for child in node.children(&mut node.walk()) {
         visit_node(
             child,
             content,
             capture_bindings,
             child_frame,
-            place.child(node, child, content),
+            places.of(child),
             scope_orderable,
             sources,
         );
