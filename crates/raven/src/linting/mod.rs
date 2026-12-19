@@ -2428,6 +2428,17 @@ print.data.frame <- function(x, ...) NULL
         );
     }
 
+    /// tree-sitter 0.27 recovers `tryCatch(if (ok {1}), error = ...)` as an
+    /// `if` whose condition, after an ERROR holding `ok {1}),`, is the
+    /// handler argument `error = function(e) NA`. That `=` is not in a
+    /// condition the user wrote.
+    #[test]
+    fn condition_assignment_skips_condition_after_an_error() {
+        let code = "out <- tryCatch(if (ok {1}), error = function(e) NA)\nz <- 1\n";
+        let diags = lint_semantic(code, None, CA_WARN);
+        assert!(diags.is_empty(), "got {diags:?}");
+    }
+
     #[test]
     fn condition_assignment_no_duplicate_with_assignment_operator() {
         // `if (x = 1)` — condition_assignment fires; assignment_operator must

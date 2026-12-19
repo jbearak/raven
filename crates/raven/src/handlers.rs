@@ -15647,14 +15647,25 @@ fn clamp_foreign_diagnostic_range(text: &str, range: Range) -> Range {
     }
 }
 
-fn collect_syntax_errors_inner(
-    node: Node,
+fn collect_syntax_errors_inner<'n>(
+    node: Node<'n>,
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
-    state: &mut CollectState<'_>,
+    state: &mut CollectState<'_, 'n>,
 ) {
     if node.is_error() {
-        match classify_error(node, text, state) {
+        // Where the brackets pair up, in the ERROR or a scope around it, a
+        // bracket report would name one the text closes.
+        let pairs_up = error_brackets_pair_up(node, text);
+        let in_paired_scope = !pairs_up && state.in_paired_scope(text);
+        // In such a scope, an ERROR of brackets alone was left over by
+        // recovery from a fault elsewhere.
+        if in_paired_scope && error_is_brackets_only(node, text) {
+            let range = minimize_error_range(node, &mut state.cursor);
+            state.suppress(range);
+            return;
+        }
+        match classify_error(node, text, state, pairs_up || in_paired_scope) {
             ErrorClassification::Whole(diag) => {
                 diagnostics.push(Diagnostic {
                     range: diag.range,
@@ -15702,6 +15713,21 @@ fn collect_syntax_errors_inner(
         // Bracket-kind MISSING routes through the opener-anchoring helper
         // unless the opener is already covered by a mismatched-bracket
         // diagnostic emitted earlier in this traversal.
+        if matches!(node.kind(), ")" | "}" | "]" | "]]") && state.in_paired_scope(text) {
+            // Every opener in the scope is closed in the text.
+            let (row, col) = anchor_missing_position(
+                node.start_position().row,
+                node.start_position().column,
+                0,
+                node.start_byte(),
+                &mut state.cursor,
+            );
+            state.suppress(Range {
+                start: Position::new(row, col),
+                end: Position::new(row, col.saturating_add(1)),
+            });
+            return;
+        }
         if matches!(node.kind(), ")" | "}" | "]" | "]]")
             && let Some((opener, range)) = find_opener_for_missing(node, &mut state.cursor)
         {
@@ -15768,14 +15794,56 @@ fn collect_syntax_errors_inner(
     // (`CollectState::enclosing_opener`); nodes free of errors hold none.
     let framed = node.has_error();
     if framed {
-        state.bracket_frames.push(BracketFrame::of(node, text));
+        state
+            .bracket_frames
+            .push(BracketFrame::of(node, text, diagnostics.len()));
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_syntax_errors_inner(child, text, diagnostics, state);
     }
     if framed {
-        state.bracket_frames.pop();
+        let frame = state.bracket_frames.pop().expect("pushed above");
+        // Suppressing reports in a paired scope must not leave its errors
+        // unreported: if nothing else in it was, report the first one.
+        if let Some(range) = frame.suppressed
+            && diagnostics.len() == frame.diagnostics_at_entry
+        {
+            diagnostics.push(Diagnostic {
+                range,
+                severity: Some(DiagnosticSeverity::ERROR),
+                message: "R code could not be parsed here".to_string(),
+                code: Some(NumberOrString::String(
+                    crate::diagnostic_code::SYNTAX_ERROR.to_string(),
+                )),
+                ..Default::default()
+            });
+        }
+    }
+}
+
+/// Whether every non-MISSING token of `error` is a bracket.
+fn error_is_brackets_only(error: Node, text: &str) -> bool {
+    let mut cursor = error.walk();
+    loop {
+        let node = cursor.node();
+        if node.child_count() == 0 && !node.is_missing() {
+            let raw = text.get(node.byte_range()).unwrap_or("");
+            if !raw.bytes().all(|b| b"(){}[] \t\r\n".contains(&b)) {
+                return false;
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return true;
+            }
+        }
     }
 }
 
@@ -15893,7 +15961,7 @@ enum ErrorClassification {
 /// Per-traversal mutable state threaded through `collect_syntax_errors_inner`
 /// so that the mismatched-bracket coalescing rule can suppress a duplicate
 /// `Unclosed X` diagnostic for the same opener.
-struct CollectState<'t> {
+struct CollectState<'t, 'n> {
     /// `Node::id()` values of opener tokens already covered by a
     /// `Mismatched brackets` diagnostic. The MISSING-anchoring branch
     /// skips emitting `Unclosed X` for any opener whose id appears here.
@@ -15905,15 +15973,56 @@ struct CollectState<'t> {
     /// The bracket tokens and error-carrying children of each non-ERROR
     /// ancestor of the node being visited that holds an error, outermost
     /// first. See [`BracketFrame`].
-    bracket_frames: Vec<BracketFrame>,
+    bracket_frames: Vec<BracketFrame<'n>>,
+    /// The index in `bracket_frames` of the paired scope
+    /// [`in_paired_scope`](Self::in_paired_scope) last found.
+    paired_scope: Option<usize>,
 }
 
-impl<'t> CollectState<'t> {
+impl<'t, 'n> CollectState<'t, 'n> {
     fn new(text: &'t str) -> Self {
         CollectState {
             covered_openers: std::collections::HashSet::new(),
             cursor: Utf16Cursor::new(text),
             bracket_frames: Vec::new(),
+            paired_scope: None,
+        }
+    }
+
+    /// Whether an ancestor of the node being visited (an ERROR whose own
+    /// brackets don't pair up, or a MISSING closer), within 64 levels, has
+    /// brackets that all pair up ([`error_brackets_pair_up`]).
+    ///
+    /// Then no bracket in that scope is unclosed or stray in the text, and a
+    /// report naming one would be wrong. tree-sitter 0.27 recovers
+    /// `x <- list(if (a {1}), 2)` with an `if` statement that takes the `)`
+    /// closing `list(` and runs on into the next line, an ERROR holding
+    /// `a { }) ,`, and a MISSING `)` for `list(` lines later; inside a block
+    /// the block's `}` can be left over as an ERROR of its own. Each ancestor
+    /// is tested once, when an error below it first asks.
+    fn in_paired_scope(&mut self, text: &str) -> bool {
+        self.paired_scope = None;
+        let first = self.bracket_frames.len().saturating_sub(64);
+        for index in (first..self.bracket_frames.len()).rev() {
+            let frame = &mut self.bracket_frames[index];
+            let node = frame.node;
+            if *frame
+                .pairs_up
+                .get_or_insert_with(|| error_brackets_pair_up(node, text))
+            {
+                self.paired_scope = Some(index);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drop a report at `range` in the paired scope
+    /// [`in_paired_scope`](Self::in_paired_scope) found, keeping the first
+    /// such range in case nothing in the scope is reported.
+    fn suppress(&mut self, range: Range) {
+        if let Some(index) = self.paired_scope {
+            self.bracket_frames[index].suppressed.get_or_insert(range);
         }
     }
 
@@ -15956,16 +16065,27 @@ impl<'t> CollectState<'t> {
 /// One error-carrying ancestor's direct children, as
 /// [`CollectState::enclosing_opener`] reads them: its bracket tokens and the
 /// byte spans of its children that hold an error, both in source order.
-struct BracketFrame {
+struct BracketFrame<'n> {
     tokens: Vec<BracketToken>,
     error_children: Vec<(usize, usize)>,
+    node: Node<'n>,
+    /// Whether `node`'s brackets all pair up, once an error below asks.
+    pairs_up: Option<bool>,
+    /// The number of diagnostics when the walk entered `node`.
+    diagnostics_at_entry: usize,
+    /// The first report dropped in `node` as a paired scope.
+    suppressed: Option<Range>,
 }
 
-impl BracketFrame {
-    fn of(node: Node, text: &str) -> Self {
+impl<'n> BracketFrame<'n> {
+    fn of(node: Node<'n>, text: &str, diagnostics_at_entry: usize) -> Self {
         let mut frame = BracketFrame {
             tokens: Vec::new(),
             error_children: Vec::new(),
+            node,
+            pairs_up: None,
+            diagnostics_at_entry,
+            suppressed: None,
         };
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -16203,7 +16323,15 @@ fn extract_from_leaf(raw: &str, base_byte: usize, row: u32, out: &mut Vec<DelimE
 ///
 /// Returns `ErrorClassification::Whole` when a single classifier matched, or
 /// `ErrorClassification::Multi` with the scan's results otherwise.
-fn classify_error(node: Node, text: &str, state: &mut CollectState<'_>) -> ErrorClassification {
+///
+/// `paired` says the brackets pair up in `node` or a scope around it, so none
+/// of the bracket classifiers applies.
+fn classify_error(
+    node: Node,
+    text: &str,
+    state: &mut CollectState<'_, '_>,
+    paired: bool,
+) -> ErrorClassification {
     let range = minimize_error_range(node, &mut state.cursor);
 
     if has_unclosed_quote_child(node) {
@@ -16218,10 +16346,10 @@ fn classify_error(node: Node, text: &str, state: &mut CollectState<'_>) -> Error
             range,
         });
     }
-    if let Some(diag) = detect_mismatched_bracket(node, text, &mut state.cursor) {
+    if !paired && let Some(diag) = detect_mismatched_bracket(node, text, &mut state.cursor) {
         return ErrorClassification::Whole(diag);
     }
-    if let Some(diag) = detect_mismatched_via_structural_parent(node, text, state) {
+    if !paired && let Some(diag) = detect_mismatched_via_structural_parent(node, text, state) {
         return ErrorClassification::Whole(diag);
     }
     if let Some(msg) = detect_fat_arrow(node, text) {
@@ -16233,7 +16361,7 @@ fn classify_error(node: Node, text: &str, state: &mut CollectState<'_>) -> Error
 
     // Delimiter scan: produces zero or more per-fault diagnostics. An
     // empty Vec falls back to a single "R code could not be parsed here" in the caller.
-    if error_brackets_pair_up(node, text) {
+    if paired {
         return ErrorClassification::Multi(Vec::new());
     }
     let scan = classify_via_delimiter_scan(node, text, state);
@@ -16300,14 +16428,19 @@ fn error_brackets_pair_up(error: Node, text: &str) -> bool {
 /// - Stray closer with empty stack → `Missing opening X` at the closer's range.
 /// - Closer matching the stack top → pop silently (balanced pair).
 /// - Closer mismatching the stack top → `Mismatched brackets` at the closer's
-///   range; the opener's id is recorded in `state.covered_openers`.
+///   range; the opener's id is recorded in `state.covered_openers`. But
+///   where the closer matches the opener beneath the top, it may close that
+///   one and leave the top unclosed, as when `stop("x"` above a block's `}`
+///   lacks its `)`. The scan reads every such closer that way when that
+///   leaves fewer faults in the ERROR ([`delimiter_scan_faults`]), reporting
+///   the top as unclosed.
 /// - Unclosed openers remaining at end → `Unclosed X: missing matching Y`
 ///   with non-overlapping ranges derived from the next-opener-on-same-line
 ///   tie-breaking rule.
 fn classify_via_delimiter_scan(
     error: Node,
     text: &str,
-    state: &mut CollectState<'_>,
+    state: &mut CollectState<'_, '_>,
 ) -> Vec<ClassifiedSyntaxDiagnostic> {
     struct StackItem {
         kind: DelimiterKind,
@@ -16347,6 +16480,10 @@ fn classify_via_delimiter_scan(
         }
     }
     let mut leaf_ids: Option<std::collections::HashMap<usize, usize>> = None;
+    let close_beneath =
+        delimiter_scan_faults(&events, true) < delimiter_scan_faults(&events, false);
+    // Openers a closer of the opener beneath them left unclosed.
+    let mut unclosed: Vec<StackItem> = Vec::new();
 
     for ev in &events {
         if ev.is_open {
@@ -16376,6 +16513,16 @@ fn classify_via_delimiter_scan(
                 });
             }
             Some(top) if top.kind == ev.kind => {
+                stack.pop();
+            }
+            Some(_)
+                if close_beneath
+                    && stack
+                        .len()
+                        .checked_sub(2)
+                        .is_some_and(|beneath| stack[beneath].kind == ev.kind) =>
+            {
+                unclosed.extend(stack.pop());
                 stack.pop();
             }
             Some(top) => {
@@ -16430,6 +16577,10 @@ fn classify_via_delimiter_scan(
 
     // Unclosed openers remaining on the stack: emit "Unclosed X" with
     // the next-opener-on-same-line tie-breaking rule.
+    if !unclosed.is_empty() {
+        stack.extend(unclosed);
+        stack.sort_by_key(|item| item.start_byte);
+    }
     if !stack.is_empty() {
         // Events come in source order and the stack keeps a subsequence of
         // them, so the stack is in byte order and the next opener at a later
@@ -16482,6 +16633,35 @@ fn classify_via_delimiter_scan(
     }
 
     out
+}
+
+/// The number of faults [`classify_via_delimiter_scan`] reports for `events`,
+/// reading a closer that matches the opener beneath a mismatched top as
+/// closing that opener if `close_beneath`, and as a wrong closer for the top
+/// otherwise.
+fn delimiter_scan_faults(events: &[DelimEvent], close_beneath: bool) -> usize {
+    let mut stack: Vec<DelimiterKind> = Vec::new();
+    let mut faults = 0;
+    for ev in events {
+        if ev.is_open {
+            stack.push(ev.kind);
+            continue;
+        }
+        match stack.last() {
+            None => faults += 1,
+            Some(&top) if top == ev.kind => {
+                stack.pop();
+            }
+            Some(_) => {
+                faults += 1;
+                stack.pop();
+                if close_beneath && stack.last() == Some(&ev.kind) {
+                    stack.pop();
+                }
+            }
+        }
+    }
+    faults + stack.len()
 }
 
 /// Returns a diagnostic message if `node` is an ERROR whose only non-trivial
@@ -16589,7 +16769,7 @@ fn detect_mismatched_bracket(
 fn detect_mismatched_via_structural_parent(
     node: Node,
     text: &str,
-    state: &mut CollectState<'_>,
+    state: &mut CollectState<'_, '_>,
 ) -> Option<ClassifiedSyntaxDiagnostic> {
     // Only fire on ERROR nodes whose text (trimmed) is a single closer token.
     let inner_text = text.get(node.start_byte()..node.end_byte())?.trim();
@@ -16855,6 +17035,15 @@ mod syntax_error_range_tests {
             1,
         );
         assert_ne!(helpers, include_str!("console/helpers.R"));
+        // Inside `for (...) {` and `tryCatch({`, where the line takes the
+        // block's `}` and leaves the call's `(` and the loop's `{` to
+        // MISSING tokens lines later.
+        let builtins = include_str!("../build_builtins.R").replacen(
+            "\n    all_functions <- c(all_functions, funcs)",
+            "\n    x <- list(if (a {1}), 2)\n    all_functions <- c(all_functions, funcs)",
+            1,
+        );
+        assert_ne!(builtins, include_str!("../build_builtins.R"));
         let cases = [
             "f <- function() {\n    a <- 1\nx <- list(if (a {1}), 2)\n\n    env$w <- NULL\n    b <- 2\n}\n",
             "local({\n    a <- 1\n    x <- list(if (a {1}), 2)\n    b <- 2\n})\n",
@@ -16863,11 +17052,16 @@ mod syntax_error_range_tests {
             "local({\nx <- list(if (a {1}), 2)\n    env$w <- NULL\n    g <- function(w) {\n        w\n    }\n})\n",
             "local({\n    x <- list(if (a {1}), 2)\n    w <- NULL\n    g <- function(w) w\n})\n",
             &helpers,
+            // At the top level the `if` runs on into the next line, and a
+            // MISSING `)` for `list(` follows it.
+            "x <- list(if (a {1}), 2)\ny <- 3\n",
+            "out <- tryCatch(if (ok {1}), error = function(e) NA)\nz <- 1\n",
+            &builtins,
         ];
         for code in cases {
             let broken_line = code
                 .lines()
-                .position(|line| line.contains("if (a {1})"))
+                .position(|line| line.contains(" {1})"))
                 .unwrap() as u32;
             let diags = collect(code);
             let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
@@ -16878,6 +17072,29 @@ mod syntax_error_range_tests {
                 "{code}\n{found:?}"
             );
         }
+    }
+
+    /// A call missing its `)` above the `}` closing its function's block:
+    /// the `}` closes the block, so the `(` is the unclosed bracket, not the
+    /// block's `{`, and no bracket is mismatched.
+    #[test]
+    fn missing_paren_above_a_block_closer_is_the_unclosed_bracket() {
+        let original = include_str!("../../../demo/package-mode/R/utils.R");
+        let code = original.replacen(
+            "stop(\"x must be numeric\")",
+            "stop(\"x must be numeric\"",
+            1,
+        );
+        assert_ne!(code, original);
+        let diags = collect(&code);
+        let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
+        assert_eq!(diags.len(), 1, "{found:?}");
+        assert_eq!(diags[0].message, "Unclosed `(`: missing matching `)`");
+        assert_eq!(
+            (diags[0].range.start.line, diags[0].range.start.character),
+            (2, 26),
+            "{found:?}"
+        );
     }
 
     #[test]
