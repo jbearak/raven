@@ -16247,19 +16247,21 @@ fn extract_from_leaf(raw: &str, base_byte: usize, row: u32, out: &mut Vec<DelimE
     }
 
     // Per spec ("leaf whose text consists only of closer characters"):
-    // only byte-scan when every byte is a closer (`}`, `)`, `]`) or ASCII
-    // whitespace. Tree-sitter occasionally wraps multi-line closer runs in
-    // a single leaf ERROR (e.g. `}\n}`), so we allow whitespace between
-    // closer characters. Any other byte (identifier chars, `%`, etc.)
-    // means this leaf is a non-delimiter token (e.g. an unparseable
-    // special operator like `%]%`); emitting bracket events from such a
-    // leaf would produce misleading `Missing opening …` / `Unclosed …`
-    // diagnostics where the user's real problem is a different syntax
-    // error.
+    // only byte-scan when every byte is a bracket or ASCII whitespace.
+    // Tree-sitter occasionally wraps multi-line closer runs in a single
+    // leaf ERROR (e.g. `}\n}`), so we allow whitespace between closer
+    // characters. Any other byte (identifier chars, `%`, etc.) means this
+    // leaf is a non-delimiter token (e.g. an unparseable special operator
+    // like `%]%`); emitting bracket events from such a leaf would produce
+    // misleading `Missing opening …` / `Unclosed …` diagnostics where the
+    // user's real problem is a different syntax error.
     let allowed = !raw.is_empty()
-        && raw
-            .bytes()
-            .all(|b| matches!(b, b'}' | b')' | b']' | b' ' | b'\t' | b'\n' | b'\r'));
+        && raw.bytes().all(|b| {
+            matches!(
+                b,
+                b'}' | b')' | b']' | b'(' | b'{' | b'[' | b' ' | b'\t' | b'\n' | b'\r'
+            )
+        });
     if !allowed {
         return;
     }
@@ -16267,13 +16269,20 @@ fn extract_from_leaf(raw: &str, base_byte: usize, row: u32, out: &mut Vec<DelimE
     // Tokenize per-character left-to-right, recognizing `]]` greedily.
     // Only closer events are emitted from this path; openers only enter
     // the stream as exact-match leaf tokens (handled by the fast path
-    // above), never from byte-scanning a mixed leaf.
+    // above), never from byte-scanning a mixed leaf. A pair the leaf opens
+    // and closes itself is dropped: tree-sitter 0.27 recovers
+    // `dev.off()\n}`, below a `df[["name"]` missing its `]`, with
+    // `()\n}` as one leaf, and the `}` closes the function's block. A leaf
+    // that leaves an opener unclosed, or closes one with the wrong kind,
+    // emits nothing.
     //
     // Track `current_row` through the loop so that a leaf containing an
     // embedded newline (e.g. tree-sitter wrapping `}\n}` in a single
     // ERROR leaf) emits each closer event on its actual row. Reusing the
     // leaf's starting row for every emitted event would mis-anchor the
     // downstream diagnostic.
+    let mut events = Vec::new();
+    let mut open: Vec<DelimiterKind> = Vec::new();
     let mut current_row = row;
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -16284,26 +16293,30 @@ fn extract_from_leaf(raw: &str, base_byte: usize, row: u32, out: &mut Vec<DelimE
             i += 1;
             continue;
         }
-        if b == b']' && i + 1 < bytes.len() && bytes[i + 1] == b']' {
-            out.push(DelimEvent {
-                is_open: false,
-                kind: DelimiterKind::DoubleBracket,
-                range_bytes: base_byte + i..base_byte + i + 2,
-                row: current_row,
-            });
-            i += 2;
-            continue;
+        let width = if matches!(bytes.get(i..i + 2), Some(b"[[" | b"]]")) {
+            2
+        } else {
+            1
+        };
+        let token = &raw[i..i + width];
+        if let Some(k) = DelimiterKind::from_opener(token) {
+            open.push(k);
+        } else if let Some(k) = DelimiterKind::from_closer(token) {
+            match open.pop() {
+                Some(opener) if opener != k => return,
+                Some(_) => {}
+                None => events.push(DelimEvent {
+                    is_open: false,
+                    kind: k,
+                    range_bytes: base_byte + i..base_byte + i + width,
+                    row: current_row,
+                }),
+            }
         }
-        let one = std::str::from_utf8(&bytes[i..i + 1]).unwrap_or("");
-        if let Some(k) = DelimiterKind::from_closer(one) {
-            out.push(DelimEvent {
-                is_open: false,
-                kind: k,
-                range_bytes: base_byte + i..base_byte + i + 1,
-                row: current_row,
-            });
-        }
-        i += 1;
+        i += width;
+    }
+    if open.is_empty() {
+        out.extend(events);
     }
 }
 
@@ -17095,6 +17108,41 @@ mod syntax_error_range_tests {
             (2, 26),
             "{found:?}"
         );
+    }
+
+    /// A subset or call missing its closer above `dev.off()` or `print(x)`
+    /// and the `}` closing the function's block. tree-sitter 0.27 can
+    /// recover `dev.off()\n}` with `()\n}` as one ERROR leaf, whose `}`
+    /// closes the block: the block's `{` is not unclosed, and the report is
+    /// on the broken line.
+    #[test]
+    fn missing_closer_above_a_call_and_block_closer_is_reported_on_its_line() {
+        let opens = [
+            "df[[\"name\"]",
+            "df[\"name\"",
+            "g(df",
+            "g(df[1]",
+            "df[[\"a\"]][[\"b\"]",
+            "h(g(df)",
+        ];
+        let tails = [
+            "  print(x)\n  dev.off()\n}\n",
+            "  dev.off()\n  print(x)\n}\n",
+            "  dev.off()\n}\n",
+            "  print(x)\n}\n",
+        ];
+        for open in opens {
+            for tail in tails {
+                let code = format!("f <- function(df) {{\n  x <- {open}\n{tail}");
+                let diags = collect(&code);
+                let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
+                assert!(!diags.is_empty(), "{code}");
+                for diag in &diags {
+                    assert_eq!(diag.range.start.line, 1, "{code}\n{found:?}");
+                    assert!(!diag.message.contains("`{`"), "{code}\n{found:?}");
+                }
+            }
+        }
     }
 
     #[test]
