@@ -22180,6 +22180,8 @@ impl<'a> NseAnalysis<'a> {
             &mut reference_class_method_functions,
             &bracket_nse,
             false,
+            root.parent()
+                .is_some_and(|parent| parent.kind() == "program"),
         );
         // Keep each variable's transition list ordered by position so the
         // as-of-position lookup can scan from the end.
@@ -22657,6 +22659,10 @@ fn collect_namespace_qualifiers(root: Node, text: &str) -> HashSet<String> {
 /// runtime where the latest top-level assignment is the one in effect; the
 /// definition map and the alias map clear each other on rebinding so they stay
 /// disjoint and the surviving entry reflects the last assignment's kind.
+///
+/// `in_program` says whether `node`'s parent is the `program`. The walk passes
+/// it down because `Node::parent` scans the parent's children up to the node,
+/// which is quadratic over a file of many top-level assignments.
 #[allow(clippy::too_many_arguments)] // collector pattern: accumulates into multiple pre-existing sets
 fn collect_nse_facts<'t>(
     node: Node<'t>,
@@ -22674,6 +22680,7 @@ fn collect_nse_facts<'t>(
     reference_class_method_functions: &mut HashMap<String, HashSet<String>>,
     bracket_nse: &BracketNsePackages,
     in_function: bool,
+    in_program: bool,
 ) {
     // F1: a statement-level by-reference converter (`setDT`/`setDF`/`setattr`,
     // or a declared converter) flips its first argument's class from this call
@@ -22725,7 +22732,7 @@ fn collect_nse_facts<'t>(
                     .entry(callee_name.to_string())
                     .or_default();
                 site.end = node.end_byte();
-                site.unconditional = node.parent().is_some_and(|p| p.kind() == "program");
+                site.unconditional = in_program;
                 match binding {
                     LocalCalleeBinding::Definition(def) => {
                         // Record this definition's formal order for the
@@ -22792,6 +22799,7 @@ fn collect_nse_facts<'t>(
             reference_class_method_functions,
             bracket_nse,
             child_in_function,
+            node.kind() == "program",
         );
     }
 }

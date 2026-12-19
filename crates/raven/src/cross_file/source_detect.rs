@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Tree};
 
-use super::binding::RuntimeFunctionScope;
+use super::binding::{RuntimeFunctionScope, WalkFunctionScope};
 use super::scope::FunctionScopeInterval;
 use super::types::{
     ForwardSource, ListFilesExtensions, ListFilesSourceRequest, SourceLocality, TarSourceRequest,
@@ -1828,7 +1828,7 @@ fn detect_library_walk_output<'tree, 'text>(
         content,
         capture_bindings,
         false,
-        RuntimeFunctionScope::Lexical,
+        WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
         true,
         &mut output,
     );
@@ -1912,12 +1912,13 @@ fn top_level_attaching_library_calls_with_bindings<'tree, 'text>(
         scan_p_load: content.contains("p_load"),
         ..Default::default()
     };
+    let root = tree.root_node();
     visit_node_for_library(
-        tree.root_node(),
+        root,
         content,
         bindings,
         true,
-        RuntimeFunctionScope::Lexical,
+        WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
         true,
         &mut output,
     );
@@ -2014,7 +2015,7 @@ fn visit_node_for_library(
     content: &str,
     capture_bindings: &mut super::static_path::LazyStaticBindings,
     top_level_only: bool,
-    runtime_function_scope: RuntimeFunctionScope,
+    function_scope: WalkFunctionScope,
     scope_orderable: bool,
     output: &mut LibraryWalkOutput,
 ) {
@@ -2024,11 +2025,11 @@ fn visit_node_for_library(
     }
 
     if node.kind() == "for_statement"
-        && (!top_level_only || !runtime_function_scope.is_function_scoped_at(node))
+        && (!top_level_only || !function_scope.is_function_scoped_at(node))
     {
         output.extend_calls(
             try_parse_for_library_loop(node, content, capture_bindings),
-            runtime_function_scope,
+            function_scope.runtime(),
             scope_orderable,
         );
     }
@@ -2042,7 +2043,7 @@ fn visit_node_for_library(
                     capture,
                     CaptureEvaluationFrame::Caller,
                 );
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = function_scope.for_evaluated_capture_part(node);
             super::binding::visit_evaluated_capture_parts(
                 node,
                 content,
@@ -2053,7 +2054,7 @@ fn visit_node_for_library(
                         content,
                         capture_bindings,
                         top_level_only,
-                        captured_runtime_scope,
+                        captured_scope,
                         capture_scope_orderable,
                         output,
                     );
@@ -2068,8 +2069,8 @@ fn visit_node_for_library(
         if output.scan_p_load
             && let Some(parsed) = try_parse_pacman_p_load_call(node, content, capture_bindings)
         {
-            if !top_level_only || !runtime_function_scope.is_function_scoped_at(node) {
-                output.extend_calls(parsed.calls, runtime_function_scope, scope_orderable);
+            if !top_level_only || !function_scope.is_function_scoped_at(node) {
+                output.extend_calls(parsed.calls, function_scope.runtime(), scope_orderable);
             }
             if parsed.evaluates_controls {
                 visit_p_load_evaluated_arguments(
@@ -2077,25 +2078,25 @@ fn visit_node_for_library(
                     content,
                     capture_bindings,
                     top_level_only,
-                    runtime_function_scope,
+                    function_scope,
                     scope_orderable,
                     output,
                 );
             }
             return;
         }
-        if !top_level_only || !runtime_function_scope.is_function_scoped_at(node) {
+        if !top_level_only || !function_scope.is_function_scoped_at(node) {
             if let Some(lib_call) = try_parse_library_call(node, content) {
-                output.push_call(lib_call, runtime_function_scope, scope_orderable);
+                output.push_call(lib_call, function_scope.runtime(), scope_orderable);
             } else {
                 // The apply-family and tar_option_set callee name-sets are
                 // disjoint, so at most one of these can match.
                 output.extend_calls(
                     try_parse_apply_library_call(node, content, capture_bindings),
-                    runtime_function_scope,
+                    function_scope.runtime(),
                     scope_orderable,
                 );
-                if !runtime_function_scope.is_function_scoped_at(node) {
+                if !function_scope.is_function_scoped_at(node) {
                     collect_tar_option_set_candidates(
                         node,
                         content,
@@ -2107,18 +2108,14 @@ fn visit_node_for_library(
         }
     }
 
-    let child_runtime_scope = if node.kind() == "function_definition" {
-        runtime_function_scope.enter_function()
-    } else {
-        runtime_function_scope
-    };
+    let child_scope = function_scope.enter(node);
     for child in node.children(&mut node.walk()) {
         visit_node_for_library(
             child,
             content,
             capture_bindings,
             top_level_only,
-            child_runtime_scope,
+            child_scope,
             scope_orderable,
             output,
         );
@@ -2383,7 +2380,7 @@ fn visit_p_load_evaluated_arguments(
     content: &str,
     capture_bindings: &mut super::static_path::LazyStaticBindings,
     top_level_only: bool,
-    runtime_function_scope: RuntimeFunctionScope,
+    function_scope: WalkFunctionScope,
     scope_orderable: bool,
     output: &mut LibraryWalkOutput,
 ) {
@@ -2407,7 +2404,7 @@ fn visit_p_load_evaluated_arguments(
                 content,
                 capture_bindings,
                 top_level_only,
-                runtime_function_scope,
+                function_scope,
                 scope_orderable,
                 output,
             );
@@ -3315,7 +3312,7 @@ fn detect_tar_source_requests_with_bindings(
         root,
         content,
         bindings,
-        RuntimeFunctionScope::Lexical,
+        WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
         &mut targets_attached,
         &mut candidates,
     );
@@ -3625,7 +3622,7 @@ fn visit_node_for_tar_source(
     node: Node,
     content: &str,
     bindings: &mut super::static_path::LazyStaticBindings,
-    runtime_function_scope: RuntimeFunctionScope,
+    function_scope: WalkFunctionScope,
     targets_attached: &mut bool,
     candidates: &mut Vec<TarSourceCandidate>,
 ) {
@@ -3635,7 +3632,7 @@ fn visit_node_for_tar_source(
 
     if node.kind() == "call" {
         if let Some(capture) = bindings.capturing_call_kind_at(node) {
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = function_scope.for_evaluated_capture_part(node);
             super::binding::visit_evaluated_capture_parts(
                 node,
                 content,
@@ -3645,7 +3642,7 @@ fn visit_node_for_tar_source(
                         evaluated,
                         content,
                         bindings,
-                        captured_runtime_scope,
+                        captured_scope,
                         targets_attached,
                         candidates,
                     );
@@ -3654,7 +3651,7 @@ fn visit_node_for_tar_source(
             return;
         }
 
-        if !runtime_function_scope.is_function_scoped_at(node) {
+        if !function_scope.is_function_scoped_at(node) {
             if call_attaches_targets(node, content, bindings) {
                 *targets_attached = true;
             }
@@ -3671,17 +3668,13 @@ fn visit_node_for_tar_source(
         }
     }
 
-    let child_runtime_scope = if node.kind() == "function_definition" {
-        runtime_function_scope.enter_function()
-    } else {
-        runtime_function_scope
-    };
+    let child_scope = function_scope.enter(node);
     for child in node.children(&mut node.walk()) {
         visit_node_for_tar_source(
             child,
             content,
             bindings,
-            child_runtime_scope,
+            child_scope,
             targets_attached,
             candidates,
         );
@@ -7347,7 +7340,7 @@ f <- function() {
             code,
             &mut bindings,
             false,
-            RuntimeFunctionScope::Lexical,
+            WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
             true,
             &mut output,
         );
@@ -7363,7 +7356,7 @@ f <- function() {
             code,
             &mut bindings,
             false,
-            RuntimeFunctionScope::Lexical,
+            WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
             true,
             &mut output,
         );

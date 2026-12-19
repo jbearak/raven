@@ -2088,7 +2088,25 @@ fn budget_check_128000_recovered_calls() {
     assert_within_budget("check_128000_recovered_calls", elapsed, 8000);
 }
 
-/// `raven parse` on the same file. Its root `ERROR` is one 640 KB line, and
+/// `x <- list(if (a {1}), 2)` on 30,000 lines. tree-sitter 0.27 recovers it
+/// as one root `ERROR` with a child per token. The walks that find
+/// `library()` and targets calls asked, at every call, which function
+/// encloses it, and the NSE fact walk asked each assignment for its parent.
+/// Finding a node's ancestors scans the root's children up to it, so
+/// `raven check` took 53 seconds where tree-sitter 0.26's parse took 4. The
+/// walks now pass those answers down.
+#[test]
+fn budget_check_30000_recovered_assignments() {
+    let (elapsed, report) = check_one_file("calls.R", &"x <- list(if (a {1}), 2)\n".repeat(30_000));
+    assert!(
+        report.contains("error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget("check_30000_recovered_assignments", elapsed, 8000);
+}
+
+/// `raven parse` on the same file as `budget_check_128000_recovered_calls`.
+/// Its root `ERROR` is one 640 KB line, and
 /// each of its 383,000 children is a statement. Counting each position's
 /// UTF-16 column from the line's start, and asking each identifier for its
 /// parent, which descends from the root, were quadratic: 32,000 repetitions

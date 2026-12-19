@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use tree_sitter::Node;
 
-use super::binding::RuntimeFunctionScope;
+use super::binding::{RuntimeFunctionScope, WalkFunctionScope};
 use super::source_detect::LibraryCall;
 use super::static_path::LazyStaticBindings;
 use super::types::{
@@ -52,7 +52,7 @@ pub(crate) fn detect_targets_metadata<'tree, 'text>(
         content,
         bindings,
         attaching_calls,
-        RuntimeFunctionScope::Lexical,
+        WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
         DetectionMode::Full,
         &mut output,
     );
@@ -76,7 +76,7 @@ fn visit_node<'tree, 'text>(
     content: &'text str,
     bindings: &mut LazyStaticBindings<'tree, 'text>,
     attaching_calls: &[LibraryCall],
-    runtime_scope: RuntimeFunctionScope,
+    runtime_scope: WalkFunctionScope,
     mode: DetectionMode,
     output: &mut TargetsMetadata,
 ) {
@@ -179,15 +179,11 @@ fn visit_children<'tree, 'text>(
     content: &'text str,
     bindings: &mut LazyStaticBindings<'tree, 'text>,
     attaching_calls: &[LibraryCall],
-    runtime_scope: RuntimeFunctionScope,
+    runtime_scope: WalkFunctionScope,
     mode: DetectionMode,
     output: &mut TargetsMetadata,
 ) {
-    let child_scope = if node.kind() == "function_definition" {
-        runtime_scope.enter_function()
-    } else {
-        runtime_scope
-    };
+    let child_scope = runtime_scope.enter(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         visit_node(
@@ -207,7 +203,7 @@ fn visit_tar_plan_arguments<'tree, 'text>(
     content: &'text str,
     bindings: &mut LazyStaticBindings<'tree, 'text>,
     attaching_calls: &[LibraryCall],
-    runtime_scope: RuntimeFunctionScope,
+    runtime_scope: WalkFunctionScope,
     output: &mut TargetsMetadata,
 ) {
     let Some(arguments) = call.child_by_field_name("arguments") else {
@@ -562,7 +558,7 @@ fn collect_tar_map_generated<'tree, 'text>(
             content,
             bindings,
             attaching_calls,
-            RuntimeFunctionScope::Lexical,
+            WalkFunctionScope::starting_at(value, RuntimeFunctionScope::Lexical),
             DetectionMode::Full,
             &mut nested,
         );
