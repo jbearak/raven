@@ -15658,12 +15658,16 @@ fn collect_syntax_errors_inner<'n>(
         // bracket report would name one the text closes.
         let pairs_up = error_brackets_pair_up(node, text);
         let in_paired_scope = !pairs_up && state.in_paired_scope(text);
-        // In such a scope, an ERROR of brackets alone was left over by
-        // recovery from a fault elsewhere.
-        if in_paired_scope && error_is_brackets_only(node, text) {
-            let range = minimize_error_range(node, &mut state.cursor);
-            state.suppress(range);
-            return;
+        if in_paired_scope {
+            state.enter_recovery_region(diagnostics.len());
+            // In such a scope, an ERROR of brackets alone was left over by
+            // recovery from a fault elsewhere.
+            if error_is_brackets_only(node, text) {
+                let range = minimize_error_range(node, &mut state.cursor);
+                state.suppress(range);
+                state.leave_recovery_region(error_bracket_net(node, text), diagnostics);
+                return;
+            }
         }
         match classify_error(node, text, state, pairs_up || in_paired_scope) {
             ErrorClassification::Whole(diag) => {
@@ -15676,6 +15680,19 @@ fn collect_syntax_errors_inner<'n>(
                     )),
                     ..Default::default()
                 });
+            }
+            ErrorClassification::Multi(diags) if diags.is_empty() && pairs_up => {
+                for range in paired_error_report_ranges(node, text, &mut state.cursor) {
+                    diagnostics.push(Diagnostic {
+                        range,
+                        severity: Some(DiagnosticSeverity::ERROR),
+                        message: "R code could not be parsed here".to_string(),
+                        code: Some(NumberOrString::String(
+                            crate::diagnostic_code::SYNTAX_ERROR.to_string(),
+                        )),
+                        ..Default::default()
+                    });
+                }
             }
             ErrorClassification::Multi(diags) if diags.is_empty() => {
                 // Fallback: generic parse-failure message at the minimized range.
@@ -15703,6 +15720,9 @@ fn collect_syntax_errors_inner<'n>(
                 }
             }
         }
+        if in_paired_scope {
+            state.leave_recovery_region(error_bracket_net(node, text), diagnostics);
+        }
         // Don't recurse into ERROR children — the minimized range already
         // accounts for nested MISSING nodes, and recursing would produce
         // duplicate diagnostics for nested ERROR children.
@@ -15715,6 +15735,7 @@ fn collect_syntax_errors_inner<'n>(
         // diagnostic emitted earlier in this traversal.
         if matches!(node.kind(), ")" | "}" | "]" | "]]") && state.in_paired_scope(text) {
             // Every opener in the scope is closed in the text.
+            state.enter_recovery_region(diagnostics.len());
             let (row, col) = anchor_missing_position(
                 node.start_position().row,
                 node.start_position().column,
@@ -15726,6 +15747,9 @@ fn collect_syntax_errors_inner<'n>(
                 start: Position::new(row, col),
                 end: Position::new(row, col.saturating_add(1)),
             });
+            // The text lacks this closer, which stands for one opener.
+            let width = node.kind().len() as i64;
+            state.leave_recovery_region(width, diagnostics);
             return;
         }
         if matches!(node.kind(), ")" | "}" | "]" | "]]")
@@ -15794,9 +15818,7 @@ fn collect_syntax_errors_inner<'n>(
     // (`CollectState::enclosing_opener`); nodes free of errors hold none.
     let framed = node.has_error();
     if framed {
-        state
-            .bracket_frames
-            .push(BracketFrame::of(node, text, diagnostics.len()));
+        state.bracket_frames.push(BracketFrame::of(node, text));
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -15804,10 +15826,28 @@ fn collect_syntax_errors_inner<'n>(
     }
     if framed {
         let frame = state.bracket_frames.pop().expect("pushed above");
-        // Suppressing reports in a paired scope must not leave its errors
-        // unreported: if nothing else in it was, report the first one.
-        if let Some(range) = frame.suppressed
-            && diagnostics.len() == frame.diagnostics_at_entry
+        if let Some(region) = frame.region {
+            region.close(diagnostics);
+        }
+    }
+}
+
+/// The errors in a paired scope from one fault, as
+/// [`CollectState::enter_recovery_region`] groups them.
+struct RecoveryRegion {
+    /// The number of diagnostics when the region's first error was visited.
+    diagnostics_at_open: usize,
+    /// The first report dropped in the region.
+    suppressed: Option<Range>,
+}
+
+impl RecoveryRegion {
+    /// Suppressing reports in a paired scope must not leave a fault
+    /// unreported: if no error in the region was reported, report the first
+    /// one dropped.
+    fn close(self, diagnostics: &mut Vec<Diagnostic>) {
+        if let Some(range) = self.suppressed
+            && diagnostics.len() == self.diagnostics_at_open
         {
             diagnostics.push(Diagnostic {
                 range,
@@ -15818,6 +15858,170 @@ fn collect_syntax_errors_inner<'n>(
                 )),
                 ..Default::default()
             });
+        }
+    }
+}
+
+/// Where to report an ERROR whose brackets pair up: at its minimized range,
+/// and once for each fault in it on a later line.
+///
+/// tree-sitter 0.27 can recover a block holding several broken statements,
+/// two copies of `x <- list(a = 1\n b = 2)` in a function, as one ERROR
+/// whose brackets pair up, so the bracket scan has nothing to report. A
+/// fault is a MISSING token, or a nested ERROR that leaves brackets unpaired
+/// and is not brackets alone. A nested ERROR that pairs its brackets is
+/// often left by recovery from a fault above: the parser still reads the
+/// lines below inside an open `(`, where a newline doesn't end a statement,
+/// so `NULL\n  b <- 2` holds an ERROR around `b`.
+///
+/// The walk counts the brackets the tree left unpaired: the ERROR's own
+/// bracket tokens, each nested ERROR's ([`error_bracket_net`]), and the
+/// closers MISSING tokens stand for. A fault opens a region at the count
+/// before it; the region ends when the count is back there, or when one of
+/// the ERROR's own closers takes it lower. Each region is one fault: the
+/// MISSING `)` after `1` above lacks the closer the stray `)` after `2`
+/// supplies. The walk visits each node once.
+fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'_>) -> Vec<Range> {
+    let mut ranges = vec![minimize_error_range(error, utf16)];
+    let mut count: i64 = 0;
+    // The count before the open region's first fault, and that fault.
+    let mut region: Option<(i64, Node)> = None;
+    // The first fault of each region.
+    let mut firsts = Vec::new();
+    let mut cursor = error.walk();
+    if !cursor.goto_first_child() {
+        return ranges;
+    }
+    // The cursor's depth below `error`.
+    let mut depth = 1usize;
+    loop {
+        let node = cursor.node();
+        let mut descend = false;
+        let (net, fault) = if node.is_error() {
+            let net = error_bracket_net(node, text);
+            (net, net != 0 && !error_is_brackets_only(node, text))
+        } else if node.is_missing() {
+            let net = if matches!(node.kind(), ")" | "}" | "]" | "]]") {
+                node.kind().len() as i64
+            } else {
+                0
+            };
+            (net, true)
+        } else if node.child_count() == 0 {
+            // A bracket token directly in `error` is one the tree left
+            // unpaired; one deeper is paired by its node.
+            if depth == 1 {
+                let raw = text.get(node.byte_range()).unwrap_or("");
+                let loose: i64 = match node.kind() {
+                    "(" | "{" | "[" | "[[" => raw.len() as i64,
+                    ")" | "}" | "]" | "]]" => -(raw.len() as i64),
+                    _ => 0,
+                };
+                count += loose;
+                if loose < 0
+                    && let Some((base, first)) = region
+                    && count < base
+                {
+                    region = None;
+                    firsts.push(first);
+                }
+            }
+            (0, false)
+        } else {
+            descend = true;
+            (0, false)
+        };
+        if fault && region.is_none() {
+            region = Some((count, node));
+        }
+        count += net;
+        if let Some((base, first)) = region
+            && (fault || net != 0)
+            && count == base
+        {
+            region = None;
+            firsts.push(first);
+        }
+        if descend && cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            depth -= 1;
+            if depth == 0 || !cursor.goto_parent() {
+                firsts.extend(region.map(|(_, first)| first));
+                // The ERROR's minimized range is its first fault's, which
+                // can be one no region starts at.
+                for first in firsts {
+                    let range = fault_range(first, error, utf16);
+                    if ranges
+                        .last()
+                        .is_none_or(|last| last.start.line < range.start.line)
+                    {
+                        ranges.push(range);
+                    }
+                }
+                return ranges;
+            }
+        }
+    }
+}
+
+/// Where to report `fault`, a MISSING token or a nested ERROR in `error`.
+fn fault_range(fault: Node, error: Node, utf16: &mut Utf16Cursor<'_>) -> Range {
+    if fault.is_error() {
+        return minimize_error_range(fault, utf16);
+    }
+    let (row, col) = anchor_missing_position(
+        fault.start_position().row,
+        fault.start_position().column,
+        error.start_position().row,
+        fault.start_byte(),
+        utf16,
+    );
+    Range {
+        start: Position::new(row, col),
+        end: Position::new(row, col.saturating_add(1)),
+    }
+}
+
+/// The text's brackets in `error` opened minus those closed: what the
+/// ERROR leaves for brackets outside it to close. Bracket tokens and ERROR
+/// leaves of brackets alone count, a byte each; MISSING tokens do not.
+fn error_bracket_net(error: Node, text: &str) -> i64 {
+    let mut net = 0;
+    let mut cursor = error.walk();
+    loop {
+        let node = cursor.node();
+        if node.child_count() == 0 && !node.is_missing() {
+            let raw = text.get(node.byte_range()).unwrap_or("");
+            let bracket_token =
+                matches!(node.kind(), "(" | ")" | "{" | "}" | "[" | "]" | "[[" | "]]");
+            if bracket_token
+                || (node.is_error() && raw.bytes().all(|b| b"(){}[] \t\r\n".contains(&b)))
+            {
+                for byte in raw.bytes() {
+                    match byte {
+                        b'(' | b'{' | b'[' => net += 1,
+                        b')' | b'}' | b']' => net -= 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return net;
+            }
         }
     }
 }
@@ -16017,12 +16221,53 @@ impl<'t, 'n> CollectState<'t, 'n> {
         false
     }
 
-    /// Drop a report at `range` in the paired scope
-    /// [`in_paired_scope`](Self::in_paired_scope) found, keeping the first
-    /// such range in case nothing in the scope is reported.
-    fn suppress(&mut self, range: Range) {
+    /// Start visiting an error in the paired scope
+    /// [`in_paired_scope`](Self::in_paired_scope) found, opening a
+    /// [`RecoveryRegion`] there unless one is open.
+    ///
+    /// The errors from one fault leave the text's brackets in balance only
+    /// together: in `x <- list(a = 1\n b = 2)`, the MISSING `)` after `1`
+    /// lacks a closer the stray `)` after `2` supplies. A region opens at an
+    /// error and closes at the error that brings the scope's count of
+    /// unclosed brackets back to zero ([`leave_recovery_region`]), so each
+    /// independently broken statement is reported, while one fault is
+    /// reported once.
+    ///
+    /// [`leave_recovery_region`]: Self::leave_recovery_region
+    fn enter_recovery_region(&mut self, diagnostics_len: usize) {
         if let Some(index) = self.paired_scope {
-            self.bracket_frames[index].suppressed.get_or_insert(range);
+            self.bracket_frames[index]
+                .region
+                .get_or_insert(RecoveryRegion {
+                    diagnostics_at_open: diagnostics_len,
+                    suppressed: None,
+                });
+        }
+    }
+
+    /// Drop a report at `range` in the open region, keeping the first such
+    /// range in case nothing in the region is reported.
+    fn suppress(&mut self, range: Range) {
+        if let Some(index) = self.paired_scope
+            && let Some(region) = self.bracket_frames[index].region.as_mut()
+        {
+            region.suppressed.get_or_insert(range);
+        }
+    }
+
+    /// Finish visiting an error that leaves `net` brackets unclosed (a
+    /// MISSING closer counts as the opener it lacks), closing the region
+    /// once the scope's count is back to zero.
+    fn leave_recovery_region(&mut self, net: i64, diagnostics: &mut Vec<Diagnostic>) {
+        let Some(index) = self.paired_scope else {
+            return;
+        };
+        let frame = &mut self.bracket_frames[index];
+        frame.unclosed += net;
+        if frame.unclosed == 0
+            && let Some(region) = frame.region.take()
+        {
+            region.close(diagnostics);
         }
     }
 
@@ -16071,21 +16316,23 @@ struct BracketFrame<'n> {
     node: Node<'n>,
     /// Whether `node`'s brackets all pair up, once an error below asks.
     pairs_up: Option<bool>,
-    /// The number of diagnostics when the walk entered `node`.
-    diagnostics_at_entry: usize,
-    /// The first report dropped in `node` as a paired scope.
-    suppressed: Option<Range>,
+    /// The brackets the errors visited in `node` as a paired scope left
+    /// unclosed, net.
+    unclosed: i64,
+    /// The errors visited in `node` as a paired scope since `unclosed` was
+    /// last zero.
+    region: Option<RecoveryRegion>,
 }
 
 impl<'n> BracketFrame<'n> {
-    fn of(node: Node<'n>, text: &str, diagnostics_at_entry: usize) -> Self {
+    fn of(node: Node<'n>, text: &str) -> Self {
         let mut frame = BracketFrame {
             tokens: Vec::new(),
             error_children: Vec::new(),
             node,
             pairs_up: None,
-            diagnostics_at_entry,
-            suppressed: None,
+            unclosed: 0,
+            region: None,
         };
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -17108,6 +17355,73 @@ mod syntax_error_range_tests {
             (2, 26),
             "{found:?}"
         );
+    }
+
+    /// Several independently broken statements in one file, at the top
+    /// level and in a block. Where the brackets of the whole file or block
+    /// pair up, the syntax pass drops bracket reports there, and dropped one
+    /// report for all of the faults: each statement must still get one.
+    #[test]
+    fn each_broken_statement_in_a_paired_scope_is_reported() {
+        // A call missing its commas, so recovery strands its `)`.
+        let commas = "x <- list(a = 1\n b = 2\n c = 3)\n";
+        let condition = "x <- list(if (a {1}), 2)\n";
+        let operator = "a <- 1 + * 2\n";
+        let indent =
+            |code: &str| -> String { code.lines().map(|line| format!("  {line}\n")).collect() };
+        let cases: Vec<Vec<&str>> = vec![
+            vec![commas, commas],
+            vec![operator, commas, commas],
+            vec![commas, "q <- 1\n", commas, "r <- 2\n", commas],
+            vec![commas, operator],
+            vec![commas, "q <- 1\n", condition, "r <- 2\n"],
+            vec![condition, "q <- 1\n", condition],
+        ];
+        for statements in &cases {
+            for (head, tail) in [
+                ("", ""),
+                ("f <- function() {\n", "}\n"),
+                ("local({\n", "})\n"),
+                ("test_that(\"a\", {\n", "})\n"),
+            ] {
+                // In a block, the operator's ERROR pairs its brackets, like
+                // those recovery leaves below a fault, and goes unreported,
+                // as it does with tree-sitter 0.26.
+                if !head.is_empty() && statements.as_slice() == [commas, operator] {
+                    continue;
+                }
+                let mut code = head.to_string();
+                // The rows of each broken statement.
+                let mut broken = Vec::new();
+                for statement in statements {
+                    let row = code.lines().count() as u32;
+                    let rows = statement.lines().count() as u32;
+                    if [commas, condition, operator].contains(statement) {
+                        broken.push(row..row + rows);
+                    }
+                    if head.is_empty() {
+                        code.push_str(statement);
+                    } else {
+                        code.push_str(&indent(statement));
+                    }
+                }
+                code.push_str(tail);
+                let diags = collect(&code);
+                let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
+                for rows in &broken {
+                    assert!(
+                        diags.iter().any(|d| rows.contains(&d.range.start.line)),
+                        "rows {rows:?} unreported:\n{code}\n{found:?}"
+                    );
+                }
+                for diag in &diags {
+                    assert!(
+                        !diag.message.contains('`') || diag.message.contains("|>"),
+                        "{code}\n{found:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// A subset or call missing its closer above `dev.off()` or `print(x)`
