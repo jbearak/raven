@@ -15891,9 +15891,9 @@ impl RecoveryRegion {
 /// brackets is often left by recovery from a fault above: the parser still
 /// reads the lines below inside an open `(`, where a newline doesn't end a
 /// statement, so `NULL\n  b <- 2` holds an ERROR around `b`, one that starts
-/// or ends a line. It is a fault inside a bracketed construct the tree parsed
+/// or ends a statement. It is a fault inside a bracketed construct the tree parsed
 /// whole and opened after the last fault, such as a later function's body,
-/// or, where no region is open, inside its line, as the `+` of `x + * 2`.
+/// or, where no region is open, inside a statement, as the `+` of `x + * 2`.
 ///
 /// The walk counts the brackets the tree left unpaired: the ERROR's own
 /// bracket tokens, each nested ERROR's ([`error_bracket_net`]), and the
@@ -15944,11 +15944,11 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
             // One that pairs its own brackets is a fault there. Elsewhere
             // recovery from a fault above leaves such ERRORs, reading the
             // lines below as though inside an open `(`, where a newline
-            // doesn't end a statement: they start or end a line. Where no
-            // region is open, one inside its line is a fault.
+            // doesn't end a statement. They touch a newline or semicolon.
+            // Where no region is open, one inside a statement is a fault.
             let own_fault = net != 0
                 || after_last_fault
-                || (region.is_none() && !starts_or_ends_line(node, text));
+                || (region.is_none() && !at_statement_boundary(node, text));
             let mut fault = own_fault && !error_tokens_are_only(node, text, b"(){}[], \t\r\n");
             if net > 0 {
                 openers.extend(std::iter::repeat_n(node.start_byte(), net as usize));
@@ -16055,15 +16055,18 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
     }
 }
 
-/// Whether only blanks stand between `node` and the start of its first line,
-/// or between `node` and the end of its last line or a comment there. Reads
-/// only the blanks beside `node`.
-fn starts_or_ends_line(node: Node, text: &str) -> bool {
+/// A newline or semicolon on either side bounds a statement. Recovery can
+/// include the semicolon in the ERROR itself, as in `1;` from `q <- 1; r <- 2`.
+/// A trailing comment runs to the end of the line, whether it follows the
+/// ERROR or is part of it.
+fn at_statement_boundary(node: Node, text: &str) -> bool {
     let bytes = text.as_bytes();
     let blank = |b: &&u8| matches!(**b, b' ' | b'\t');
     let before = bytes[..node.start_byte()].iter().rev().find(|b| !blank(b));
     let after = bytes[node.end_byte()..].iter().find(|b| !blank(b));
-    matches!(before, None | Some(b'\n')) || matches!(after, None | Some(b'\n' | b'\r' | b'#'))
+    matches!(before, None | Some(b'\n' | b';'))
+        || matches!(after, None | Some(b'\n' | b'\r' | b'#' | b';'))
+        || text[node.byte_range()].trim_end().ends_with(';')
 }
 
 /// Where to report `fault`, a MISSING token or a nested ERROR in `error`.
@@ -17533,6 +17536,10 @@ mod syntax_error_range_tests {
                 code.push_str(tail);
                 let diags = collect(&code);
                 let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
+                if statements.as_slice() == [commas, operator] && !head.is_empty() {
+                    let rows: Vec<_> = diags.iter().map(|d| d.range.start.line).collect();
+                    assert_eq!(rows, [1, 4], "{code}\n{found:?}");
+                }
                 for rows in &broken {
                     assert!(
                         diags.iter().any(|d| rows.contains(&d.range.start.line)),
@@ -17547,6 +17554,28 @@ mod syntax_error_range_tests {
                 }
             }
         }
+    }
+
+    /// Recovery can include the semicolon in an ERROR below a broken
+    /// condition. Only the operator typo in the last case is a second fault.
+    #[test]
+    fn semicolon_separated_statements_after_a_broken_condition() {
+        let starts = [
+            "q <- 1; r <- 2\n",
+            "q <- 1; r <- 2\ns <- 3; t <- 4\n",
+            "q <- 1; y <- x + * 2\n",
+        ]
+        .map(|tail| {
+            let code = format!("x <- list(if (a {{1}}), 2)\n{tail}");
+            collect(&code)
+                .iter()
+                .map(|d| (d.range.start.line, d.range.start.character))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            starts,
+            [vec![(0, 14)], vec![(0, 14)], vec![(0, 14), (1, 15)]]
+        );
     }
 
     /// A call missing its commas in one function, an operator typo in the
