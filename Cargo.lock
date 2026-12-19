@@ -283,6 +283,7 @@ dependencies = [
  "indexmap",
  "js-sys",
  "rand 0.9.4",
+ "serde",
  "serde_bytes",
  "simdutf8",
  "thiserror",
