@@ -32,3 +32,11 @@ updates:
       npm:
         applies-to: version-updates
         update-types: ["minor", "patch"]
+    ignore:
+      # The Stan fixture oracle: check-stan-diagnostics-fixtures.mjs and the
+      # diagnostic corpus manifests require this exact compiler, so a bump
+      # means regenerating the fixtures, done deliberately.
+      - dependency-name: "stanc3"
+      # Tracks engines.vscode; vsce refuses @types/vscode newer than the
+      # engine, so it moves only with the engine.
+      - dependency-name: "@types/vscode"

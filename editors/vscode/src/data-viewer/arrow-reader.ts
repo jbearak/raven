@@ -43,7 +43,7 @@
  * dictionary batches, compressed bodies) fall back to whole-batch decoding
  * through `readRecordBatch`. The R writer emits none of those; the spike
  * test (`tests/bun/data-viewer-arrow-projected-spike.test.ts`) pins that,
- * along with every apache-arrow 21.1.0 API this module relies on.
+ * along with every apache-arrow 21.2.0 API this module relies on.
  *
  * Every cell this reader returns is identical to what decoding the whole
  * batch and calling `encodeArrowCell` would produce; the reader tests

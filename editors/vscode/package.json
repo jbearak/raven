@@ -2720,7 +2720,7 @@
     "@types/node": "^26.6.11",
     "@types/react": "^18.3.11",
     "@types/react-dom": "^18.3.1",
-    "@types/vscode": "^1.150.0",
+    "@types/vscode": "^1.82.0",
     "@vscode/test-cli": "^0.0.16",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
@@ -2731,7 +2731,7 @@
     "mocha": "^11.0.0",
     "ovsx": "1.5.0",
     "patch-package": "8.0.1",
-    "stanc3": "2.40.0",
+    "stanc3": "2.39.1",
     "svelte": "^5.61.0",
     "svelte-preprocess": "^6.0.6",
     "typescript": "^5.0.0"
