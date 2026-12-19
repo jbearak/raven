@@ -2850,7 +2850,7 @@ CI runs the `data-viewer-bench` job in `integration.yml` with A and C at 10% of 
 
 From docs/knit.md "What it does, step by step", "Fonts", and the preview-panel description:
 
-- YAML front matter is parsed with js-yaml's `JSON_SCHEMA`, preserving YAML `null`, booleans, and numbers as their JS equivalents.
+- YAML front matter is parsed with `V4_JSON_SCHEMA` (`editors/vscode/src/yaml-v4-schema.ts`), js-yaml 4's `JSON_SCHEMA` rebuilt on js-yaml 5, preserving YAML `null` (including `~`), booleans, and numbers as their JS equivalents. js-yaml 5's own `JSON_SCHEMA` is strict JSON; don't switch to it.
 - The knit R process is spawned with `child_process.spawn` (never a shell), inheriting the environment.
 - Post-knit, the in-memory Markdown (front matter stripped) is rendered with VS Code's `markdown.api.render` (KaTeX, image rewriting, scroll-sync metadata, registered `markdown-it` plugins), then `<pre><code class="language-X">` blocks are re-highlighted. R grammar priority: `REditorSupport.r-syntax` → `REditorSupport.r` → built-in `vscode.r` → Raven's vendored grammar. Raven's `function` LSP semantic-token overlay is layered on R blocks.
 - The preview HTML loads in `<iframe srcdoc="..." sandbox="allow-same-origin">` (scripts, forms, popups, top-navigation blocked). HTML is inlined via `srcdoc` because a nested webview iframe cannot navigate to `webview.asWebviewUri(...)` URLs (Electron's resource handler does not intercept nested-frame navigations); an injected `<base href>` lets relative CSS and fonts resolve through the webview resource handler.

@@ -55,6 +55,46 @@ describe('parseFrontmatter', () => {
         expect(fm.ok).toBe(true);
         if (fm.ok) expect(fm.value).toEqual({});
     });
+
+    // js-yaml 5 changed its schemas and empty-stream handling; these pin
+    // the values js-yaml 4's JSON_SCHEMA produced.
+    test('parses a comment-only body as empty object', () => {
+        const fm = parseFrontmatter('# nothing here yet\n');
+        expect(fm.ok).toBe(true);
+        if (fm.ok) expect(fm.value).toEqual({});
+    });
+
+    test('resolves scalars as js-yaml 4 did', () => {
+        const fm = parseFrontmatter([
+            'a: ~', 'b: Null', 'c: TRUE', 'd: False', 'e: 0x1F', 'f: 0o17', 'g: 0b101',
+            'h: -0x1', 'i: +0b11', 'j: 012', 'k: -.5', 'l: .5', 'm: -.inf', 'n: 1e400',
+            'o: 1_000', 'p: yes', 'q: -0',
+        ].join('\n'));
+        expect(fm.ok).toBe(true);
+        if (!fm.ok) return;
+        expect(fm.value).toEqual({
+            a: null, b: null, c: true, d: false, e: 31, f: 15, g: 5,
+            h: -1, i: 3, j: 12, k: '-.5', l: 0.5, m: -Infinity, n: '1e400',
+            o: '1_000', p: 'yes', q: 0,
+        });
+        expect(Object.is(fm.value.q, -0)).toBe(false);
+    });
+
+    test('coerces complex keys to strings as js-yaml 4 did', () => {
+        const fm = parseFrontmatter('? [a, b]\n: 1\n');
+        expect(fm.ok).toBe(true);
+        if (fm.ok) expect(fm.value).toEqual({ 'a,b': 1 });
+    });
+
+    test('does not apply merge keys', () => {
+        const fm = parseFrontmatter('base: &b {x: 1}\nd:\n  <<: *b\n');
+        expect(fm.ok).toBe(true);
+        if (fm.ok) expect(fm.value.d).toEqual({ '<<': { x: 1 } });
+    });
+
+    test('rejects more than one document', () => {
+        expect(parseFrontmatter('a: 1\n---\nb: 2\n').ok).toBe(false);
+    });
 });
 
 describe('detectFormat', () => {

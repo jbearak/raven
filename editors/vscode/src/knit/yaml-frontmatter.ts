@@ -3,8 +3,8 @@
  *
  * This module owns three concerns:
  *   1. Slicing the leading `---` ... `---` block out of a document.
- *   2. Parsing that block with js-yaml's JSON schema (no `!!js/function`,
- *      no other dangerous tags) into a plain object.
+ *   2. Parsing that block with js-yaml 4's JSON schema (`V4_JSON_SCHEMA`:
+ *      no `!!js/function`, no other dangerous tags) into a plain object.
  *   3. Reading the small surface we care about: output format and the
  *      "deferred-feature blockers" listed in the design doc — `knit:`
  *      hook, `runtime: shiny`, `server: shiny`, `site:`. `params:` and
@@ -12,7 +12,7 @@
  *      docs/superpowers/specs/2026-05-16-rmd-knit-preview-design.md.
  */
 
-import * as yaml from 'js-yaml';
+import { loadV4 } from '../yaml-v4-schema';
 
 export type FrontmatterDoc = Record<string, unknown>;
 
@@ -119,7 +119,9 @@ export function stripFrontmatter(text: string): string {
 }
 
 /**
- * Parse a front-matter body. Uses js-yaml's JSON schema, which:
+ * Parse a front-matter body. Uses js-yaml 4's JSON schema (`V4_JSON_SCHEMA`;
+ * js-yaml 5's `JSON_SCHEMA` is strict JSON and would read `~` as a string),
+ * which:
  *   - Preserves YAML `null`, booleans, numbers, and strings as their
  *     JS equivalents (`FAILSAFE_SCHEMA` would stringify `null` as
  *     `"null"`, breaking the "`knit: null` is not a blocker" rule).
@@ -134,7 +136,7 @@ export function stripFrontmatter(text: string): string {
 export function parseFrontmatter(body: string): ParseResult {
     if (body.trim() === '') return { ok: true, value: {} };
     try {
-        const loaded = yaml.load(body, { schema: yaml.JSON_SCHEMA });
+        const loaded = loadV4(body);
         // Top-level non-map results (e.g. a bare scalar document)
         // coerce to an empty object — front matter shouldn't be a
         // scalar, and downstream code only ever expects a map.

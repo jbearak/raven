@@ -1,4 +1,5 @@
 import * as yaml from 'js-yaml';
+import { V4_JSON_SCHEMA, documentOf } from '../yaml-v4-schema';
 
 const MarkdownIt = require('markdown-it') as new (options?: { html?: boolean }) => {
     parse(source: string, env: Record<string, never>): MarkdownItToken[];
@@ -287,66 +288,46 @@ function body_eval_false(lines: string[], start: number, end: number): boolean |
         parts.push(option);
     }
     try {
-        const frames: {
-            start: number;
-            child_end: number;
-            key: boolean;
-            valid_keys: boolean;
-            objects?: Set<object>;
-        }[] = [];
-        const value = yaml.load(parts.join('\n'), {
-            schema: yaml.JSON_SCHEMA,
-            listener: (event, state) => {
-                if (event === 'open') {
-                    if (frames.length > 32) throw new Error('Chunk option depth limit');
-                    // A ':' between sibling nodes marks a mapping value. Flow
-                    // mappings may consume whitespace/comments before opening
-                    // it. Explicit keys with omitted values have no callback,
-                    // so alternating key/value callbacks is not sufficient.
-                    const parent = frames[frames.length - 1];
-                    const separator = parent ? state.input.slice(parent.child_end, state.position) : '';
-                    frames.push({
-                        start: state.position,
-                        child_end: state.position,
-                        key: !/^(?:\s|#[^\r\n]*(?:\r?\n|$))*:/.test(separator),
-                        valid_keys: true,
-                    });
-                } else {
-                    const frame = frames.pop()!;
-                    if (state.kind === 'mapping' && !frame.valid_keys) {
-                        throw new Error('Unsupported chunk option key');
-                    }
-                    // Compact pairs such as [name: value] create map objects
-                    // without a mapping callback. Require explicit {...} nodes
-                    // so key and depth validation sees every mapping.
-                    if (state.kind === 'sequence' && (state.result as unknown[]).some(item =>
-                        item !== null && typeof item === 'object' && !frame.objects?.has(item))) {
-                        throw new Error('Implicit flow mapping is unsupported');
-                    }
-                    const parent = frames[frames.length - 1];
-                    if (parent && frame.key && (state.kind !== 'scalar'
-                        || !body_option_key_supported(state.result))) {
-                        parent.valid_keys = false;
-                    }
-                    if (parent) {
-                        parent.child_end = state.position;
-                        if (state.result !== null && typeof state.result === 'object') {
-                            (parent.objects ??= new Set()).add(state.result);
-                        }
-                    }
-                    if (frames.length === 32 && state.kind !== 'scalar' && state.kind !== null) {
-                        throw new Error('Chunk option depth limit');
-                    }
-                    if (/^(?:\s|#[^\r\n]*(?:\r?\n|$))*!/.test(state.input.slice(frame.start, state.position))) {
-                        throw new Error('Chunk option tags are unsupported');
-                    }
-                    // js-yaml exposes anchor in listener state; @types omits it.
-                    if ((state as yaml.State & { anchor: string | null }).anchor !== null) {
-                        throw new Error('Chunk option anchors are unsupported');
-                    }
-                }
-            },
-        });
+        const source = parts.join('\n');
+        // Validate the event stream before constructing values, as Rust does:
+        // aliases can amplify memory, and tags or anchors are never inferred.
+        const events = yaml.parseEvents(source, {});
+        // Open documents and collections. `children` counts nodes so far; in
+        // a mapping, even positions are keys. Omitted keys and values still
+        // emit an empty scalar, so the alternation holds.
+        const open: { mapping: boolean; flow_sequence: boolean; children: number }[] = [];
+        for (const event of events) {
+            if (event.type === yaml.EVENT_ID.POP) {
+                open.pop();
+                continue;
+            }
+            if (event.type === yaml.EVENT_ID.DOCUMENT) {
+                open.push({ mapping: false, flow_sequence: false, children: 0 });
+                continue;
+            }
+            if (event.type === yaml.EVENT_ID.ALIAS) return false;
+            if (event.anchorStart !== -1 || event.tagStart !== -1) return false;
+            const parent = open[open.length - 1];
+            const is_key = parent.mapping && parent.children % 2 === 0;
+            parent.children++;
+            if (event.type === yaml.EVENT_ID.SCALAR) {
+                // The key's text decides: every plain scalar that resolves to
+                // a non-string starts with a digit, sign, '.', or '~', or is a
+                // null/bool spelling, all of which this check rejects.
+                if (is_key && !body_option_key_supported(yaml.getScalarValue(source, event))) return false;
+                continue;
+            }
+            if (is_key) return false;
+            // The document frame is open too, so this allows 32 collections.
+            if (open.length > 32) return false;
+            const mapping = event.type === yaml.EVENT_ID.MAPPING;
+            // Compact pairs such as [name: value] are mappings without
+            // braces. Reject them so both detectors agree on keys and depth.
+            const opener = source[event.start];
+            if (mapping && parent.flow_sequence && opener !== '{') return false;
+            open.push({ mapping, flow_sequence: !mapping && opener === '[', children: 0 });
+        }
+        const value = documentOf(yaml.constructFromEvents(events, { source, schema: V4_JSON_SCHEMA }));
         if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
         const options = value as Record<string, unknown>;
         return Object.prototype.hasOwnProperty.call(options, 'eval') ? options.eval === false : undefined;

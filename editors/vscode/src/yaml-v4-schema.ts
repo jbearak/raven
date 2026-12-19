@@ -1,0 +1,101 @@
+/**
+ * The YAML schema and single-document loader Raven used under js-yaml 4,
+ * rebuilt on the js-yaml 5 API.
+ *
+ * js-yaml 4's `JSON_SCHEMA` resolved `~`/`Null`/`TRUE`/`0x1F`/`0b101`/`.inf`
+ * (it was the YAML 1.2 core schema under another name). js-yaml 5's
+ * `JSON_SCHEMA` is strict JSON, so `knit: ~` would stop being null. Its
+ * `CORE_SCHEMA` comes close but differs on numbers: it rejects signed
+ * hex/octal and all binary integers, accepts `+.5`/`-.5` as floats, and
+ * keeps `-0` negative. The int and float tags below port js-yaml 4's
+ * `lib/type/int.js` and `lib/type/float.js` so values match exactly.
+ * `legacyMapTag` keeps js-yaml 4's string coercion of complex keys, where
+ * the 5.x default map throws. No merge (`<<`) tag, as in 4.x.
+ *
+ * Known residual differences: error message wording and positions, an
+ * explicit `!!null ""` (4.x threw, 5.x gives null), and complex keys over
+ * 20 elements or 256 characters, which `legacyMapTag` truncates.
+ */
+
+import * as yaml from 'js-yaml';
+
+const INT_DIGITS: Record<string, RegExp> = { b: /^[01]+$/, x: /^[0-9a-fA-F]+$/, o: /^[0-7]+$/ };
+
+function parseV4Integer(source: string): number {
+    let value = source;
+    let sign = 1;
+    if (value[0] === '-' || value[0] === '+') {
+        if (value[0] === '-') sign = -1;
+        value = value.slice(1);
+    }
+    if (value === '0') return 0;
+    if (value[0] === '0') {
+        if (value[1] === 'b') return sign * parseInt(value.slice(2), 2);
+        if (value[1] === 'x') return sign * parseInt(value.slice(2), 16);
+        if (value[1] === 'o') return sign * parseInt(value.slice(2), 8);
+    }
+    return sign * parseInt(value, 10);
+}
+
+function resolveV4Integer(source: string): number | typeof yaml.NOT_RESOLVED {
+    const unsigned = source[0] === '-' || source[0] === '+' ? source.slice(1) : source;
+    if (unsigned === '0') return 0;
+    const radix = unsigned[0] === '0' ? INT_DIGITS[unsigned[1]] : undefined;
+    const ok = radix ? radix.test(unsigned.slice(2)) : /^[0-9]+$/.test(unsigned);
+    if (!ok) return yaml.NOT_RESOLVED;
+    const value = parseV4Integer(source);
+    return Number.isFinite(value) ? value : yaml.NOT_RESOLVED;
+}
+
+const V4_FLOAT_PATTERN =
+    /^(?:[-+]?(?:[0-9]+)(?:\.[0-9]*)?(?:[eE][-+]?[0-9]+)?|\.[0-9]+(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/;
+const V4_FLOAT_SPECIAL_PATTERN = /^(?:[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/;
+
+function resolveV4Float(source: string): number | typeof yaml.NOT_RESOLVED {
+    if (!V4_FLOAT_PATTERN.test(source)) return yaml.NOT_RESOLVED;
+    if (!Number.isFinite(parseFloat(source)) && !V4_FLOAT_SPECIAL_PATTERN.test(source)) {
+        return yaml.NOT_RESOLVED;
+    }
+    let value = source.toLowerCase();
+    const sign = value[0] === '-' ? -1 : 1;
+    if (value[0] === '-' || value[0] === '+') value = value.slice(1);
+    if (value === '.inf') return sign === 1 ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
+    if (value === '.nan') return NaN;
+    return sign * parseFloat(value);
+}
+
+// Load-only tags: Raven never dumps with this schema.
+const v4IntTag = yaml.defineScalarTag('tag:yaml.org,2002:int', {
+    implicit: true,
+    implicitFirstChars: ['-', '+', ...'0123456789'],
+    resolve: resolveV4Integer,
+    identify: () => false,
+});
+
+const v4FloatTag = yaml.defineScalarTag('tag:yaml.org,2002:float', {
+    implicit: true,
+    implicitFirstChars: ['-', '+', '.', ...'0123456789'],
+    resolve: resolveV4Float,
+    identify: () => false,
+});
+
+/** js-yaml 4's `JSON_SCHEMA`: null, bool, int, float; no merge, no `!!js/*`. */
+export const V4_JSON_SCHEMA = yaml.CORE_SCHEMA.withTags(v4IntTag, v4FloatTag, yaml.legacyMapTag);
+
+/**
+ * js-yaml 4's `load`: `undefined` for a stream with no document, the
+ * document for one, and an error for more than one. js-yaml 5's `load`
+ * throws on an empty stream instead. (4.x gave `null`, not `undefined`, for
+ * a comment-only stream; callers treat the two alike.)
+ */
+export function loadV4(source: string): unknown {
+    return documentOf(yaml.loadAll(source, { schema: V4_JSON_SCHEMA }));
+}
+
+/** Apply `loadV4`'s document-count rule to already-constructed documents. */
+export function documentOf(documents: unknown[]): unknown {
+    if (documents.length > 1) {
+        throw new yaml.YAMLException('expected a single document in the stream, but found more');
+    }
+    return documents[0];
+}

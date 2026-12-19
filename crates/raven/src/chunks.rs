@@ -360,9 +360,9 @@ fn body_eval_false(lines: &[&str]) -> Option<bool> {
                 if flow_sequences.len() >= 32 || anchor != 0 || tag.is_some() {
                     return Some(false);
                 }
-                // js-yaml does not expose these implicit mapping nodes to its
-                // listener. Require explicit braces for flow-sequence pairs so
-                // both detectors validate the same keys and structural depth.
+                // Compact pairs such as [name: value] are mappings without
+                // braces. chunk-detector.ts rejects them as well; requiring
+                // braces keeps both detectors' key and depth checks aligned.
                 let opener = line_starts
                     .get(mark.line().saturating_sub(1))
                     .and_then(|start| chars.get(start + mark.col()));
