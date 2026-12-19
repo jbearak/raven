@@ -517,14 +517,19 @@ fn identifier_start(character: char) -> bool {
 /// Whether `unicode_ident`'s identifier tables agree with tree-sitter-r's on
 /// `character`. tree-sitter-r's were generated from an older Unicode than
 /// `unicode_ident`'s, and lack every character added since, as `U+088F`, so
-/// an `r` after one of those starts a token. The two agree below `U+0870`,
-/// where the first such character falls: Latin, Greek, Cyrillic, Armenian,
-/// Hebrew, Arabic, and Syriac letters. An `r` after any later character is
+/// an `r` after one of those starts a token. The two agree below `U+0870`
+/// (Latin, Greek, Cyrillic, Armenian, Hebrew, Arabic, and Syriac letters)
+/// except at [`NEWER_IDENTIFIER_CHARS`]. An `r` after any other character is
 /// counted, as one after any character that cannot end an identifier is.
 /// `identifier_tables_agree_with_the_lexer` checks the agreement.
 fn trusted_identifier_char(character: char) -> bool {
-    character < '\u{870}'
+    character < '\u{870}' && !NEWER_IDENTIFIER_CHARS.contains(&character)
 }
+
+/// Identifier characters below `U+0870` that Unicode added after the version
+/// tree-sitter-r's tables come from (Unicode 17: Armenian `U+0558`,
+/// `U+058B`, `U+058C`; Hebrew `U+05C8`, `U+05C9`).
+const NEWER_IDENTIFIER_CHARS: [char; 5] = ['\u{558}', '\u{58B}', '\u{58C}', '\u{5C8}', '\u{5C9}'];
 
 /// The length of the number tree-sitter-r's lexer reads at the start of
 /// `word`, if one starts there: `_hex_literal` or `_number_literal` in its
