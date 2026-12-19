@@ -16119,7 +16119,7 @@ fn error_bracket_net(error: Node, text: &str) -> i64 {
     }
 }
 
-/// Whether every non-MISSING token of `error` is a bracket.
+/// Whether the text of `error` is brackets and blanks alone.
 fn error_is_brackets_only(error: Node, text: &str) -> bool {
     error_tokens_are_only(error, text, b"(){}[] \t\r\n")
 }
@@ -17503,12 +17503,6 @@ mod syntax_error_range_tests {
                 ("local({\n", "})\n"),
                 ("test_that(\"a\", {\n", "})\n"),
             ] {
-                // In a block, the operator's ERROR pairs its brackets, like
-                // those recovery leaves below a fault, and goes unreported,
-                // as it does with tree-sitter 0.26.
-                if !head.is_empty() && statements.as_slice() == [commas, operator] {
-                    continue;
-                }
                 let mut code = head.to_string();
                 // The rows of each broken statement.
                 let mut broken = Vec::new();
