@@ -2105,6 +2105,50 @@ fn budget_check_30000_recovered_assignments() {
     assert_within_budget("check_30000_recovered_assignments", elapsed, 8000);
 }
 
+/// The same 30,000 lines after a package vector that `sapply()` attaches,
+/// which makes `raven check` collect the file's bindings. That walk asked,
+/// at each assignment and unknown mutation, which function encloses it, and
+/// asked whether each use's enclosing functions hold a shadowing binding;
+/// each answer climbed from the root, scanning its children up to the node.
+/// `raven check` took 133 seconds where tree-sitter 0.26's parse took 6. The
+/// walk now passes the enclosing function down, and a use is tested against
+/// the few functions holding bindings by their byte ranges.
+#[test]
+fn budget_check_30000_recovered_assignments_after_a_package_vector() {
+    let code = format!(
+        "libs <- c(\"dplyr\")\nsapply(libs, library, character.only = TRUE)\n{}",
+        "x <- list(if (a {1}), 2)\n".repeat(30_000)
+    );
+    let (elapsed, report) = check_one_file("calls.R", &code);
+    assert!(
+        report.contains("error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget(
+        "check_30000_recovered_assignments_after_a_package_vector",
+        elapsed,
+        12000,
+    );
+}
+
+/// 30,000 lines of `x <- list(if (a {source("b.R")}), 2)`. The `source()`
+/// calls make `raven check` list every identifier to find any used before
+/// the file that defines it is sourced, and the root `ERROR` holds them all.
+/// Each identifier's checks found its ancestors by descending from the root,
+/// so check took 36 seconds; the walk now keeps the ancestors as it goes.
+#[test]
+fn budget_check_30000_recovered_source_calls() {
+    let (elapsed, report) = check_one_file(
+        "calls.R",
+        &"x <- list(if (a {source(\"b.R\")}), 2)\n".repeat(30_000),
+    );
+    assert!(
+        report.contains("error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget("check_30000_recovered_source_calls", elapsed, 15000);
+}
+
 /// `raven parse` on the same file as `budget_check_128000_recovered_calls`.
 /// Its root `ERROR` is one 640 KB line, and
 /// each of its 383,000 children is a statement. Counting each position's

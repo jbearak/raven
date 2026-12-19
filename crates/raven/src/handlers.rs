@@ -11867,10 +11867,11 @@ fn is_structural_non_reference_in(identifier: Lineage, text: &str) -> bool {
         )
 }
 
-/// Returns true when `node` is a default-parameter-expression identifier that
-/// is not a free-variable reference, for either of two reasons — one ancestor
-/// walk answers both. Shared by the undefined-variable and use-before-source
-/// pipelines so the two cannot disagree about default expressions.
+/// Returns true when `identifier` is a default-parameter-expression
+/// identifier that is not a free-variable reference, for either of two
+/// reasons — one chain of ancestors answers both. Shared by the
+/// undefined-variable and use-before-source pipelines so the two cannot
+/// disagree about default expressions.
 ///
 /// 1. It names one of the containing function's formal parameters. In R,
 ///    default expressions are evaluated in the function call frame, where all
@@ -11887,12 +11888,6 @@ fn is_structural_non_reference_in(identifier: Lineage, text: &str) -> bool {
 ///
 /// `formals` holds the formal names of the parameter lists already seen in
 /// this walk; pass the same one for every identifier of one tree.
-fn default_expression_exemption(node: Node, text: &str, formals: &FormalNames) -> bool {
-    default_expression_exemption_in(Lineage::new(&lineage_chain(node)), text, formals)
-}
-
-/// [`default_expression_exemption`] for an identifier whose ancestors are
-/// known.
 fn default_expression_exemption_in(identifier: Lineage, text: &str, formals: &FormalNames) -> bool {
     let node = identifier.node();
     debug_assert_eq!(node.kind(), "identifier");
@@ -11951,7 +11946,7 @@ fn default_value_parameter<'a>(lineage: Lineage<'_, 'a>) -> Option<Node<'a>> {
 
 /// True when the default-expression identifier `node` (inside `parameter`'s
 /// default) names one of the containing function's formals. See
-/// [`default_expression_exemption`] for the semantics.
+/// [`default_expression_exemption_in`] for the semantics.
 fn default_references_sibling_formal(
     identifier: Lineage,
     parameter: Node,
@@ -12356,6 +12351,34 @@ fn collect_identifier_usages_utf16<'a, 't>(
     formals: &FormalNames,
     usages: &mut Vec<(String, u32, u32, Node<'a>)>,
 ) {
+    let mut ancestors: Vec<Node<'a>> = crate::parser_pool::ancestors(node).collect();
+    ancestors.reverse();
+    collect_identifier_usages_utf16_under(
+        node,
+        &mut ancestors,
+        text,
+        line_starts,
+        utf16,
+        formals,
+        usages,
+    );
+}
+
+/// [`collect_identifier_usages_utf16`] below `ancestors`, `node`'s ancestors
+/// with the root first. Each identifier's checks read its chain from them:
+/// finding it with [`lineage_chain`] descends from the root, scanning each
+/// level's children up to the node, and tree-sitter 0.27 makes some malformed
+/// files one root `ERROR` with a child per token, so a descent per identifier
+/// was quadratic.
+fn collect_identifier_usages_utf16_under<'a, 't>(
+    node: Node<'a>,
+    ancestors: &mut Vec<Node<'a>>,
+    text: &'t str,
+    line_starts: &[usize],
+    utf16: &mut Utf16Cursor<'t>,
+    formals: &FormalNames,
+    usages: &mut Vec<(String, u32, u32, Node<'a>)>,
+) {
     // O(1) line text lookup from pre-computed offsets
     let get_line = |row: usize| -> &'t str {
         if row >= line_starts.len() {
@@ -12374,7 +12397,13 @@ fn collect_identifier_usages_utf16<'a, 't>(
     };
 
     if node.kind() == "identifier" {
-        if is_structural_non_reference(node, text) {
+        let chain: Vec<Node<'a>> = std::iter::once(node)
+            .chain(ancestors.iter().rev().copied())
+            .collect();
+        #[cfg(test)]
+        assert_eq!(chain[..], lineage_chain(node)[..], "{node:?}");
+        let identifier = Lineage::new(&chain);
+        if is_structural_non_reference_in(identifier, text) {
             return;
         }
 
@@ -12382,7 +12411,7 @@ fn collect_identifier_usages_utf16<'a, 't>(
         // run scope resolution to define the iterator, so skip the
         // declaration site here. (This intentionally diverges from
         // `collect_usages_with_context`, which relies on scope resolution.)
-        let skip_for_iter = node.parent().is_some_and(|parent| {
+        let skip_for_iter = identifier.parent().is_some_and(|parent| {
             parent.kind() == "for_statement"
                 && parent
                     .child_by_field_name("variable")
@@ -12393,7 +12422,7 @@ fn collect_identifier_usages_utf16<'a, 't>(
             return;
         }
 
-        if default_expression_exemption(node, text, formals) {
+        if default_expression_exemption_in(identifier, text, formals) {
             return;
         }
 
@@ -12405,10 +12434,20 @@ fn collect_identifier_usages_utf16<'a, 't>(
         return;
     }
 
+    ancestors.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_identifier_usages_utf16(child, text, line_starts, utf16, formals, usages);
+        collect_identifier_usages_utf16_under(
+            child,
+            ancestors,
+            text,
+            line_starts,
+            utf16,
+            formals,
+            usages,
+        );
     }
+    ancestors.pop();
 }
 
 /// Compute the UTF-16 column just past the last non-comment, non-whitespace
@@ -12659,6 +12698,37 @@ fn find_innermost_error(node: Node) -> Option<Node> {
     best.map(|(node, _)| node)
 }
 
+/// The first ERROR node with children strictly inside `node`, in source order.
+///
+/// When an ERROR spans several statements, this is where the parser first
+/// had to recover. tree-sitter 0.27 can recover a later statement into a
+/// deeper ERROR, or close an unclosed construct with a MISSING token several
+/// lines on, so neither the deepest ERROR nor the first MISSING token always
+/// marks the broken line.
+fn first_nested_error_with_children(node: Node) -> Option<Node> {
+    let mut cursor = node.walk();
+    if !cursor.goto_first_child() {
+        return None;
+    }
+    loop {
+        let current = cursor.node();
+        if current.is_error() && current.child_count() > 0 {
+            return Some(current);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() || cursor.node().id() == node.id() {
+                return None;
+            }
+        }
+    }
+}
+
 /// Recursively descend into a node (including ERROR nodes) to find the row of
 /// the first named token that is not a structural keyword or boolean/null literal.
 fn first_named_token_row(node: Node) -> Option<usize> {
@@ -12819,8 +12889,14 @@ fn minimize_error_range<'t>(node: Node, utf16: &mut Utf16Cursor<'t>) -> Range {
     let end_row = node.end_position().row;
     let end_col = node.end_position().column;
 
+    // The first place the parser had to recover: a MISSING token, unless an
+    // ERROR ends before it, in which case the innermost ERROR in that one.
+    let first_error = first_nested_error_with_children(node);
+    let missing = find_first_missing_descendant(node)
+        .filter(|missing| first_error.is_none_or(|error| missing.start_byte() < error.end_byte()));
+
     // Phase 1: If there's a MISSING descendant, point the diagnostic there.
-    if let Some(missing) = find_first_missing_descendant(node) {
+    if let Some(missing) = missing {
         let (m_row, m_col) = anchor_missing_position(
             missing.start_position().row,
             missing.start_position().column,
@@ -12836,7 +12912,7 @@ fn minimize_error_range<'t>(node: Node, utf16: &mut Utf16Cursor<'t>) -> Range {
     }
 
     // Phase 2: Find innermost ERROR node (NEW)
-    if let Some(innermost) = find_innermost_error(node) {
+    if let Some(innermost) = find_innermost_error(first_error.unwrap_or(node)) {
         let inner_start_row = innermost.start_position().row;
         let inner_end_row = innermost.end_position().row;
 
@@ -16151,8 +16227,65 @@ fn classify_error(node: Node, text: &str, state: &mut CollectState<'_>) -> Error
 
     // Delimiter scan: produces zero or more per-fault diagnostics. An
     // empty Vec falls back to a single "R code could not be parsed here" in the caller.
+    if error_brackets_pair_up(node, text) {
+        return ErrorClassification::Multi(Vec::new());
+    }
     let scan = classify_via_delimiter_scan(node, text, state);
     ErrorClassification::Multi(scan)
+}
+
+/// Whether every bracket in `error`'s tokens closes the latest bracket still
+/// open, and none is left open: the brackets themselves are not the fault.
+///
+/// The delimiter scan reads `error`'s own tokens and trusts each parsed child
+/// to hold balanced brackets. tree-sitter 0.27 can break that: inside a block,
+/// it recovers `x <- list(if (a {1}), 2)` as tokens up to `list(`, then an
+/// `if` statement that takes the `)` closing `list(` and runs on into the next
+/// line, so the scan reported an unclosed `(` and the block's `}` as
+/// mismatched though the text closes every bracket. A token this cannot read
+/// (an ERROR leaf of brackets mixed with other text) counts as unbalanced, so
+/// the scan still runs.
+fn error_brackets_pair_up(error: Node, text: &str) -> bool {
+    let mut open: Vec<u8> = Vec::new();
+    let mut cursor = error.walk();
+    loop {
+        let node = cursor.node();
+        if node.child_count() == 0 && !node.is_missing() {
+            let raw = text.get(node.byte_range()).unwrap_or("");
+            let has_bracket = raw.bytes().any(|b| b"(){}[]".contains(&b));
+            let bracket_token =
+                matches!(node.kind(), "(" | ")" | "{" | "}" | "[" | "]" | "[[" | "]]");
+            if bracket_token || (node.is_error() && has_bracket) {
+                for byte in raw.bytes() {
+                    let opener = match byte {
+                        b'(' | b'{' | b'[' => {
+                            open.push(byte);
+                            continue;
+                        }
+                        b')' => b'(',
+                        b'}' => b'{',
+                        b']' => b'[',
+                        b' ' | b'\t' | b'\n' | b'\r' => continue,
+                        _ => return false,
+                    };
+                    if open.pop() != Some(opener) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return open.is_empty();
+            }
+        }
+    }
 }
 
 /// Process the delimiter event stream from an ERROR node and produce per-fault
@@ -16697,6 +16830,48 @@ mod syntax_error_range_tests {
         let mut diagnostics = Vec::new();
         collect_syntax_errors(tree.root_node(), code, &mut diagnostics);
         diagnostics
+    }
+
+    /// A condition missing its `)`, as in `if (a {1})`, on one line of a
+    /// block. tree-sitter 0.27 recovers the block as one ERROR in which the
+    /// statement's tokens lie loose up to `list(`, and an `if` statement takes
+    /// the `)` closing `list(` and runs on into the next statement; a deeper
+    /// ERROR or a MISSING `)` can come lines later. The one error must still
+    /// be on the broken line, and name no bracket: the text closes each one.
+    /// The last case is the console helpers file, whose `local()` block gets
+    /// a MISSING `)` four lines below the broken one.
+    #[test]
+    fn broken_condition_in_a_block_is_reported_on_its_line() {
+        let helpers = include_str!("console/helpers.R");
+        let helpers = helpers.replacen(
+            "\n\n    # Keep options(width)",
+            "\nx <- list(if (a {1}), 2)\n\n    # Keep options(width)",
+            1,
+        );
+        assert_ne!(helpers, include_str!("console/helpers.R"));
+        let cases = [
+            "f <- function() {\n    a <- 1\nx <- list(if (a {1}), 2)\n\n    env$w <- NULL\n    b <- 2\n}\n",
+            "local({\n    a <- 1\n    x <- list(if (a {1}), 2)\n    b <- 2\n})\n",
+            "f <- function() {\n    x <- list(if (a {1}), 2)\n    y <- 2\n}\n",
+            "local({\n    f <- function() {\n        1\n    }\nx <- list(if (a {1}), 2)\n\n    # Keep\n    env$w <- NULL\n    env$g <- function(w) {\n        w\n    }\n})\n",
+            "local({\nx <- list(if (a {1}), 2)\n    env$w <- NULL\n    g <- function(w) {\n        w\n    }\n})\n",
+            "local({\n    x <- list(if (a {1}), 2)\n    w <- NULL\n    g <- function(w) w\n})\n",
+            &helpers,
+        ];
+        for code in cases {
+            let broken_line = code
+                .lines()
+                .position(|line| line.contains("if (a {1})"))
+                .unwrap() as u32;
+            let diags = collect(code);
+            let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
+            assert_eq!(diags.len(), 1, "{code}\n{found:?}");
+            assert_eq!(diags[0].range.start.line, broken_line, "{code}\n{found:?}");
+            assert_eq!(
+                diags[0].message, "R code could not be parsed here",
+                "{code}\n{found:?}"
+            );
+        }
     }
 
     #[test]
@@ -73525,7 +73700,7 @@ source(\"helpers.R\")
     }
 
     /// Issue #433: both diagnostics pipelines share
-    /// `default_expression_exemption`, so the use-before-source collector also
+    /// `default_expression_exemption_in`, so the use-before-source collector also
     /// exempts the default of a defused formal (here `value`, quoted into the
     /// data mask) while still listing an ordinary default identifier.
     #[test]
