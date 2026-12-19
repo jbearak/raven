@@ -16107,29 +16107,15 @@ fn error_is_brackets_only(error: Node, text: &str) -> bool {
     error_tokens_are_only(error, text, b"(){}[] \t\r\n")
 }
 
-/// Whether every non-MISSING token of `error` is made of `bytes`.
+/// Whether the text of `error` is made of `bytes`. The text, not the
+/// tokens: tree-sitter 0.27 can skip a token in recovery and leave it in an
+/// ERROR's span with no node, as the `1` of `if (n > 1 {` lies in an ERROR
+/// whose only token is the `{`.
 fn error_tokens_are_only(error: Node, text: &str, bytes: &[u8]) -> bool {
-    let mut cursor = error.walk();
-    loop {
-        let node = cursor.node();
-        if node.child_count() == 0 && !node.is_missing() {
-            let raw = text.get(node.byte_range()).unwrap_or("");
-            if !raw.bytes().all(|b| bytes.contains(&b)) {
-                return false;
-            }
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return true;
-            }
-        }
-    }
+    text.get(error.byte_range())
+        .unwrap_or("")
+        .bytes()
+        .all(|b| bytes.contains(&b))
 }
 
 /// Returns true if `kind` is a string-delimiter token in tree-sitter-r
