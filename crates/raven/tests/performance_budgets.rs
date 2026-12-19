@@ -2178,6 +2178,22 @@ fn budget_check_15000_recovered_top_level_source_calls() {
     );
 }
 
+/// A valid `if (ok) {` block holding 16,000 comments and then `do_it()`. The
+/// `source()` walk tested every child of a braced `if` consequence for being
+/// its only expression, and each test listed the block's children again,
+/// comments included: `raven check` took 25 seconds, against under 1 now.
+#[test]
+fn budget_check_if_block_with_16000_comments() {
+    let mut code = String::from("if (ok) {\n");
+    for i in 0..16_000 {
+        code.push_str(&format!("  # comment {i}\n"));
+    }
+    code.push_str("  do_it()\n}\n");
+    let (elapsed, report) = check_one_file("block.R", &code);
+    assert!(!report.contains("[syntax-error]"), "{report}");
+    assert_within_budget("check_if_block_with_16000_comments", elapsed, 3000);
+}
+
 /// `raven parse` on the same file as `budget_check_128000_recovered_calls`.
 /// Its root `ERROR` is one 640 KB line, and
 /// each of its 383,000 children is a statement. Counting each position's

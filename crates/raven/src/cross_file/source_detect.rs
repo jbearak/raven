@@ -447,8 +447,10 @@ enum GuardingIf<'tree> {
     /// The node is the `if`'s consequence.
     Consequence(Node<'tree>, bool),
     /// The node is a braced consequence of the `if`, so its only
-    /// expression, if it has one, is guarded too.
-    BracedConsequence(Node<'tree>, bool),
+    /// expression, whose id is held here if it has one, is guarded too.
+    /// The id is found once per block: testing each child would rescan the
+    /// block's children (comments included) per child.
+    BracedConsequence(Node<'tree>, bool, Option<usize>),
 }
 
 impl<'tree> SourceWalkPlace<'tree> {
@@ -498,13 +500,17 @@ impl<'tree> SourceWalkPlace<'tree> {
                     .is_some_and(|consequence| consequence.id() == child.id()) =>
             {
                 if child.kind() == "braced_expression" {
-                    GuardingIf::BracedConsequence(node, self.immediate)
+                    GuardingIf::BracedConsequence(
+                        node,
+                        self.immediate,
+                        only_braced_expression(child).map(|expression| expression.id()),
+                    )
                 } else {
                     GuardingIf::Consequence(node, self.immediate)
                 }
             }
-            ("braced_expression", GuardingIf::BracedConsequence(if_node, immediate))
-                if singleton_braced_expression(node, child) =>
+            ("braced_expression", GuardingIf::BracedConsequence(if_node, immediate, only))
+                if only == Some(child.id()) =>
             {
                 GuardingIf::Consequence(if_node, immediate)
             }
@@ -993,14 +999,17 @@ fn guarding_if_by_climbing(source_call: Node<'_>) -> Option<(Node<'_>, bool)> {
 }
 
 fn singleton_braced_expression(braced: Node<'_>, expected: Node<'_>) -> bool {
+    only_braced_expression(braced).is_some_and(|expression| expression.id() == expected.id())
+}
+
+/// The expression of a braced expression that holds exactly one.
+fn only_braced_expression(braced: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = braced.walk();
     let mut expressions = braced
         .children_by_field_name("body", &mut cursor)
         .filter(|child| child.is_named());
-    expressions
-        .next()
-        .is_some_and(|expression| expression.id() == expected.id())
-        && expressions.next().is_none()
+    let only = expressions.next()?;
+    expressions.next().is_none().then_some(only)
 }
 
 fn matching_file_exists_path<'tree, 'text>(
