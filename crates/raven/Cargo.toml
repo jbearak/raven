@@ -70,7 +70,7 @@ nu-ansi-term = "0.50"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-xdg = "2.5.2"
+xdg = "3.0.0"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
