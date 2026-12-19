@@ -308,8 +308,8 @@ fn calls_nested_after_a_formal_named_r_are_refused_quickly() {
 /// Recovery from `@next=` repeated is quadratic, and its tree is shallow, so
 /// neither pre-scan nor the depth check refuses it. The budget refuses the
 /// tree only once the parse is done (see `parser_pool::parse_within_budget`),
-/// so the text is kept short: 4,000 repetitions parse in about 0.2 seconds
-/// in a release build.
+/// so the text is kept short: 2,500 repetitions parse in about 0.1 seconds
+/// in a release build, and the whole test takes about 4 in a debug one.
 ///
 /// Before tree-sitter 0.27 this test used `f(if)` repeated 16,000 times,
 /// whose parse the budget stopped early; `raven check` had taken 44 seconds
@@ -318,8 +318,8 @@ fn calls_nested_after_a_formal_named_r_are_refused_quickly() {
 #[test]
 fn parse_past_its_work_budget_is_stopped_quickly() {
     assert_refused_quickly(
-        "@next=".repeat(4_000),
-        "File is too costly to parse (parse work over the limit for a file of 24000 bytes)",
+        "@next=".repeat(2_500),
+        "File is too costly to parse (parse work over the limit for a file of 15000 bytes)",
     );
 }
 
