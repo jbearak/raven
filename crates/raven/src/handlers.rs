@@ -15658,6 +15658,13 @@ fn collect_syntax_errors_inner<'n>(
         // bracket report would name one the text closes.
         let pairs_up = error_brackets_pair_up(node, text);
         let in_paired_scope = !pairs_up && state.in_paired_scope(text);
+        if pairs_up
+            && let Some(parent) = state.bracket_frames.last()
+            && recovered_semicolon(node, parent.node, text)
+            && state.in_recovered_arguments()
+        {
+            return;
+        }
         if in_paired_scope {
             state.enter_recovery_region(node);
             // In such a scope, an ERROR of brackets alone was left over by
@@ -15946,9 +15953,10 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
             // lines below as though inside an open `(`, where a newline
             // doesn't end a statement. They touch a newline or semicolon.
             // Where no region is open, one inside a statement is a fault.
+            let parent = parents.last().map_or(error, |&(parent, _)| parent);
             let own_fault = net != 0
                 || after_last_fault
-                || (region.is_none() && !at_statement_boundary(node, text));
+                || (region.is_none() && !at_statement_boundary(node, parent, text));
             let mut fault = own_fault && !error_tokens_are_only(node, text, b"(){}[], \t\r\n");
             if net > 0 {
                 openers.extend(std::iter::repeat_n(node.start_byte(), net as usize));
@@ -16055,18 +16063,85 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
     }
 }
 
-/// A newline or semicolon on either side bounds a statement. Recovery can
-/// include the semicolon in the ERROR itself, as in `1;` from `q <- 1; r <- 2`.
+/// A newline on either side bounds a statement, as does a separator
+/// that recovery wrapped in the ERROR (see [`recovered_semicolon`]).
 /// A trailing comment runs to the end of the line, whether it follows the
 /// ERROR or is part of it.
-fn at_statement_boundary(node: Node, text: &str) -> bool {
+fn at_statement_boundary(node: Node, parent: Node, text: &str) -> bool {
     let bytes = text.as_bytes();
     let blank = |b: &&u8| matches!(**b, b' ' | b'\t');
     let before = bytes[..node.start_byte()].iter().rev().find(|b| !blank(b));
     let after = bytes[node.end_byte()..].iter().find(|b| !blank(b));
-    matches!(before, None | Some(b'\n' | b';'))
-        || matches!(after, None | Some(b'\n' | b'\r' | b'#' | b';'))
-        || text[node.byte_range()].trim_end().ends_with(';')
+    matches!(before, None | Some(b'\n'))
+        || matches!(after, None | Some(b'\n' | b'\r' | b'#'))
+        || recovered_semicolon(node, parent, text)
+}
+
+/// Recovery under an open `(` can put either side of a statement separator
+/// in an ERROR. Only accept a complete value before the separator. A bare
+/// `;` after an operator, `function;`, and `* 2;` are faults themselves.
+fn recovered_semicolon(node: Node, parent: Node, text: &str) -> bool {
+    // Recovery can even parse a keyword as an identifier, both as the
+    // lhs before `; r` and at the end of an assignment in `1; y <- else;`.
+    let complete_value = |expr: Node| {
+        let end = expr.end_byte();
+        !expr.has_error()
+            && expr.is_named()
+            && !matches!(expr.kind(), "comment" | "comma")
+            && expr
+                .descendant_for_byte_range(end.saturating_sub(1), end)
+                .is_some_and(|last| {
+                    last.kind() != "identifier" || !is_reserved_word(&text[last.byte_range()])
+                })
+    };
+    let raw = &text[node.byte_range()];
+    if let Some(rest) = raw.strip_prefix(';') {
+        // In `f(); y <- 2` the parser can make `f()` the lhs of `<-` with
+        // an ERROR holding `; y` between them. Require exactly that gap,
+        // with no operator between the lhs and the semicolon.
+        return parent.kind() == "binary_operator"
+            && node.child_count() == 2
+            && node.child(1).is_some_and(|name| {
+                name.kind() == "identifier"
+                    && complete_value(name)
+                    && rest.trim_start() == &text[name.byte_range()]
+            })
+            && parent.child_by_field_name("lhs").is_some_and(|lhs| {
+                text.get(lhs.end_byte()..node.start_byte())
+                    .is_some_and(|gap| gap.trim().is_empty())
+                    && complete_value(lhs)
+            });
+    }
+    if !raw.ends_with(';') || parent.kind() == "binary_operator" {
+        return false;
+    }
+
+    // In `1; r <- 2\ns <- 3;` the first number can have no node. Everything
+    // else must be accounted for by complete expressions and single separators.
+    let mut end = node.start_byte();
+    let mut value = false;
+    for child in node.children(&mut node.walk()) {
+        let gap = &text[end..child.start_byte()];
+        if !gap.trim().is_empty() {
+            if end != node.start_byte() || gap.trim().parse::<f64>().is_err() {
+                return false;
+            }
+            value = true;
+        }
+        if child.is_error() && &text[child.byte_range()] == ";" {
+            if !value {
+                return false;
+            }
+            value = false;
+        } else {
+            if !complete_value(child) || (value && !gap.contains('\n')) {
+                return false;
+            }
+            value = true;
+        }
+        end = child.end_byte();
+    }
+    !value && end == node.end_byte()
 }
 
 /// Where to report `fault`, a MISSING token or a nested ERROR in `error`.
@@ -16312,6 +16387,29 @@ impl<'t, 'n> CollectState<'t, 'n> {
             }
         }
         false
+    }
+
+    /// A broken condition can take the enclosing call's closing `)` and
+    /// continue into the next statement. Only ignore its separator when
+    /// the nearest bracketed construct is that call's argument list, with
+    /// an extra closer already reported. A later call can have a genuine
+    /// error of its own, as in `f(1); g(2;3)`.
+    fn in_recovered_arguments(&self) -> bool {
+        self.bracket_frames
+            .iter()
+            .rev()
+            .take(64)
+            .find(|frame| {
+                matches!(
+                    frame.node.kind(),
+                    "arguments" | "parameters" | "braced_expression" | "parenthesized_expression"
+                )
+            })
+            .is_some_and(|frame| {
+                frame.node.kind() == "arguments"
+                    && frame.unclosed < 0
+                    && frame.region.as_ref().is_some_and(|region| region.reported)
+            })
     }
 
     /// Start visiting an error in the paired scope
@@ -17556,26 +17654,55 @@ mod syntax_error_range_tests {
         }
     }
 
-    /// Recovery can include the semicolon in an ERROR below a broken
-    /// condition. Only the operator typo in the last case is a second fault.
+    /// Below a broken condition, recovery can wrap either side of a
+    /// semicolon in an ERROR. Check the exact starts (one-based), including
+    /// faults that recovery puts in the same ERROR as the separator.
     #[test]
     fn semicolon_separated_statements_after_a_broken_condition() {
-        let starts = [
-            "q <- 1; r <- 2\n",
-            "q <- 1; r <- 2\ns <- 3; t <- 4\n",
-            "q <- 1; y <- x + * 2\n",
-        ]
-        .map(|tail| {
-            let code = format!("x <- list(if (a {{1}}), 2)\n{tail}");
-            collect(&code)
+        let starts = |code: &str| {
+            collect(code)
                 .iter()
-                .map(|d| (d.range.start.line, d.range.start.character))
+                .map(|d| (d.range.start.line + 1, d.range.start.character + 1))
                 .collect::<Vec<_>>()
-        });
-        assert_eq!(
-            starts,
-            [vec![(0, 14)], vec![(0, 14)], vec![(0, 14), (1, 15)]]
-        );
+        };
+        let condition = "x <- list(if (a {1}), 2)";
+        let cases: &[(&str, &[(u32, u32)])] = &[
+            ("q <- 1; r <- 2", &[(1, 15)]),
+            ("q <- 1; r <- 2\ns <- 3; t <- 4", &[(1, 15)]),
+            ("q <- 1; y <- x + * 2", &[(1, 15), (2, 16)]),
+            ("q <- ; r <- 2", &[(1, 15), (2, 6)]),
+            ("q <- 1 +; r <- 2", &[(1, 15), (2, 9)]),
+            ("y <- ; q <- 1", &[(1, 15), (2, 6)]),
+            ("y <- x == ; q <- 1", &[(1, 15), (2, 11)]),
+            ("y <- x +; q <- 1", &[(1, 15), (2, 9)]),
+            ("y <- x * ; q <- 1", &[(1, 15), (2, 10)]),
+            ("q <- 1; y <- x * * 2; r <- 2", &[(1, 15), (2, 18)]),
+            ("q <- 1; y <- function; r <- 2", &[(1, 15), (2, 14)]),
+            ("q <- 1;; r <- 2", &[(1, 15), (2, 6)]),
+            ("y <- else; r <- 2", &[(1, 15), (2, 10)]),
+            ("q <- 1; y <- in; r <- 2", &[(1, 15), (2, 6)]),
+            ("q <- f(); r <- 2", &[(1, 15)]),
+            ("q <- \"a\"; r <- 2", &[(1, 15)]),
+            ("q <- TRUE; r <- 2", &[(1, 15)]),
+            ("q <- FALSE; r <- 2", &[(1, 15)]),
+            ("q <- NULL; r <- 2", &[(1, 15)]),
+            ("q <- NA; r <- 2", &[(1, 15)]),
+            ("q <- foo; r <- 2", &[(1, 15)]),
+            ("x <- f(1); y <- g(2)", &[(1, 15)]),
+            ("x <- f(1); y <- g(2;3)", &[(1, 15), (2, 19)]),
+            ("x <- f(1) +; y <- g(2)", &[(1, 15), (2, 12)]),
+            ("q <- 1; y <- ; r <- 2", &[(1, 15), (2, 14)]),
+            ("q <- 1; y <- bad +; r <- 2", &[(1, 15), (2, 19)]),
+            ("library(a); library(b)", &[(1, 15)]),
+            ("f <- function(x) x; y", &[(1, 15)]),
+            ("q <- f(); y <- x + * 2", &[(1, 15), (2, 18)]),
+        ];
+        for &(tail, expected) in cases {
+            let code = format!("{condition}\n{tail}\n");
+            assert_eq!(starts(&code), expected, "{code}");
+        }
+        let body = format!("f <- function() {{\n  {condition}\n  y <- x * ; q <- 1\n}}\n");
+        assert_eq!(starts(&body), [(2, 17), (3, 12)], "{body}");
     }
 
     /// A call missing its commas in one function, an operator typo in the
