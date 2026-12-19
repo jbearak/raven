@@ -4724,13 +4724,15 @@ fn local_call_body<'tree>(
     let function = node.child_by_field_name("function")?;
     match function.kind() {
         "identifier" => {
-            let deferred = !super::binding::is_known_immediate_context(node);
+            // Test the name first: finding the context climbs from the root.
             if node_text(function, text) != "local"
                 || local_defs.contains_key("local")
                 || lexical_bindings
                     .get()
                     .named_local_binding_may_shadow_without_helper_uncertainty(
-                        "local", node, deferred,
+                        "local",
+                        node,
+                        !super::binding::is_known_immediate_context(node),
                     )
             {
                 return None;
@@ -5023,12 +5025,16 @@ fn collect_bare_shiny_deferred_scope_at_node(
         return;
     }
     let name = node_text(function, text);
-    let deferred = !super::binding::is_known_immediate_context(node);
+    // Test the name first: finding the context climbs from the root.
     if !crate::nse::is_shiny_deferred_helper(name)
         || local_defs.contains_key(name)
         || lexical_bindings
             .get()
-            .named_local_binding_may_shadow_without_helper_uncertainty(name, node, deferred)
+            .named_local_binding_may_shadow_without_helper_uncertainty(
+                name,
+                node,
+                !super::binding::is_known_immediate_context(node),
+            )
     {
         return;
     }

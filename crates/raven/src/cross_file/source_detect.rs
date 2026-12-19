@@ -351,12 +351,13 @@ pub(crate) fn detect_source_calls_with_bindings_and_frames<'tree, 'text>(
 ) -> Vec<FramedSource> {
     log::trace!("Starting tree-sitter parsing for source() call detection");
     let mut sources = Vec::new();
+    let root = tree.root_node();
     visit_node(
-        tree.root_node(),
+        root,
         content,
         bindings,
         CaptureEvaluationFrame::Caller,
-        RuntimeFunctionScope::Lexical,
+        SourceWalkPlace::at_root(root),
         true,
         &mut sources,
     );
@@ -405,38 +406,147 @@ fn static_source_events_with_bindings<'tree, 'text>(
         .collect()
 }
 
+/// Where [`visit_node`] is in the tree: the answers its checks at a
+/// `source()` call would otherwise find by climbing the call's ancestors.
+///
+/// Each climb descends from the root, scanning every level's children up to
+/// the node, and tree-sitter 0.27 recovers some malformed files as one root
+/// `ERROR` with a child per token, so a climb per call was quadratic. The walk
+/// derives a child's place from its parent's in [`child`](Self::child). Unit
+/// tests check every answer against the climb.
+#[derive(Clone, Copy)]
+struct SourceWalkPlace<'tree> {
+    scope: WalkFunctionScope,
+    /// [`super::binding::is_known_immediate_context`] of the node.
+    immediate: bool,
+    /// Whether the node provably evaluates in the frame running the file's
+    /// top-level code: every ancestor up to the root is syntax that evaluates
+    /// its operands in place (braces, parentheses, `if`, loops, and
+    /// assignments).
+    ///
+    /// Any call ancestor fails the proof, because a call may evaluate its
+    /// argument in another frame (`local()`, `with()`, a Shiny `observe()`
+    /// body) or not at all. A function definition fails it too. So does a
+    /// binary operator other than an assignment: `%do%` runs its body in
+    /// foreach's frame, and `~` doesn't evaluate. A failed proof leaves
+    /// `local = TRUE` as [`SourceLocality::CurrentFrame`], which the scope
+    /// resolver places in the enclosing function or synthetic frame.
+    in_file_frame: bool,
+    /// The `if` statement this node is the consequence of, directly or as
+    /// the only expression of a braced consequence, with whether that `if`
+    /// is in a known immediate context.
+    guarding_if: GuardingIf<'tree>,
+}
+
+#[derive(Clone, Copy)]
+enum GuardingIf<'tree> {
+    /// A capture's evaluated part, whose ancestors the walk skipped: find
+    /// them by climbing.
+    Unknown,
+    None,
+    /// The node is the `if`'s consequence.
+    Consequence(Node<'tree>, bool),
+    /// The node is a braced consequence of the `if`, so its only
+    /// expression, if it has one, is guarded too.
+    BracedConsequence(Node<'tree>, bool),
+}
+
+impl<'tree> SourceWalkPlace<'tree> {
+    fn at_root(root: Node<'tree>) -> Self {
+        Self {
+            scope: WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
+            immediate: super::binding::is_known_immediate_context(root),
+            in_file_frame: false,
+            guarding_if: GuardingIf::None,
+        }
+    }
+
+    /// A capture's evaluated part, with the capture's `scope`. It is inside
+    /// the capture's call, so it is neither in a known immediate context nor
+    /// in the file's frame.
+    fn capture_part(scope: WalkFunctionScope) -> Self {
+        Self {
+            scope,
+            immediate: false,
+            in_file_frame: false,
+            guarding_if: GuardingIf::Unknown,
+        }
+    }
+
+    /// The place of `child`, a child of `node`, which is at `self`.
+    fn child(self, node: Node<'tree>, child: Node<'tree>, content: &str) -> Self {
+        let immediate = match node.kind() {
+            "program" => true,
+            "braced_expression" | "parenthesized_expression" => self.immediate,
+            _ => false,
+        };
+        let in_file_frame = match node.kind() {
+            "program" => true,
+            "braced_expression"
+            | "parenthesized_expression"
+            | "if_statement"
+            | "for_statement"
+            | "while_statement"
+            | "repeat_statement" => self.in_file_frame,
+            "binary_operator" => self.in_file_frame && is_assignment(node, content),
+            _ => false,
+        };
+        let guarding_if = match (node.kind(), self.guarding_if) {
+            ("if_statement", _)
+                if node
+                    .child_by_field_name("consequence")
+                    .is_some_and(|consequence| consequence.id() == child.id()) =>
+            {
+                if child.kind() == "braced_expression" {
+                    GuardingIf::BracedConsequence(node, self.immediate)
+                } else {
+                    GuardingIf::Consequence(node, self.immediate)
+                }
+            }
+            ("braced_expression", GuardingIf::BracedConsequence(if_node, immediate))
+                if singleton_braced_expression(node, child) =>
+            {
+                GuardingIf::Consequence(if_node, immediate)
+            }
+            _ => GuardingIf::None,
+        };
+        Self {
+            scope: self.scope.enter(node),
+            immediate,
+            in_file_frame,
+            guarding_if,
+        }
+    }
+}
+
 fn visit_node<'tree, 'text>(
     node: Node<'tree>,
     content: &'text str,
     capture_bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
     evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    place: SourceWalkPlace<'tree>,
     scope_orderable: bool,
     sources: &mut Vec<FramedSource>,
 ) {
     if node.kind() == "call" {
-        if let Some(mut source) = try_parse_source_call(
-            node,
-            content,
-            capture_bindings,
-            evaluation_frame,
-            runtime_function_scope,
-        ) {
+        if let Some(mut source) =
+            try_parse_source_call(node, content, capture_bindings, evaluation_frame, place)
+        {
             source.guarded_by_file_exists = source_is_guarded_by_matching_file_exists(
                 node,
                 &source.path,
                 content,
                 capture_bindings,
-                runtime_function_scope,
+                place,
             );
             sources.push(FramedSource {
                 source,
-                runtime_function_scope,
+                runtime_function_scope: place.scope.runtime(),
                 scope_lending: scope_orderable,
             });
         }
         if let Some(capture) = capture_bindings.capturing_call_kind_at(node) {
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = place.scope.for_evaluated_capture_part(node);
             let capture_scope_orderable = scope_orderable
                 && !super::binding::capture_evaluation_order_has_source_inversion_with_effect(
                     node,
@@ -449,7 +559,7 @@ fn visit_node<'tree, 'text>(
                             content,
                             capture_bindings,
                             frame,
-                            captured_runtime_scope,
+                            captured_scope,
                         )
                     },
                 );
@@ -463,7 +573,7 @@ fn visit_node<'tree, 'text>(
                         content,
                         capture_bindings,
                         relative_frame.relative_to(evaluation_frame),
-                        captured_runtime_scope,
+                        SourceWalkPlace::capture_part(captured_scope),
                         capture_scope_orderable,
                         sources,
                     )
@@ -473,18 +583,12 @@ fn visit_node<'tree, 'text>(
         }
     }
 
-    let enters_function = node.kind() == "function_definition";
-    let child_frame = if enters_function {
+    let child_frame = if node.kind() == "function_definition" {
         // Closure creation happens in the surrounding capture frame, while
         // formals, defaults, and the body execute later in the function frame.
         CaptureEvaluationFrame::Caller
     } else {
         evaluation_frame
-    };
-    let child_runtime_scope = if enters_function {
-        runtime_function_scope.enter_function()
-    } else {
-        runtime_function_scope
     };
     for child in node.children(&mut node.walk()) {
         visit_node(
@@ -492,7 +596,7 @@ fn visit_node<'tree, 'text>(
             content,
             capture_bindings,
             child_frame,
-            child_runtime_scope,
+            place.child(node, child, content),
             scope_orderable,
             sources,
         );
@@ -506,12 +610,15 @@ fn visit_node<'tree, 'text>(
 /// so quoted syntax stays inert and nested evaluated capture parts keep their
 /// composed evaluation frames. Function bodies are deferred and therefore do
 /// not affect the current capture timeline.
+///
+/// `scope` is a capture part's, which is explicit, and stays so here: the
+/// search does not enter function definitions.
 fn capture_root_has_global_source_effect<'tree, 'text>(
     node: Node<'tree>,
     content: &'text str,
     capture_bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
     evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    scope: WalkFunctionScope,
 ) -> bool {
     if node.kind() == "function_definition" {
         return false;
@@ -523,7 +630,7 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
             content,
             capture_bindings,
             evaluation_frame,
-            runtime_function_scope,
+            SourceWalkPlace::capture_part(scope),
         )
         .is_some_and(|source| source.locality == SourceLocality::Global)
         {
@@ -531,7 +638,7 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
         }
 
         if let Some(capture) = capture_bindings.capturing_call_kind_at(node) {
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = scope.for_evaluated_capture_part(node);
             let mut found = false;
             super::binding::visit_evaluated_capture_parts(
                 node,
@@ -543,7 +650,7 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
                         content,
                         capture_bindings,
                         relative_frame.relative_to(evaluation_frame),
-                        captured_runtime_scope,
+                        captured_scope,
                     );
                 },
             );
@@ -557,7 +664,7 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
             content,
             capture_bindings,
             evaluation_frame,
-            runtime_function_scope,
+            scope,
         )
     })
 }
@@ -636,8 +743,9 @@ fn try_parse_source_call<'tree, 'text>(
     content: &'text str,
     bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
     evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    place: SourceWalkPlace<'tree>,
 ) -> Option<ForwardSource> {
+    let runtime_function_scope = place.scope.runtime();
     let func_node = node.child_by_field_name("function")?;
     let is_sys_source = classify_source_callee(func_node, content)?;
 
@@ -672,7 +780,13 @@ fn try_parse_source_call<'tree, 'text>(
         return None;
     }
 
-    let deferred_use = !super::binding::is_known_immediate_context(node);
+    #[cfg(test)]
+    assert_eq!(
+        place.immediate,
+        super::binding::is_known_immediate_context(node),
+        "{node:?}"
+    );
+    let deferred_use = !place.immediate;
     let mut alias_is_unshadowed = |name: &str| {
         !bindings
             .get()
@@ -717,8 +831,15 @@ fn try_parse_source_call<'tree, 'text>(
     let locality = if locality == SourceLocality::CurrentFrame
         && evaluation_frame == CaptureEvaluationFrame::Caller
         && runtime_function_scope == RuntimeFunctionScope::Lexical
-        && runs_in_file_frame(node, content)
-    {
+        && {
+            #[cfg(test)]
+            assert_eq!(
+                place.in_file_frame,
+                runs_in_file_frame(node, content),
+                "{node:?}"
+            );
+            place.in_file_frame
+        } {
         SourceLocality::Global
     } else {
         locality
@@ -749,7 +870,7 @@ fn try_parse_source_call<'tree, 'text>(
         explicit_line: false,  // AST-detected sources never have explicit line=N
         directive_line: 0,     // Not applicable for AST-detected sources
         user_line_zero: false, // Not applicable for AST-detected sources
-        is_function_scoped: runtime_function_scope.is_function_scoped_at(node),
+        is_function_scoped: place.scope.is_function_scoped_at(node),
         system_file,
         resolved_uri: None,
         tar_source_ordinal: None,
@@ -769,17 +890,9 @@ pub(crate) fn is_url_source_path(path: &str) -> bool {
         .any(|scheme| path.starts_with(scheme))
 }
 
-/// True when `node` provably evaluates in the frame running the file's
-/// top-level code: every ancestor up to the root is syntax that evaluates its
-/// operands in place (braces, parentheses, `if`, loops, and assignments).
-///
-/// Any call ancestor fails the proof, because a call may evaluate its argument
-/// in another frame (`local()`, `with()`, a Shiny `observe()` body) or not at
-/// all. A function definition fails it too. So does a binary operator other
-/// than an assignment: `%do%` runs its body in foreach's frame, and `~`
-/// doesn't evaluate. A failed proof leaves `local = TRUE` as
-/// [`SourceLocality::CurrentFrame`], which the scope resolver places in the
-/// enclosing function or synthetic frame.
+/// [`SourceWalkPlace::in_file_frame`] by climbing, for tests to check the
+/// walk against.
+#[cfg(test)]
 fn runs_in_file_frame(node: Node, content: &str) -> bool {
     let mut current = node;
     while let Some(parent) = current.parent() {
@@ -792,10 +905,7 @@ fn runs_in_file_frame(node: Node, content: &str) -> bool {
             | "while_statement"
             | "repeat_statement" => {}
             "binary_operator" => {
-                let is_assignment = parent.child_by_field_name("operator").is_some_and(|op| {
-                    matches!(node_text(op, content), "<-" | "<<-" | "=" | "->" | "->>")
-                });
-                if !is_assignment {
+                if !is_assignment(parent, content) {
                     return false;
                 }
             }
@@ -804,6 +914,13 @@ fn runs_in_file_frame(node: Node, content: &str) -> bool {
         current = parent;
     }
     false
+}
+
+/// Whether `binary_operator` is an assignment.
+fn is_assignment(binary_operator: Node, content: &str) -> bool {
+    binary_operator
+        .child_by_field_name("operator")
+        .is_some_and(|op| matches!(node_text(op, content), "<-" | "<<-" | "=" | "->" | "->>"))
 }
 
 /// Recognize the narrow optional-source idiom
@@ -820,11 +937,39 @@ fn source_is_guarded_by_matching_file_exists<'tree, 'text>(
     source_path: &str,
     content: &'text str,
     bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
-    runtime_function_scope: RuntimeFunctionScope,
+    place: SourceWalkPlace<'tree>,
 ) -> bool {
-    let Some(parent) = source_call.parent() else {
+    let guarding_if = match place.guarding_if {
+        GuardingIf::Unknown => guarding_if_by_climbing(source_call),
+        GuardingIf::Consequence(if_node, immediate) => Some((if_node, immediate)),
+        GuardingIf::None | GuardingIf::BracedConsequence(..) => None,
+    };
+    #[cfg(test)]
+    assert_eq!(
+        guarding_if.map(|(if_node, immediate)| (if_node.id(), immediate)),
+        guarding_if_by_climbing(source_call).map(|(if_node, immediate)| (if_node.id(), immediate)),
+        "{source_call:?}"
+    );
+    let Some((if_node, if_immediate)) = guarding_if else {
         return false;
     };
+
+    if if_node.has_error() {
+        return false;
+    }
+    let Some(condition) = if_node.child_by_field_name("condition") else {
+        return false;
+    };
+    let deferred_use = place.scope.is_function_scoped_at(condition) || !if_immediate;
+    matching_file_exists_path(condition, content, bindings, deferred_use)
+        .is_some_and(|guarded_path| guarded_path == source_path)
+}
+
+/// The `if` statement `source_call` is the consequence of, directly or as
+/// the only expression of a braced consequence, with whether the `if` is in
+/// a known immediate context, found by climbing.
+fn guarding_if_by_climbing(source_call: Node<'_>) -> Option<(Node<'_>, bool)> {
+    let parent = source_call.parent()?;
     let if_node = if parent.kind() == "if_statement"
         && parent
             .child_by_field_name("consequence")
@@ -842,19 +987,9 @@ fn source_is_guarded_by_matching_file_exists<'tree, 'text>(
     {
         parent.parent().expect("parent checked above")
     } else {
-        return false;
+        return None;
     };
-
-    if if_node.has_error() {
-        return false;
-    }
-    let Some(condition) = if_node.child_by_field_name("condition") else {
-        return false;
-    };
-    let deferred_use = runtime_function_scope.is_function_scoped_at(condition)
-        || !super::binding::is_known_immediate_context(if_node);
-    matching_file_exists_path(condition, content, bindings, deferred_use)
-        .is_some_and(|guarded_path| guarded_path == source_path)
+    Some((if_node, super::binding::is_known_immediate_context(if_node)))
 }
 
 fn singleton_braced_expression(braced: Node<'_>, expected: Node<'_>) -> bool {

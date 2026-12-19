@@ -2135,7 +2135,9 @@ fn budget_check_30000_recovered_assignments_after_a_package_vector() {
 /// calls make `raven check` list every identifier to find any used before
 /// the file that defines it is sourced, and the root `ERROR` holds them all.
 /// Each identifier's checks found its ancestors by descending from the root,
-/// so check took 36 seconds; the walk now keeps the ancestors as it goes.
+/// so check took 35 seconds; the walk now keeps the ancestors as it goes,
+/// and it takes 7. The budget stays under a third of 35 so that it fails
+/// that time with CI's factor of 3.
 #[test]
 fn budget_check_30000_recovered_source_calls() {
     let (elapsed, report) = check_one_file(
@@ -2146,7 +2148,34 @@ fn budget_check_30000_recovered_source_calls() {
         report.contains("error: R code could not be parsed here [syntax-error]"),
         "{report}"
     );
-    assert_within_budget("check_30000_recovered_source_calls", elapsed, 15000);
+    assert_within_budget("check_30000_recovered_source_calls", elapsed, 10000);
+}
+
+/// 30,000 lines alternating `x <- list(if (a {1}), 2)` with a top-level
+/// `source()` call: plain, with `local = TRUE`, and guarded by
+/// `if (file.exists())`. tree-sitter 0.27 recovers the file as one root
+/// `ERROR`. Each call's checks climbed from the root to find its function,
+/// whether it runs in order at the top level or in the file's frame, and the
+/// guarding `if`; the use-before-source check climbed at each identifier for
+/// a default parameter, and the `local()` block search at every call. Each
+/// climb scans the root's children up to the node, so `raven check` took 52
+/// seconds where tree-sitter 0.26 took 5. The walks now pass those answers
+/// down.
+#[test]
+fn budget_check_15000_recovered_top_level_source_calls() {
+    let unit = "x <- list(if (a {1}), 2)\nsource(\"b.R\")\n\
+                x <- list(if (a {1}), 2)\nsource(\"b.R\", local = TRUE)\n\
+                x <- list(if (a {1}), 2)\nif (file.exists(\"b.R\")) source(\"b.R\")\n";
+    let (elapsed, report) = check_one_file("calls.R", &unit.repeat(5_000));
+    assert!(
+        report.contains("error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget(
+        "check_15000_recovered_top_level_source_calls",
+        elapsed,
+        12000,
+    );
 }
 
 /// `raven parse` on the same file as `budget_check_128000_recovered_calls`.

@@ -9708,7 +9708,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     // Collect usages and sort by document order so the ScopeStream cursor
     // advances monotonically. tree-sitter's `walk()` typically yields
     // nodes in document order; the sort is a defensive guarantee.
-    let mut usages: Vec<(String, u32, u32, Node)> = Vec::new();
+    let mut usages: Vec<IdentifierUsage> = Vec::new();
     let mut utf16 = Utf16Cursor::new(text);
     collect_identifier_usages_utf16(
         node,
@@ -9718,7 +9718,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         &FormalNames::default(),
         &mut usages,
     );
-    usages.sort_by_key(|(_, l, c, _)| (*l, *c));
+    usages.sort_by_key(|(_, l, c, _, _)| (*l, *c));
 
     // Pre-compute the names of test-attached packages (testthat under
     // `tests/testthat/`) for this URI so the per-usage loop below can
@@ -9742,9 +9742,9 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         .unwrap();
     let mut first_use = HashMap::new();
     let mut defaults = HashSet::new();
-    for (name, line, col, node) in &usages {
+    for (name, line, col, _, in_default) in &usages {
         first_use.entry(name.as_str()).or_insert((*line, *col));
-        if (*line, *col) < last_source && containing_default_parameter(*node).is_some() {
+        if (*line, *col) < last_source && *in_default {
             defaults.insert(name.as_str());
         }
     }
@@ -9796,7 +9796,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
             lookups.push(((source.line, source.column), name, Lookup::Before(i)));
         }
     }
-    for (i, (name, line, col, _)) in usages.iter().enumerate() {
+    for (i, (name, line, col, _, _)) in usages.iter().enumerate() {
         if providers.contains_key(name.as_str()) {
             lookups.push(((*line, *col), name.as_str(), Lookup::Usage(i)));
         }
@@ -9850,7 +9850,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         }
     });
 
-    for (idx, (name, usage_line, usage_col, usage_node)) in usages.iter().enumerate() {
+    for (idx, (name, usage_line, usage_col, usage_node, in_default)) in usages.iter().enumerate() {
         if idx & 63 == 0 && (cancel.is_cancelled() || snapshot.scope_truncated()) {
             return;
         }
@@ -9885,7 +9885,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         // candidate source must own the binding that survives at EOF. Nested
         // closures inside defaults are excluded by `containing_default_parameter`
         // and therefore follow the ordinary late-bound function path.
-        let default_expression = containing_default_parameter(*usage_node).is_some();
+        let default_expression = *in_default;
         let default_body_binding =
             default_expression && default_body_binding_precedes_force(*usage_node, text, name);
         let in_scope = visible[idx];
@@ -12334,6 +12334,11 @@ fn parameter_node_name<'a>(node: Node<'a>, text: &'a str) -> Option<&'a str> {
     }
 }
 
+/// An identifier use found by [`collect_identifier_usages_utf16`]: its name,
+/// line, UTF-16 column, node, and whether it is in a default parameter's
+/// expression ([`containing_default_parameter`]).
+type IdentifierUsage<'a> = (String, u32, u32, Node<'a>, bool);
+
 /// Collect identifier usages with UTF-16 column positions for the
 /// use-before-source diagnostic pipeline. Skips universal structural
 /// non-references via `is_structural_non_reference`, formal references inside
@@ -12349,7 +12354,7 @@ fn collect_identifier_usages_utf16<'a, 't>(
     line_starts: &[usize],
     utf16: &mut Utf16Cursor<'t>,
     formals: &FormalNames,
-    usages: &mut Vec<(String, u32, u32, Node<'a>)>,
+    usages: &mut Vec<IdentifierUsage<'a>>,
 ) {
     let mut ancestors: Vec<Node<'a>> = crate::parser_pool::ancestors(node).collect();
     ancestors.reverse();
@@ -12377,7 +12382,7 @@ fn collect_identifier_usages_utf16_under<'a, 't>(
     line_starts: &[usize],
     utf16: &mut Utf16Cursor<'t>,
     formals: &FormalNames,
-    usages: &mut Vec<(String, u32, u32, Node<'a>)>,
+    usages: &mut Vec<IdentifierUsage<'a>>,
 ) {
     // O(1) line text lookup from pre-computed offsets
     let get_line = |row: usize| -> &'t str {
@@ -12430,7 +12435,8 @@ fn collect_identifier_usages_utf16_under<'a, 't>(
         let line = node.start_position().row as u32;
         let line_text = get_line(node.start_position().row);
         let col = utf16.column(line_text, node.start_position().column);
-        usages.push((name, line, col, node));
+        let in_default = containing_default_parameter_in(identifier).is_some();
+        usages.push((name, line, col, node, in_default));
         return;
     }
 
@@ -73669,7 +73675,7 @@ source(\"helpers.R\")
         let line_starts: Vec<usize> = std::iter::once(0)
             .chain(code.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        let mut usages: Vec<(String, u32, u32, tree_sitter::Node)> = Vec::new();
+        let mut usages: Vec<crate::handlers::IdentifierUsage> = Vec::new();
         collect_identifier_usages_utf16(
             tree.root_node(),
             code,
@@ -73679,7 +73685,7 @@ source(\"helpers.R\")
             &mut usages,
         );
 
-        let names: Vec<&str> = usages.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        let names: Vec<&str> = usages.iter().map(|(n, ..)| n.as_str()).collect();
         assert!(
             !names.contains(&"x"),
             "RHS target of `1 -> x` must be skipped (mirrors collect_usages_with_context). \
@@ -73714,7 +73720,7 @@ source(\"helpers.R\")
         let line_starts: Vec<usize> = std::iter::once(0)
             .chain(code.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        let mut usages: Vec<(String, u32, u32, tree_sitter::Node)> = Vec::new();
+        let mut usages: Vec<crate::handlers::IdentifierUsage> = Vec::new();
         collect_identifier_usages_utf16(
             tree.root_node(),
             code,
@@ -73724,7 +73730,7 @@ source(\"helpers.R\")
             &mut usages,
         );
 
-        let names: Vec<&str> = usages.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        let names: Vec<&str> = usages.iter().map(|(n, ..)| n.as_str()).collect();
         assert!(
             !names.contains(&"value"),
             "default of a defused formal must be exempt. Collected: {names:?}"
