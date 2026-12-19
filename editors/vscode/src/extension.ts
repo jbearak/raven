@@ -9,6 +9,7 @@ import {
 } from 'vscode-languageclient/node';
 import { activateHelpViewer, wrapHoverWithHelpTrust } from './help';
 import { registerAutoCloseFix } from './autoCloseFix';
+import { forwardServerOutputLines } from './server-stdio';
 import { registerScaffoldCommands, renderRavenToml } from './scaffold';
 import {
     getInitializationOptions as buildInitializationOptions,
@@ -200,9 +201,10 @@ function sendDocumentIndentUnitsNotification() {
 function sendActivityNotification() {
     const diagnosticUris = diagnosticResourceUris();
 
-    // vscode-languageclient keeps this collection across automatic crash
-    // restarts. Prune it even while the server is down so a tab closed during
-    // downtime cannot leave stale Problems behind.
+    // Runs before the isRunning guard below. Since vscode-languageclient 12
+    // the collection is disposed whenever the server stops, crashes included,
+    // and reads as undefined until the next start, so this prunes only a
+    // collection the current server lifetime filled.
     clearIneligibleDiagnostics(client?.diagnostics, diagnosticUris);
 
     // Same guard as sendDocumentIndentUnitsNotification: editor-activity
@@ -319,8 +321,9 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
         options: { env: buildRustLogEnv() },
     };
 
-    // Create output channel for server logs
-    const outputChannel = vscode.window.createOutputChannel('Raven');
+    // Create output channel for server logs. vscode-languageclient 12 writes
+    // through the LogOutputChannel API, so a plain channel would throw.
+    const outputChannel = vscode.window.createOutputChannel('Raven', { log: true });
 
     const clientOptions: LanguageClientOptions = {
         // Every server language, saved or untitled (`SERVER_LANGUAGE_IDS` in
@@ -345,6 +348,10 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
             ],
         },
         outputChannel: outputChannel,
+        stdioOptions: {
+            stdout: forwardServerOutputLines,
+            stderr: forwardServerOutputLines,
+        },
         initializationOptions: getInitializationOptions,
         middleware: {
             provideHover: (document, position, token, next) =>

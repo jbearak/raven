@@ -3,7 +3,7 @@
  *
  * `WebviewPanel.iconPath` only began honoring a `ThemeIcon` (codicon) at
  * runtime in **VSCode 1.110** (microsoft/vscode#282608, finalized Feb 2026).
- * Raven targets `engines.vscode: ^1.82.0`, and on older hosts the *only* way
+ * Raven targets `engines.vscode: ^1.91.0`, and on older hosts the *only* way
  * to set a custom tab icon is an image-file `Uri` — which we deliberately do
  * not ship. So the icon is gated on the running VSCode version: on 1.110+ the
  * panel gets its codicon; on older hosts `iconPath` is left unset and the tab
@@ -23,7 +23,7 @@ const THEME_ICON_TAB_MIN = { major: 1, minor: 110 } as const;
 /**
  * Locally-widened view of `WebviewPanel.iconPath`.
  *
- * `@types/vscode` is pinned to the `engines.vscode` floor (1.82), whose
+ * `@types/vscode` is pinned to the `engines.vscode` floor (1.91), whose
  * `iconPath` is typed `Uri | { light; dark }` only — assigning a `ThemeIcon`
  * to it would not type-check, even though VSCode >= 1.110 accepts one at
  * runtime. A `WebviewPanel` is structurally assignable to this interface (its
