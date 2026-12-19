@@ -15930,28 +15930,28 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
             // The `},` of `tryCatch({ ... }, error = ...)`, stranded, is no
             // fault of its own.
             let net = error_bracket_net(node, text);
-            // One that pairs its own brackets is a fault inside a bracketed
-            // construct opened after the last fault, a function parsed
-            // whole; elsewhere recovery from a fault above leaves such
-            // ERRORs, reading the lines below as though inside an open `(`.
-            let own_fault = if net == 0 {
-                bracketed
-                    .last()
-                    .is_some_and(|&opened| !before_last_fault(&firsts, opened))
-            } else {
-                true
-            };
+            // Whether the ERROR is inside a bracketed construct the tree
+            // parsed whole and opened after the last fault, a function
+            // parsed whole, which recovery from that fault did not reach.
+            let after_last_fault = bracketed
+                .last()
+                .is_some_and(|&opened| !before_last_fault(&firsts, opened));
+            // One that pairs its own brackets is a fault only there;
+            // elsewhere recovery from a fault above leaves such ERRORs,
+            // reading the lines below as though inside an open `(`.
+            let own_fault = net != 0 || after_last_fault;
             let mut fault = own_fault && !error_tokens_are_only(node, text, b"(){}[], \t\r\n");
             if net > 0 {
                 openers.extend(std::iter::repeat_n(node.start_byte(), net as usize));
             }
             for _ in 0..(-net).max(0) {
-                // Nor is one that closes a construct opened before the last
-                // fault, as recovery from that fault strands the `}` of
-                // the block it is in.
+                // Nor, elsewhere, is one that closes a construct opened
+                // before the last fault, as recovery from that fault
+                // strands the `}` of the block it is in.
                 if openers
                     .pop()
                     .is_some_and(|opened| before_last_fault(&firsts, opened))
+                    && !after_last_fault
                 {
                     fault = false;
                 }
