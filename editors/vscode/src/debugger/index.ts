@@ -845,7 +845,7 @@ const configuration_provider: vscode.DebugConfigurationProvider = {
 /**
  * A launch is about to get its session: VS Code calls this after the
  * launch's `preLaunchTask` has run (debugService.ts `createSession`; the
- * same order in VS Code 1.82, the oldest supported, and today), which can be
+ * same order from VS Code 1.82 to today), which can be
  * long after the launch resolved and claimed its console.
  *
  * A claim lasts `LAUNCH_CLAIM_MS`, because VS Code doesn't say when a
@@ -1083,10 +1083,9 @@ export function register_debugger(context: vscode.ExtensionContext): void {
                     );
                     return;
                 }
-                // `activeStackItem` (VS Code 1.90+) is newer than the API
-                // version this extension compiles against; read it if present.
-                const dbg = vscode.debug as unknown as { activeStackItem?: { frameId?: number } };
-                const frameId = dbg.activeStackItem?.frameId;
+                // Only a focused stack frame has a frameId; a focused thread has none.
+                const item = vscode.debug.activeStackItem;
+                const frameId = item && 'frameId' in item ? item.frameId : undefined;
                 try {
                     await session.customRequest('evaluate', { expression: `View(${expr})`, frameId, context: 'repl' });
                 } catch (e) {

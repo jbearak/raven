@@ -9,6 +9,7 @@ import {
 } from 'vscode-languageclient/node';
 import { activateHelpViewer, wrapHoverWithHelpTrust } from './help';
 import { registerAutoCloseFix } from './autoCloseFix';
+import { forwardServerOutputLines } from './server-stdio';
 import { registerScaffoldCommands, renderRavenToml } from './scaffold';
 import {
     getInitializationOptions as buildInitializationOptions,
@@ -200,10 +201,13 @@ function sendDocumentIndentUnitsNotification() {
 function sendActivityNotification() {
     const diagnosticUris = diagnosticResourceUris();
 
-    // vscode-languageclient keeps this collection across automatic crash
-    // restarts. Prune it even while the server is down so a tab closed during
-    // downtime cannot leave stale Problems behind.
-    clearIneligibleDiagnostics(client?.diagnostics, diagnosticUris);
+    // Since vscode-languageclient 12 the collection is disposed whenever the
+    // server stops, crashes included, and is created again on first access,
+    // so only a running server's collection is read (and pruned) here.
+    clearIneligibleDiagnostics(
+        client?.isRunning() ? client.diagnostics : undefined,
+        diagnosticUris,
+    );
 
     // Same guard as sendDocumentIndentUnitsNotification: editor-activity
     // listeners can fire before the client starts (or when it never did),
@@ -319,8 +323,9 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
         options: { env: buildRustLogEnv() },
     };
 
-    // Create output channel for server logs
-    const outputChannel = vscode.window.createOutputChannel('Raven');
+    // Create output channel for server logs. vscode-languageclient 12 writes
+    // through the LogOutputChannel API, so a plain channel would throw.
+    const outputChannel = vscode.window.createOutputChannel('Raven', { log: true });
 
     const clientOptions: LanguageClientOptions = {
         // Every server language, saved or untitled (`SERVER_LANGUAGE_IDS` in
@@ -345,6 +350,10 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
             ],
         },
         outputChannel: outputChannel,
+        stdioOptions: {
+            stdout: forwardServerOutputLines,
+            stderr: forwardServerOutputLines,
+        },
         initializationOptions: getInitializationOptions,
         middleware: {
             provideHover: (document, position, token, next) =>
@@ -446,7 +455,7 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
         const detail = configuredPath
             ? `Raven LSP cannot start: configured raven.server.path "${serverPath}" is not a usable binary (${binaryCheck.reason}). Update raven.server.path or clear it to use the bundled binary.`
             : `Raven LSP cannot start: bundled binary at "${serverPath}" is unusable (${binaryCheck.reason}). Build it with "cargo build --release -p raven" and re-bundle the extension, or set raven.server.path to a built binary.`;
-        outputChannel.appendLine(detail);
+        outputChannel.error(detail);
         void vscode.window.showErrorMessage(detail);
     }
 

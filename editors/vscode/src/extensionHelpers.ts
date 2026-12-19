@@ -156,10 +156,11 @@ export function diagnosticResourceUris(
 }
 
 /**
- * Remove diagnostics retained for resources outside the current editor-owned
- * set. vscode-languageclient deliberately reuses its push-diagnostic
- * collection after an automatic server restart, so server-side clearing alone
- * cannot reconcile tabs that changed while the server was unavailable.
+ * Remove diagnostics for resources outside the current editor-owned set from
+ * the running server's push-diagnostic collection. vscode-languageclient 12
+ * disposes that collection whenever the server stops, so after a restart this
+ * reconciles diagnostics the new server published before it learned the
+ * current set.
  */
 export function clearIneligibleDiagnostics(
     collection: vscode.DiagnosticCollection | undefined,

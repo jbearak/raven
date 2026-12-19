@@ -23,7 +23,7 @@
     "url": "https://github.com/jbearak/raven"
   },
   "engines": {
-    "vscode": "^1.82.0"
+    "vscode": "^1.91.0"
   },
   "categories": [
     "Programming Languages"
@@ -2696,7 +2696,7 @@
     "markdown-it": "^14.3.3",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "vscode-languageclient": "^9.0.1",
+    "vscode-languageclient": "^12.0.0",
     "vscode-oniguruma": "^2.0.1",
     "vscode-textmate": "^9.4.1"
   },
@@ -2720,7 +2720,7 @@
     "@types/node": "^26.6.11",
     "@types/react": "^18.3.11",
     "@types/react-dom": "^18.3.1",
-    "@types/vscode": "^1.82.0",
+    "@types/vscode": "^1.91.0",
     "@vscode/test-cli": "^0.0.16",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
