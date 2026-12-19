@@ -2170,6 +2170,22 @@ fn budget_parse_128000_recovered_calls() {
     assert_within_budget("parse_128000_recovered_calls", elapsed, 8000);
 }
 
+/// `raven parse` on `f(if)}` repeated 48,000 times on one line: one root
+/// `ERROR` with a syntax error per repetition. Converting each error's
+/// position back to a byte offset counted UTF-16 units from the line's
+/// start, and each statement scanned every error's span, so this took 34
+/// seconds.
+#[test]
+fn budget_parse_48000_errors_on_one_line() {
+    let (elapsed, json) = run_on_one_file(&["parse"], "calls.R", &"f(if)}".repeat(48_000));
+    assert!(
+        json.matches(r#""message":"Missing opening `{`""#).count() > 10_000,
+        "{}",
+        &json[..json.len().min(2000)]
+    );
+    assert_within_budget("parse_48000_errors_on_one_line", elapsed, 8000);
+}
+
 /// 100,000 comment lines. Classifying each comment for `# raven: ignore`
 /// looked its line up with `lines().nth(row)`, and the `#' @export` check for
 /// box modules scanned back over every earlier comment, so `raven check` took

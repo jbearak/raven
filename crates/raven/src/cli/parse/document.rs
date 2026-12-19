@@ -226,6 +226,28 @@ impl Utf16Prefixes {
         let (byte, units) = self.marks[offset / Self::STRIDE];
         units + text[byte..offset].encode_utf16().count()
     }
+
+    /// The first char boundary in `text[from..to]` with at least `units`
+    /// UTF-16 units before it, or `to` if none: the inverse of
+    /// [`before`](Self::before), scanning from the nearest mark.
+    pub(super) fn offset_of(&self, text: &str, units: usize, from: usize, to: usize) -> usize {
+        // The last mark at or before `from`, or the last with fewer units
+        // than `units` before `to`, whichever is later.
+        let first = from / Self::STRIDE;
+        let last = to / Self::STRIDE;
+        let k = first + self.marks[first..=last].partition_point(|&(_, u)| u < units);
+        let (mut byte, mut counted) = self.marks[k.saturating_sub(1).max(first)];
+        if byte < from {
+            (byte, counted) = (from, self.before(text, from));
+        }
+        for (index, ch) in text[byte..to].char_indices() {
+            if counted >= units {
+                return byte + index;
+            }
+            counted += ch.len_utf16();
+        }
+        to
+    }
 }
 
 impl<'a> LineIndex<'a> {
@@ -277,14 +299,8 @@ impl<'a> LineIndex<'a> {
             return self.text.len();
         };
         let end = self.line_end(line);
-        let mut units = 0;
-        for (index, ch) in self.text[start..end].char_indices() {
-            if units >= position.character as usize {
-                return start + index;
-            }
-            units += ch.len_utf16();
-        }
-        end
+        let units = self.utf16.before(self.text, start) + position.character as usize;
+        self.utf16.offset_of(self.text, units, start, end)
     }
 
     /// The byte offset where `line` starts.
@@ -294,9 +310,17 @@ impl<'a> LineIndex<'a> {
 
     /// The byte offset where `line`'s characters end, before its line ending.
     pub(crate) fn line_end(&self, line: usize) -> usize {
-        let start = self.starts[line];
-        let rest = &self.text[start..];
-        start + rest.find(['\r', '\n']).unwrap_or(rest.len())
+        // A line holds no `\r` or `\n` but its ending, which the next line
+        // starts after; the last line has none.
+        let Some(&next) = self.starts.get(line + 1) else {
+            return self.text.len();
+        };
+        let bytes = self.text.as_bytes();
+        if bytes[next - 1] == b'\n' && next >= self.starts[line] + 2 && bytes[next - 2] == b'\r' {
+            next - 2
+        } else {
+            next - 1
+        }
     }
 
     /// The range of `line`'s characters, without its line ending.

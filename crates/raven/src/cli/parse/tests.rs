@@ -327,6 +327,49 @@ fn lf_and_crlf_ranges_slice_to_text_and_comments_appear_once() {
     }
 }
 
+/// `LineIndex::offset` and `line_end` agree with counting from the line's
+/// start, on lines longer than a UTF-16 mark's stride, with characters of
+/// one to four bytes, every line ending, and positions past a line's end.
+#[test]
+fn line_index_offsets_match_counting_from_the_line_start() {
+    let long: String = "aé€😀".repeat(200);
+    let text = format!("{long}\n\r\n{long}\r{long}\r\nx\n\n{long}");
+    let lines = document::LineIndex::new(&text);
+    let mut starts = vec![0];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' || (b == b'\r' && text.as_bytes().get(i + 1) != Some(&b'\n')) {
+            starts.push(i + 1);
+        }
+    }
+    for (line, &start) in starts.iter().enumerate() {
+        let rest = &text[start..];
+        let end = start + rest.find(['\r', '\n']).unwrap_or(rest.len());
+        assert_eq!(lines.line_end(line), end, "line {line}");
+        let width = text[start..end].encode_utf16().count();
+        for character in 0..=width + 2 {
+            let mut units = 0;
+            let mut expected = end;
+            for (index, ch) in text[start..end].char_indices() {
+                if units >= character {
+                    expected = start + index;
+                    break;
+                }
+                units += ch.len_utf16();
+            }
+            let position = document::Position {
+                line: line as u32,
+                character: character as u32,
+            };
+            assert_eq!(lines.offset(position), expected, "{line}:{character}");
+        }
+    }
+    let past = document::Position {
+        line: starts.len() as u32,
+        character: 0,
+    };
+    assert_eq!(lines.offset(past), text.len());
+}
+
 trait Text {
     fn text(&self) -> &str;
 }
