@@ -2693,7 +2693,7 @@
     "dompurify": "3.5.1",
     "js-yaml": "^4.3.2",
     "jsonc-parser": "^3.3.1",
-    "markdown-it": "^14.3.3",
+    "markdown-it": "^15.1.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "vscode-languageclient": "^12.0.0",
