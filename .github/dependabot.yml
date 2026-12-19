@@ -40,3 +40,16 @@ updates:
       # Tracks engines.vscode; vsce refuses @types/vscode newer than the
       # engine, so it moves only with the engine.
       - dependency-name: "@types/vscode"
+      # js-yaml 5's parser rejects indentation that 4.x and R accept, and 5
+      # adds nothing Raven uses (#961). 4.x patches still arrive.
+      - dependency-name: "js-yaml"
+        update-types: ["version-update:semver-major"]
+      # @glideapps/glide-data-grid 6.0.3 allows React 18 or older (#957).
+      - dependency-name: "react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react-dom"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react-dom"
+        update-types: ["version-update:semver-major"]
