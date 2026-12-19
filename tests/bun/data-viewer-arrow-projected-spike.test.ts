@@ -1,4 +1,4 @@
-// F2 spike: pins the apache-arrow 21.1.0 surface the projected reader
+// F2 spike: pins the apache-arrow 21.2.0 surface the projected reader
 // (editors/vscode/src/data-viewer/arrow-reader.ts, arrow-ipc.ts) builds on,
 // against files written by the real `View()` writer when R + arrow are
 // available, and equivalent JS-written files otherwise. It demonstrates:
@@ -144,11 +144,11 @@ function syncReader(): any {
     return r;
 }
 
-describe('F2 spike (apache-arrow 21.1.0)', () => {
+describe('F2 spike (apache-arrow 21.2.0)', () => {
     test('apache-arrow is the pinned version', () => {
         const pkg = JSON.parse(readFileSync(
             join(import.meta.dir, '../../editors/vscode/node_modules/apache-arrow/package.json'), 'utf8'));
-        expect(pkg.version).toBe('21.1.0');
+        expect(pkg.version).toBe('21.2.0');
     });
 
     test('1. footer blocks and message framing', () => {
