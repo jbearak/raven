@@ -412,8 +412,9 @@ fn static_source_events_with_bindings<'tree, 'text>(
 /// Each climb descends from the root, scanning every level's children up to
 /// the node, and tree-sitter 0.27 recovers some malformed files as one root
 /// `ERROR` with a child per token, so a climb per call was quadratic. The walk
-/// derives a child's place from its parent's in [`child`](Self::child). Unit
-/// tests check every answer against the climb.
+/// derives a node's children's places from its own in
+/// [`children`](Self::children). Unit tests check every answer against the
+/// climb.
 #[derive(Clone, Copy)]
 struct SourceWalkPlace<'tree> {
     scope: WalkFunctionScope,
