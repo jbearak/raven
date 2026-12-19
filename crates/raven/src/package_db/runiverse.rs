@@ -162,7 +162,7 @@ pub fn parse_runiverse_dbdump(bytes: &[u8]) -> anyhow::Result<Vec<PackageRecord>
                 ));
             }
         };
-        match bson::from_document::<RUniversePackage>(doc) {
+        match bson::deserialize_from_document::<RUniversePackage>(doc) {
             Ok(pkg) => records.push(record_from_runiverse(pkg)),
             Err(e) => log::warn!("skipping unparseable dbdump record: {}", e),
         }
