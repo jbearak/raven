@@ -168,9 +168,13 @@ impl Builder<'_> {
     /// runs on to where recovery picked up again, which can be the end of the
     /// file.
     fn parses(&self, node: TsNode<'_>) -> bool {
-        let inside: Vec<usize> = self
+        // The spans are sorted, so those starting in `node` are adjacent.
+        let first = self
             .error_spans
+            .partition_point(|&(start, _)| start < node.start_byte());
+        let inside: Vec<usize> = self.error_spans[first..]
             .iter()
+            .take_while(|&&(start, _)| start <= node.end_byte())
             .filter(|&&(start, end)| {
                 node.start_byte() <= start
                     && (start < node.end_byte() || (start == end && start == node.end_byte()))

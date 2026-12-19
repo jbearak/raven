@@ -98,11 +98,11 @@ fn shape_fingerprint(node: Node<'_>, output: &mut String) {
     .expect("write shape");
     for index in 0..node.child_count() {
         output.push(' ');
-        if let Some(field) = node.field_name_for_child(index as u32) {
+        if let Some(field) = node.field_name_for_child(index) {
             output.push_str(field);
             output.push('=');
         }
-        shape_fingerprint(node.child(index as u32).expect("child exists"), output);
+        shape_fingerprint(node.child(index).expect("child exists"), output);
     }
     output.push(')');
 }
@@ -477,12 +477,12 @@ fn assert_nodes_identical(incremental: Node<'_>, fresh: Node<'_>) {
     assert_eq!(incremental.child_count(), fresh.child_count());
     for index in 0..incremental.child_count() {
         assert_eq!(
-            incremental.field_name_for_child(index as u32),
-            fresh.field_name_for_child(index as u32)
+            incremental.field_name_for_child(index),
+            fresh.field_name_for_child(index)
         );
         assert_nodes_identical(
-            incremental.child(index as u32).expect("incremental child"),
-            fresh.child(index as u32).expect("fresh child"),
+            incremental.child(index).expect("incremental child"),
+            fresh.child(index).expect("fresh child"),
         );
     }
 }

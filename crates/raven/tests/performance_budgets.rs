@@ -2046,6 +2046,12 @@ fn budget_excluded_buffer_with_20000_directives_to_one_helper() {
 /// with package loading off, so the time does not depend on whether R is
 /// installed. Returns the elapsed time and the text report.
 fn check_one_file(name: &str, code: &str) -> (Duration, String) {
+    run_on_one_file(&["check", "--no-color"], name, code)
+}
+
+/// `raven` with `args` and then `name`, on a file `name` holding `code`, as
+/// [`check_one_file`] runs `check`.
+fn run_on_one_file(args: &[&str], name: &str, code: &str) -> (Duration, String) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(name), code).unwrap();
     std::fs::write(
@@ -2056,12 +2062,173 @@ fn check_one_file(name: &str, code: &str) -> (Duration, String) {
     let start = Instant::now();
     let output = std::process::Command::new(raven_bin())
         .current_dir(dir.path())
-        .args(["check", "--no-color", name])
+        .args(args)
+        .arg(name)
         .output()
         .unwrap();
     let elapsed = start.elapsed();
     assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
     (elapsed, String::from_utf8(output.stdout).unwrap())
+}
+
+/// `f(if)` repeated 128,000 times. tree-sitter 0.27 recovers from it in
+/// linear time, as one `ERROR` node with about 500,000 children, so the file
+/// is no longer refused as too costly to parse. Walking the children with
+/// `node.child(i)`, which starts from the first child each time, was
+/// quadratic: at half this size, `raven check` took 8 seconds, and about 1.5
+/// with a cursor. The syntax error must still be reported, so the file is
+/// really analysed.
+#[test]
+fn budget_check_128000_recovered_calls() {
+    let (elapsed, report) = check_one_file("calls.R", &"f(if)".repeat(128_000));
+    assert!(
+        report.contains("calls.R:1:3 error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget("check_128000_recovered_calls", elapsed, 8000);
+}
+
+/// `x <- list(if (a {1}), 2)` on 30,000 lines. tree-sitter 0.27 recovers it
+/// as one root `ERROR` with a child per token. The walks that find
+/// `library()` and targets calls asked, at every call, which function
+/// encloses it, and the NSE fact walk asked each assignment for its parent.
+/// Finding a node's ancestors scans the root's children up to it, so
+/// `raven check` took 53 seconds where tree-sitter 0.26's parse took 4. The
+/// walks now pass those answers down.
+#[test]
+fn budget_check_30000_recovered_assignments() {
+    let (elapsed, report) = check_one_file("calls.R", &"x <- list(if (a {1}), 2)\n".repeat(30_000));
+    assert!(
+        report.contains("error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget("check_30000_recovered_assignments", elapsed, 8000);
+}
+
+/// The same 30,000 lines after a package vector that `sapply()` attaches,
+/// which makes `raven check` collect the file's bindings. That walk asked,
+/// at each assignment and unknown mutation, which function encloses it, and
+/// asked whether each use's enclosing functions hold a shadowing binding;
+/// each answer climbed from the root, scanning its children up to the node.
+/// `raven check` took 133 seconds where tree-sitter 0.26's parse took 6. The
+/// walk now passes the enclosing function down, and a use is tested against
+/// the few functions holding bindings by their byte ranges.
+#[test]
+fn budget_check_30000_recovered_assignments_after_a_package_vector() {
+    let code = format!(
+        "libs <- c(\"dplyr\")\nsapply(libs, library, character.only = TRUE)\n{}",
+        "x <- list(if (a {1}), 2)\n".repeat(30_000)
+    );
+    let (elapsed, report) = check_one_file("calls.R", &code);
+    assert!(
+        report.contains("error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget(
+        "check_30000_recovered_assignments_after_a_package_vector",
+        elapsed,
+        12000,
+    );
+}
+
+/// 30,000 lines of `x <- list(if (a {source("b.R")}), 2)`. The `source()`
+/// calls make `raven check` list every identifier to find any used before
+/// the file that defines it is sourced, and the root `ERROR` holds them all.
+/// Each identifier's checks found its ancestors by descending from the root,
+/// so check took 35 seconds; the walk now keeps the ancestors as it goes,
+/// and it takes 7. The budget stays under a third of 35 so that it fails
+/// that time with CI's factor of 3.
+#[test]
+fn budget_check_30000_recovered_source_calls() {
+    let (elapsed, report) = check_one_file(
+        "calls.R",
+        &"x <- list(if (a {source(\"b.R\")}), 2)\n".repeat(30_000),
+    );
+    assert!(
+        report.contains("error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget("check_30000_recovered_source_calls", elapsed, 10000);
+}
+
+/// 30,000 lines alternating `x <- list(if (a {1}), 2)` with a top-level
+/// `source()` call: plain, with `local = TRUE`, and guarded by
+/// `if (file.exists())`. tree-sitter 0.27 recovers the file as one root
+/// `ERROR`. Each call's checks climbed from the root to find its function,
+/// whether it runs in order at the top level or in the file's frame, and the
+/// guarding `if`; the use-before-source check climbed at each identifier for
+/// a default parameter, and the `local()` block search at every call. Each
+/// climb scans the root's children up to the node, so `raven check` took 52
+/// seconds where tree-sitter 0.26 took 5. The walks now pass those answers
+/// down.
+#[test]
+fn budget_check_15000_recovered_top_level_source_calls() {
+    let unit = "x <- list(if (a {1}), 2)\nsource(\"b.R\")\n\
+                x <- list(if (a {1}), 2)\nsource(\"b.R\", local = TRUE)\n\
+                x <- list(if (a {1}), 2)\nif (file.exists(\"b.R\")) source(\"b.R\")\n";
+    let (elapsed, report) = check_one_file("calls.R", &unit.repeat(5_000));
+    assert!(
+        report.contains("error: R code could not be parsed here [syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget(
+        "check_15000_recovered_top_level_source_calls",
+        elapsed,
+        12000,
+    );
+}
+
+/// A valid `if (ok) {` block holding 16,000 comments and then `do_it()`. The
+/// `source()` walk tested every child of a braced `if` consequence for being
+/// its only expression, and each test listed the block's children again,
+/// comments included: `raven check` took 25 seconds, against under 1 now.
+#[test]
+fn budget_check_if_block_with_16000_comments() {
+    let mut code = String::from("if (ok) {\n");
+    for i in 0..16_000 {
+        code.push_str(&format!("  # comment {i}\n"));
+    }
+    code.push_str("  do_it()\n}\n");
+    let (elapsed, report) = check_one_file("block.R", &code);
+    assert!(!report.contains("[syntax-error]"), "{report}");
+    assert_within_budget("check_if_block_with_16000_comments", elapsed, 3000);
+}
+
+/// `raven parse` on the same file as `budget_check_128000_recovered_calls`.
+/// Its root `ERROR` is one 640 KB line, and
+/// each of its 383,000 children is a statement. Counting each position's
+/// UTF-16 column from the line's start, and asking each identifier for its
+/// parent, which descends from the root, were quadratic: 32,000 repetitions
+/// took 17 seconds, where `raven check` took 0.7.
+#[test]
+fn budget_parse_128000_recovered_calls() {
+    let (elapsed, json) = run_on_one_file(&["parse"], "calls.R", &"f(if)".repeat(128_000));
+    assert!(
+        json.contains(r#""message":"R code could not be parsed here""#),
+        "{}",
+        &json[..json.len().min(2000)]
+    );
+    assert!(
+        json.matches(r#""kind":"unparsed""#).count() > 100_000,
+        "every recovered call is a statement"
+    );
+    assert_within_budget("parse_128000_recovered_calls", elapsed, 8000);
+}
+
+/// `raven parse` on `f(if)}` repeated 48,000 times on one line: one root
+/// `ERROR` with a syntax error per repetition. Converting each error's
+/// position back to a byte offset counted UTF-16 units from the line's
+/// start, and each statement scanned every error's span, so this took 34
+/// seconds.
+#[test]
+fn budget_parse_48000_errors_on_one_line() {
+    let (elapsed, json) = run_on_one_file(&["parse"], "calls.R", &"f(if)}".repeat(48_000));
+    assert!(
+        json.matches(r#""message":"Missing opening `{`""#).count() > 10_000,
+        "{}",
+        &json[..json.len().min(2000)]
+    );
+    assert_within_budget("parse_48000_errors_on_one_line", elapsed, 8000);
 }
 
 /// 100,000 comment lines. Classifying each comment for `# raven: ignore`

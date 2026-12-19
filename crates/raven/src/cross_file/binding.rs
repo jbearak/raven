@@ -64,6 +64,30 @@ struct LexicalScope {
     end_byte: usize,
 }
 
+impl LexicalScope {
+    fn of(function: Node) -> Self {
+        Self {
+            start_byte: function.start_byte(),
+            end_byte: function.end_byte(),
+        }
+    }
+
+    /// Whether this scope's function is `node` or an ancestor of it, for a
+    /// `node` with a nonempty range, from byte ranges alone.
+    ///
+    /// Sibling nodes do not overlap, so a nonempty node inside the function's
+    /// range is the function, a descendant, or an ancestor with the same
+    /// range. That ancestor is not a function definition: a function's
+    /// leading `function` or `\` token is narrower than the function, so no
+    /// function shares its range with another.
+    fn is_on_chain_of(self, node: Node) -> bool {
+        let range = (node.start_byte(), node.end_byte());
+        self.start_byte <= range.0
+            && range.1 <= self.end_byte
+            && (node.kind() == "function_definition" || range != (self.start_byte, self.end_byte))
+    }
+}
+
 /// Stable identity for the runtime scope executing an evaluated capture part.
 ///
 /// The wrapper anchor is resolved only after `scope.rs` has built the completed
@@ -102,6 +126,16 @@ impl RuntimeFunctionScope {
     /// control or operand. An already-explicit identity comes from an outer
     /// capture and must survive nested caller-relative wrappers.
     pub(crate) fn for_evaluated_capture_part(self, wrapper: Node) -> Self {
+        self.for_evaluated_capture_part_in(wrapper, lexical_scope)
+    }
+
+    /// [`for_evaluated_capture_part`](Self::for_evaluated_capture_part), with
+    /// `lexical_scope` finding the wrapper's function.
+    fn for_evaluated_capture_part_in(
+        self,
+        wrapper: Node,
+        lexical_scope: impl FnOnce(Node) -> Option<LexicalScope>,
+    ) -> Self {
         match self {
             Self::Lexical => Self::Explicit(Some(RuntimeFunctionScopeIdentity {
                 anchor_byte: wrapper.start_byte(),
@@ -117,16 +151,112 @@ impl RuntimeFunctionScope {
         Self::Lexical
     }
 
-    pub(crate) fn is_function_scoped_at(self, node: Node) -> bool {
-        self.lexical_scope_at(node).is_some()
+    fn lexical_scope_at(self, node: Node) -> Option<LexicalScope> {
+        self.lexical_scope_at_in(node, lexical_scope)
     }
 
-    fn lexical_scope_at(self, node: Node) -> Option<LexicalScope> {
+    /// [`lexical_scope_at`](Self::lexical_scope_at), with `lexical_scope`
+    /// finding the node's function.
+    fn lexical_scope_at_in(
+        self,
+        node: Node,
+        lexical_scope: impl FnOnce(Node) -> Option<LexicalScope>,
+    ) -> Option<LexicalScope> {
         match self {
             Self::Lexical => lexical_scope(node),
             Self::Explicit(Some(identity)) => identity.lexical_scope,
             Self::Explicit(None) => None,
         }
+    }
+}
+
+/// A [`RuntimeFunctionScope`] as a top-down syntax walk carries it, with the
+/// function definition enclosing the nodes it visits next.
+///
+/// [`RuntimeFunctionScope::Lexical`] finds a node's function by climbing its
+/// ancestors, and each climb descends from the root, scanning every level's
+/// children up to the node. tree-sitter 0.27 recovers some malformed files,
+/// such as `x <- list(if (a {1}), 2)` repeated, as one root `ERROR` with a
+/// child per token, so a walk that asked at every call was quadratic. A walk
+/// that enters each function definition on its way down knows the answer.
+///
+/// A walk moves to a node's children through [`enter`](Self::enter), and to
+/// a capture's evaluated parts through
+/// [`for_evaluated_capture_part`](Self::for_evaluated_capture_part). Any
+/// other jump to a deeper descendant must skip no function definition. A
+/// capture's parts may sit inside function syntax, but its scope is explicit,
+/// and stays so until the walk enters a function. Unit tests check every
+/// answer against the climb.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WalkFunctionScope {
+    runtime: RuntimeFunctionScope,
+    /// The innermost function definition that strictly encloses the nodes
+    /// the walk visits next. Read only while `runtime` is `Lexical`.
+    enclosing_function: Option<LexicalScope>,
+}
+
+impl WalkFunctionScope {
+    /// The scope of a walk that starts by visiting `node`.
+    pub(crate) fn starting_at(node: Node, runtime: RuntimeFunctionScope) -> Self {
+        let enclosing_function = match runtime {
+            RuntimeFunctionScope::Lexical => crate::parser_pool::ancestors(node)
+                .find(|node| node.kind() == "function_definition")
+                .map(LexicalScope::of),
+            RuntimeFunctionScope::Explicit(_) => None,
+        };
+        Self {
+            runtime,
+            enclosing_function,
+        }
+    }
+
+    pub(crate) fn runtime(self) -> RuntimeFunctionScope {
+        self.runtime
+    }
+
+    /// The scope of `node`'s children.
+    pub(crate) fn enter(self, node: Node) -> Self {
+        self.enter_kind(node, node.kind())
+    }
+
+    /// [`enter`](Self::enter), with `node`'s kind already read.
+    pub(crate) fn enter_kind(self, node: Node, kind: &str) -> Self {
+        if kind == "function_definition" {
+            Self {
+                runtime: self.runtime.enter_function(),
+                enclosing_function: Some(LexicalScope::of(node)),
+            }
+        } else {
+            self
+        }
+    }
+
+    /// See [`RuntimeFunctionScope::for_evaluated_capture_part`].
+    pub(crate) fn for_evaluated_capture_part(self, wrapper: Node) -> Self {
+        Self {
+            runtime: self
+                .runtime
+                .for_evaluated_capture_part_in(wrapper, |wrapper| self.lexical_scope_at(wrapper)),
+            enclosing_function: self.enclosing_function,
+        }
+    }
+
+    pub(crate) fn is_function_scoped_at(self, node: Node) -> bool {
+        self.lexical_scope_at(node).is_some()
+    }
+
+    fn lexical_scope_at(self, node: Node) -> Option<LexicalScope> {
+        if self.runtime != RuntimeFunctionScope::Lexical {
+            return self.runtime.lexical_scope_at(node);
+        }
+        let scope = if node.kind() == "function_definition" {
+            Some(LexicalScope::of(node))
+        } else {
+            self.enclosing_function
+        };
+        #[cfg(test)]
+        assert_eq!(scope, lexical_scope(node), "{node:?}");
+        scope
     }
 }
 
@@ -241,6 +371,12 @@ struct BindingCollection<T> {
     /// threading it through every call site. `visit_bindings` sets it before
     /// each node's own records, which run before any descendant is visited.
     source_ordered_visit: bool,
+    /// [`lexical_scope`] of the node `visit_bindings` is currently recording,
+    /// set alongside `source_ordered_visit`. The walk carries it down because
+    /// `lexical_scope` climbs from the root, scanning each level's children
+    /// up to the node: over the one wide root `ERROR` that tree-sitter 0.27
+    /// makes of some malformed files, a climb per binding was quadratic.
+    visit_scope: Option<LexicalScope>,
 }
 
 impl<T> Default for BindingCollection<T> {
@@ -250,7 +386,35 @@ impl<T> Default for BindingCollection<T> {
             immediate_generation: 0,
             bare_read_lines_trusted: false,
             source_ordered_visit: false,
+            visit_scope: None,
         }
+    }
+}
+
+impl<T> BindingCollection<T> {
+    /// [`lexical_scope`] of `node`, which is the node `visit_bindings` is
+    /// recording or a descendant of it inside no further function definition
+    /// (other than `node` itself). Unit tests check every answer against the
+    /// climb.
+    fn lexical_scope_at(&self, node: Node) -> Option<LexicalScope> {
+        let scope = if node.kind() == "function_definition" {
+            Some(LexicalScope::of(node))
+        } else {
+            self.visit_scope
+        };
+        #[cfg(test)]
+        assert_eq!(scope, lexical_scope(node), "{node:?}");
+        scope
+    }
+
+    /// [`RuntimeFunctionScope::lexical_scope_at`] for a node
+    /// [`lexical_scope_at`](Self::lexical_scope_at) accepts.
+    fn runtime_lexical_scope_at(
+        &self,
+        runtime_function_scope: RuntimeFunctionScope,
+        node: Node,
+    ) -> Option<LexicalScope> {
+        runtime_function_scope.lexical_scope_at_in(node, |node| self.lexical_scope_at(node))
     }
 }
 
@@ -308,6 +472,10 @@ pub(crate) fn collect_bindings_with_checkpoints<'tree, T>(
             proven_immediate_capture_root: false,
             evaluation_frame: CaptureEvaluationFrame::Caller,
             runtime_function_scope: RuntimeFunctionScope::Lexical,
+            // The walk normally starts at the `program`; this climb is one.
+            enclosing_function: crate::parser_pool::ancestors(root)
+                .find(|node| node.kind() == "function_definition")
+                .map(LexicalScope::of),
             known_immediate_context: false,
             eager_assignment_value_root: false,
             source_ordered: false,
@@ -493,6 +661,11 @@ struct BindingVisitState {
     proven_immediate_capture_root: bool,
     evaluation_frame: CaptureEvaluationFrame,
     runtime_function_scope: RuntimeFunctionScope,
+    /// The innermost function definition strictly enclosing this node, as
+    /// syntax: unlike `runtime_function_scope`, a capture part inside quoted
+    /// `function()` syntax is inside that function here. See
+    /// [`BindingCollection::visit_scope`].
+    enclosing_function: Option<LexicalScope>,
     /// Cached classification for this node. Child classifications are derived
     /// during descent instead of repeatedly walking ancestors.
     known_immediate_context: bool,
@@ -527,6 +700,12 @@ fn visit_bindings<'tree, T>(
     // syntactic binding site: count it once while allowing each branch to expose
     // different descendants (notably captured `.()` inside a `..()` operand).
     let first_effect_visit = visited_effect_nodes.insert(node);
+    let node_scope = if node.kind() == "function_definition" {
+        Some(LexicalScope::of(node))
+    } else {
+        state.enclosing_function
+    };
+    collection.visit_scope = node_scope;
     if node.kind() == "call" {
         let capture_is_immediate =
             state.effective_immediate_binding_context() || state.eager_assignment_value_root;
@@ -558,7 +737,7 @@ fn visit_bindings<'tree, T>(
             }
             let captured_runtime_scope = state
                 .runtime_function_scope
-                .for_evaluated_capture_part(node);
+                .for_evaluated_capture_part_in(node, |node| collection.lexical_scope_at(node));
             visit_evaluated_capture_parts_for_invalidation(
                 node,
                 content,
@@ -579,6 +758,11 @@ fn visit_bindings<'tree, T>(
                             proven_immediate_capture_root: capture_is_immediate,
                             evaluation_frame: evaluated_frame,
                             runtime_function_scope: captured_runtime_scope,
+                            enclosing_function: enclosing_function_below(
+                                node,
+                                state.enclosing_function,
+                                evaluated,
+                            ),
                             known_immediate_context: false,
                             eager_assignment_value_root: false,
                             source_ordered: false,
@@ -703,6 +887,7 @@ fn visit_bindings<'tree, T>(
                 } else {
                     state.runtime_function_scope
                 },
+                enclosing_function: node_scope,
                 known_immediate_context,
                 eager_assignment_value_root,
                 source_ordered,
@@ -728,12 +913,49 @@ fn assignment_value_child(parent: Node, child: Node, content: &str) -> bool {
         .is_some_and(|value| value.id() == child.id())
 }
 
+/// The innermost function definition strictly enclosing `descendant`, where
+/// `enclosing_function` is the one strictly enclosing its ancestor `ancestor`.
+///
+/// This descends from `ancestor` rather than climbing from `descendant`, which
+/// would descend from the root: a capture's evaluated parts lie inside its
+/// call, so the descent scans only that call's syntax.
+fn enclosing_function_below(
+    ancestor: Node,
+    enclosing_function: Option<LexicalScope>,
+    descendant: Node,
+) -> Option<LexicalScope> {
+    let mut scope = enclosing_function;
+    let mut current = ancestor;
+    while current.id() != descendant.id() {
+        if current.kind() == "function_definition" {
+            scope = Some(LexicalScope::of(current));
+        }
+        let Some(next) = current.child_with_descendant(descendant) else {
+            // Not a descendant after all: climb.
+            return crate::parser_pool::ancestors(descendant)
+                .find(|node| node.kind() == "function_definition")
+                .map(LexicalScope::of);
+        };
+        current = next;
+    }
+    #[cfg(test)]
+    assert_eq!(
+        scope,
+        crate::parser_pool::ancestors(descendant)
+            .find(|node| node.kind() == "function_definition")
+            .map(LexicalScope::of),
+        "{descendant:?}"
+    );
+    scope
+}
+
 fn bump_at<'m, T>(
     collection: &'m mut BindingCollection<T>,
     name: &str,
     node: Node,
 ) -> &'m mut Binding<T> {
-    bump_at_in_scope(collection, name, node, lexical_scope(node))
+    let scope = collection.lexical_scope_at(node);
+    bump_at_in_scope(collection, name, node, scope)
 }
 
 fn bump_at_in_runtime_scope<'m, T>(
@@ -742,12 +964,8 @@ fn bump_at_in_runtime_scope<'m, T>(
     node: Node,
     runtime_function_scope: RuntimeFunctionScope,
 ) -> &'m mut Binding<T> {
-    bump_at_in_scope(
-        collection,
-        name,
-        node,
-        runtime_function_scope.lexical_scope_at(node),
-    )
+    let scope = collection.runtime_lexical_scope_at(runtime_function_scope, node);
+    bump_at_in_scope(collection, name, node, scope)
 }
 
 fn bump_at_in_scope<'m, T>(
@@ -904,7 +1122,7 @@ fn record_assignment<'tree, T>(
     let uncertainty_scope = if escaping_assignment {
         None
     } else {
-        runtime_function_scope.lexical_scope_at(node)
+        collection.runtime_lexical_scope_at(runtime_function_scope, node)
     };
     let Some(BindingTargetName::Known(name)) = binding_target_name(target, content) else {
         mark_unknown_named_binding_in_scope(collection, node, uncertainty_scope);
@@ -954,7 +1172,9 @@ fn record_assignment<'tree, T>(
         operator,
         top_level: effective_immediate_binding_context
             && evaluation_frame.is_caller_or_global()
-            && !runtime_function_scope.is_function_scoped_at(node),
+            && collection
+                .runtime_lexical_scope_at(runtime_function_scope, node)
+                .is_none(),
         value_is_side_effect_free,
         helpers_trusted: effective_immediate_binding_context
             && bare_helper_is_trusted(&collection.map, "c"),
@@ -1064,7 +1284,7 @@ fn record_mutation_call<'tree, T>(
             // non-default destination may escape the lexical frame, so expose
             // that uncertainty to every lexical scope.
             let effect_scope = if resolved.destination == CaptureEvaluationFrame::Caller {
-                runtime_function_scope.lexical_scope_at(node)
+                collection.runtime_lexical_scope_at(runtime_function_scope, node)
             } else {
                 None
             };
@@ -1082,7 +1302,9 @@ fn record_mutation_call<'tree, T>(
         ) && (resolved.destination == CaptureEvaluationFrame::Caller
             || resolved.destination == CaptureEvaluationFrame::Global)
             && effective_immediate_binding_context
-            && !runtime_function_scope.is_function_scoped_at(node)
+            && collection
+                .runtime_lexical_scope_at(runtime_function_scope, node)
+                .is_none()
         {
             let helpers_trusted =
                 effective_immediate_binding_context && bare_helper_is_trusted(&collection.map, "c");
@@ -1137,7 +1359,9 @@ fn record_mutation_call<'tree, T>(
             return;
         };
         let effect_scope = match destination.relative_to(evaluation_frame) {
-            LoadDestination::Current => runtime_function_scope.lexical_scope_at(node),
+            LoadDestination::Current => {
+                collection.runtime_lexical_scope_at(runtime_function_scope, node)
+            }
             LoadDestination::Global | LoadDestination::Unknown => None,
             LoadDestination::External => return,
         };
@@ -1995,7 +2219,7 @@ fn record_removal<T>(
     current_frame_kills_are_definite: bool,
     runtime_function_scope: RuntimeFunctionScope,
 ) {
-    let scope = runtime_function_scope.lexical_scope_at(call);
+    let scope = collection.runtime_lexical_scope_at(runtime_function_scope, call);
     if current_frame_kill && current_frame_kills_are_definite {
         bump_kill_at_in_scope(collection, name, call, scope);
     } else if current_frame_kill {
@@ -2249,7 +2473,7 @@ pub(crate) fn unknown_loaded_names_may_affect_candidate<T>(
                     .is_some_and(|offset| *offset < use_node.start_byte())
             }
         };
-        scope_chain_any(use_node, relevant)
+        scope_chain_any(use_node, &binding.shadow_offsets_by_scope, relevant)
     })
 }
 
@@ -2431,7 +2655,7 @@ fn ordered_shadow_events_may_affect_use<T>(
         });
         last_kill.is_none_or(|kill| *kill < last_shadow)
     };
-    scope_chain_any(use_node, relevant)
+    scope_chain_any(use_node, &binding.shadow_offsets_by_scope, relevant)
 }
 
 fn earliest_shadow_offsets_may_affect_use(
@@ -2444,36 +2668,55 @@ fn earliest_shadow_offsets_may_affect_use(
             .get(&scope)
             .is_some_and(|offset| deferred_use || *offset < use_node.start_byte())
     };
-    scope_chain_any(use_node, relevant)
+    scope_chain_any(use_node, offsets, relevant)
 }
 
-fn scope_chain_any(use_node: Node, relevant: impl Fn(Option<LexicalScope>) -> bool) -> bool {
+/// Whether `relevant` holds for the top level or for a function definition on
+/// `use_node`'s chain: `use_node` itself or an ancestor. `relevant` must be
+/// false for every scope that is not a key of `scopes`.
+///
+/// Finding the ancestors descends from the root, scanning each level's
+/// children up to the node. tree-sitter 0.27 makes some malformed files one
+/// root `ERROR` with a child per token, and a query per node there made the
+/// callers quadratic. So while few function scopes are keys, each one's byte
+/// range is tested against `use_node` instead. Unit tests check every answer
+/// against the climb.
+fn scope_chain_any<V>(
+    use_node: Node,
+    scopes: &HashMap<Option<LexicalScope>, V>,
+    relevant: impl Fn(Option<LexicalScope>) -> bool,
+) -> bool {
+    /// Above this many keys, one climb is cheaper in ordinary code.
+    const RANGE_TEST_LIMIT: usize = 32;
     if relevant(None) {
         return true;
     }
-    let mut current = Some(use_node);
-    while let Some(node) = current {
-        if node.kind() == "function_definition"
-            && relevant(Some(LexicalScope {
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-            }))
-        {
-            return true;
-        }
-        current = node.parent();
+    let climb = || {
+        std::iter::once(use_node)
+            .chain(crate::parser_pool::ancestors(use_node))
+            .any(|node| {
+                node.kind() == "function_definition" && relevant(Some(LexicalScope::of(node)))
+            })
+    };
+    // Ranges cannot place an empty node (a `MISSING` token) on one side of a
+    // function's boundary, so it always climbs.
+    if scopes.len() > RANGE_TEST_LIMIT || use_node.start_byte() == use_node.end_byte() {
+        return climb();
     }
-    false
+    let any = scopes
+        .keys()
+        .flatten()
+        .any(|scope| scope.is_on_chain_of(use_node) && relevant(Some(*scope)));
+    #[cfg(test)]
+    assert_eq!(any, climb(), "{use_node:?}");
+    any
 }
 
 fn lexical_scope(node: Node) -> Option<LexicalScope> {
     std::iter::once(node)
         .chain(crate::parser_pool::ancestors(node))
         .find(|node| node.kind() == "function_definition")
-        .map(|node| LexicalScope {
-            start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
-        })
+        .map(LexicalScope::of)
 }
 
 fn bare_helper_is_trusted<T>(map: &HashMap<String, Binding<T>>, name: &str) -> bool {
@@ -2512,7 +2755,7 @@ fn invalidate_persistent_unknown_mutation<T>(collection: &mut BindingCollection<
     // Keep helper uncertainty after the all-candidates sentinel is consumed.
     // Lexical alias queries retain this event's syntactic scope; helper trust
     // itself remains deliberately file-wide and persistent.
-    let scope = lexical_scope(node);
+    let scope = collection.lexical_scope_at(node);
     let offset = node.start_byte();
     let helper = bump_at(collection, UNKNOWN_HELPER_BINDING_KEY, node);
     helper.persistent_uncertainty = true;
@@ -2532,7 +2775,8 @@ fn mark_unknown_loaded_binding_in_scope<T>(
 }
 
 fn mark_unknown_named_binding<T>(collection: &mut BindingCollection<T>, node: Node) {
-    mark_unknown_named_binding_in_scope(collection, node, lexical_scope(node));
+    let scope = collection.lexical_scope_at(node);
+    mark_unknown_named_binding_in_scope(collection, node, scope);
 }
 
 fn mark_unknown_named_binding_in_scope<T>(
@@ -4985,6 +5229,43 @@ mod tests {
             assert!(!names.contains("inner_tail"), "{code}: {names:?}");
             assert!(!names.contains("outer_tail"), "{code}: {names:?}");
         }
+    }
+
+    /// `scope_chain_any` tests a use against the functions holding events by
+    /// their byte ranges, and under test asserts that the climb agrees. Ask
+    /// at every node of a file with nested functions, lambdas, a function
+    /// that is an argument's whole value (the argument shares its range), and
+    /// bindings inside a capture's evaluated part within quoted function
+    /// syntax, which the walk reaches without visiting that function.
+    #[test]
+    fn scope_chain_range_test_agrees_with_the_climb_at_every_node() {
+        let code = "f <- function(a) {\n  g <- \\(b) b + a\n  lapply(1:3, function(i) { y <- i; y })\n  h <- function() function() z <- 1\n}\nk <- function(q = function(r) r) q\nbquote(function() .(w <- 1))\nx <- 1\n";
+        let tree = parse_r(code);
+        let bindings = collect_bindings(tree.root_node(), code, |_| Some(()));
+        assert!(
+            bindings
+                .values()
+                .any(|binding| binding.shadow_offsets_by_scope.keys().any(Option::is_some)),
+            "the file must hold function-scoped events"
+        );
+        let mut nodes = vec![tree.root_node()];
+        let mut asked = 0;
+        while let Some(node) = nodes.pop() {
+            for binding in bindings.values() {
+                for deferred_use in [false, true] {
+                    ordered_shadow_events_may_affect_use(binding, node, deferred_use);
+                    earliest_shadow_offsets_may_affect_use(
+                        &binding.earliest_persistent_shadow_by_scope,
+                        node,
+                        deferred_use,
+                    );
+                    asked += 1;
+                }
+            }
+            let mut cursor = node.walk();
+            nodes.extend(node.children(&mut cursor));
+        }
+        assert!(asked > 1000, "{asked}");
     }
 
     #[test]

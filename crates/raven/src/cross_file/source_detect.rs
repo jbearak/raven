@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Tree};
 
-use super::binding::RuntimeFunctionScope;
+use super::binding::{RuntimeFunctionScope, WalkFunctionScope};
 use super::scope::FunctionScopeInterval;
 use super::types::{
     ForwardSource, ListFilesExtensions, ListFilesSourceRequest, SourceLocality, TarSourceRequest,
@@ -351,12 +351,13 @@ pub(crate) fn detect_source_calls_with_bindings_and_frames<'tree, 'text>(
 ) -> Vec<FramedSource> {
     log::trace!("Starting tree-sitter parsing for source() call detection");
     let mut sources = Vec::new();
+    let root = tree.root_node();
     visit_node(
-        tree.root_node(),
+        root,
         content,
         bindings,
         CaptureEvaluationFrame::Caller,
-        RuntimeFunctionScope::Lexical,
+        SourceWalkPlace::at_root(root),
         true,
         &mut sources,
     );
@@ -405,38 +406,191 @@ fn static_source_events_with_bindings<'tree, 'text>(
         .collect()
 }
 
+/// Where [`visit_node`] is in the tree: the answers its checks at a
+/// `source()` call would otherwise find by climbing the call's ancestors.
+///
+/// Each climb descends from the root, scanning every level's children up to
+/// the node, and tree-sitter 0.27 recovers some malformed files as one root
+/// `ERROR` with a child per token, so a climb per call was quadratic. The walk
+/// derives a node's children's places from its own in
+/// [`children`](Self::children). Unit tests check every answer against the
+/// climb.
+#[derive(Clone, Copy)]
+struct SourceWalkPlace<'tree> {
+    scope: WalkFunctionScope,
+    /// [`super::binding::is_known_immediate_context`] of the node.
+    immediate: bool,
+    /// Whether the node provably evaluates in the frame running the file's
+    /// top-level code: every ancestor up to the root is syntax that evaluates
+    /// its operands in place (braces, parentheses, `if`, loops, and
+    /// assignments).
+    ///
+    /// Any call ancestor fails the proof, because a call may evaluate its
+    /// argument in another frame (`local()`, `with()`, a Shiny `observe()`
+    /// body) or not at all. A function definition fails it too. So does a
+    /// binary operator other than an assignment: `%do%` runs its body in
+    /// foreach's frame, and `~` doesn't evaluate. A failed proof leaves
+    /// `local = TRUE` as [`SourceLocality::CurrentFrame`], which the scope
+    /// resolver places in the enclosing function or synthetic frame.
+    in_file_frame: bool,
+    /// The `if` statement this node is the consequence of, directly or as
+    /// the only expression of a braced consequence, with whether that `if`
+    /// is in a known immediate context.
+    guarding_if: GuardingIf<'tree>,
+}
+
+#[derive(Clone, Copy)]
+enum GuardingIf<'tree> {
+    /// A capture's evaluated part, whose ancestors the walk skipped: find
+    /// them by climbing.
+    Unknown,
+    None,
+    /// The node is the `if`'s consequence.
+    Consequence(Node<'tree>, bool),
+    /// The node is a braced consequence of the `if`, so its only
+    /// expression, whose id is held here if it has one, is guarded too.
+    /// The id is found once per block: testing each child would rescan the
+    /// block's children (comments included) per child.
+    BracedConsequence(Node<'tree>, bool, Option<usize>),
+}
+
+impl<'tree> SourceWalkPlace<'tree> {
+    fn at_root(root: Node<'tree>) -> Self {
+        Self {
+            scope: WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
+            immediate: super::binding::is_known_immediate_context(root),
+            in_file_frame: false,
+            guarding_if: GuardingIf::None,
+        }
+    }
+
+    /// A capture's evaluated part, with the capture's `scope`. It is inside
+    /// the capture's call, so it is neither in a known immediate context nor
+    /// in the file's frame.
+    fn capture_part(scope: WalkFunctionScope) -> Self {
+        Self {
+            scope,
+            immediate: false,
+            in_file_frame: false,
+            guarding_if: GuardingIf::Unknown,
+        }
+    }
+
+    /// The places of `node`'s children, where `node` is at `self` and its
+    /// kind is `kind`. Everything but the guarding `if` is the same for every
+    /// child, so it is found once per node: the walk visits every node of
+    /// every file.
+    fn children(self, node: Node<'tree>, kind: &str, content: &str) -> ChildPlaces<'tree> {
+        let immediate = match kind {
+            "program" => true,
+            "braced_expression" | "parenthesized_expression" => self.immediate,
+            _ => false,
+        };
+        let in_file_frame = match kind {
+            "program" => true,
+            "braced_expression"
+            | "parenthesized_expression"
+            | "if_statement"
+            | "for_statement"
+            | "while_statement"
+            | "repeat_statement" => self.in_file_frame,
+            "binary_operator" => self.in_file_frame && is_assignment(node, content),
+            _ => false,
+        };
+        let guard = match (kind, self.guarding_if) {
+            ("if_statement", _) => match node.child_by_field_name("consequence") {
+                Some(consequence) if consequence.kind() == "braced_expression" => {
+                    ChildGuard::Consequence(
+                        consequence.id(),
+                        GuardingIf::BracedConsequence(
+                            node,
+                            self.immediate,
+                            only_braced_expression(consequence).map(|expression| expression.id()),
+                        ),
+                    )
+                }
+                Some(consequence) => ChildGuard::Consequence(
+                    consequence.id(),
+                    GuardingIf::Consequence(node, self.immediate),
+                ),
+                None => ChildGuard::None,
+            },
+            (
+                "braced_expression",
+                GuardingIf::BracedConsequence(if_node, immediate, Some(only)),
+            ) => ChildGuard::Consequence(only, GuardingIf::Consequence(if_node, immediate)),
+            _ => ChildGuard::None,
+        };
+        ChildPlaces {
+            scope: self.scope.enter_kind(node, kind),
+            immediate,
+            in_file_frame,
+            guard,
+        }
+    }
+}
+
+/// The places of one node's children, as [`SourceWalkPlace::children`]
+/// finds them.
+#[derive(Clone, Copy)]
+struct ChildPlaces<'tree> {
+    scope: WalkFunctionScope,
+    immediate: bool,
+    in_file_frame: bool,
+    guard: ChildGuard<'tree>,
+}
+
+/// The one child of a node an `if` guards, by id, and how.
+#[derive(Clone, Copy)]
+enum ChildGuard<'tree> {
+    None,
+    Consequence(usize, GuardingIf<'tree>),
+}
+
+impl<'tree> ChildPlaces<'tree> {
+    fn of(self, child: Node<'tree>) -> SourceWalkPlace<'tree> {
+        let guarding_if = match self.guard {
+            ChildGuard::Consequence(id, guarding_if) if id == child.id() => guarding_if,
+            _ => GuardingIf::None,
+        };
+        SourceWalkPlace {
+            scope: self.scope,
+            immediate: self.immediate,
+            in_file_frame: self.in_file_frame,
+            guarding_if,
+        }
+    }
+}
+
 fn visit_node<'tree, 'text>(
     node: Node<'tree>,
     content: &'text str,
     capture_bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
     evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    place: SourceWalkPlace<'tree>,
     scope_orderable: bool,
     sources: &mut Vec<FramedSource>,
 ) {
-    if node.kind() == "call" {
-        if let Some(mut source) = try_parse_source_call(
-            node,
-            content,
-            capture_bindings,
-            evaluation_frame,
-            runtime_function_scope,
-        ) {
+    let kind = node.kind();
+    if kind == "call" {
+        if let Some(mut source) =
+            try_parse_source_call(node, content, capture_bindings, evaluation_frame, place)
+        {
             source.guarded_by_file_exists = source_is_guarded_by_matching_file_exists(
                 node,
                 &source.path,
                 content,
                 capture_bindings,
-                runtime_function_scope,
+                place,
             );
             sources.push(FramedSource {
                 source,
-                runtime_function_scope,
+                runtime_function_scope: place.scope.runtime(),
                 scope_lending: scope_orderable,
             });
         }
         if let Some(capture) = capture_bindings.capturing_call_kind_at(node) {
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = place.scope.for_evaluated_capture_part(node);
             let capture_scope_orderable = scope_orderable
                 && !super::binding::capture_evaluation_order_has_source_inversion_with_effect(
                     node,
@@ -449,7 +603,7 @@ fn visit_node<'tree, 'text>(
                             content,
                             capture_bindings,
                             frame,
-                            captured_runtime_scope,
+                            captured_scope,
                         )
                     },
                 );
@@ -463,7 +617,7 @@ fn visit_node<'tree, 'text>(
                         content,
                         capture_bindings,
                         relative_frame.relative_to(evaluation_frame),
-                        captured_runtime_scope,
+                        SourceWalkPlace::capture_part(captured_scope),
                         capture_scope_orderable,
                         sources,
                     )
@@ -473,26 +627,21 @@ fn visit_node<'tree, 'text>(
         }
     }
 
-    let enters_function = node.kind() == "function_definition";
-    let child_frame = if enters_function {
+    let child_frame = if kind == "function_definition" {
         // Closure creation happens in the surrounding capture frame, while
         // formals, defaults, and the body execute later in the function frame.
         CaptureEvaluationFrame::Caller
     } else {
         evaluation_frame
     };
-    let child_runtime_scope = if enters_function {
-        runtime_function_scope.enter_function()
-    } else {
-        runtime_function_scope
-    };
+    let places = place.children(node, kind, content);
     for child in node.children(&mut node.walk()) {
         visit_node(
             child,
             content,
             capture_bindings,
             child_frame,
-            child_runtime_scope,
+            places.of(child),
             scope_orderable,
             sources,
         );
@@ -506,12 +655,15 @@ fn visit_node<'tree, 'text>(
 /// so quoted syntax stays inert and nested evaluated capture parts keep their
 /// composed evaluation frames. Function bodies are deferred and therefore do
 /// not affect the current capture timeline.
+///
+/// `scope` is a capture part's, which is explicit, and stays so here: the
+/// search does not enter function definitions.
 fn capture_root_has_global_source_effect<'tree, 'text>(
     node: Node<'tree>,
     content: &'text str,
     capture_bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
     evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    scope: WalkFunctionScope,
 ) -> bool {
     if node.kind() == "function_definition" {
         return false;
@@ -523,7 +675,7 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
             content,
             capture_bindings,
             evaluation_frame,
-            runtime_function_scope,
+            SourceWalkPlace::capture_part(scope),
         )
         .is_some_and(|source| source.locality == SourceLocality::Global)
         {
@@ -531,7 +683,7 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
         }
 
         if let Some(capture) = capture_bindings.capturing_call_kind_at(node) {
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = scope.for_evaluated_capture_part(node);
             let mut found = false;
             super::binding::visit_evaluated_capture_parts(
                 node,
@@ -543,7 +695,7 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
                         content,
                         capture_bindings,
                         relative_frame.relative_to(evaluation_frame),
-                        captured_runtime_scope,
+                        captured_scope,
                     );
                 },
             );
@@ -557,7 +709,7 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
             content,
             capture_bindings,
             evaluation_frame,
-            runtime_function_scope,
+            scope,
         )
     })
 }
@@ -636,8 +788,9 @@ fn try_parse_source_call<'tree, 'text>(
     content: &'text str,
     bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
     evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    place: SourceWalkPlace<'tree>,
 ) -> Option<ForwardSource> {
+    let runtime_function_scope = place.scope.runtime();
     let func_node = node.child_by_field_name("function")?;
     let is_sys_source = classify_source_callee(func_node, content)?;
 
@@ -672,7 +825,13 @@ fn try_parse_source_call<'tree, 'text>(
         return None;
     }
 
-    let deferred_use = !super::binding::is_known_immediate_context(node);
+    #[cfg(test)]
+    assert_eq!(
+        place.immediate,
+        super::binding::is_known_immediate_context(node),
+        "{node:?}"
+    );
+    let deferred_use = !place.immediate;
     let mut alias_is_unshadowed = |name: &str| {
         !bindings
             .get()
@@ -717,8 +876,15 @@ fn try_parse_source_call<'tree, 'text>(
     let locality = if locality == SourceLocality::CurrentFrame
         && evaluation_frame == CaptureEvaluationFrame::Caller
         && runtime_function_scope == RuntimeFunctionScope::Lexical
-        && runs_in_file_frame(node, content)
-    {
+        && {
+            #[cfg(test)]
+            assert_eq!(
+                place.in_file_frame,
+                runs_in_file_frame(node, content),
+                "{node:?}"
+            );
+            place.in_file_frame
+        } {
         SourceLocality::Global
     } else {
         locality
@@ -749,7 +915,7 @@ fn try_parse_source_call<'tree, 'text>(
         explicit_line: false,  // AST-detected sources never have explicit line=N
         directive_line: 0,     // Not applicable for AST-detected sources
         user_line_zero: false, // Not applicable for AST-detected sources
-        is_function_scoped: runtime_function_scope.is_function_scoped_at(node),
+        is_function_scoped: place.scope.is_function_scoped_at(node),
         system_file,
         resolved_uri: None,
         tar_source_ordinal: None,
@@ -769,17 +935,9 @@ pub(crate) fn is_url_source_path(path: &str) -> bool {
         .any(|scheme| path.starts_with(scheme))
 }
 
-/// True when `node` provably evaluates in the frame running the file's
-/// top-level code: every ancestor up to the root is syntax that evaluates its
-/// operands in place (braces, parentheses, `if`, loops, and assignments).
-///
-/// Any call ancestor fails the proof, because a call may evaluate its argument
-/// in another frame (`local()`, `with()`, a Shiny `observe()` body) or not at
-/// all. A function definition fails it too. So does a binary operator other
-/// than an assignment: `%do%` runs its body in foreach's frame, and `~`
-/// doesn't evaluate. A failed proof leaves `local = TRUE` as
-/// [`SourceLocality::CurrentFrame`], which the scope resolver places in the
-/// enclosing function or synthetic frame.
+/// [`SourceWalkPlace::in_file_frame`] by climbing, for tests to check the
+/// walk against.
+#[cfg(test)]
 fn runs_in_file_frame(node: Node, content: &str) -> bool {
     let mut current = node;
     while let Some(parent) = current.parent() {
@@ -792,10 +950,7 @@ fn runs_in_file_frame(node: Node, content: &str) -> bool {
             | "while_statement"
             | "repeat_statement" => {}
             "binary_operator" => {
-                let is_assignment = parent.child_by_field_name("operator").is_some_and(|op| {
-                    matches!(node_text(op, content), "<-" | "<<-" | "=" | "->" | "->>")
-                });
-                if !is_assignment {
+                if !is_assignment(parent, content) {
                     return false;
                 }
             }
@@ -804,6 +959,13 @@ fn runs_in_file_frame(node: Node, content: &str) -> bool {
         current = parent;
     }
     false
+}
+
+/// Whether `binary_operator` is an assignment.
+fn is_assignment(binary_operator: Node, content: &str) -> bool {
+    binary_operator
+        .child_by_field_name("operator")
+        .is_some_and(|op| matches!(node_text(op, content), "<-" | "<<-" | "=" | "->" | "->>"))
 }
 
 /// Recognize the narrow optional-source idiom
@@ -820,11 +982,39 @@ fn source_is_guarded_by_matching_file_exists<'tree, 'text>(
     source_path: &str,
     content: &'text str,
     bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
-    runtime_function_scope: RuntimeFunctionScope,
+    place: SourceWalkPlace<'tree>,
 ) -> bool {
-    let Some(parent) = source_call.parent() else {
+    let guarding_if = match place.guarding_if {
+        GuardingIf::Unknown => guarding_if_by_climbing(source_call),
+        GuardingIf::Consequence(if_node, immediate) => Some((if_node, immediate)),
+        GuardingIf::None | GuardingIf::BracedConsequence(..) => None,
+    };
+    #[cfg(test)]
+    assert_eq!(
+        guarding_if.map(|(if_node, immediate)| (if_node.id(), immediate)),
+        guarding_if_by_climbing(source_call).map(|(if_node, immediate)| (if_node.id(), immediate)),
+        "{source_call:?}"
+    );
+    let Some((if_node, if_immediate)) = guarding_if else {
         return false;
     };
+
+    if if_node.has_error() {
+        return false;
+    }
+    let Some(condition) = if_node.child_by_field_name("condition") else {
+        return false;
+    };
+    let deferred_use = place.scope.is_function_scoped_at(condition) || !if_immediate;
+    matching_file_exists_path(condition, content, bindings, deferred_use)
+        .is_some_and(|guarded_path| guarded_path == source_path)
+}
+
+/// The `if` statement `source_call` is the consequence of, directly or as
+/// the only expression of a braced consequence, with whether the `if` is in
+/// a known immediate context, found by climbing.
+fn guarding_if_by_climbing(source_call: Node<'_>) -> Option<(Node<'_>, bool)> {
+    let parent = source_call.parent()?;
     let if_node = if parent.kind() == "if_statement"
         && parent
             .child_by_field_name("consequence")
@@ -842,30 +1032,23 @@ fn source_is_guarded_by_matching_file_exists<'tree, 'text>(
     {
         parent.parent().expect("parent checked above")
     } else {
-        return false;
+        return None;
     };
-
-    if if_node.has_error() {
-        return false;
-    }
-    let Some(condition) = if_node.child_by_field_name("condition") else {
-        return false;
-    };
-    let deferred_use = runtime_function_scope.is_function_scoped_at(condition)
-        || !super::binding::is_known_immediate_context(if_node);
-    matching_file_exists_path(condition, content, bindings, deferred_use)
-        .is_some_and(|guarded_path| guarded_path == source_path)
+    Some((if_node, super::binding::is_known_immediate_context(if_node)))
 }
 
 fn singleton_braced_expression(braced: Node<'_>, expected: Node<'_>) -> bool {
+    only_braced_expression(braced).is_some_and(|expression| expression.id() == expected.id())
+}
+
+/// The expression of a braced expression that holds exactly one.
+fn only_braced_expression(braced: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = braced.walk();
     let mut expressions = braced
         .children_by_field_name("body", &mut cursor)
         .filter(|child| child.is_named());
-    expressions
-        .next()
-        .is_some_and(|expression| expression.id() == expected.id())
-        && expressions.next().is_none()
+    let only = expressions.next()?;
+    expressions.next().is_none().then_some(only)
 }
 
 fn matching_file_exists_path<'tree, 'text>(
@@ -1828,7 +2011,7 @@ fn detect_library_walk_output<'tree, 'text>(
         content,
         capture_bindings,
         false,
-        RuntimeFunctionScope::Lexical,
+        WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
         true,
         &mut output,
     );
@@ -1912,12 +2095,13 @@ fn top_level_attaching_library_calls_with_bindings<'tree, 'text>(
         scan_p_load: content.contains("p_load"),
         ..Default::default()
     };
+    let root = tree.root_node();
     visit_node_for_library(
-        tree.root_node(),
+        root,
         content,
         bindings,
         true,
-        RuntimeFunctionScope::Lexical,
+        WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
         true,
         &mut output,
     );
@@ -2014,7 +2198,7 @@ fn visit_node_for_library(
     content: &str,
     capture_bindings: &mut super::static_path::LazyStaticBindings,
     top_level_only: bool,
-    runtime_function_scope: RuntimeFunctionScope,
+    function_scope: WalkFunctionScope,
     scope_orderable: bool,
     output: &mut LibraryWalkOutput,
 ) {
@@ -2024,11 +2208,11 @@ fn visit_node_for_library(
     }
 
     if node.kind() == "for_statement"
-        && (!top_level_only || !runtime_function_scope.is_function_scoped_at(node))
+        && (!top_level_only || !function_scope.is_function_scoped_at(node))
     {
         output.extend_calls(
             try_parse_for_library_loop(node, content, capture_bindings),
-            runtime_function_scope,
+            function_scope.runtime(),
             scope_orderable,
         );
     }
@@ -2042,7 +2226,7 @@ fn visit_node_for_library(
                     capture,
                     CaptureEvaluationFrame::Caller,
                 );
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = function_scope.for_evaluated_capture_part(node);
             super::binding::visit_evaluated_capture_parts(
                 node,
                 content,
@@ -2053,7 +2237,7 @@ fn visit_node_for_library(
                         content,
                         capture_bindings,
                         top_level_only,
-                        captured_runtime_scope,
+                        captured_scope,
                         capture_scope_orderable,
                         output,
                     );
@@ -2068,8 +2252,8 @@ fn visit_node_for_library(
         if output.scan_p_load
             && let Some(parsed) = try_parse_pacman_p_load_call(node, content, capture_bindings)
         {
-            if !top_level_only || !runtime_function_scope.is_function_scoped_at(node) {
-                output.extend_calls(parsed.calls, runtime_function_scope, scope_orderable);
+            if !top_level_only || !function_scope.is_function_scoped_at(node) {
+                output.extend_calls(parsed.calls, function_scope.runtime(), scope_orderable);
             }
             if parsed.evaluates_controls {
                 visit_p_load_evaluated_arguments(
@@ -2077,25 +2261,25 @@ fn visit_node_for_library(
                     content,
                     capture_bindings,
                     top_level_only,
-                    runtime_function_scope,
+                    function_scope,
                     scope_orderable,
                     output,
                 );
             }
             return;
         }
-        if !top_level_only || !runtime_function_scope.is_function_scoped_at(node) {
+        if !top_level_only || !function_scope.is_function_scoped_at(node) {
             if let Some(lib_call) = try_parse_library_call(node, content) {
-                output.push_call(lib_call, runtime_function_scope, scope_orderable);
+                output.push_call(lib_call, function_scope.runtime(), scope_orderable);
             } else {
                 // The apply-family and tar_option_set callee name-sets are
                 // disjoint, so at most one of these can match.
                 output.extend_calls(
                     try_parse_apply_library_call(node, content, capture_bindings),
-                    runtime_function_scope,
+                    function_scope.runtime(),
                     scope_orderable,
                 );
-                if !runtime_function_scope.is_function_scoped_at(node) {
+                if !function_scope.is_function_scoped_at(node) {
                     collect_tar_option_set_candidates(
                         node,
                         content,
@@ -2107,18 +2291,14 @@ fn visit_node_for_library(
         }
     }
 
-    let child_runtime_scope = if node.kind() == "function_definition" {
-        runtime_function_scope.enter_function()
-    } else {
-        runtime_function_scope
-    };
+    let child_scope = function_scope.enter(node);
     for child in node.children(&mut node.walk()) {
         visit_node_for_library(
             child,
             content,
             capture_bindings,
             top_level_only,
-            child_runtime_scope,
+            child_scope,
             scope_orderable,
             output,
         );
@@ -2383,7 +2563,7 @@ fn visit_p_load_evaluated_arguments(
     content: &str,
     capture_bindings: &mut super::static_path::LazyStaticBindings,
     top_level_only: bool,
-    runtime_function_scope: RuntimeFunctionScope,
+    function_scope: WalkFunctionScope,
     scope_orderable: bool,
     output: &mut LibraryWalkOutput,
 ) {
@@ -2407,7 +2587,7 @@ fn visit_p_load_evaluated_arguments(
                 content,
                 capture_bindings,
                 top_level_only,
-                runtime_function_scope,
+                function_scope,
                 scope_orderable,
                 output,
             );
@@ -3315,7 +3495,7 @@ fn detect_tar_source_requests_with_bindings(
         root,
         content,
         bindings,
-        RuntimeFunctionScope::Lexical,
+        WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
         &mut targets_attached,
         &mut candidates,
     );
@@ -3625,7 +3805,7 @@ fn visit_node_for_tar_source(
     node: Node,
     content: &str,
     bindings: &mut super::static_path::LazyStaticBindings,
-    runtime_function_scope: RuntimeFunctionScope,
+    function_scope: WalkFunctionScope,
     targets_attached: &mut bool,
     candidates: &mut Vec<TarSourceCandidate>,
 ) {
@@ -3635,7 +3815,7 @@ fn visit_node_for_tar_source(
 
     if node.kind() == "call" {
         if let Some(capture) = bindings.capturing_call_kind_at(node) {
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = function_scope.for_evaluated_capture_part(node);
             super::binding::visit_evaluated_capture_parts(
                 node,
                 content,
@@ -3645,7 +3825,7 @@ fn visit_node_for_tar_source(
                         evaluated,
                         content,
                         bindings,
-                        captured_runtime_scope,
+                        captured_scope,
                         targets_attached,
                         candidates,
                     );
@@ -3654,7 +3834,7 @@ fn visit_node_for_tar_source(
             return;
         }
 
-        if !runtime_function_scope.is_function_scoped_at(node) {
+        if !function_scope.is_function_scoped_at(node) {
             if call_attaches_targets(node, content, bindings) {
                 *targets_attached = true;
             }
@@ -3671,17 +3851,13 @@ fn visit_node_for_tar_source(
         }
     }
 
-    let child_runtime_scope = if node.kind() == "function_definition" {
-        runtime_function_scope.enter_function()
-    } else {
-        runtime_function_scope
-    };
+    let child_scope = function_scope.enter(node);
     for child in node.children(&mut node.walk()) {
         visit_node_for_tar_source(
             child,
             content,
             bindings,
-            child_runtime_scope,
+            child_scope,
             targets_attached,
             candidates,
         );
@@ -7347,7 +7523,7 @@ f <- function() {
             code,
             &mut bindings,
             false,
-            RuntimeFunctionScope::Lexical,
+            WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
             true,
             &mut output,
         );
@@ -7363,7 +7539,7 @@ f <- function() {
             code,
             &mut bindings,
             false,
-            RuntimeFunctionScope::Lexical,
+            WalkFunctionScope::starting_at(root, RuntimeFunctionScope::Lexical),
             true,
             &mut output,
         );

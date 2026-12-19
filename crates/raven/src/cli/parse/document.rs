@@ -190,6 +190,64 @@ pub(crate) struct LineIndex<'a> {
     text: &'a str,
     /// Byte offset where each line starts. Always has the first line's `0`.
     starts: Vec<usize>,
+    /// A position's character costs at most a stride's scan, not the
+    /// line's: a file that is one long line can hold hundreds of thousands
+    /// of statements.
+    utf16: Utf16Prefixes,
+}
+
+/// The UTF-16 length of any prefix of one text, for a pass that converts
+/// many byte offsets on a long line. Counting from the line's start each time
+/// is quadratic in the line's length; this counts from the nearest mark.
+pub(super) struct Utf16Prefixes {
+    /// For each `k`, the char boundary at or before byte `k * STRIDE` and
+    /// the UTF-16 length of the text before it.
+    marks: Vec<(usize, usize)>,
+}
+
+impl Utf16Prefixes {
+    /// Bytes between two marks.
+    const STRIDE: usize = 256;
+
+    pub(super) fn new(text: &str) -> Self {
+        let mut marks = Vec::with_capacity(text.len() / Self::STRIDE + 1);
+        let mut mark = (0, 0);
+        for k in 0..=text.len() / Self::STRIDE {
+            let byte = text.floor_char_boundary(k * Self::STRIDE);
+            mark = (byte, mark.1 + text[mark.0..byte].encode_utf16().count());
+            marks.push(mark);
+        }
+        Utf16Prefixes { marks }
+    }
+
+    /// The UTF-16 length of `text[..offset]`, where `text` is the text this
+    /// was built from.
+    pub(super) fn before(&self, text: &str, offset: usize) -> usize {
+        let (byte, units) = self.marks[offset / Self::STRIDE];
+        units + text[byte..offset].encode_utf16().count()
+    }
+
+    /// The first char boundary in `text[from..to]` with at least `units`
+    /// UTF-16 units before it, or `to` if none: the inverse of
+    /// [`before`](Self::before), scanning from the nearest mark.
+    pub(super) fn offset_of(&self, text: &str, units: usize, from: usize, to: usize) -> usize {
+        // The last mark at or before `from`, or the last with fewer units
+        // than `units` before `to`, whichever is later.
+        let first = from / Self::STRIDE;
+        let last = to / Self::STRIDE;
+        let k = first + self.marks[first..=last].partition_point(|&(_, u)| u < units);
+        let (mut byte, mut counted) = self.marks[k.saturating_sub(1).max(first)];
+        if byte < from {
+            (byte, counted) = (from, self.before(text, from));
+        }
+        for (index, ch) in text[byte..to].char_indices() {
+            if counted >= units {
+                return byte + index;
+            }
+            counted += ch.len_utf16();
+        }
+        to
+    }
 }
 
 impl<'a> LineIndex<'a> {
@@ -203,7 +261,11 @@ impl<'a> LineIndex<'a> {
                 _ => {}
             }
         }
-        LineIndex { text, starts }
+        LineIndex {
+            text,
+            starts,
+            utf16: Utf16Prefixes::new(text),
+        }
     }
 
     /// The line holding byte `offset` (a line ending belongs to its line).
@@ -214,7 +276,7 @@ impl<'a> LineIndex<'a> {
     pub(crate) fn position(&self, offset: usize) -> Position {
         let line = self.line_of(offset);
         let start = self.starts[line];
-        let character = self.text[start..offset].encode_utf16().count();
+        let character = self.utf16.before(self.text, offset) - self.utf16.before(self.text, start);
         Position {
             line: line as u32,
             character: character as u32,
@@ -237,14 +299,8 @@ impl<'a> LineIndex<'a> {
             return self.text.len();
         };
         let end = self.line_end(line);
-        let mut units = 0;
-        for (index, ch) in self.text[start..end].char_indices() {
-            if units >= position.character as usize {
-                return start + index;
-            }
-            units += ch.len_utf16();
-        }
-        end
+        let units = self.utf16.before(self.text, start) + position.character as usize;
+        self.utf16.offset_of(self.text, units, start, end)
     }
 
     /// The byte offset where `line` starts.
@@ -254,9 +310,17 @@ impl<'a> LineIndex<'a> {
 
     /// The byte offset where `line`'s characters end, before its line ending.
     pub(crate) fn line_end(&self, line: usize) -> usize {
-        let start = self.starts[line];
-        let rest = &self.text[start..];
-        start + rest.find(['\r', '\n']).unwrap_or(rest.len())
+        // A line holds no `\r` or `\n` but its ending, which the next line
+        // starts after; the last line has none.
+        let Some(&next) = self.starts.get(line + 1) else {
+            return self.text.len();
+        };
+        let bytes = self.text.as_bytes();
+        if bytes[next - 1] == b'\n' && next >= self.starts[line] + 2 && bytes[next - 2] == b'\r' {
+            next - 2
+        } else {
+            next - 1
+        }
     }
 
     /// The range of `line`'s characters, without its line ending.
@@ -299,6 +363,31 @@ impl<'a> LineIndex<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_index_positions_past_utf16_marks_match_a_full_count() {
+        // Lines longer than several strides, with marks landing inside
+        // multi-byte characters and on both sides of line endings.
+        let text = format!(
+            "{}\r\n{}\r{}ü",
+            "é😀a".repeat(300),
+            "x".repeat(700),
+            "日b".repeat(200)
+        );
+        let lines = LineIndex::new(&text);
+        for (offset, _) in text.char_indices().chain([(text.len(), ' ')]) {
+            let line = lines.line_of(offset);
+            let start = lines.line_start(line);
+            assert_eq!(
+                lines.position(offset),
+                Position {
+                    line: line as u32,
+                    character: text[start..offset].encode_utf16().count() as u32,
+                },
+                "offset {offset}"
+            );
+        }
+    }
 
     #[test]
     fn line_index_counts_utf16_units_and_every_line_ending() {

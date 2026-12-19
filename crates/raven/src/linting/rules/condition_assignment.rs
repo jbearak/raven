@@ -15,9 +15,9 @@
 //! (assignment).
 //!
 //! **Scope:** the condition field of `if_statement` and `while_statement`
-//! nodes only. Recursion stops at function-call / subset boundaries so that
-//! named-argument `=` inside a call within the condition (`if (f(x = 1) > 0)`)
-//! is never flagged.
+//! nodes only, unless an ERROR comes before it in the statement. Recursion
+//! stops at function-call / subset boundaries so that named-argument `=`
+//! inside a call within the condition (`if (f(x = 1) > 0)`) is never flagged.
 
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 use tree_sitter::Node;
@@ -46,6 +46,7 @@ fn visit(
 ) {
     if matches!(node.kind(), "if_statement" | "while_statement")
         && let Some(cond) = node.child_by_field_name("condition")
+        && !error_before(node, cond)
     {
         scan_condition(cond, src, severity, suppressions, out);
     }
@@ -53,6 +54,18 @@ fn visit(
     for child in node.children(&mut cursor) {
         visit(child, src, severity, suppressions, out);
     }
+}
+
+/// Whether a child of `statement` before `condition` is an ERROR. Then
+/// recovery left the condition the user wrote in that ERROR, and took later
+/// code as the condition: tree-sitter 0.27 recovers
+/// `tryCatch(if (ok {1}), error = function(e) NA)` with `error = ...` there.
+fn error_before(statement: Node<'_>, condition: Node<'_>) -> bool {
+    let mut cursor = statement.walk();
+    statement
+        .children(&mut cursor)
+        .take_while(|child| child.start_byte() < condition.start_byte())
+        .any(|child| child.is_error())
 }
 
 fn scan_condition(

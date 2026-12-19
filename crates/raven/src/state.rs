@@ -854,6 +854,7 @@ pub(crate) fn extract_data_packages(tree: &Option<Tree>, text: &str) -> Vec<Stri
 
     let mut packages = Vec::new();
     let mut stack = vec![tree.root_node()];
+    let mut cursor = tree.walk();
 
     while let Some(node) = stack.pop() {
         if node.kind() == "call"
@@ -867,9 +868,8 @@ pub(crate) fn extract_data_packages(tree: &Option<Tree>, text: &str) -> Vec<Stri
                 _ => false,
             };
             if is_data && let Some(args_node) = node.child_by_field_name("arguments") {
-                for i in 0..args_node.child_count() {
-                    if let Some(child) = args_node.child(i as u32)
-                        && child.kind() == "argument"
+                for child in args_node.children(&mut cursor) {
+                    if child.kind() == "argument"
                         && let Some(name_node) = child.child_by_field_name("name")
                         && &text[name_node.byte_range()] == "package"
                         && let Some(value_node) = child.child_by_field_name("value")
@@ -885,12 +885,11 @@ pub(crate) fn extract_data_packages(tree: &Option<Tree>, text: &str) -> Vec<Stri
             }
         }
 
-        let child_count = node.child_count();
-        for i in (0..child_count).rev() {
-            if let Some(child) = node.child(i as u32) {
-                stack.push(child);
-            }
-        }
+        // A cursor, not `node.child(i)`, which walks the children from the
+        // first and so is quadratic over a recovery node with 60,000 of them.
+        let first = stack.len();
+        stack.extend(node.children(&mut cursor));
+        stack[first..].reverse();
     }
     packages
 }

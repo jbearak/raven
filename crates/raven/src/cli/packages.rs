@@ -994,6 +994,7 @@ fn collect_referenced_packages(
     }
 
     let mut stack = vec![tree.root_node()];
+    let mut cursor = tree.walk();
     while let Some(node) = stack.pop() {
         match node.kind() {
             "namespace_operator" => {
@@ -1018,11 +1019,11 @@ fn collect_referenced_packages(
             }
             _ => {}
         }
-        for i in (0..node.child_count()).rev() {
-            if let Some(c) = node.child(i as u32) {
-                stack.push(c);
-            }
-        }
+        // A cursor, not `node.child(i)`, which walks the children from the
+        // first and so is quadratic over a recovery node with 60,000 of them.
+        let first = stack.len();
+        stack.extend(node.children(&mut cursor));
+        stack[first..].reverse();
     }
 }
 

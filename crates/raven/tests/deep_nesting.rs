@@ -301,17 +301,25 @@ fn calls_nested_after_a_formal_named_r_are_refused_quickly() {
     assert_nested_calls_refused_quickly(format!("{prefix}{}# ]\"\n", nested_calls(16_000)));
 }
 
-/// After a syntax error, tree-sitter-r can skip `)` without popping its `(`,
-/// so each `f(if)` leaves one bracket open in the parser while the text nests
-/// one deep, which the pre-scan accepts. Error recovery past the parser's
-/// 1,024 brackets is quadratic: `raven check` on 16,000 repetitions, which
-/// parses the file several times, took 44 seconds in a release build. The
-/// parse's work budget stops each parse.
+/// `raven check` and the language server refuse a parse past its work
+/// budget. This runs the budget in `raven` itself, so it fails if the binary
+/// no longer installs the allocation counter.
+///
+/// Recovery from `@next=` repeated is quadratic, and its tree is shallow, so
+/// neither pre-scan nor the depth check refuses it. The budget refuses the
+/// tree only once the parse is done (see `parser_pool::parse_within_budget`),
+/// so the text is kept short: 2,500 repetitions parse in about 0.1 seconds
+/// in a release build, and the whole test takes about 4 in a debug one.
+///
+/// Before tree-sitter 0.27 this test used `f(if)` repeated 16,000 times,
+/// whose parse the budget stopped early; `raven check` had taken 44 seconds
+/// on it. tree-sitter 0.27 recovers from it in linear time, and Raven now
+/// analyses that file.
 #[test]
 fn parse_past_its_work_budget_is_stopped_quickly() {
     assert_refused_quickly(
-        "f(if)".repeat(16_000),
-        "File is too costly to parse (parse work over the limit for a file of 80000 bytes)",
+        "@next=".repeat(2_500),
+        "File is too costly to parse (parse work over the limit for a file of 15000 bytes)",
     );
 }
 
