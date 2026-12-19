@@ -89,15 +89,19 @@ describe('parseFrontmatter', () => {
             'too\'',
             '  sizes: [1,',
             '2]',
-            'output:\t[html_document]',
+            'output:\t[html_document,\thtml_notebook]',
         ].join('\n'));
         expect(fm.ok).toBe(true);
         if (!fm.ok) return;
         expect(fm.value).toEqual({
             title: 'A long title',
             params: { caption: 'wrapped too', sizes: [1, 2] },
-            output: ['html_document'],
+            output: ['html_document', 'html_notebook'],
         });
+    });
+
+    test('does not read a document marker as a continuation line', () => {
+        expect(parseFrontmatter('title: "A long\n---\ntitle"').ok).toBe(false);
     });
 
     test('coerces complex keys to strings as js-yaml 4 did', () => {

@@ -18,12 +18,14 @@
  * - error message wording and positions;
  * - an explicit `!!null ""` (4.x threw, 5.x gives null), and complex keys
  *   over 20 elements or 256 characters, which `legacyMapTag` truncates;
- * - 4.x parser bugs that 5.x fixed: `---x` read as a document marker, and a
- *   tag alone on a line dropped (`!!str` then `1` on the next line gave 1);
+ * - 4.x parser bugs that 5.x fixed: `---x` read as a document marker, a
+ *   tag alone on a line dropped (`!!str` then `1` on the next line gave 1),
+ *   and top-level block scalars holding only whitespace;
  * - input 4.x accepted and 5.x rejects, as R's yaml also does for the
  *   first: a key right after a closing quote (`"a"name: 1`), an anchor or
- *   tag repeated on the next line, an empty block scalar whose blank line is
- *   indented past a following comment, and a tab just inside a flow bracket;
+ *   tag repeated on the next line, and an empty block scalar whose blank line
+ *   is indented past a following comment;
+ * - more than 64 lines needing a repair (each repair reparses the input);
  * - input 4.x rejected and 5.x accepts, such as an empty key (`: v`) or an
  *   empty block scalar (`|`).
  */
@@ -100,8 +102,9 @@ export const V4_JSON_SCHEMA = yaml.CORE_SCHEMA.withTags(v4IntTag, v4FloatTag, ya
  *
  * - a continuation line of a quoted scalar or flow collection indented no
  *   deeper than its parent block: `title: "A long\ntitle"`. Indent that line.
- * - a tab before a flow collection in a block value: `k:\t[1, 2]`. Replace
- *   the tabs in that separator with spaces.
+ * - a tab separating tokens on the first line of a flow collection in a
+ *   block value: `k:\t[1, 2]`, `k: [1,\t2]`. Replace the tabs in that
+ *   separator with spaces.
  *
  * Neither repair can change a value: flow line folding drops leading
  * whitespace, and separator whitespace is not content.
@@ -127,6 +130,8 @@ export function parseEventsV4(input: string): { source: string; events: yaml.Eve
             ) + 1;
             const before = source.slice(line_start, mark.position);
             if (/^[ \t]*$/.test(before)) {
+                // Indenting a document marker would make it content.
+                if (/^(?:---|\.\.\.)(?:\s|$)/.test(source.slice(mark.position))) throw err;
                 // Deeply nested parents need more than one space; double
                 // the step while the same line keeps failing. Extra
                 // indentation is harmless inside a flow node.
@@ -136,8 +141,10 @@ export function parseEventsV4(input: string): { source: string; events: yaml.Eve
                 source = source.slice(0, line_start) + ' '.repeat(step) + source.slice(line_start);
                 continue;
             }
-            // The error lands just inside the opening bracket(s).
-            const separator = /[ \t]*\t[ \t]*(?=[[{][[{ \t]*$)/.exec(before);
+            // A tab in the separator the parser just skipped, or in the one
+            // before the opening bracket(s) the error lands inside.
+            const separator = /[ \t]*\t[ \t]*$/.exec(before)
+                ?? /[ \t]*\t[ \t]*(?=[[{][[{ \t]*$)/.exec(before);
             if (!separator) throw err;
             const at = line_start + separator.index;
             source = source.slice(0, at) + ' '.repeat(separator[0].length)
