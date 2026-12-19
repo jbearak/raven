@@ -235,7 +235,7 @@ extern "C" fn install_allocation_counter() {
     //
     // The C entry point is called because it takes each function on its own
     // and keeps tree-sitter's default, aborting `malloc` and `calloc` for a
-    // `None`. The safe `set_allocator` takes all four or none, and libc's
+    // `None`. The Rust wrapper `set_allocator` takes all four or none, and libc's
     // `malloc` in their place would return null where tree-sitter expects an
     // abort.
     unsafe {

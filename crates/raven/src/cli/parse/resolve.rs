@@ -175,8 +175,11 @@ pub(crate) fn resolve_tree(root: TsNode<'_>, text: &str, names: &dyn NameResolve
     let mut queries = Vec::new();
     // Which node each query belongs to: its byte range and what it is.
     let mut owners = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    // Each node with its parent: `Node::parent` descends from the root, so
+    // asking each identifier for its parent is quadratic in a wide node, such
+    // as a root `ERROR` with hundreds of thousands of children.
+    let mut stack = vec![(root, None)];
+    while let Some((node, parent)) = stack.pop() {
         let key = (node.start_byte(), node.end_byte());
         match node.kind() {
             "call" => match callee(node, text) {
@@ -211,7 +214,7 @@ pub(crate) fn resolve_tree(root: TsNode<'_>, text: &str, names: &dyn NameResolve
                     owners.push((key, Owner::Operator));
                 }
             }
-            "identifier" if is_value(node, text) => {
+            "identifier" if is_value(node, parent, text) => {
                 if let Some(name) = name_of(node, text) {
                     queries.push(NameQuery {
                         name,
@@ -224,7 +227,7 @@ pub(crate) fn resolve_tree(root: TsNode<'_>, text: &str, names: &dyn NameResolve
             _ => {}
         }
         let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
+        stack.extend(node.children(&mut cursor).map(|child| (child, Some(node))));
     }
     let results = names.resolve(text, &queries);
     let none = || Resolution::Unresolved {
@@ -284,11 +287,12 @@ fn callee(call: TsNode<'_>, text: &str) -> Callee {
 /// Whether an `identifier` is used as a value: not a call's function, an
 /// assignment's target, a `for` variable, an argument's or parameter's name,
 /// either side of `::`, the right side of `$`/`@`, or the pipe placeholder.
-fn is_value(node: TsNode<'_>, text: &str) -> bool {
+/// `parent` is `node`'s parent.
+fn is_value<'t>(node: TsNode<'t>, parent: Option<TsNode<'t>>, text: &str) -> bool {
     if &text[node.byte_range()] == "_" {
         return false;
     }
-    let Some(parent) = node.parent() else {
+    let Some(parent) = parent else {
         return true;
     };
     let is = |field: &str| parent.child_by_field_name(field) == Some(node);
@@ -326,6 +330,8 @@ struct ScopePoints<'t> {
     newlines: Vec<usize>,
     /// Byte offset of each `\r` not followed by `\n`.
     lone_crs: Vec<usize>,
+    /// So a column costs at most a stride's scan on a long line.
+    utf16: super::document::Utf16Prefixes,
 }
 
 impl<'t> ScopePoints<'t> {
@@ -342,6 +348,7 @@ impl<'t> ScopePoints<'t> {
             }
         }
         ScopePoints {
+            utf16: super::document::Utf16Prefixes::new(&text),
             text,
             newlines,
             lone_crs,
@@ -352,7 +359,7 @@ impl<'t> ScopePoints<'t> {
     fn at(&self, offset: usize) -> (u32, u32) {
         let line = self.newlines.partition_point(|&nl| nl < offset);
         let start = self.line_start(line);
-        let column = self.text[start..offset].encode_utf16().count();
+        let column = self.utf16.before(&self.text, offset) - self.utf16.before(&self.text, start);
         (line as u32, column as u32)
     }
 

@@ -2046,6 +2046,12 @@ fn budget_excluded_buffer_with_20000_directives_to_one_helper() {
 /// with package loading off, so the time does not depend on whether R is
 /// installed. Returns the elapsed time and the text report.
 fn check_one_file(name: &str, code: &str) -> (Duration, String) {
+    run_on_one_file(&["check", "--no-color"], name, code)
+}
+
+/// `raven` with `args` and then `name`, on a file `name` holding `code`, as
+/// [`check_one_file`] runs `check`.
+fn run_on_one_file(args: &[&str], name: &str, code: &str) -> (Duration, String) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(name), code).unwrap();
     std::fs::write(
@@ -2056,7 +2062,8 @@ fn check_one_file(name: &str, code: &str) -> (Duration, String) {
     let start = Instant::now();
     let output = std::process::Command::new(raven_bin())
         .current_dir(dir.path())
-        .args(["check", "--no-color", name])
+        .args(args)
+        .arg(name)
         .output()
         .unwrap();
     let elapsed = start.elapsed();
@@ -2079,6 +2086,26 @@ fn budget_check_128000_recovered_calls() {
         "{report}"
     );
     assert_within_budget("check_128000_recovered_calls", elapsed, 8000);
+}
+
+/// `raven parse` on the same file. Its root `ERROR` is one 640 KB line, and
+/// each of its 383,000 children is a statement. Counting each position's
+/// UTF-16 column from the line's start, and asking each identifier for its
+/// parent, which descends from the root, were quadratic: 32,000 repetitions
+/// took 17 seconds, where `raven check` took 0.7.
+#[test]
+fn budget_parse_128000_recovered_calls() {
+    let (elapsed, json) = run_on_one_file(&["parse"], "calls.R", &"f(if)".repeat(128_000));
+    assert!(
+        json.contains(r#""message":"R code could not be parsed here""#),
+        "{}",
+        &json[..json.len().min(2000)]
+    );
+    assert!(
+        json.matches(r#""kind":"unparsed""#).count() > 100_000,
+        "every recovered call is a statement"
+    );
+    assert_within_budget("parse_128000_recovered_calls", elapsed, 8000);
 }
 
 /// 100,000 comment lines. Classifying each comment for `# raven: ignore`

@@ -14388,9 +14388,7 @@ fn classify_foreign_error_delimiter(
         let Some(parent) = error.parent() else {
             return Some(ForeignDelimiterClassification::Ambiguous);
         };
-        let Ok(child_count) = usize::try_from(parent.child_count()) else {
-            return Some(ForeignDelimiterClassification::Ambiguous);
-        };
+        let child_count = parent.child_count() as usize;
         let child_at = |index| parent.child(u32::try_from(index).ok()?);
         let mut low = 0usize;
         let mut high = child_count;
@@ -15684,9 +15682,18 @@ fn collect_syntax_errors_inner(
         });
     }
 
+    // An ERROR below reads its ancestors' brackets from these frames
+    // (`CollectState::enclosing_opener`); nodes free of errors hold none.
+    let framed = node.has_error();
+    if framed {
+        state.bracket_frames.push(BracketFrame::of(node, text));
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_syntax_errors_inner(child, text, diagnostics, state);
+    }
+    if framed {
+        state.bracket_frames.pop();
     }
 }
 
@@ -15813,6 +15820,10 @@ struct CollectState<'t> {
     /// one cursor: errors are visited in source order, so errors on one
     /// long line cost the distance between them, not the line's length.
     cursor: Utf16Cursor<'t>,
+    /// The bracket tokens and error-carrying children of each non-ERROR
+    /// ancestor of the node being visited that holds an error, outermost
+    /// first. See [`BracketFrame`].
+    bracket_frames: Vec<BracketFrame>,
 }
 
 impl<'t> CollectState<'t> {
@@ -15820,8 +15831,102 @@ impl<'t> CollectState<'t> {
         CollectState {
             covered_openers: std::collections::HashSet::new(),
             cursor: Utf16Cursor::new(text),
+            bracket_frames: Vec::new(),
         }
     }
+
+    /// The opener of the nearest bracket pair around `error`, when that
+    /// pair's closer comes before any other error: the bracket the closer
+    /// was matched to, if the ERROR left an opener of the same kind
+    /// unclosed. `None` where an error, or a bracket token of the wrong
+    /// side, stands between `error` and the pair.
+    fn enclosing_opener(&self, error: Node) -> Option<BracketToken> {
+        let (start, end) = (error.start_byte(), error.end_byte());
+        // The frames are this ERROR's ancestors, innermost last. Ordinary
+        // code nests a few levels between an ERROR and its brackets.
+        for frame in self.bracket_frames.iter().rev().take(64) {
+            // The child holding the ERROR is the last error-carrying child
+            // that starts at or before it.
+            let at = frame.error_children.partition_point(|&(s, _)| s <= start);
+            let next_error = frame.error_children.get(at).map(|&(s, _)| s);
+            let after = frame.tokens.partition_point(|t| t.start_byte < end);
+            let before = frame.tokens[..after]
+                .iter()
+                .rev()
+                .find(|t| t.end_byte <= start);
+            let closer = frame.tokens.get(after);
+            match (before, closer) {
+                (Some(opener), Some(closer))
+                    if opener.is_open && !closer.is_open && opener.kind == closer.kind =>
+                {
+                    return next_error
+                        .is_none_or(|s| s >= closer.end_byte)
+                        .then_some(*opener);
+                }
+                _ if next_error.is_some() => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// One error-carrying ancestor's direct children, as
+/// [`CollectState::enclosing_opener`] reads them: its bracket tokens and the
+/// byte spans of its children that hold an error, both in source order.
+struct BracketFrame {
+    tokens: Vec<BracketToken>,
+    error_children: Vec<(usize, usize)>,
+}
+
+impl BracketFrame {
+    fn of(node: Node, text: &str) -> Self {
+        let mut frame = BracketFrame {
+            tokens: Vec::new(),
+            error_children: Vec::new(),
+        };
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.has_error() {
+                frame
+                    .error_children
+                    .push((child.start_byte(), child.end_byte()));
+                continue;
+            }
+            if child.child_count() != 0 {
+                continue;
+            }
+            let raw = text.get(child.byte_range()).unwrap_or("");
+            let (is_open, kind) = match (
+                DelimiterKind::from_opener(raw),
+                DelimiterKind::from_closer(raw),
+            ) {
+                (Some(kind), _) => (true, kind),
+                (_, Some(kind)) => (false, kind),
+                _ => continue,
+            };
+            frame.tokens.push(BracketToken {
+                is_open,
+                kind,
+                start_byte: child.start_byte(),
+                end_byte: child.end_byte(),
+                row: child.start_position().row as u32,
+                id: child.id(),
+            });
+        }
+        frame
+    }
+}
+
+/// A bracket token that is a direct child of a [`BracketFrame`]'s node.
+#[derive(Clone, Copy)]
+struct BracketToken {
+    is_open: bool,
+    kind: DelimiterKind,
+    start_byte: usize,
+    end_byte: usize,
+    row: u32,
+    id: usize,
 }
 
 /// Walk an ERROR node's direct children and produce a flat stream of
@@ -16159,6 +16264,29 @@ fn classify_via_delimiter_scan(
                 stack.pop();
             }
         }
+    }
+
+    // An ERROR inside brackets (`function(a, b {` above another function's
+    // correctly closed `(c)`) can leave its own last opener unclosed while
+    // the opener before the ERROR is paired with a closer after it. Read by
+    // matching, that closer closes the ERROR's last opener, and the outer
+    // opener is the unclosed one, so report that instead. Only the last
+    // error before the closer does this, so the outer opener is reported
+    // once.
+    if let Some(top) = stack.last()
+        && let Some(opener) = state.enclosing_opener(error)
+        && opener.kind == top.kind
+    {
+        stack.pop();
+        stack.insert(
+            0,
+            StackItem {
+                kind: opener.kind,
+                row: opener.row,
+                start_byte: opener.start_byte,
+                node_id: opener.id,
+            },
+        );
     }
 
     // Unclosed openers remaining on the stack: emit "Unclosed X" with
@@ -19185,6 +19313,14 @@ mod syntax_error_range_tests {
             "if (x) {1} else 2\nelse 3\n",
             "f <- function() {\n  if (x) {\n    1\n  }\n  else 2\n}\n",
             "y <- else\nf(else)\n",
+            // A missing `)` in a signature above another function: the
+            // unclosed `(` is the first one, not the next function's.
+            "f <- function(a, b {\n  a + b\n}\n\ng <- function(c) {\n  c\n}\n",
+            "# Function definitions and calls for testing go-to-definition and references\n\nadd <- function(a, b {\n    a + b\n}\n\nmultiply <- function(x, y) {\n    x * y\n}\n\n# Function calls\nresult1 <- add(1, 2)\nresult2 <- add(3, 4)\nresult3 <- multiply(5, 6)\n",
+            "# Utility functions in a separate file\n\nhelper_function <- function(x {\n    x * 2\n}\n\nanother_helper <- function(y) {\n    y + 10\n}\n",
+            "outer <- function(x {\n  inner <- function(y) {\n    x + y\n  }\n  inner\n}\n",
+            "x <- f(a, b\ny <- g(c)\n",
+            "x[a, b\ny <- g[c]\n",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -19329,6 +19465,20 @@ mod syntax_error_range_tests {
 "y <- else\nf(else)\n"
   0:5-0:9 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
   1:2-1:6 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"f <- function(a, b {\n  a + b\n}\n\ng <- function(c) {\n  c\n}\n"
+  0:13-0:20 [syntax-error] Unclosed `(`: missing matching `)`
+"# Function definitions and calls for testing go-to-definition and references\n\nadd <- function(a, b {\n    a + b\n}\n\nmultiply <- function(x, y) {\n    x * y\n}\n\n# Function calls\nresult1 <- add(1, 2)\nresult2 <- add(3, 4)\nresult3 <- multiply(5, 6)\n"
+  2:15-2:22 [syntax-error] Unclosed `(`: missing matching `)`
+"# Utility functions in a separate file\n\nhelper_function <- function(x {\n    x * 2\n}\n\nanother_helper <- function(y) {\n    y + 10\n}\n"
+  2:27-2:31 [syntax-error] Unclosed `(`: missing matching `)`
+"outer <- function(x {\n  inner <- function(y) {\n    x + y\n  }\n  inner\n}\n"
+  0:17-0:20 [syntax-error] Unclosed `(`: missing matching `)`
+  0:20-0:21 [syntax-error] Unclosed `{`: missing matching `}`
+  5:0-5:1 [syntax-error] Missing opening `{`
+"x <- f(a, b\ny <- g(c)\n"
+  0:6-0:11 [syntax-error] Unclosed `(`: missing matching `)`
+"x[a, b\ny <- g[c]\n"
+  0:1-0:6 [syntax-error] Unclosed `[`: missing matching `]`
 "x <- 1\nx <- 1\nx <- 1\nx <- 1\nx <- 1\n  )\n  x[[1)]]\n"
   5:2-5:3 [syntax-error] Missing opening `(`
   6:6-6:7 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
@@ -19427,6 +19577,20 @@ mod syntax_error_range_tests {
 "y <- else\r\nf(else)\r\n"
   0:5-0:9 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
   1:2-1:6 [] 'else' without a preceding 'if' body: in R, 'else' must follow `if (...) {...}` on the same line
+"f <- function(a, b {\r\n  a + b\r\n}\r\n\r\ng <- function(c) {\r\n  c\r\n}\r\n"
+  0:13-0:20 [syntax-error] Unclosed `(`: missing matching `)`
+"# Function definitions and calls for testing go-to-definition and references\r\n\r\nadd <- function(a, b {\r\n    a + b\r\n}\r\n\r\nmultiply <- function(x, y) {\r\n    x * y\r\n}\r\n\r\n# Function calls\r\nresult1 <- add(1, 2)\r\nresult2 <- add(3, 4)\r\nresult3 <- multiply(5, 6)\r\n"
+  2:15-2:22 [syntax-error] Unclosed `(`: missing matching `)`
+"# Utility functions in a separate file\r\n\r\nhelper_function <- function(x {\r\n    x * 2\r\n}\r\n\r\nanother_helper <- function(y) {\r\n    y + 10\r\n}\r\n"
+  2:27-2:31 [syntax-error] Unclosed `(`: missing matching `)`
+"outer <- function(x {\r\n  inner <- function(y) {\r\n    x + y\r\n  }\r\n  inner\r\n}\r\n"
+  0:17-0:20 [syntax-error] Unclosed `(`: missing matching `)`
+  0:20-0:21 [syntax-error] Unclosed `{`: missing matching `}`
+  5:0-5:1 [syntax-error] Missing opening `{`
+"x <- f(a, b\r\ny <- g(c)\r\n"
+  0:6-0:11 [syntax-error] Unclosed `(`: missing matching `)`
+"x[a, b\r\ny <- g[c]\r\n"
+  0:1-0:6 [syntax-error] Unclosed `[`: missing matching `]`
 "x <- 1\r\nx <- 1\r\nx <- 1\r\nx <- 1\r\nx <- 1\r\n  )\r\n  x[[1)]]\r\n"
   5:2-5:3 [syntax-error] Missing opening `(`
   6:6-6:7 [syntax-error] Mismatched brackets: `[[` opened here; close with `]]` not `)`.
