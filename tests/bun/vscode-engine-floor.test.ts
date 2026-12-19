@@ -67,18 +67,27 @@ describe('tsconfig paths for the language client packages', () => {
     const tsconfig = parse(fs.readFileSync(path.join(VSCODE_ROOT, 'tsconfig.json'), 'utf8'));
     const paths: Record<string, string[]> = tsconfig.compilerOptions.paths;
 
-    test('maps vscode-languageclient/node', () => {
-        expect(Object.keys(paths)).toContain('vscode-languageclient/node');
+    const required = [
+        'vscode-languageclient/node',
+        'vscode-languageserver-protocol',
+        'vscode-languageserver-protocol/node',
+        'vscode-jsonrpc',
+        'vscode-jsonrpc/node',
+    ];
+
+    test('maps every language client package specifier', () => {
+        expect(Object.keys(paths).sort()).toEqual([...required].sort());
     });
 
-    for (const [specifier, targets] of Object.entries(paths)) {
+    for (const specifier of required) {
+        const targets = paths[specifier] ?? [];
         test(`${specifier} points at the typings its exports entry names`, () => {
             const [pkgName, ...rest] = specifier.split('/');
             const subpath = rest.length === 0 ? '.' : `./${rest.join('/')}`;
             const pkgJson = readJson(path.join('node_modules', pkgName, 'package.json'));
             const exported: string = pkgJson.exports[subpath].types;
             expect(targets).toHaveLength(1);
-            const mapped = path.resolve(VSCODE_ROOT, `${targets[0]}.d.ts`);
+            const mapped = path.resolve(VSCODE_ROOT, targets[0]);
             expect(mapped).toBe(path.resolve(VSCODE_ROOT, 'node_modules', pkgName, exported));
             expect(fs.existsSync(mapped)).toBe(true);
         });

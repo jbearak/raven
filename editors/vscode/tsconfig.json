@@ -12,18 +12,19 @@
     // their typings only through package.json `exports`, which `node10`
     // resolution ignores. `node16` would read them, but it also makes tsc keep
     // `import()` as a real ESM import in the CommonJS output under `out/`.
-    // These mappings point at the same files `exports` names and leave the
-    // emitted JS unchanged: the `require('vscode-languageclient/node')` calls
-    // still resolve through `exports` in Node and esbuild. Under
+    // These mappings point at the same typings files `exports` names, and
+    // name the `.d.ts` files so only type checking uses them: the emitted
+    // `require('vscode-languageclient/node')` calls still resolve through
+    // `exports` in Node and esbuild. Under
     // `skipLibCheck`, a mapping that stops resolving would turn those types
     // into `any` without an error; tests/bun/vscode-engine-floor.test.ts
     // checks each target against the `exports` entry it stands in for.
     "paths": {
-      "vscode-languageclient/node": ["./node_modules/vscode-languageclient/lib/node/main"],
-      "vscode-languageserver-protocol": ["./node_modules/vscode-languageserver-protocol/lib/common/api"],
-      "vscode-languageserver-protocol/node": ["./node_modules/vscode-languageserver-protocol/lib/node/main"],
-      "vscode-jsonrpc": ["./node_modules/vscode-jsonrpc/lib/common/api"],
-      "vscode-jsonrpc/node": ["./node_modules/vscode-jsonrpc/lib/node/main"]
+      "vscode-languageclient/node": ["./node_modules/vscode-languageclient/lib/node/main.d.ts"],
+      "vscode-languageserver-protocol": ["./node_modules/vscode-languageserver-protocol/lib/common/api.d.ts"],
+      "vscode-languageserver-protocol/node": ["./node_modules/vscode-languageserver-protocol/lib/node/main.d.ts"],
+      "vscode-jsonrpc": ["./node_modules/vscode-jsonrpc/lib/common/api.d.ts"],
+      "vscode-jsonrpc/node": ["./node_modules/vscode-jsonrpc/lib/node/main.d.ts"]
     }
   },
   "exclude": ["node_modules", ".vscode-test", "src/plot/webview", "src/help/webview", "src/data-viewer/webview"]

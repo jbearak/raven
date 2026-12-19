@@ -201,11 +201,13 @@ function sendDocumentIndentUnitsNotification() {
 function sendActivityNotification() {
     const diagnosticUris = diagnosticResourceUris();
 
-    // Runs before the isRunning guard below. Since vscode-languageclient 12
-    // the collection is disposed whenever the server stops, crashes included,
-    // and reads as undefined until the next start, so this prunes only a
-    // collection the current server lifetime filled.
-    clearIneligibleDiagnostics(client?.diagnostics, diagnosticUris);
+    // Since vscode-languageclient 12 the collection is disposed whenever the
+    // server stops, crashes included, and is created again on first access,
+    // so only a running server's collection is read (and pruned) here.
+    clearIneligibleDiagnostics(
+        client?.isRunning() ? client.diagnostics : undefined,
+        diagnosticUris,
+    );
 
     // Same guard as sendDocumentIndentUnitsNotification: editor-activity
     // listeners can fire before the client starts (or when it never did),
@@ -453,7 +455,7 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
         const detail = configuredPath
             ? `Raven LSP cannot start: configured raven.server.path "${serverPath}" is not a usable binary (${binaryCheck.reason}). Update raven.server.path or clear it to use the bundled binary.`
             : `Raven LSP cannot start: bundled binary at "${serverPath}" is unusable (${binaryCheck.reason}). Build it with "cargo build --release -p raven" and re-bundle the extension, or set raven.server.path to a built binary.`;
-        outputChannel.appendLine(detail);
+        outputChannel.error(detail);
         void vscode.window.showErrorMessage(detail);
     }
 
