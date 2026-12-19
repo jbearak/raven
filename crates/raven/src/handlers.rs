@@ -15887,9 +15887,10 @@ impl RecoveryRegion {
 /// and commas and leaves brackets unpaired. A nested ERROR that pairs its
 /// brackets is often left by recovery from a fault above: the parser still
 /// reads the lines below inside an open `(`, where a newline doesn't end a
-/// statement, so `NULL\n  b <- 2` holds an ERROR around `b`. It is a fault
-/// only inside a bracketed construct the tree parsed whole and opened after
-/// the last fault, such as a later function's body.
+/// statement, so `NULL\n  b <- 2` holds an ERROR around `b`, one that starts
+/// or ends a line. It is a fault inside a bracketed construct the tree parsed
+/// whole and opened after the last fault, such as a later function's body,
+/// or, where no region is open, inside its line, as the `+` of `x + * 2`.
 ///
 /// The walk counts the brackets the tree left unpaired: the ERROR's own
 /// bracket tokens, each nested ERROR's ([`error_bracket_net`]), and the
@@ -15898,7 +15899,8 @@ impl RecoveryRegion {
 /// closer that is no fault takes it lower. Each region is one fault: the
 /// MISSING `)` after `1` above lacks the closer the stray `)` after `2`
 /// supplies. A closer of a construct opened before the last region's first
-/// fault belongs to that fault. The walk visits each node once.
+/// fault belongs to that fault, unless inside such a later construct. The
+/// walk visits each node once.
 fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'_>) -> Vec<Range> {
     let mut ranges = vec![minimize_error_range(error, utf16)];
     let mut count: i64 = 0;
@@ -15936,10 +15938,14 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
             let after_last_fault = bracketed
                 .last()
                 .is_some_and(|&opened| !before_last_fault(&firsts, opened));
-            // One that pairs its own brackets is a fault only there;
-            // elsewhere recovery from a fault above leaves such ERRORs,
-            // reading the lines below as though inside an open `(`.
-            let own_fault = net != 0 || after_last_fault;
+            // One that pairs its own brackets is a fault there. Elsewhere
+            // recovery from a fault above leaves such ERRORs, reading the
+            // lines below as though inside an open `(`, where a newline
+            // doesn't end a statement: they start or end a line. Where no
+            // region is open, one inside its line is a fault.
+            let own_fault = net != 0
+                || after_last_fault
+                || (region.is_none() && !starts_or_ends_line(node, text));
             let mut fault = own_fault && !error_tokens_are_only(node, text, b"(){}[], \t\r\n");
             if net > 0 {
                 openers.extend(std::iter::repeat_n(node.start_byte(), net as usize));
@@ -16044,6 +16050,17 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
             }
         }
     }
+}
+
+/// Whether only blanks stand between `node` and the start of its first line,
+/// or between `node` and the end of its last line or a comment there. Reads
+/// only the blanks beside `node`.
+fn starts_or_ends_line(node: Node, text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let blank = |b: &&u8| matches!(**b, b' ' | b'\t');
+    let before = bytes[..node.start_byte()].iter().rev().find(|b| !blank(b));
+    let after = bytes[node.end_byte()..].iter().find(|b| !blank(b));
+    matches!(before, None | Some(b'\n')) || matches!(after, None | Some(b'\n' | b'\r' | b'#'))
 }
 
 /// Where to report `fault`, a MISSING token or a nested ERROR in `error`.
@@ -17555,6 +17572,48 @@ mod syntax_error_range_tests {
             assert!(rows.contains(&row), "row {row}:\n{code}\n{found:?}");
         }
         assert_eq!(diags.len(), 3, "{code}\n{found:?}");
+    }
+
+    /// Faults beside a broken condition, which tree-sitter 0.27 recovers
+    /// with an ERROR whose brackets pair up. Each fault gets a report on one
+    /// of its own lines, and no line without a fault gets one: these are the
+    /// exact rows reported.
+    #[test]
+    fn faults_beside_a_broken_condition_are_reported_on_their_own_lines() {
+        let cases: [(&str, &[u32]); 4] = [
+            // An operator typo below the condition at the top level.
+            ("x <- list(if (a {1}), 2)\ny <- x + * 2\nq <- 1\n", &[0, 1]),
+            // A typo above the condition in a function, then valid lines.
+            (
+                "f <- function() {\n  v <- sqrt(x + * 2)\n  x <- list(if (a {1}), 2)\n  q <- 1\n  r <- 2\n  plot(q, r)\n}\n",
+                &[1, 2],
+            ),
+            // In `local({`: a condition missing its `)`, an extra `)` the
+            // `if` takes as its own, and a call missing its commas. The
+            // extra `)` goes unreported, as with tree-sitter 0.26.
+            (
+                "local({\n  s0 <- 0\n  if (n > 1 {\n    m <- 2\n  }\n  q <- 1\n  k <- h(1, 2))\n  print(q)\n  x <- list(a = 1\n    b = 2\n    c = 3)\n  r <- c(1, 2)\n})\ntail_ok <- 1\n",
+                &[2, 8],
+            ),
+            // A call missing its commas, then an operator typo, in a
+            // function.
+            (
+                "f <- function() {\n  x <- list(a = 1\n   b = 2\n   c = 3)\n  a <- 1 + * 2\n}\n",
+                &[1, 4],
+            ),
+        ];
+        for (code, expected) in cases {
+            let diags = collect(code);
+            let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
+            let rows: Vec<u32> = diags.iter().map(|d| d.range.start.line).collect();
+            assert_eq!(rows, expected, "{code}\n{found:?}");
+            for diag in &diags {
+                assert_eq!(
+                    diag.message, "R code could not be parsed here",
+                    "{code}\n{found:?}"
+                );
+            }
+        }
     }
 
     /// A subset or call missing its closer above `dev.off()` or `print(x)`
