@@ -15659,7 +15659,7 @@ fn collect_syntax_errors_inner<'n>(
         let pairs_up = error_brackets_pair_up(node, text);
         let in_paired_scope = !pairs_up && state.in_paired_scope(text);
         if in_paired_scope {
-            state.enter_recovery_region(node, diagnostics.len());
+            state.enter_recovery_region(node);
             // In such a scope, an ERROR of brackets alone was left over by
             // recovery from a fault elsewhere.
             if error_is_brackets_only(node, text) {
@@ -15721,6 +15721,7 @@ fn collect_syntax_errors_inner<'n>(
             }
         }
         if in_paired_scope {
+            state.mark_reported();
             state.leave_recovery_region(error_bracket_net(node, text), diagnostics);
         }
         // Don't recurse into ERROR children — the minimized range already
@@ -15735,7 +15736,7 @@ fn collect_syntax_errors_inner<'n>(
         // diagnostic emitted earlier in this traversal.
         if matches!(node.kind(), ")" | "}" | "]" | "]]") && state.in_paired_scope(text) {
             // Every opener in the scope is closed in the text.
-            state.enter_recovery_region(node, diagnostics.len());
+            state.enter_recovery_region(node);
             // The MISSING closer's parent, which holds an error, is the
             // innermost frame.
             if let Some(parent) = state.bracket_frames.last() {
@@ -15843,8 +15844,6 @@ fn collect_syntax_errors_inner<'n>(
 struct RecoveryRegion {
     /// Where the region opened before this one, in any scope, began.
     previous_start: Option<usize>,
-    /// The number of diagnostics when the region's first error was visited.
-    diagnostics_at_open: usize,
     /// The first report dropped in the region.
     suppressed: Option<Range>,
     /// Whether the region is a fault of its own: the first in its scope, or
@@ -15853,6 +15852,10 @@ struct RecoveryRegion {
     /// the block the fault is in and close the block with a MISSING `}`
     /// lines later.
     fresh: bool,
+    /// Whether one of this region's errors was reported. Recovery can
+    /// nest a later function inside this scope, so counting all diagnostics
+    /// since the region opened would include that function's errors too.
+    reported: bool,
 }
 
 impl RecoveryRegion {
@@ -15862,7 +15865,7 @@ impl RecoveryRegion {
     fn close(self, diagnostics: &mut Vec<Diagnostic>) {
         if let Some(range) = self.suppressed
             && self.fresh
-            && diagnostics.len() == self.diagnostics_at_open
+            && !self.reported
         {
             diagnostics.push(Diagnostic {
                 range,
@@ -16321,16 +16324,16 @@ impl<'t, 'n> CollectState<'t, 'n> {
     /// reported once.
     ///
     /// [`leave_recovery_region`]: Self::leave_recovery_region
-    fn enter_recovery_region(&mut self, error: Node, diagnostics_len: usize) {
+    fn enter_recovery_region(&mut self, error: Node) {
         if let Some(index) = self.paired_scope {
             let frame = &mut self.bracket_frames[index];
             if frame.region.is_none() {
                 let previous = self.last_region_start.replace(error.start_byte());
                 frame.region = Some(RecoveryRegion {
                     previous_start: previous,
-                    diagnostics_at_open: diagnostics_len,
                     suppressed: None,
                     fresh: previous.is_none_or(|start| start < frame.node.start_byte()),
+                    reported: false,
                 });
             }
         }
@@ -16343,6 +16346,15 @@ impl<'t, 'n> CollectState<'t, 'n> {
             && let Some(region) = self.bracket_frames[index].region.as_mut()
         {
             region.fresh |= region.previous_start.is_none_or(|start| opened >= start);
+        }
+    }
+
+    /// Note that an error in the open region was reported.
+    fn mark_reported(&mut self) {
+        if let Some(index) = self.paired_scope
+            && let Some(region) = self.bracket_frames[index].region.as_mut()
+        {
+            region.reported = true;
         }
     }
 
@@ -17566,6 +17578,27 @@ mod syntax_error_range_tests {
             assert!(rows.contains(&row), "row {row}:\n{code}\n{found:?}");
         }
         assert_eq!(diags.len(), 3, "{code}\n{found:?}");
+    }
+
+    /// Recovery closes the first function with a MISSING brace after the
+    /// second function. Its operator typo must not hide the missing commas.
+    #[test]
+    fn typo_in_the_next_function_does_not_hide_missing_commas() {
+        for (code, expected) in [
+            (
+                "f <- function() {\n  list(a = 1\n       b = 2\n       c = 3)\n}\n\ng <- function(x) {\n  x + * 2\n}\n",
+                [1, 7],
+            ),
+            (
+                "f <- function() {\n  x <- list(a = 1\n   b = 2\n   c = 3)\n}\ng <- function() {\n  a <- 1 + * 2\n}\n",
+                [1, 6],
+            ),
+        ] {
+            let diags = collect(code);
+            let mut rows: Vec<_> = diags.iter().map(|d| d.range.start.line).collect();
+            rows.sort_unstable();
+            assert_eq!(rows, expected, "{code}\n{diags:?}");
+        }
     }
 
     /// Faults beside a broken condition, which tree-sitter 0.27 recovers
