@@ -24,6 +24,8 @@
   {"name":"nonfinite root key", "header":", eval=FALSE", "body":"#| .inf: anything\n#| eval: false\nx <- 1", "disabled":false},
   {"name":"nonfinite nested key", "header":", eval=FALSE", "body":"#| other: {.nan: a}\n#| eval: false\nx <- 1", "disabled":false},
   {"name":"signed float key", "header":", eval=FALSE", "body":"#| other: {-.5: a}\n#| eval: false\nx <- 1", "disabled":false},
+  {"name":"tab before flow collection", "header":"", "body":"#| other:\t[1, 2]\n#| eval: false\nx <- 1", "disabled":true},
+  {"name":"key after quoted scalar is invalid", "header":", eval=FALSE", "body":"#| fig-cap: \"a\"name: 1\nx <- 1", "disabled":false},
   {"name":"blank line before options", "header":"", "body":"\n#| eval: false\nx <- 1", "disabled":false},
   {"name":"ordinary comment before options", "header":"", "body":"# comment\n#| eval: false\nx <- 1", "disabled":false},
   {"name":"code before options", "header":"", "body":"x <- 1\n#| eval: false", "disabled":false},

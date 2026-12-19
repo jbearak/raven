@@ -1,5 +1,5 @@
 import * as yaml from 'js-yaml';
-import { V4_JSON_SCHEMA, documentOf } from '../yaml-v4-schema';
+import { V4_JSON_SCHEMA, documentOf, parseEventsV4 } from '../yaml-v4-schema';
 
 const MarkdownIt = require('markdown-it') as new (options?: { html?: boolean }) => {
     parse(source: string, env: Record<string, never>): MarkdownItToken[];
@@ -288,10 +288,9 @@ function body_eval_false(lines: string[], start: number, end: number): boolean |
         parts.push(option);
     }
     try {
-        const source = parts.join('\n');
         // Validate the event stream before constructing values, as Rust does:
         // aliases can amplify memory, and tags or anchors are never inferred.
-        const events = yaml.parseEvents(source, {});
+        const { source, events } = parseEventsV4(parts.join('\n'));
         // Open documents and collections. `children` counts nodes so far; in
         // a mapping, even positions are keys. Omitted keys and values still
         // emit an empty scalar, so the alternation holds.

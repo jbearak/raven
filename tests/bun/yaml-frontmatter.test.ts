@@ -80,6 +80,26 @@ describe('parseFrontmatter', () => {
         expect(Object.is(fm.value.q, -0)).toBe(false);
     });
 
+    test('accepts continuation lines js-yaml 4 and R accept', () => {
+        const fm = parseFrontmatter([
+            'title: "A long',
+            'title"',
+            'params:',
+            '  caption: \'wrapped',
+            'too\'',
+            '  sizes: [1,',
+            '2]',
+            'output:\t[html_document]',
+        ].join('\n'));
+        expect(fm.ok).toBe(true);
+        if (!fm.ok) return;
+        expect(fm.value).toEqual({
+            title: 'A long title',
+            params: { caption: 'wrapped too', sizes: [1, 2] },
+            output: ['html_document'],
+        });
+    });
+
     test('coerces complex keys to strings as js-yaml 4 did', () => {
         const fm = parseFrontmatter('? [a, b]\n: 1\n');
         expect(fm.ok).toBe(true);

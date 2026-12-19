@@ -12,9 +12,20 @@
  * `legacyMapTag` keeps js-yaml 4's string coercion of complex keys, where
  * the 5.x default map throws. No merge (`<<`) tag, as in 4.x.
  *
- * Known residual differences: error message wording and positions, an
- * explicit `!!null ""` (4.x threw, 5.x gives null), and complex keys over
- * 20 elements or 256 characters, which `legacyMapTag` truncates.
+ * `parseEventsV4` repairs the two well-formed layouts the 5.x parser
+ * rejects and 4.x accepted. Known residual differences, all in malformed or
+ * unusual input:
+ * - error message wording and positions;
+ * - an explicit `!!null ""` (4.x threw, 5.x gives null), and complex keys
+ *   over 20 elements or 256 characters, which `legacyMapTag` truncates;
+ * - 4.x parser bugs that 5.x fixed: `---x` read as a document marker, and a
+ *   tag alone on a line dropped (`!!str` then `1` on the next line gave 1);
+ * - input 4.x accepted and 5.x rejects, as R's yaml also does for the
+ *   first: a key right after a closing quote (`"a"name: 1`), an anchor or
+ *   tag repeated on the next line, an empty block scalar whose blank line is
+ *   indented past a following comment, and a tab just inside a flow bracket;
+ * - input 4.x rejected and 5.x accepts, such as an empty key (`: v`) or an
+ *   empty block scalar (`|`).
  */
 
 import * as yaml from 'js-yaml';
@@ -83,13 +94,67 @@ const v4FloatTag = yaml.defineScalarTag('tag:yaml.org,2002:float', {
 export const V4_JSON_SCHEMA = yaml.CORE_SCHEMA.withTags(v4IntTag, v4FloatTag, yaml.legacyMapTag);
 
 /**
+ * Parse events, repairing the two layouts js-yaml 4 and R's yaml package
+ * (libyaml) accept but js-yaml 5 rejects as "deficient indentation", with
+ * no option to relax it:
+ *
+ * - a continuation line of a quoted scalar or flow collection indented no
+ *   deeper than its parent block: `title: "A long\ntitle"`. Indent that line.
+ * - a tab before a flow collection in a block value: `k:\t[1, 2]`. Replace
+ *   the tabs in that separator with spaces.
+ *
+ * Neither repair can change a value: flow line folding drops leading
+ * whitespace, and separator whitespace is not content.
+ *
+ * Returns the events with the source they index, which may differ from the
+ * input. Pass that source to `constructFromEvents` and `getScalarValue`.
+ */
+export function parseEventsV4(input: string): { source: string; events: yaml.Event[] } {
+    let source = input;
+    let last_line = -1;
+    let step = 1;
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return { source, events: yaml.parseEvents(source, {}) };
+        } catch (err) {
+            const mark = err instanceof yaml.YAMLException ? err.mark : undefined;
+            if (!mark || (err as yaml.YAMLException).reason !== 'deficient indentation' || attempt >= 64) {
+                throw err;
+            }
+            const line_start = Math.max(
+                source.lastIndexOf('\n', mark.position - 1),
+                source.lastIndexOf('\r', mark.position - 1),
+            ) + 1;
+            const before = source.slice(line_start, mark.position);
+            if (/^[ \t]*$/.test(before)) {
+                // Deeply nested parents need more than one space; double
+                // the step while the same line keeps failing. Extra
+                // indentation is harmless inside a flow node.
+                step = mark.line === last_line ? step * 2 : 1;
+                if (step > 128) throw err;
+                last_line = mark.line;
+                source = source.slice(0, line_start) + ' '.repeat(step) + source.slice(line_start);
+                continue;
+            }
+            // The error lands just inside the opening bracket(s).
+            const separator = /[ \t]*\t[ \t]*(?=[[{][[{ \t]*$)/.exec(before);
+            if (!separator) throw err;
+            const at = line_start + separator.index;
+            source = source.slice(0, at) + ' '.repeat(separator[0].length)
+                + source.slice(at + separator[0].length);
+        }
+    }
+}
+
+/**
  * js-yaml 4's `load`: `undefined` for a stream with no document, the
  * document for one, and an error for more than one. js-yaml 5's `load`
  * throws on an empty stream instead. (4.x gave `null`, not `undefined`, for
  * a comment-only stream; callers treat the two alike.)
  */
-export function loadV4(source: string): unknown {
-    return documentOf(yaml.loadAll(source, { schema: V4_JSON_SCHEMA }));
+export function loadV4(input: string): unknown {
+    const { source, events } = parseEventsV4(input);
+    return documentOf(yaml.constructFromEvents(events, { source, schema: V4_JSON_SCHEMA }));
 }
 
 /** Apply `loadV4`'s document-count rule to already-constructed documents. */

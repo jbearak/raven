@@ -347,6 +347,21 @@ describe('detect_chunks — Rmd/Qmd fenced blocks', () => {
         });
     }
 
+    // js-yaml 4 and R's yaml (libyaml) accept a quoted or flow continuation
+    // line indented no deeper than its key; js-yaml 5 needs a repair to keep
+    // that. yaml-rust2 rejects the layout, so these cases are not in the
+    // shared fixture: the Rust detector keeps analysis enabled for them.
+    test('body eval accepts unindented quoted and flow continuations', () => {
+        for (const body of [
+            '#| fig-cap: "begin\n#| end"\n#| eval: false',
+            '#| other: [1,\n#| 2]\n#| eval: false',
+            '#| other:\n#|   nested: {a: 1,\n#| b: 2}\n#| eval: false',
+        ]) {
+            const chunks = detect_chunks(lines(`\`\`\`{r}\n${body}\nx <- 1\n\`\`\``), 'rmd');
+            expect(chunks[0].is_eval_false).toBe(true);
+        }
+    });
+
     test('body eval parsing limits keep analysis enabled', () => {
         for (const options of [
             `#| eval: false\n#| caption: ${'x'.repeat(64 * 1024)}`,
