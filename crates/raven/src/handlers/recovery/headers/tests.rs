@@ -33,17 +33,20 @@ fn check(text: &str) -> Trial {
             let (offset, width, token) = repair.edit(text);
             fixed.replace_range(offset..offset + width, token);
             let repaired = parser_pool::parse_r(&fixed).unwrap();
-            (!repaired.root_node().has_error()).then_some((repair, fixed, repaired))
-        });
-        let first = clean.next();
-        if clean.next().is_some() {
-            kind = Trial::Ambiguous;
-        } else if let Some((repair, fixed, repaired)) = first {
-            let (offset, width, token) = repair.edit(text);
             let trial = repaired.root_node();
+            if trial.has_error() {
+                return None;
+            }
             // P2. Run the normal collectors on the repaired document, then
             // undo the edit on both endpoints of each report and target.
-            expected = handlers::r_syntax_diagnostics(trial, &fixed);
+            let mut expected = handlers::r_syntax_diagnostics(trial, &fixed);
+            let at = position(text, offset);
+            if !matches!(&repair, Repair::Header(h) if h.kind != HeaderKind::If)
+                && expected.iter().any(|d| d.range.start.line == at.line)
+            {
+                return None;
+            }
+            let mut expected_targets = Vec::new();
             handlers::collect_invalid_assignment_targets(
                 trial,
                 &fixed,
@@ -51,7 +54,6 @@ fn check(text: &str) -> Trial {
                 &mut expected_targets,
             );
             if width != token.len() {
-                let at = position(text, offset);
                 for d in &mut expected {
                     let after = d.range.start >= at;
                     for p in [&mut d.range.start, &mut d.range.end] {
@@ -70,7 +72,15 @@ fn check(text: &str) -> Trial {
                 }
             }
             expected.insert(0, repair.diagnostic(text, &tokens));
-            kind = Trial::Clean;
+            Some((expected, expected_targets))
+        });
+        if let Some(first) = clean.next() {
+            if clean.all(|result| result == first) {
+                (expected, expected_targets) = first;
+                kind = Trial::Clean;
+            } else {
+                kind = Trial::Ambiguous;
+            }
         }
     }
     if kind != Trial::Clean {
@@ -412,7 +422,8 @@ fn closer_trial_properties() {
     for fault in ["x[[1", "print(x)]]", "print(x))", "if (ok { x }"] {
         let code = format!("observe({{ {fault} }})");
         for (tail, expected) in [
-            ("\"😀\"; TRUE <- 1; a b", Trial::Clean),
+            ("\"😀\"; TRUE <- 1", Trial::Clean),
+            ("\"😀\"; TRUE <- 1; a b", Trial::Dirty),
             ("z <- * 2", Trial::Dirty),
         ] {
             assert_eq!(check(&format!("{code}; {tail}")), expected, "{code}");
@@ -428,13 +439,7 @@ fn closer_trial_properties() {
 
     // Removing the closer would join the two halves of an invalid target.
     assert_declined("observe({ 1)2 <- x })");
-    for ambiguous in [
-        "observe({ f(x\n + y\n })",
-        "observe({ f(x # comment\n + y\n })",
-        "observe({ f(x) } })",
-    ] {
-        assert_eq!(check(ambiguous), Trial::Ambiguous, "{ambiguous}");
-    }
+    assert_eq!(check("observe({ f(x) } })"), Trial::Ambiguous);
     for ambiguous in [
         "observe({ local{ x }) })",
         "if (ok) { stopsprintf(\n x\n )) }",
@@ -446,10 +451,11 @@ fn closer_trial_properties() {
 #[test]
 fn ambiguous_closer_positions_keep_original_reports() {
     for code in [
-        "f(x[-1\n)",
         "f(x[1\n <- 1)",
         "f(x[[1\n <- 1)",
         "f(x[y[[i]\n ] + z)",
+        "f(x[[y[i + z]]\n + 1)",
+        "if (a) { x } else if (f(x)\n { x <- 2 }\n",
         "res <- lapply(xs, function(x) {\n  for (i in x) {\n    if (i > 0) {\n      print(i)\n  }\n})",
         "observe({ if (a) { if (b) { go() } })",
         "local({ for (i in x) { if (i) { go() } })",
@@ -508,7 +514,7 @@ fn closer_positions_from_deletions() {
             }
         }
     }
-    assert_eq!((cases, accepted), (1120, 288));
+    assert_eq!((cases, accepted), (1120, 352));
 }
 
 fn deletion_positions(base: &str) -> Vec<(usize, usize)> {
@@ -536,4 +542,45 @@ fn declines_instead_of_truncating_the_search() {
     let code = |n| format!("observe({{ {}print(x)) }})", "f(x); ".repeat(n));
     assert_eq!(check(&code(MAX_TRIALS - 1)), Trial::Clean);
     assert_eq!(check(&code(MAX_TRIALS)), Trial::None);
+    // Keep the many-trial performance case at the cap with no clean edit.
+    let dirty = format!("{}\nz <- * 2\nq <- 1\n", code(MAX_TRIALS - 1));
+    let tree = parser_pool::parse_r(&dirty).unwrap();
+    let tokens = parser_pool::recovery_tokens(&dirty);
+    assert_eq!(
+        candidates(tree.root_node(), &dirty, &tokens).unwrap().len(),
+        MAX_TRIALS
+    );
+    assert_eq!(check(&dirty), Trial::Dirty);
+}
+
+#[test]
+fn all_argument_comma_sites_share_the_trial_limit() {
+    let source = |n| "f(\"a\" { x })\n".repeat(n);
+    let count = |text: &str| {
+        let tree = parser_pool::parse_r(text).unwrap();
+        candidates(tree.root_node(), text, &parser_pool::recovery_tokens(text))
+            .map(|choices| choices.len())
+    };
+    for gap in ["\n", "\r\n"] {
+        let text = format!("f(\"a\" {{ x }},{gap}  \"b\" {{ y }})");
+        assert_eq!(count(&text), Some(2));
+        assert_eq!(check(&text), Trial::Dirty);
+    }
+    assert_eq!(count(&source(MAX_TRIALS)), Some(MAX_TRIALS));
+    assert_eq!(count(&source(MAX_TRIALS + 1)), None);
+}
+
+#[test]
+fn agreeing_closer_positions_confirm() {
+    for code in [
+        "f(x[-1\n)",
+        "observe({ f(x\n + y\n })",
+        "observe({ f(x # comment\n + y\n })",
+        "observe({ y <- f(g(x)\n print(y)\n })",
+        "observe({ x <- a[b[1]\n })",
+    ] {
+        for text in [code.to_owned(), code.replace('\n', "\r\n")] {
+            assert_eq!(check(&text), Trial::Clean, "{text}");
+        }
+    }
 }

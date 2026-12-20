@@ -3899,9 +3899,9 @@ fn budget_check_400_overlong_package_names() {
     assert_within_budget("check_400_overlong_package_names", elapsed, 5000);
 }
 
-/// A cluster on one line stays below the fault-row gate. Both inputs
-/// exercise the same first conflict with a growing tail. Only the single
-/// fault can yield a clean tree.
+/// A cluster on one line stays below the fault-row gate. The last case
+/// has twelve distinct removals, each still leaving the operator error.
+/// All three inputs force the parser to read a growing valid tail.
 #[test]
 fn budget_check_broken_closers() {
     let measure = |n: usize| {
@@ -3910,13 +3910,17 @@ fn budget_check_broken_closers() {
         let cluster = "print(x)); ".repeat(n);
         let single = format!("{first}{tail}");
         let many = format!("{first}{cluster}\n{tail}");
+        let dozen = format!(
+            "observe({{ {}print(x)) }})\nz <- * 2\n{tail}",
+            "f(x); ".repeat(11)
+        );
         median_of_3(|| {
-            for (source, expected) in [(&single, 1), (&many, 3)] {
+            for (source, expected, column) in [(&single, 1, 19), (&many, 3, 19), (&dozen, 3, 85)] {
                 let (status, report, _) =
                     check_with_deadline("broken_closers", "closers.R", source);
                 assert_eq!(status.code(), Some(1));
                 assert_eq!(report.matches("[syntax-error]").count(), expected);
-                assert!(report.contains("closers.R:1:19 error:"));
+                assert!(report.contains(&format!("closers.R:1:{column} error:")));
             }
         })
     };

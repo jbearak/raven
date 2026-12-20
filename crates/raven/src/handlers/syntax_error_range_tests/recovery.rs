@@ -601,9 +601,7 @@ fn recovery_keeps_the_extra_closer_after_a_removed_wrapper() {
     assert_fault_starts(code, &[(5, 7)]);
 }
 
-#[test]
-fn recovery_keeps_the_extra_closer_after_a_multiline_call() {
-    let code = r#"draw_legend <- function(labs, palette) {
+const AMBIGUOUS_MULTILINE_CALL: &str = r#"draw_legend <- function(labs, palette) {
   Map(function(label, key) {
     fill <- palette[[key]]
     grid::grobTree(
@@ -614,9 +612,26 @@ fn recovery_keeps_the_extra_closer_after_a_multiline_call() {
 }
 grid::grid.draw(draw_legend(ids, cols)[[1]])
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b - several removals move an argument into a nested call"]
+fn recovery_keeps_the_extra_closer_after_a_multiline_call() {
+    let code = AMBIGUOUS_MULTILINE_CALL;
+    assert_fault_starts(code, &[(7, 6)]);
+
+    assert_detached_sprintf_fallback();
+}
+
+#[test]
+fn fallback_for_ambiguous_multiline_call() {
+    let code = AMBIGUOUS_MULTILINE_CALL;
     // Removing an earlier closer can also make textGrob an argument to rectGrob.
     assert_fault_starts(code, &[(7, 6), (8, 3), (8, 23), (9, 1)]);
 
+    assert_detached_sprintf_fallback();
+}
+
+fn assert_detached_sprintf_fallback() {
     // Removing the opener between stop and sprintf also leaves
     // a complete call. Its closing line already has a diagnostic.
     let code = r#"if (ready) {
@@ -630,9 +645,7 @@ topic <- args[1]
     assert_fault_starts(code, &[(1, 12), (5, 4), (6, 1)]);
 }
 
-#[test]
-fn recovery_keeps_the_lone_closer_after_multiline_ifelse() {
-    let code = r#"coords <- function(d) {
+const AMBIGUOUS_MULTILINE_IFELSE: &str = r#"coords <- function(d) {
   within(d, {
     lat <- deg + min / 60
     lon <- ifelse(
@@ -644,13 +657,22 @@ fn recovery_keeps_the_lone_closer_after_multiline_ifelse() {
 xy <- coords(data)
 plot(xy[["lon"]], xy[["lat"]])
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b - several removals move an argument into a nested call"]
+fn recovery_keeps_the_lone_closer_after_multiline_ifelse() {
+    let code = AMBIGUOUS_MULTILINE_IFELSE;
+    assert_fault_starts(code, &[(7, 5)]);
+}
+
+#[test]
+fn fallback_for_ambiguous_multiline_ifelse() {
+    let code = AMBIGUOUS_MULTILINE_IFELSE;
     // Removing an earlier closer can also put the last argument inside abs.
     assert_fault_starts(code, &[(7, 5), (8, 3), (8, 4), (9, 1)]);
 }
 
-#[test]
-fn recovery_keeps_the_lone_closer_after_multiline_filter() {
-    let code = r#"extract <- function(json) {
+const AMBIGUOUS_MULTILINE_FILTER: &str = r#"extract <- function(json) {
   tryCatch({
     entry <- json[["tags"]]
     Filter(
@@ -664,6 +686,17 @@ fn recovery_keeps_the_lone_closer_after_multiline_filter() {
 }
 extract(model)
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b - several removals move an argument into a nested call"]
+fn recovery_keeps_the_lone_closer_after_multiline_filter() {
+    let code = AMBIGUOUS_MULTILINE_FILTER;
+    assert_fault_starts(code, &[(7, 5)]);
+}
+
+#[test]
+fn fallback_for_ambiguous_multiline_filter() {
+    let code = AMBIGUOUS_MULTILINE_FILTER;
     // Removing an earlier closer can also put unlist inside nzchar.
     assert_fault_starts(code, &[(7, 5), (8, 3), (11, 4), (12, 1)]);
 }
@@ -1118,7 +1151,7 @@ fn recovery_finds_a_missing_condition_opener_inside_a_callback() {
 }
 
 #[test]
-fn recovery_preserves_an_ambiguous_call_after_its_callback_body() {
+fn recovery_closes_a_call_after_its_callback_body() {
     let code = r#"previewServer <- function(id, tbl) {
   moduleServer(id, function(input, output, session) {
     selected <- reactive({
@@ -1141,9 +1174,7 @@ fn recovery_preserves_an_ambiguous_call_after_its_callback_body() {
 }
 previewServer("left", rows)
 "#;
-    // Tree-sitter also accepts `moduleServer(id,) function(...)`.
-    // Juxtaposition is a separate Raven diagnostic on a clean tree.
-    assert_fault_starts(code, &[(1, 36), (2, 15)]);
+    assert_fault_starts(code, &[(2, 15)]);
 }
 
 #[test]
@@ -2019,12 +2050,6 @@ fn missing_closer_above_a_call_and_block_closer_is_reported_on_its_line() {
     for open in opens {
         for tail in tails {
             let code = format!("f <- function(df) {{\n  x <- {open}\n{tail}");
-            // Both g(df)[1] and g(df[1]) parse, as do h(g)(df) and
-            // h(g(df)). Preserve the fallback reports in these cases.
-            if matches!(open, "g(df[1]" | "h(g(df)") && tail.lines().count() == 2 {
-                assert_fault_starts(&code, &[(1, 19), (4, 1)]);
-                continue;
-            }
             let diags = collect(&code);
             let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
             assert!(!diags.is_empty(), "{code}");

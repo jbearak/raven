@@ -9,7 +9,7 @@ use crate::{
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Range};
 use tree_sitter::Node;
 
-/// Original byte offsets. A missing closer goes at the body brace.
+/// Original byte offsets. An `if` condition can end before the body brace.
 /// A comma or placeholder operand is inserted before an existing closer.
 struct Header {
     kind: HeaderKind,
@@ -81,6 +81,9 @@ enum Repair {
         open: usize,
         at: usize,
     },
+    /// Highlight the lone half of the closer. In a callback with
+    /// `  x <- a[[b[1]]` on line 2 followed by `  print(x)`, this points
+    /// to 2:15. R rejects the following expression at 3:3.
     HalfBracket {
         open: usize,
         at: usize,
@@ -178,8 +181,9 @@ impl Repair {
     }
 }
 
-/// R expects an opening parenthesis immediately after the keyword. Only
-/// consider it when the closing parenthesis has no matching opener.
+/// Only an unmatched closer triggers this search. A missing opener has
+/// just one grammatical slot, immediately after the keyword. For a missing
+/// condition closer, [`insertions`] tries the outer and nested boundaries.
 fn condition(text: &str, close: usize) -> Option<Repair> {
     let line = text[..close].rsplit('\n').next()?.trim_start();
     let prefix = line.strip_prefix('}').unwrap_or(line).trim_start();
@@ -212,7 +216,9 @@ fn bounded(repairs: impl Iterator<Item = Repair>) -> Option<Vec<Repair>> {
 /// Walk from the unmatched opener to the conflict. A closer can also
 /// belong to a nested opener of the same kind, shifting the remaining
 /// closers out one level. A different delimiter blocks that shift.
-/// For headers, the body brace fixes the outer boundary.
+/// An `if` body can also start before the brace, as in `if (f)(x)`.
+/// A lone half of `]]` may instead be the last byte of a complete
+/// closer if a nested single subscript takes the inserted `]`.
 fn insertions(
     text: &str,
     open: usize,
@@ -224,6 +230,7 @@ fn insertions(
     let mut stack = Vec::new();
     let mut blocked = 0;
     let mut operand = false;
+    let half = kind == DelimiterKind::Bracket && text[open..].starts_with("[[");
     let token = kind.closer_str();
     parser_pool::scan_recovery_code(&text[open..end], |offset, byte| {
         if choices.len() > MAX_TRIALS {
@@ -237,17 +244,27 @@ fn insertions(
             // closed its parent, and the boundary before a later argument.
             let candidate = if kind == DelimiterKind::Brace {
                 byte == b'}' || (byte == b',' && owner == open)
+            } else if half && text[owner..].starts_with("[[") {
+                // Only the final lone bracket can complete a double one.
+                false
             } else {
-                operand
-                    && !parser_pool::word_byte(byte)
-                    && (owner != open || header.is_none())
-                    && !text[at..].starts_with(token)
+                operand && !parser_pool::word_byte(byte) && !text[at..].starts_with(token)
             };
             if candidate {
-                choices.push(Repair::Missing {
-                    kind,
-                    open: owner,
-                    at,
+                choices.push(if header.is_some() && owner == open {
+                    Repair::Header(Header {
+                        kind: HeaderKind::If,
+                        open,
+                        at,
+                        close: at,
+                        token: ")",
+                    })
+                } else {
+                    Repair::Missing {
+                        kind,
+                        open: owner,
+                        at,
+                    }
                 });
             }
         }
@@ -255,6 +272,7 @@ fn insertions(
             b'(' | b'[' | b'{' => {
                 let matches = byte == text.as_bytes()[open]
                     && (byte != b'['
+                        || half
                         || text[at..].starts_with("[[") == (kind == DelimiterKind::DoubleBracket));
                 if blocked == 0 && matches {
                     stack.push(at);
@@ -280,6 +298,8 @@ fn insertions(
     });
     if let Some(h) = header {
         choices.push(Repair::Header(h));
+    } else if half {
+        choices.push(Repair::HalfBracket { open, at: end });
     } else if operand && kind != DelimiterKind::Brace {
         choices.push(Repair::Missing {
             kind,
@@ -369,7 +389,7 @@ impl Conflict {
                     if !self.inside_call || skip_trivia(&text[at + 1..]).starts_with(']') {
                         return None;
                     }
-                    return Some(vec![Repair::HalfBracket { open, at }]);
+                    return insertions(text, open, at, Bracket, None);
                 }
                 insertions(text, open, at, kind, None)
             }
@@ -402,7 +422,7 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
     let mut body_after = None;
     let mut braces = 0isize;
     let mut conflict = None;
-    let mut comma = None;
+    let mut commas = Vec::new();
     let mut has_formals = false;
     for (i, &at) in tokens.iter().enumerate() {
         match bytes[at] {
@@ -422,8 +442,9 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
                     && bytes[open] == b'('
                     && let prefix = before_token(text, tokens, i)
                     && prefix.ends_with(['"', '\''])
+                    && commas.len() <= MAX_TRIALS
                 {
-                    comma = Some(Repair::ArgumentComma {
+                    commas.push(Repair::ArgumentComma {
                         open,
                         at: prefix.len(),
                     });
@@ -508,10 +529,13 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
         // Function and loop headers use main's established body-brace
         // repair. Only the new if-condition repair competes with calls.
         if header.kind == HeaderKind::If {
+            // The body brace represents the final boundary, including
+            // any intervening whitespace and comments.
+            let index = tokens.partition_point(|&at| at < header.at);
             return insertions(
                 text,
                 header.open,
-                header.at,
+                before_token(text, tokens, index).len(),
                 DelimiterKind::Paren,
                 Some(header),
             );
@@ -521,43 +545,66 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
     if let Some(conflict) = conflict {
         return conflict.repairs(text, tokens, braces);
     }
-    Some(vec![comma?])
+    bounded(commas.into_iter())
 }
 
-/// Only a unique clean whole-file trial may replace the original reports.
-/// A refused parse leaves uniqueness unknown. Never recurse, compare dirty
-/// trees or collect from an alternative before establishing uniqueness.
-/// Edits are ASCII on a single line, so the byte and UTF-16 deltas agree.
+/// Require one observable result across all clean repairs. A clean tree
+/// can still contain juxtaposed expressions on the edit row. Reports on
+/// other rows survive if every trial agrees on their original positions.
+/// A refused parse or an unverifiable clean edit leaves agreement unknown.
 pub(super) fn confirm(
     root: Node,
     text: &str,
     tokens: &[usize],
     targets: &mut Option<(&mut Vec<handlers::AssignmentTarget>, bool)>,
 ) -> Option<Vec<Diagnostic>> {
+    let data = targets.as_ref().is_some_and(|(_, data)| *data);
     let mut clean = None;
     for repair in candidates(root, text, tokens)? {
-        let (offset, removed, insert) = repair.edit(text);
+        let edit @ (offset, removed, insert) = repair.edit(text);
         let mut source = text.to_owned();
         source.replace_range(offset..offset + removed, insert);
         let tree = parser_pool::parse_r(&source).ok()?;
-        if tree.root_node().has_error() {
+        let trial = tree.root_node();
+        if trial.has_error() {
             continue;
         }
-        if clean.is_some() {
+        let mut reports = handlers::syntax_in_tree(trial, &source);
+        let at = position(text, offset);
+        // Existing function and loop repairs have a fixed boundary.
+        // Preserve independent errors in their same-line bodies.
+        if !matches!(&repair, Repair::Header(h) if h.kind != HeaderKind::If)
+            && reports.iter().any(|d| d.range.start.line == at.line)
+        {
+            continue;
+        }
+        repair.verify(trial)?;
+        let mut trial_targets = Vec::new();
+        handlers::collect_invalid_assignment_targets(trial, &source, data, &mut trial_targets);
+        remap(edit, at, trial, &mut reports, &mut trial_targets)?;
+        reports.insert(0, repair.diagnostic(text, tokens));
+        let result = (reports, trial_targets);
+        if clean.as_ref().is_some_and(|previous| *previous != result) {
             return None;
         }
-        clean = Some((repair, source, tree));
+        clean = Some(result);
     }
-    let (repair, source, tree) = clean?;
-    let (offset, removed, insert) = repair.edit(text);
-    let trial = tree.root_node();
-    repair.verify(trial)?;
-    let mut reports = handlers::syntax_in_tree(trial, &source);
-    let mut trial_targets = Vec::new();
-    let data = targets.as_ref().is_some_and(|(_, data)| *data);
-    handlers::collect_invalid_assignment_targets(trial, &source, data, &mut trial_targets);
+    let (reports, trial_targets) = clean?;
+    if let Some((targets, _)) = targets {
+        **targets = trial_targets;
+    }
+    Some(reports)
+}
 
-    let at = position(text, offset);
+/// Edits are ASCII on a single line, so the byte and UTF-16 deltas agree.
+fn remap(
+    edit: (usize, usize, &str),
+    at: tower_lsp::lsp_types::Position,
+    trial: Node,
+    reports: &mut [Diagnostic],
+    trial_targets: &mut [handlers::AssignmentTarget],
+) -> Option<()> {
+    let (offset, removed, insert) = edit;
     // Reject reports covering inserted text or spanning the join left by
     // a deletion. A syntax-only caller must check targets here too.
     let mut end = at;
@@ -582,7 +629,7 @@ pub(super) fn confirm(
             return None;
         }
     }
-    for d in &mut reports {
+    for d in reports {
         if d.range.start >= end {
             for p in [&mut d.range.start, &mut d.range.end] {
                 if p.line == at.line {
@@ -591,17 +638,13 @@ pub(super) fn confirm(
             }
         }
     }
-    for target in &mut trial_targets {
+    for target in trial_targets {
         if target.bytes.start >= offset + insert.len() {
             target.bytes.start = target.bytes.start - insert.len() + removed;
             target.bytes.end = target.bytes.end - insert.len() + removed;
         }
     }
-    reports.insert(0, repair.diagnostic(text, tokens));
-    if let Some((targets, _)) = targets {
-        **targets = trial_targets;
-    }
-    Some(reports)
+    Some(())
 }
 
 #[cfg(test)]
