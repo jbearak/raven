@@ -512,8 +512,9 @@ fn ends_if_condition(text: &str, tokens: &[usize]) -> bool {
     false
 }
 
-/// A newline after an operator, open argument list or `if` condition continues the expression. Skipping
-/// blank and comment lines keeps the next candidate past the continuation.
+/// An operator, open argument list, control keyword, lambda or `if`
+/// condition still needs an operand or body. Skip blank and comment
+/// lines too, keeping the next candidate past the continuation.
 /// The scanner emits no tokens between a real comment and its newline.
 fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
     let newline = tokens[index];
@@ -525,7 +526,10 @@ fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
         .unwrap_or(newline);
     let code = text[line..end].trim_end();
     code.is_empty()
-        || code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
+        || code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,\\".contains(c))
+        || ["if", "else", "while", "for", "function", "repeat"]
+            .iter()
+            .any(|keyword| follows_keyword(code, keyword))
         || (code.ends_with(')') && ends_if_condition(text, &tokens[..index]))
 }
 
@@ -578,11 +582,15 @@ fn tail(text: &str, tokens: &[usize], fault: usize, purpose: Purpose) -> Option<
             // An else inside another block already has its real braces.
             b'e' if needed.is_empty() => alternative = Some(at),
             b'\n' | b';' if needed.is_empty() => {
-                if matches!(purpose, Purpose::Statements)
-                    && bytes[at] == b'\n'
-                    && continued(text, tokens, index)
-                {
-                    continue;
+                if matches!(purpose, Purpose::Statements) {
+                    if bytes[at] == b'\n' && continued(text, tokens, index) {
+                        continue;
+                    }
+                    // A suffix starting with else would lose its condition.
+                    // Keep the later balanced cut after the alternative.
+                    if alternative.is_some_and(|alt| only_trivia(&text[at + 1..alt])) {
+                        continue;
+                    }
                 }
                 cut = Some((at + 1, alternative));
             }
@@ -594,8 +602,11 @@ fn tail(text: &str, tokens: &[usize], fault: usize, purpose: Purpose) -> Option<
         }
     }
     let (start, alternative) = cut?;
-    // This includes resuming at a closing brace in the parent scope.
-    if alternative.is_some_and(|at| only_trivia(&text[start..at])) {
+    // Call checks consider every newline, even in a run of comments.
+    // Check only the final candidate to avoid rescanning that run.
+    if matches!(purpose, Purpose::CheckCall)
+        && alternative.is_some_and(|at| only_trivia(&text[start..at]))
+    {
         return None;
     }
     // A balanced suffix is insufficient for a semicolon inside an

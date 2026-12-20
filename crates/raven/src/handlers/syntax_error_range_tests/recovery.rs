@@ -2117,6 +2117,34 @@ fn recovery_keeps_comments_between_if_and_its_condition() {
 }
 
 #[test]
+fn recovery_keeps_line_final_keywords_with_their_operands() {
+    for (head, body) in [
+        ("3 else if", "(ok) 4 else 5"),
+        ("if (ok) 1 else", "2 else 3"),
+        ("while", "(ok) 1 else 2"),
+        ("for", "(x in xs) 1 else 2"),
+        ("function", "(x) x else 2"),
+        ("repeat", "break else 2"),
+        ("\\", "(x) x else 2"),
+    ] {
+        for comment in [" # hi", ""] {
+            assert_fault_starts(
+                &format!("if (f(1 2))\n {head}{comment}\n {body}"),
+                &[(1, 7)],
+            );
+        }
+    }
+}
+
+#[test]
+fn recovery_resumes_after_a_line_initial_else() {
+    for eol in ["\n", "\r\n"] {
+        let code = "{ if # hi\n (f(1 2))\n 3\n else 4\na b }".replace('\n', eol);
+        assert_fault_starts(&code, &[(2, 5), (5, 3)]);
+    }
+}
+
+#[test]
 fn recovery_skips_semicolons_inside_backslash_infix_operators() {
     assert_fault_starts("f(1 %\\;% 2)\n1 %\\;% 2", &[(1, 2)]);
 }
