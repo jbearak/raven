@@ -134,10 +134,6 @@ impl RuntimeFunctionScope {
         Self::Lexical
     }
 
-    pub(crate) fn is_function_scoped_at(self, node: Node) -> bool {
-        self.lexical_scope_at(node).is_some()
-    }
-
     fn lexical_scope_at(self, node: Node) -> Option<LexicalScope> {
         match self {
             Self::Lexical => lexical_scope(node),
