@@ -4241,6 +4241,22 @@ mod tests {
     }
 
     #[test]
+    fn local_true_in_a_file_level_loop_body_is_global() {
+        // Loops keep the file's frame, so `local = TRUE` in a top-level
+        // loop body still sources into the script's own (global) frame.
+        for code in [
+            "for (i in 1:2) source(\"a.R\", local = TRUE)\n",
+            "for (i in 1:2) { source(\"a.R\", local = TRUE) }\n",
+            "while (go) { source(\"a.R\", local = TRUE) }\n",
+            "repeat { source(\"a.R\", local = TRUE); break }\n",
+        ] {
+            let sources = detect_source_calls(&parse_r(code), code);
+            assert_eq!(sources.len(), 1, "{code}: {sources:?}");
+            assert_eq!(sources[0].locality, SourceLocality::Global, "{code}");
+        }
+    }
+
+    #[test]
     fn detects_issue_638_repro_computed_source() {
         // The exact idiom from issue #638: a testthat helper computing the
         // repo root and sourcing project code through it.
