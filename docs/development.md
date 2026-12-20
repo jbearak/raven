@@ -2893,6 +2893,50 @@ From docs/quarto.md "Quarto Preview", "Apply VS Code theme", and "The preview pa
 - Bun tests (`tests/bun/`) cover TypeScript extension logic: plot viewer, data viewer, help viewer, send-to-R, config validation.
 - VS Code extension tests (`editors/vscode/src/test/`) use `@vscode/test-cli` with Mocha.
 
+### Syntax diagnostic regression matrix
+
+Run `cargo test -p raven --test syntax_matrix -- --nocapture` to see exact
+changes in ranges and messages. The test writes the 318 sources in
+`tests/fixtures/syntax_matrix.jsonl` under the crate to a temporary workspace
+and runs one `raven check` with package discovery disabled. CI needs neither
+R nor Python for this test. Each JSON line holds the exact source, the first
+row rejected by R (`null` for valid files), the individual faults and the
+severity-1 baseline from main at `78b63a4a`. Positions are one-based, columns
+count UTF-16 units and the end is exclusive.
+
+A fault is hit when a report starts in its inclusive edit window or on the
+row where R stopped with just that edit. A valid line here means a row outside
+every such set, including every row of a valid control. Count reports and
+distinct rows separately. Losing a hit fails the test, even if another fault
+gains one. Each new report on a valid line also fails, matching existing
+reports by exact range, message and multiplicity. Review changes within
+windows in the test output. A hit alone cannot establish that Raven pointed
+at the right token.
+
+For a larger local sweep, use Python 3.10+ and Rscript (the checked set used
+R 4.6.2). Pass a **reference** binary built from the base revision and score
+with the candidate checkout. The generator writes a new file and refuses to
+overwrite an existing baseline.
+
+```sh
+sweep=$(mktemp -d)
+python3 scripts/syntax-matrix.py /path/to/base/raven "$sweep/cases.jsonl" --count 1000
+RAVEN_SYNTAX_MATRIX="$sweep/cases.jsonl" cargo test --release -p raven --test syntax_matrix -- --nocapture
+```
+
+Omit `--count` to reproduce the CI sample of 80 draws per seed (623713 and
+920661). The generator pairs LF and CRLF, parses clean controls, isolated
+edits and complete files with R's `parse()`, and never evaluates them. It
+excludes duplicates, individually valid edits and combinations that cancel.
+Compare the result with the checked file before updating it.
+
+The portable recovery cases in `handlers/syntax_error_range_tests/recovery.rs`
+and the assignment-target and juxtaposition tests use `#[ignore]` for known
+failures. Search for `Backport PR 11` through `Backport PR 16` to find each
+stage's cases. Run a pending case with
+`cargo test -p raven --lib TEST_NAME -- --ignored`. Remove its ignore when
+the fix lands.
+
 ### Async handler completion in backend tests
 
 An LSP handler returning is not generally a completion boundary. Watched-file

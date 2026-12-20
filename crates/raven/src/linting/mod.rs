@@ -2428,6 +2428,14 @@ print.data.frame <- function(x, ...) NULL
         );
     }
 
+    /// A handler argument after a malformed if is not a condition assignment.
+    #[test]
+    fn condition_assignment_skips_condition_after_an_error() {
+        let code = "out <- tryCatch(if (ok {1}), error = function(e) NA)\nz <- 1\n";
+        let diags = lint_semantic(code, None, CA_WARN);
+        assert!(diags.is_empty(), "got {diags:?}");
+    }
+
     #[test]
     fn condition_assignment_no_duplicate_with_assignment_operator() {
         // `if (x = 1)` — condition_assignment fires; assignment_operator must

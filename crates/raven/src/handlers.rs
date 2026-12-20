@@ -16546,6 +16546,8 @@ mod unused_suppression_tests {
 
 #[cfg(test)]
 mod syntax_error_range_tests {
+    mod recovery;
+
     use super::{
         CollectState, DelimiterKind, anchor_missing_position, classify_via_delimiter_scan,
         collect_syntax_errors, delimiter_events, end_of_meaningful_content,
@@ -19501,6 +19503,36 @@ mod invalid_assignment_target_tests {
         let mut diagnostics = Vec::new();
         collect_invalid_assignment_targets(tree.root_node(), code, false, &mut diagnostics, None);
         diagnostics
+    }
+
+    #[test]
+    #[ignore = "Backport PR 13 – loop headers"]
+    fn recovery_rechecks_targets_when_closing_a_for_header() {
+        let targets = collect("for (i in 1:3 { TRUE <- 2 }\n");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].range.start.character, 16);
+        assert_eq!(targets[0].range.end.character, 20);
+        assert_none("for (i in 1:3 { L <- 5L; i <- 2i }\n");
+    }
+
+    #[test]
+    fn recovery_rechecks_targets_before_a_second_fault() {
+        assert_none("x <- list(if (a {1}), 2)\nL <- 5L; i <- 2i\ny <- c(1 2)\nz <- 3\n");
+    }
+
+    #[test]
+    #[ignore = "Backport PR 11 – independent statement tails"]
+    fn recovery_does_not_make_a_literal_in_a_previous_statement_an_assignment_target() {
+        let fault = "x <- list(if (a {1}), 2)";
+        for tail in [
+            "L <- 5L; i <- 2i",
+            "z <- 1\nL <- 5L; i <- 2i",
+            "L <- matrix(0, n, n); L[1, 1] <- 1",
+        ] {
+            assert!(collect(&format!("{fault}\n{tail}\n")).is_empty(), "{tail}");
+        }
+        assert_one(&format!("{fault}\nq <- 1; in <- 2"), "reserved word");
+        assert_none(&format!("{fault}\n# raven: ignore-next\nTRUE <- 2"));
     }
 
     #[track_caller]
