@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::handlers::recovery::{fault_rows, reparse_tails};
+use tower_lsp::lsp_types::Position;
 
 #[derive(Debug, PartialEq)]
 enum Trial {
@@ -81,6 +82,9 @@ fn check(text: &str) -> Trial {
             );
         }
     }
+    for d in &reports {
+        assert!(d.range.start <= d.range.end, "{text}: {d:?}");
+    }
     assert_eq!(reports, expected, "{kind:?} trial\n{text}");
     assert_eq!(targets, expected_targets, "{kind:?} trial\n{text}");
     kind
@@ -89,7 +93,7 @@ fn check(text: &str) -> Trial {
 #[test]
 fn header_trial_properties() {
     // A stride coprime to both grid sizes samples every axis.
-    sweep(37);
+    assert_eq!(sweep(37), (24, 335));
     // Include actual assignment targets on both paths and a same-line
     // insertion before a non-BMP character and a juxtaposition report.
     assert_eq!(
@@ -105,10 +109,10 @@ fn header_trial_properties() {
 #[test]
 #[ignore = "Full header trial sweep, 21,696 inputs"]
 fn all_header_trial_properties() {
-    sweep(1);
+    assert_eq!(sweep(1), (768, 12_372));
 }
 
-fn sweep(stride: usize) {
+fn sweep(stride: usize) -> (usize, usize) {
     let mut n = 0usize;
     let mut clean = 0;
     let mut dirty = 0;
@@ -123,7 +127,6 @@ fn sweep(stride: usize) {
         n += 1;
     };
     broken_headers(&mut visit);
-    assert!(clean > 0 && dirty > 0);
     assert_eq!(n, 17_664);
     let mut controls = 0usize;
     valid_headers(|text| {
@@ -133,6 +136,7 @@ fn sweep(stride: usize) {
         controls += 1;
     });
     assert_eq!(controls, 4_032);
+    (clean, dirty)
 }
 
 fn broken_headers(mut visit: impl FnMut(String)) {
@@ -247,4 +251,61 @@ fn valid_headers(mut visit: impl FnMut(String)) {
             }
         }
     }
+}
+
+fn assert_declined(text: &str) {
+    let tree = parser_pool::parse_r(text).unwrap();
+    let root = tree.root_node();
+    assert!(root.has_error());
+    let tokens = parser_pool::recovery_tokens(text);
+    let header = candidate(root, text, &tokens).unwrap();
+    let mut fixed = text.to_owned();
+    fixed.replace_range(
+        header.at..header.at + usize::from(header.replaces(text)),
+        &header.token.to_string(),
+    );
+    assert!(
+        !parser_pool::parse_r(&fixed)
+            .unwrap()
+            .root_node()
+            .has_error()
+    );
+
+    let first_pass = || {
+        let mut targets = Vec::new();
+        handlers::collect_invalid_assignment_targets(root, text, false, &mut targets);
+        targets
+    };
+    let mut targets = first_pass();
+    let reports = confirm(root, text, &tokens, &mut Some((&mut targets, false)));
+    assert!(reports.is_none(), "{text}: {reports:?}, {targets:?}");
+    assert_eq!(targets, first_pass());
+    assert!(confirm(root, text, &tokens, &mut None).is_none(), "{text}");
+}
+
+#[test]
+fn declines_reports_on_a_default_placeholder() {
+    for default in ["1 ->", "1 -> -", "y ->", "y ->>", "1 < 2 <", "1 < 2 < -"] {
+        assert_declined(&format!("f <- function(x = {default} ) {{ x }}"));
+    }
+    assert_declined("TRUE <- 1\nf <- function(x = 1 < 2 < # comment\n ) { x }");
+    assert_eq!(check("f <- function(x = 1 + ) { 1 < x < 3 }"), Trial::Clean);
+}
+
+#[test]
+fn declines_a_call_mistaken_for_a_parameter_list() {
+    // A combining accent continues an identifier in the grammar, but
+    // looks like a word boundary to the scanner's keyword check.
+    assert_declined("a\u{301}function(x]");
+}
+
+#[test]
+fn header_range_ignores_a_hash_in_a_multiline_string() {
+    let text = "x <- \"a\n#b\"; f <- function(x { x }\n";
+    let tree = parser_pool::parse_r(text).unwrap();
+    let reports = handlers::r_syntax_diagnostics(tree.root_node(), text);
+    assert_eq!(
+        reports[0].range,
+        Range::new(Position::new(1, 18), Position::new(1, 21))
+    );
 }

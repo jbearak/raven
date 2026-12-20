@@ -20742,24 +20742,7 @@ fn collect_chained_comparison_errors_in(
     if node.is_error() || node.is_missing() {
         return;
     }
-    if let Some(outer_op) = comparison_operator(node)
-        && let Some(lhs) = node.child_by_field_name("lhs")
-        && let Some(inner_op) = comparison_operator(lhs)
-        // Innermost link of the maximal chain: `lhs`'s own lhs is not another
-        // comparison, so `outer_op` is the chain's second operator in source
-        // order — the token R's parse error points at.
-        && lhs
-            .child_by_field_name("lhs")
-            .is_none_or(|l| comparison_operator(l).is_none())
-        // Checked last so only candidate chains pay the call: a chain whose
-        // own subtree contains an ERROR/MISSING node (e.g. the incomplete
-        // `0 < x <`) gets a parse error from `collect_syntax_errors`;
-        // reporting that same chain would pile a second diagnostic onto the
-        // broken region. This guard is per candidate node — a clean chain
-        // elsewhere in the tree (even the lhs prefix of a broken outer
-        // comparison) is still reported.
-        && !node.has_error()
-    {
+    if let Some((inner_op, outer_op)) = chained_comparison(node) {
         // Anonymous operator tokens' `kind()` is their literal text.
         let outer_text = outer_op.kind();
         let inner_text = inner_op.kind();
@@ -20781,6 +20764,33 @@ fn collect_chained_comparison_errors_in(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_chained_comparison_errors_in(child, utf16, diagnostics);
+    }
+}
+
+/// The two operators of a reportable chain. The diagnostic highlights
+/// only the second operator, but depends on the entire expression.
+fn chained_comparison(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    if let Some(outer_op) = comparison_operator(node)
+        && let Some(lhs) = node.child_by_field_name("lhs")
+        && let Some(inner_op) = comparison_operator(lhs)
+        // Innermost link of the maximal chain: `lhs`'s own lhs is not another
+        // comparison, so `outer_op` is the chain's second operator in source
+        // order — the token R's parse error points at.
+        && lhs
+            .child_by_field_name("lhs")
+            .is_none_or(|l| comparison_operator(l).is_none())
+        // Checked last so only candidate chains pay the call: a chain whose
+        // own subtree contains an ERROR/MISSING node (e.g. the incomplete
+        // `0 < x <`) gets a parse error from `collect_syntax_errors`;
+        // reporting that same chain would pile a second diagnostic onto the
+        // broken region. This guard is per candidate node — a clean chain
+        // elsewhere in the tree (even the lhs prefix of a broken outer
+        // comparison) is still reported.
+        && !node.has_error()
+    {
+        Some((inner_op, outer_op))
+    } else {
+        None
     }
 }
 

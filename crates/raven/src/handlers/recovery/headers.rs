@@ -4,9 +4,9 @@
 use super::{before_token, expects_header_paren, follows_function, needs_operand};
 use crate::{
     handlers::{self, byte_offset_to_position as position},
-    parser_pool, utf16,
+    parser_pool,
 };
-use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
+use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Range};
 use tree_sitter::Node;
 
 /// Original byte offsets. A missing closer goes at the body brace.
@@ -44,19 +44,18 @@ impl Header {
             return report(Range::new(at, position(self.at + 1)), MISMATCHED_PAREN);
         }
         let start = position(self.open);
-        let index = tokens.partition_point(|&at| at < self.at);
         let message = match self.token {
             ',' => "Missing comma between parameters",
             '0' => "Missing default expression",
-            // Only the parameters count, not trivia before the body.
-            _ if position(before_token(text, tokens, index).len()).line > start.line => "Missing )",
             _ => {
-                let first = text[utf16::line_start_at_byte(text, self.open)..]
-                    .lines()
-                    .next()
-                    .unwrap();
-                let end =
-                    Position::new(start.line, handlers::end_of_meaningful_content(first)).min(at);
+                // The scanner knows whether a hash on this line is inside
+                // a string that started on an earlier line.
+                let index = tokens.partition_point(|&at| at < self.at);
+                let end = position(before_token(text, tokens, index).len());
+                if end.line > start.line {
+                    return report(Range::new(at, at), "Missing )");
+                }
+                let end = if at.line == start.line { at } else { end };
                 return report(Range::new(start, end), "Unclosed `(`: missing matching `)`");
             }
         };
@@ -185,8 +184,31 @@ pub(super) fn confirm(
     }
 
     let mut reports = handlers::syntax_in_tree(trial, &source);
+    let mut trial_targets = Vec::new();
+    let placeholder = header.token == '0';
+    // Even syntax-only callers must reject a repair that assigns to the
+    // synthetic operand. Leave first-pass targets intact until we commit.
+    if placeholder || targets.is_some() {
+        let data = targets.as_ref().is_some_and(|(_, data)| *data);
+        handlers::collect_invalid_assignment_targets(trial, &source, data, &mut trial_targets);
+    }
     if insert {
         let at = position(text, header.at);
+        if placeholder {
+            // A comparison report highlights only the operator. Check
+            // whether its expression contains the synthetic operand.
+            let operand = params.named_descendant_for_byte_range(header.at, header.at + 1)?;
+            if trial_targets.iter().any(|t| t.bytes.contains(&header.at))
+                || reports
+                    .iter()
+                    .any(|d| (d.range.start..d.range.end).contains(&at))
+                || parser_pool::ancestors(operand)
+                    .take_while(|&node| node != params)
+                    .any(|node| handlers::chained_comparison(node).is_some())
+            {
+                return None;
+            }
+        }
         for d in &mut reports {
             for p in [&mut d.range.start, &mut d.range.end] {
                 if p.line == at.line && p.character > at.character {
@@ -194,17 +216,14 @@ pub(super) fn confirm(
                 }
             }
         }
+        for target in &mut trial_targets {
+            target.bytes.start -= usize::from(target.bytes.start > header.at);
+            target.bytes.end -= usize::from(target.bytes.end > header.at);
+        }
     }
     reports.insert(0, header.diagnostic(text, tokens));
-    if let Some((targets, data)) = targets {
-        targets.clear();
-        handlers::collect_invalid_assignment_targets(trial, &source, *data, targets);
-        if insert {
-            for target in targets.iter_mut() {
-                target.bytes.start -= usize::from(target.bytes.start > header.at);
-                target.bytes.end -= usize::from(target.bytes.end > header.at);
-            }
-        }
+    if let Some((targets, _)) = targets {
+        **targets = trial_targets;
     }
     Some(reports)
 }
