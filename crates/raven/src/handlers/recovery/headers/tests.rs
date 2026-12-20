@@ -1,0 +1,250 @@
+//! Compare the complete ordered reports and raw assignment targets before
+//! suppression. Include clean trials that still have Raven-only diagnostics.
+
+use super::*;
+use crate::handlers::recovery::{fault_rows, reparse_tails};
+
+#[derive(Debug, PartialEq)]
+enum Trial {
+    None,
+    Dirty,
+    Clean,
+}
+
+fn check(text: &str) -> Trial {
+    let tree = parser_pool::parse_r(text).unwrap();
+    let root = tree.root_node();
+    let tokens = parser_pool::recovery_tokens(text);
+    let mut targets = Vec::new();
+    handlers::collect_invalid_assignment_targets(root, text, false, &mut targets);
+    let reports = handlers::syntax_with_recovery(root, text, Some((&mut targets, false)));
+
+    let mut expected = handlers::syntax_in_tree(root, text);
+    let mut expected_targets = Vec::new();
+    let mut kind = Trial::None;
+    if root.has_error()
+        && let Some(header) = candidate(root, text, &tokens)
+    {
+        // Apply the proposed edit independently of confirmation.
+        let mut fixed = text.to_owned();
+        let width = usize::from(header.replaces(text));
+        fixed.replace_range(header.at..header.at + width, &header.token.to_string());
+        let repaired = parser_pool::parse_r(&fixed).unwrap();
+        let trial = repaired.root_node();
+        if trial.has_error() {
+            kind = Trial::Dirty;
+        } else {
+            // P2. Run the normal collectors on the repaired document, then
+            // undo the edit on both endpoints of each report and target.
+            expected = handlers::r_syntax_diagnostics(trial, &fixed);
+            handlers::collect_invalid_assignment_targets(
+                trial,
+                &fixed,
+                false,
+                &mut expected_targets,
+            );
+            if width == 0 {
+                let at = position(text, header.at);
+                for d in &mut expected {
+                    for p in [&mut d.range.start, &mut d.range.end] {
+                        if p.line == at.line && *p > at {
+                            p.character -= 1;
+                        }
+                    }
+                }
+                for target in &mut expected_targets {
+                    for byte in [&mut target.bytes.start, &mut target.bytes.end] {
+                        if *byte > header.at {
+                            *byte -= 1;
+                        }
+                    }
+                }
+            }
+            expected.insert(0, header.diagnostic(text, &tokens));
+            kind = Trial::Clean;
+        }
+    }
+    if kind != Trial::Clean {
+        // P1. Bypass header confirmation altogether. Valid headers also
+        // take this path when the scanner proposes no edit.
+        handlers::collect_invalid_assignment_targets(root, text, false, &mut expected_targets);
+        if root.has_error()
+            && let Some(faults) = fault_rows(&expected)
+        {
+            reparse_tails(
+                root,
+                text,
+                &tokens,
+                faults,
+                &mut expected,
+                Some((&mut expected_targets, false)),
+            );
+        }
+    }
+    assert_eq!(reports, expected, "{kind:?} trial\n{text}");
+    assert_eq!(targets, expected_targets, "{kind:?} trial\n{text}");
+    kind
+}
+
+#[test]
+fn header_trial_properties() {
+    // A stride coprime to both grid sizes samples every axis.
+    sweep(37);
+    // Include actual assignment targets on both paths and a same-line
+    // insertion before a non-BMP character and a juxtaposition report.
+    assert_eq!(
+        check("f <- function(x {\n  mean(x\n  TRUE <- 1\n}\ny <- 1\n"),
+        Trial::Dirty
+    );
+    assert_eq!(
+        check("f <- function(x { \"😀\"; TRUE <- 1; a b }"),
+        Trial::Clean
+    );
+}
+
+#[test]
+#[ignore = "Full header trial sweep, 21,696 inputs"]
+fn all_header_trial_properties() {
+    sweep(1);
+}
+
+fn sweep(stride: usize) {
+    let mut n = 0usize;
+    let mut clean = 0;
+    let mut dirty = 0;
+    let mut visit = |text: String| {
+        if n.is_multiple_of(stride) {
+            match check(&text) {
+                Trial::Clean => clean += 1,
+                Trial::Dirty => dirty += 1,
+                Trial::None => {}
+            }
+        }
+        n += 1;
+    };
+    broken_headers(&mut visit);
+    assert!(clean > 0 && dirty > 0);
+    assert_eq!(n, 17_664);
+    let mut controls = 0usize;
+    valid_headers(|text| {
+        if controls.is_multiple_of(stride) {
+            assert_eq!(check(&text), Trial::None, "{text}");
+        }
+        controls += 1;
+    });
+    assert_eq!(controls, 4_032);
+}
+
+fn broken_headers(mut visit: impl FnMut(String)) {
+    const DIRECT: &[(&str, &str)] = &[
+        ("a b", "q <- foo(x y)"),
+        ("x <- 1 y <- 2", "q <- foo(x y)"),
+        ("q <- foo(x y)", "x <- 1 y <- 2"),
+        ("q <- foo(x y)", "a b"),
+        ("q <- foo(x y)", "1 2"),
+        ("q <- foo(x y)", "x y"),
+        ("x <- 1 + * 2", "print(x)"),
+        ("x <-", "}"),
+        ("mean(x", "print(x)"),
+        ("x[1", "print(x)"),
+        ("x[[1", "print(x)"),
+        ("if (x) {", "print(x)"),
+        ("mean(x", "print(x))"),
+        ("x[1", "q <- x[2]]"),
+        ("x[[1", "y <- z]]"),
+        ("x <- \"abc", "print(x)"),
+        ("else 1", "print(x)"),
+        ("x <- \"abc", "x <- \"abc"),
+        ("print(x))", "print(x)"),
+        ("print(x)", "x <-"),
+        ("x <- 1 +", "}"),
+        ("a b", "print(x)"),
+        ("x[1", "y <- z]"),
+        ("foo(x]", "print(x)"),
+    ];
+    const AFTER_PRINT: &[(&str, &str)] = &[
+        ("a b", "q <- foo(x y)"),
+        ("x <- 1 y <- 2", "q <- foo(x y)"),
+        ("x <- 0x", "q <- foo(x y)"),
+        ("x <- 0x1.p", "q <- foo(x y)"),
+        ("x <- 1; a b", "q <- foo(x y)"),
+        ("x <- * 1", "q <- foo(x y)"),
+        ("w <- 1 +", "q <- foo(x y)"),
+        ("x[1", "q <- foo(x y)"),
+        ("x[[1", "q <- foo(x y)"),
+        ("mean(x", "q <- foo(x y)"),
+        ("if (x) {", "q <- foo(x y)"),
+        ("} else {", "q <- foo(x y)"),
+        ("else 1", "q <- foo(x y)"),
+        ("x <- \"abc", "q <- foo(x y)"),
+        ("print(x))", "q <- foo(x y)"),
+        ("1 + 2 y <- z", "q <- foo(x y)"),
+        ("mean(x", "q <- foo(x))"),
+        ("mean(x", "y <- z)"),
+        ("x[[1", "y <- foo(z)]]"),
+        ("x[1", "x[y]]"),
+        ("x <- \"abc", "x <- \"abc"),
+        ("q <- foo(x y)", "1 + 2 y <- z"),
+    ];
+    for kw in ["function", "\\"] {
+        for h in ["(x {", "(x] {", "(x, y = 1 + ) {", "(x y) {"] {
+            for (prefix, bodies) in [("", DIRECT), ("  print(x)\n", AFTER_PRINT)] {
+                for (first, second) in bodies {
+                    for gap in ["", "\n", "  # comment\n"] {
+                        let body = format!("{prefix}  {first}\n{gap}  {second}\n");
+                        for (start, nested, end) in [
+                            ("f <- ", "", "}"),
+                            ("f <- function(fn = ", "", "}) { fn(1) }"),
+                            ("outer <- function() {\n  f <- ", "", "}\n}"),
+                            ("f <- function(x, fn = ", " x }) {", "}"),
+                        ] {
+                            for later in ["print(x)\n", "if (x) {\n  mean(x\n}\n"] {
+                                let code = format!("{start}{kw}{h}{nested}\n{body}{end}\n{later}");
+                                visit(code.replace('\n', "\r\n"));
+                                visit(code);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn valid_headers(mut visit: impl FnMut(String)) {
+    for kw in ["function", "\\"] {
+        for args in [
+            "(x)",
+            "(x,\n  y = list(a = \"😀\", b = f(3)))",
+            "(x, fn = \\(x) {x}, f = function(y) { y })",
+            "(x, f = if (TRUE) {1} else # xyz\n {2})",
+            "(x, g = 1 + {2}, a = # function\n { 3 })",
+            "(x, y = x |> f(), z = ~x + y)",
+            "(\n x, # test\n y = function # test\n(a) # function\n { a }\n)",
+        ] {
+            for sep in ["", " # note\n", "\n"] {
+                for body in [
+                    "{ x }",
+                    "{\n if (x) { x }\n else { for (i in x) { while (i) break } }\n repeat { break }\n x\n}",
+                    "{\n function(z) { x + z }\n}",
+                    "x + 1",
+                ] {
+                    let function = format!("{kw}{sep}{args}{sep}{body}");
+                    for wrap in [
+                        "g <- @",
+                        "methods <- list(fn = @, other = function(a) a)",
+                        "Cls <- R6::R6Class(\"Test\", public = list(fn = @))",
+                    ] {
+                        let code = wrap.replace('@', &function) + "\n";
+                        for fault in ["z <- 1 + * 2\n", "w <- foo(1 2)\n"] {
+                            for text in [format!("{fault}{code}"), format!("{code}{fault}")] {
+                                visit(text.replace('\n', "\r\n"));
+                                visit(text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

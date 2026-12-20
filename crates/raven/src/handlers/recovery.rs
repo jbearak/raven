@@ -1,5 +1,6 @@
-//! An ERROR can swallow independent statements. Use the grammar on a
-//! balanced suffix, keeping the original tree for all other analysis.
+//! An ERROR can swallow independent statements. Try a single function
+//! header repair first, then fall back to checking balanced suffixes.
+//! All other analysis keeps the original tree.
 
 use crate::{parser_pool, utf16};
 use tower_lsp::lsp_types::{Diagnostic, Position, Range};
@@ -9,22 +10,37 @@ mod headers;
 
 const LIMIT: usize = 32;
 
+pub(super) fn recover(
+    root: Node,
+    text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    mut targets: Option<(&mut Vec<super::AssignmentTarget>, bool)>,
+) {
+    let Some(faults) = fault_rows(diagnostics) else {
+        return;
+    };
+    let tokens = parser_pool::recovery_tokens(text);
+    if let Some(reports) = headers::confirm(root, text, &tokens, &mut targets) {
+        *diagnostics = reports;
+        return;
+    }
+    reparse_tails(root, text, &tokens, faults, diagnostics, targets);
+}
+
 /// Try at most 32 cuts on files with at most 32 distinct fault rows.
 /// Charge overlapping suffixes against twice the input length, even on a
 /// refused parse. Only a successful, local parse can replace diagnostics.
 /// A second fault can schedule another cut, never another recovery pass.
 /// At most three single-line checks are independent of that budget: a
 /// preceding call, a later MISSING token and a split at a semicolon.
-pub(super) fn reparse_tails(
+fn reparse_tails(
     root: Node,
     text: &str,
+    tokens: &[usize],
+    mut faults: std::collections::BTreeMap<u32, Position>,
     diagnostics: &mut Vec<Diagnostic>,
     mut targets: Option<(&mut Vec<super::AssignmentTarget>, bool)>,
 ) {
-    let Some(mut faults) = fault_rows(diagnostics) else {
-        return;
-    };
-    let tokens = parser_pool::recovery_tokens(text);
     let starts: Vec<_> = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
@@ -39,7 +55,7 @@ pub(super) fn reparse_tails(
     };
 
     let mut paired = None;
-    match block_faults(root, text, &tokens, diagnostics, position) {
+    match block_faults(root, text, tokens, diagnostics, position) {
         Some(BlockFaults::Paired { range, close }) => {
             // The apparent unclosed brace stays until its own suffix
             // succeeds, possibly on a retry after a full conditional.
@@ -62,15 +78,12 @@ pub(super) fn reparse_tails(
     check_call_lines(
         root,
         text,
-        &tokens,
+        tokens,
         &starts,
         diagnostics,
         &mut faults,
         position,
     );
-    // A later header trial may still have a parser error, disabling
-    // checks that ran on an independently parsed, clean statement.
-    let mut independent = std::collections::BTreeSet::new();
     let mut faults = faults.into_values();
     let mut covered = 0;
     let mut budget = text.len().saturating_mul(2);
@@ -92,7 +105,7 @@ pub(super) fn reparse_tails(
         if !nested && byte < covered {
             continue;
         }
-        let Some(cut) = tail(text, &tokens, byte, Purpose::Statements) else {
+        let Some(cut) = tail(text, tokens, byte, Purpose::Statements) else {
             continue;
         };
         let slice = cut.bytes;
@@ -250,7 +263,6 @@ pub(super) fn reparse_tails(
                     &mut found,
                 );
                 shift(&mut found, start, 0);
-                independent.extend(found.iter().map(|d| d.range.start));
                 diagnostics.extend(found);
             }
         }
@@ -278,21 +290,7 @@ pub(super) fn reparse_tails(
                 }
             }
         }
-        if !replacement.has_error() {
-            independent.extend(reports.iter().map(|d| d.range.start));
-        }
         diagnostics.extend(reports);
-    }
-    if let Some(reports) = headers::confirm(
-        root,
-        text,
-        &tokens,
-        diagnostics,
-        independent,
-        position,
-        &mut targets,
-    ) {
-        *diagnostics = reports;
     }
 }
 
