@@ -45,7 +45,7 @@ use serde::Serialize;
 use tower_lsp::lsp_types::Url;
 use tree_sitter::Node as TsNode;
 
-use super::document::{Position, Range};
+use super::document::{Position, Range, Utf16Marks};
 use super::literals;
 use crate::cross_file::scope::{self, ScopeLayer, ScopedSymbol};
 use crate::handlers::{DiagCancelToken, DiagnosticsSnapshot, SnapshotScopeStream};
@@ -326,6 +326,7 @@ struct ScopePoints<'t> {
     newlines: Vec<usize>,
     /// Byte offset of each `\r` not followed by `\n`.
     lone_crs: Vec<usize>,
+    utf16: Utf16Marks,
 }
 
 impl<'t> ScopePoints<'t> {
@@ -342,6 +343,7 @@ impl<'t> ScopePoints<'t> {
             }
         }
         ScopePoints {
+            utf16: Utf16Marks::new(&text),
             text,
             newlines,
             lone_crs,
@@ -352,8 +354,7 @@ impl<'t> ScopePoints<'t> {
     fn at(&self, offset: usize) -> (u32, u32) {
         let line = self.newlines.partition_point(|&nl| nl < offset);
         let start = self.line_start(line);
-        let column = self.text[start..offset].encode_utf16().count();
-        (line as u32, column as u32)
+        (line as u32, self.utf16.column(&self.text, start, offset))
     }
 
     /// Byte offset where the scope's `line` starts.
@@ -384,7 +385,15 @@ impl<'t> ScopePoints<'t> {
             .unwrap_or(self.text.len());
         let line_text = &self.text[start..end];
         let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
-        let offset = start + crate::utf16::utf16_column_to_byte_offset(line_text, column);
+        let end = start + line_text.len();
+        let offset = self.utf16.offset(&self.text, start, end, column);
+        // Scope columns must match an exact boundary. Like
+        // utf16_column_to_byte_offset, send a split surrogate to the line end.
+        let offset = if self.utf16.column(&self.text, start, offset) == column {
+            offset
+        } else {
+            end
+        };
         // Every `\n` before `offset` is on an earlier scope line; every lone
         // `\r` before it ends one more document line.
         let crs = self.lone_crs.partition_point(|&cr| cr < offset);
@@ -394,7 +403,7 @@ impl<'t> ScopePoints<'t> {
         };
         Position {
             line: line + crs as u32,
-            character: self.text[document_start..offset].encode_utf16().count() as u32,
+            character: self.utf16.column(&self.text, document_start, offset),
         }
     }
 
@@ -1676,8 +1685,18 @@ mod tests {
 
     #[test]
     fn scope_positions_convert_back_to_document_positions() {
-        let text = "a\r\nb😀c\rd\ne";
+        let long = "日😀a".repeat(200);
+        let text = format!("a\r\nb😀c\r{long}\rd\n{long}");
+        let text = text.as_str();
         let points = ScopePoints::new(text);
+        // The old scope converter sends a split surrogate to the line end,
+        // whereas the document inverse rounds it up to the next character.
+        let end = Position {
+            line: 3,
+            character: 1,
+        };
+        assert_eq!(points.document_position(1, 2), end);
+        assert_eq!(points.document_position(1, u32::MAX), end);
         let document = super::super::document::LineIndex::new(text);
         // Every character a name can start at: not a line ending.
         for (offset, _) in text

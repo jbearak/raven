@@ -84,8 +84,8 @@ pub(super) struct Builder<'a> {
     pub(super) lines: &'a LineIndex<'a>,
     /// Each directive comment's `directive`, by the comment's start byte.
     pub(super) directives: HashMap<usize, serde_json::Value>,
-    /// The byte span of each `error`-severity entry in `errors`: the
-    /// statements that hold them are `unparsed` (see `tree`).
+    /// Byte spans of `error`-severity entries, sorted by (start, end) for
+    /// statement lookup. Keep the printed diagnostics in their original order.
     pub(super) error_spans: Vec<(usize, usize)>,
     /// Each call's resolution, and each value name's that resolves to a
     /// package object (see `resolve`).
@@ -123,11 +123,12 @@ pub(crate) fn build_document_body(
     };
     let root = tree.root_node();
     let errors = super::errors::collect(root, &parse_text, lines);
-    let error_spans: Vec<(usize, usize)> = errors
+    let mut error_spans: Vec<(usize, usize)> = errors
         .iter()
         .filter(|e| e.is_error())
         .map(|e| (e.bytes.start, e.bytes.end))
         .collect();
+    error_spans.sort_unstable();
     let mut comments = Vec::new();
     collect_comments(text, root, &mut comments);
     let builder = Builder {

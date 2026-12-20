@@ -821,6 +821,60 @@ fn raven_bin() -> std::ffi::OsString {
     std::env::var_os("RAVEN_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_raven").into())
 }
 
+/// Time the whole JSON Lines command. Count the statements and diagnostics
+/// outside the timer so a refused parse cannot pass by doing less work.
+fn parse_repeated(label: &str, source: &str, count: usize, errors: usize, budget_ms: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("raven.toml"),
+        "[packages]\nenabled = false\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("a.R"), source.repeat(count)).unwrap();
+    let start = Instant::now();
+    let output = std::process::Command::new(raven_bin())
+        .current_dir(dir.path())
+        .args(["parse", "a.R"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = std::str::from_utf8(&output.stdout).unwrap();
+    // There are no comments, so only statements carry blank_line_before.
+    assert_eq!(json.matches("\"blank_line_before\":").count(), count);
+    assert_eq!(json.matches("\"message\":").count(), errors);
+    assert_within_budget(label, elapsed, budget_ms);
+}
+
+#[test]
+fn budget_parse_one_line_statements() {
+    parse_repeated("one_line_statements", "1; ", 80_000, 0, 1500);
+}
+
+#[test]
+fn budget_parse_one_line_calls() {
+    parse_repeated("one_line_calls", "f(x); ", 32_000, 0, 1800);
+}
+
+#[test]
+fn budget_parse_one_line_astral_literals() {
+    parse_repeated("one_line_astral_literals", "\"😀\"; ", 40_000, 0, 1400);
+}
+
+#[test]
+fn budget_parse_one_line_errors() {
+    parse_repeated("one_line_errors", "z <- * 2; ", 24_000, 24_000, 2200);
+}
+
+#[test]
+fn budget_parse_many_error_lines() {
+    parse_repeated("many_error_lines", "z <- * 2\n", 40_000, 40_000, 2800);
+}
+
 #[test]
 fn budget_source_fanout_selective_cycle() {
     // The import closes a dependency cycle without lending scope. Every
