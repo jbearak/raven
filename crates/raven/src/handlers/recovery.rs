@@ -233,14 +233,14 @@ pub(super) fn reparse_tails(
             remaining -= 1;
             budget -= prefix.len();
             if let Ok(tree) = parser_pool::parse_r(prefix) {
-                let mut pairs = Vec::new();
+                let before = diagnostics.len();
                 super::juxtaposition::collect_juxtaposed_expression_errors(
                     tree.root_node(),
                     prefix,
-                    &mut pairs,
+                    start.line,
+                    diagnostics,
                 );
-                shift(&mut pairs, start, 0);
-                reports.extend(pairs);
+                shift(&mut diagnostics[before..], start, 0);
             }
         }
         if clean_end > slice.start
@@ -485,7 +485,34 @@ fn only_trivia(mut source: &str) -> bool {
     }
 }
 
-/// A newline after an operator or open argument list continues the expression. Skipping
+/// Match a line-final `)` back to its opener, which can precede the fault.
+/// Only balanced suffix boundaries are checked, so the walks over successive
+/// conditions don't overlap. Scanner tokens distinguish comments from quoted `#`.
+fn ends_if_condition(text: &str, tokens: &[usize]) -> bool {
+    let mut depth = 0;
+    for (index, &at) in tokens.iter().enumerate().rev() {
+        match text.as_bytes()[at] {
+            b')' => depth += 1,
+            b'(' if depth == 1 => {
+                let mut prefix = &text[..at];
+                for &before in tokens[..index].iter().rev() {
+                    match text.as_bytes()[before] {
+                        b'\n' if prefix[before..].trim().is_empty() => {}
+                        b'#' => {}
+                        _ => break,
+                    }
+                    prefix = &text[..before];
+                }
+                return follows_keyword(prefix, "if");
+            }
+            b'(' => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A newline after an operator, open argument list or `if` condition continues the expression. Skipping
 /// blank and comment lines keeps the next candidate past the continuation.
 /// The scanner emits no tokens between a real comment and its newline.
 fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
@@ -497,7 +524,9 @@ fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
         .filter(|&at| text.as_bytes()[at] == b'#')
         .unwrap_or(newline);
     let code = text[line..end].trim_end();
-    code.is_empty() || code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
+    code.is_empty()
+        || code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
+        || (code.ends_with(')') && ends_if_condition(text, &tokens[..index]))
 }
 
 enum Purpose {
@@ -577,15 +606,6 @@ fn tail(text: &str, tokens: &[usize], fault: usize, purpose: Purpose) -> Option<
             b'(' | b'[' | b'{' => open.push(at),
             b')' | b']' | b'}' => {
                 let opener = open.pop()?;
-                // The following line can be the consequence, with an
-                // attached else after it. Keep the entire if together.
-                if bytes[at] == b')'
-                    && open.last().is_none_or(|&i| bytes[i] == b'{')
-                    && only_trivia(&text[at + 1..start])
-                    && follows_keyword(&text[..opener], "if")
-                {
-                    return None;
-                }
                 if !matches!(
                     (bytes[opener], bytes[at]),
                     (b'(', b')') | (b'[', b']') | (b'{', b'}')

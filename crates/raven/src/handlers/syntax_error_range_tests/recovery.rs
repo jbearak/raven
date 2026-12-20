@@ -2105,6 +2105,28 @@ fn recovery_keeps_the_consequence_after_a_broken_if_header() {
 }
 
 #[test]
+fn recovery_resumes_after_a_broken_if_condition() {
+    for body in ["3 else 4", "3"] {
+        assert_fault_starts(&format!("if (f(1 2))\n {body}\na b"), &[(1, 7), (3, 3)]);
+    }
+}
+
+#[test]
+fn recovery_keeps_comments_between_if_and_its_condition() {
+    assert_fault_rows("if # comment\n (f(1 2))\n 3 else 4", &[2]);
+}
+
+#[test]
+fn recovery_skips_semicolons_inside_backslash_infix_operators() {
+    assert_fault_starts("f(1 %\\;% 2)\n1 %\\;% 2", &[(1, 2)]);
+}
+
+#[test]
+fn recovery_skips_juxtaposition_on_a_parser_fault_row() {
+    assert_fault_starts("f(1 2); a b\nf(3 4)", &[(1, 3), (2, 3)]);
+}
+
+#[test]
 fn recovery_checks_juxtaposition_between_parser_faults() {
     assert_fault_starts("f(1 2)\na b\nf(3 4)", &[(1, 3), (2, 3), (3, 3)]);
 }

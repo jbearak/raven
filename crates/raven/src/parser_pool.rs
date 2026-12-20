@@ -640,7 +640,7 @@ fn bracket_depth(text: &str) -> usize {
     bracket_scan(text, Lexing::RawStrings).deepest
 }
 
-/// Whether [`bracket_scan`] reads raw strings.
+/// Which strings and infix operators [`scan_code`] skips.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lexing {
     /// At every `r` or `R` that can start a token, as tree-sitter-r's scanner
@@ -649,6 +649,9 @@ enum Lexing {
     /// Never: `r"` is `r` followed by an ordinary string. The pass is then
     /// linear.
     NoRawStrings,
+    /// As for raw strings, but skip the whole R infix token even when a
+    /// backslash makes the grammar read its contents as code.
+    Recovery,
 }
 
 /// What [`bracket_scan`] found, and how many bytes its raw-string searches
@@ -673,7 +676,7 @@ fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
 pub(crate) fn recovery_tokens(text: &str) -> Vec<usize> {
     let mut tokens = Vec::new();
     let mut indented = true;
-    scan_code(text, Lexing::RawStrings, |at, byte| {
+    scan_code(text, Lexing::Recovery, |at, byte| {
         let ambiguous_infix = byte == b'%'
             && text[at + 1..]
                 .split_once('%')
@@ -739,12 +742,15 @@ fn scan_code(text: &str, lexing: Lexing, mut visit: impl FnMut(usize, u8)) -> Br
                 continue;
             }
             b'%' => {
-                // As in the grammar, `%op%` holds no `%`, `\`, or newline.
+                // Only recovery follows R in allowing a backslash here.
                 // A `%` that opens none is skipped alone, and the bytes
                 // after it are scanned as code.
                 let stop = bytes[i + 1..]
                     .iter()
-                    .position(|&byte| matches!(byte, b'%' | b'\\' | b'\n'))
+                    .position(|&byte| {
+                        matches!(byte, b'%' | b'\n')
+                            || (byte == b'\\' && lexing != Lexing::Recovery)
+                    })
                     .map(|offset| i + 1 + offset);
                 if let Some(end) = stop.filter(|&end| bytes[end] == b'%') {
                     i = end + 1;
@@ -757,7 +763,7 @@ fn scan_code(text: &str, lexing: Lexing, mut visit: impl FnMut(usize, u8)) -> Br
                 after_word = false;
                 continue;
             }
-            b'r' | b'R' if !after_word && lexing == Lexing::RawStrings => {
+            b'r' | b'R' if !after_word && lexing != Lexing::NoRawStrings => {
                 if let Some(end) = raw_strings.end(bytes, i) {
                     i = end;
                     after_word = false;

@@ -33,10 +33,12 @@ use crate::utf16::Utf16Cursor;
 
 /// Report every pair the module-level rule matches under `root`, which was
 /// parsed from `text`. `diagnostics` holds the syntax diagnostics collected so
-/// far; a pair one of them already covers is not reported again.
+/// far in document coordinates. Compare rows using `first_line`, leaving
+/// new ranges relative to `text` for the caller to shift.
 pub(super) fn collect_juxtaposed_expression_errors(
     root: Node,
     text: &str,
+    first_line: u32,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     // A tree with an ERROR or MISSING node says nothing reliable about where
@@ -68,7 +70,7 @@ pub(super) fn collect_juxtaposed_expression_errors(
         .iter()
         .flat_map(|diagnostic| diagnostic.range.start.line..=diagnostic.range.end.line)
         .collect();
-    found.retain(|diagnostic| !reported.contains(&diagnostic.range.start.line));
+    found.retain(|diagnostic| !reported.contains(&(first_line + diagnostic.range.start.line)));
     // R stops at a line's first error, so `1 2 3` and `{ a b } c` are one
     // diagnostic each: the leftmost.
     found.sort_by_key(|diagnostic| diagnostic.range.start);

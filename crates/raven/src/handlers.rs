@@ -12978,7 +12978,7 @@ fn syntax_in_tree(root: Node, text: &str) -> Vec<Diagnostic> {
     collect_syntax_errors(root, text, &mut diagnostics);
     collect_else_newline_errors(root, text, &mut diagnostics);
     collect_chained_comparison_errors(root, text, &mut diagnostics);
-    juxtaposition::collect_juxtaposed_expression_errors(root, text, &mut diagnostics);
+    juxtaposition::collect_juxtaposed_expression_errors(root, text, 0, &mut diagnostics);
     diagnostics
 }
 
