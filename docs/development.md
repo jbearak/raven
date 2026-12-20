@@ -1374,6 +1374,12 @@ To convert a node's tree-sitter column, which counts bytes, to an LSP column, wh
 
 The package walks in `state::extract_data_packages` and `cli::packages::collect_referenced_packages` use `Node::children` with a reusable cursor. On a flat recovery node, looking up each child by index repeatedly scans earlier siblings. For example, 800 broken lists containing `source("b.R")` give tree-sitter 0.26 a single `ERROR` node with 7,200 children. Each walk appends the children in one pass and reverses only the new stack entries to preserve left-to-right preorder. `budget_data_packages_wide_recovery_node` times the walk on a parsed tree and checks the order of named `package` arguments across nested `data()` calls.
 
+**Independent statements after an R syntax error.** `handlers/recovery.rs` runs only when the original tree has a parser error. The bracket pre-scan identifies possible cuts at newlines and semicolons outside comments, strings, backticks and infix operators. A suffix must balance up to EOF or its enclosing brace. A more deeply indented argument can continue an open call. Inside a block, the scan keeps a continued consequence with its `else` and supplies braces only for a line-initial alternative that would otherwise lose its block. The original tree still drives all other analysis.
+
+The pass skips files with more than 32 distinct fault rows. It tries at most 32 cuts and charges even refused or overlapping suffixes against twice the file length. Separate checks cover at most one preceding line, one later call with a missing token and one prefix before a semicolon. Each parse uses `parser_pool::parse_r` with the usual limits. A refused parse or an `ERROR` spanning multiple lines of code leaves the original reports in place. A complete conditional in a failed wrapper can provide another cut. The first fault in a replacement can start a shorter suffix in the same loop. Neither path recurses. `budget_check_overlapping_statement_tails` doubles a cluster of errors and its valid tail together and checks that a separate fault was recovered.
+
+Both `raven check` and `raven parse` use the same syntax pass. Check also recomputes assignment targets in the clean prefix of each accepted suffix, preserving the top-level package data exemption only at program scope. Move both endpoints to file coordinates before applying target suppressions. Only the first line shares the separator's UTF-16 column offset. `diagnostics_after_a_fault_match_the_standalone_tail` compares the full diagnostics with a standalone parse in 1,248 combinations.
+
 **Long lines.** `line_at_byte` and `byte_offset_to_utf16_column` scan the line from its first byte, so a pass that calls them once per node is quadratic when the nodes share one long line. `raven check` took 78 seconds on a 400 KB line of mis-decoded text (`rÐ¢Ð¨` repeated), which is 89,000 syntax errors, and scope analysis took 13 seconds on one line of 30,000 `é <- 1;` statements. A pass that converts many nodes in source order holds a `utf16::Utf16Cursor`, which keeps the last line's bounds and the UTF-16 column of the last offset, so each conversion costs the distance from the previous one. With a `scope::LineIndex`, call `LineIndex::utf16_column(row, byte_column)`, which keeps the same anchor per row. The syntax-error pass, the `else`, chained-comparison, and juxtaposition checks, scope analysis, the undefined-variable, use-before-source, and infix-operator collectors, and the lint rules (through `LintText`) use them. Both return exactly what the free functions return. The metadata detectors in `cross_file/source_detect.rs` still convert once per call from the start of the line: one line of 20,000 `"é"; library(stats);` takes 15 seconds, against 2.4 without the `é`. What remains on a long line of syntax errors is mostly not Raven's per-error work: on 40 lines of mis-decoded text, tree-sitter's parse takes about 60% of the time and `Node::parent` climbs on the wide root about 30%. `end_of_meaningful_content` reads a whole line once per unclosed opener on it, which the nesting limit bounds. `budget_check_one_long_line_of_syntax_errors` guards the 400 KB line.
 
 **Positions in `raven parse`.** Expression ranges and name lookups visit offsets out of order. Counting from the start of a line each time made doubling the number of statements on it cost about four times as much. The document's `LineIndex` and the resolver's `ScopePoints` use `Utf16Marks` to count from a nearby character boundary in either direction. ASCII files need no marks. Find line ends from the next line start so that converting each diagnostic back to bytes also avoids scanning the whole line. Keep the two line conventions distinct. A lone `\r` ends a document line but stays in the scope column until the next `\n`.
@@ -2925,7 +2931,8 @@ changes in ranges and messages. The test writes the 318 sources in
 and runs one `raven check` with package discovery disabled. CI needs neither
 R nor Python for this test. Each JSON line holds the exact source, the first
 row rejected by R (`null` for valid files), the individual faults and the
-severity-1 baseline from main at `78b63a4a`. Positions are one-based, columns
+severity-1 baseline from main at `78b63a4a` plus 14 recovered second faults
+(seven LF/CRLF pairs). Positions are one-based, columns
 count UTF-16 units and the end is exclusive.
 
 A fault is hit when a report starts in its inclusive edit window or on the
@@ -2961,8 +2968,8 @@ disjoint so that a single report cannot satisfy both faults.
 Compare the result with the checked file before updating it.
 
 The portable recovery cases in `handlers/syntax_error_range_tests/recovery.rs`
-and the assignment-target and juxtaposition tests use `#[ignore]` for known
-failures. Search for `Backport PR 11` through `Backport PR 16` to find each
+and the assignment-target tests use `#[ignore]` for known
+failures. Search for `Backport PR 12` through `Backport PR 16` to find each
 stage's cases. Run a pending case with
 `cargo test -p raven --lib TEST_NAME -- --ignored`. Remove its ignore when
 the fix lands. For portable recovery cases, assert the rows of independent

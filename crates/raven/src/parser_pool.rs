@@ -662,6 +662,32 @@ struct BracketScan {
 /// [`bracket_depth`]'s pass, or with [`Lexing::NoRawStrings`], the same
 /// pass reading no raw strings.
 fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
+    scan_code(text, lexing, |_, _| {})
+}
+
+/// Separators, delimiters, comment starts and line-initial alternatives
+/// outside strings, backticks, comments and infix operators. Each double
+/// bracket consumes one stack entry, just as in the parser's scanner.
+pub(crate) fn recovery_tokens(text: &str) -> Vec<usize> {
+    let mut tokens = Vec::new();
+    let mut indented = true;
+    scan_code(text, Lexing::RawStrings, |at, byte| {
+        if b"()[]{};#\n".contains(&byte)
+            || (indented
+                && byte == b'e'
+                && text[at..].starts_with("else")
+                && !text.as_bytes().get(at + 4).is_some_and(|&b| word_byte(b)))
+        {
+            tokens.push(at);
+        }
+        if !byte.is_ascii_whitespace() || byte == b'\n' {
+            indented = byte == b'\n';
+        }
+    });
+    tokens
+}
+
+fn scan_code(text: &str, lexing: Lexing, mut visit: impl FnMut(usize, u8)) -> BracketScan {
     const PAREN: u8 = b'(';
     const BRACE: u8 = b'{';
     const BRACKET: u8 = b'[';
@@ -676,6 +702,7 @@ fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
     let mut i = 0;
     while i < bytes.len() {
         let byte = bytes[i];
+        visit(i, byte);
         let word = word_byte(byte);
         match byte {
             b'(' | b'{' => open.push(byte),

@@ -2642,18 +2642,19 @@ fn diagnostics_from_snapshot_counting(
     let mut suppressed_pairs: Vec<(u32, String)> = Vec::new();
 
     // Early collectors. Conditional package loaders can already query scope.
-    diagnostics.extend(r_syntax_diagnostics(tree.root_node(), &snapshot.text));
-    collect_invalid_assignment_targets(
+    let (syntax, targets) = syntax_and_assignment_diagnostics(
         tree.root_node(),
         &snapshot.text,
         is_package_data_file(uri),
-        &mut diagnostics,
         if track_unused {
             Some(&mut suppressed_pairs)
         } else {
             None
         },
     );
+
+    diagnostics.extend(syntax);
+    diagnostics.extend(targets);
 
     // Semantic checks: always-on rules that flag likely-wrong code regardless
     // of the style-lint master switch.
@@ -12952,10 +12953,27 @@ pub(crate) fn nesting_diagnostic(error: crate::parser_pool::NestingError) -> Dia
 
 /// The syntax errors Raven reports for an R file: the parser's recovery
 /// errors, an `else` R can't attach, chained comparisons, and expressions with
-/// no separator between them, in that order.
+/// no separator between them.
 /// `raven check` and `raven parse`'s `errors` list both come from here, so
 /// their codes and messages agree.
 pub(crate) fn r_syntax_diagnostics(root: Node, text: &str) -> Vec<Diagnostic> {
+    syntax_with_recovery(root, text, None)
+}
+
+fn syntax_with_recovery(
+    root: Node,
+    text: &str,
+    targets: Option<(&mut Vec<Diagnostic>, bool)>,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = syntax_in_tree(root, text);
+    if root.has_error() {
+        recovery::reparse_tails(root, text, &mut diagnostics, targets);
+    }
+    diagnostics
+}
+
+/// A single pass. Replacement trees never launch more recovery.
+fn syntax_in_tree(root: Node, text: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     collect_syntax_errors(root, text, &mut diagnostics);
     collect_else_newline_errors(root, text, &mut diagnostics);
@@ -12965,6 +12983,7 @@ pub(crate) fn r_syntax_diagnostics(root: Node, text: &str) -> Vec<Diagnostic> {
 }
 
 mod juxtaposition;
+mod recovery;
 
 fn collect_syntax_errors(node: Node, text: &str, diagnostics: &mut Vec<Diagnostic>) {
     let mut state = CollectState::new(text);
@@ -19490,7 +19509,7 @@ mod syntax_error_range_tests {
 
 #[cfg(test)]
 mod invalid_assignment_target_tests {
-    use super::collect_invalid_assignment_targets;
+    use super::syntax_and_assignment_diagnostics;
     use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity};
 
     fn parse_r(code: &str) -> tree_sitter::Tree {
@@ -19503,9 +19522,7 @@ mod invalid_assignment_target_tests {
 
     fn collect(code: &str) -> Vec<Diagnostic> {
         let tree = parse_r(code);
-        let mut diagnostics = Vec::new();
-        collect_invalid_assignment_targets(tree.root_node(), code, false, &mut diagnostics, None);
-        diagnostics
+        syntax_and_assignment_diagnostics(tree.root_node(), code, false, None).1
     }
 
     #[test]
@@ -19524,7 +19541,6 @@ mod invalid_assignment_target_tests {
     }
 
     #[test]
-    #[ignore = "Backport PR 11 – independent statement tails"]
     fn recovery_does_not_make_a_literal_in_a_previous_statement_an_assignment_target() {
         let fault = "x <- list(if (a {1}), 2)";
         for tail in [
@@ -19534,8 +19550,11 @@ mod invalid_assignment_target_tests {
         ] {
             assert!(collect(&format!("{fault}\n{tail}\n")).is_empty(), "{tail}");
         }
+        assert_none("x <- f(1\nL <- list(); (1:n)^2\n");
         assert_one(&format!("{fault}\nq <- 1; in <- 2"), "reserved word");
         assert_none(&format!("{fault}\n# raven: ignore-next\nTRUE <- 2"));
+        assert_none(&format!("{fault}\nTRUE <- 2 # raven: ignore"));
+        assert_one(&format!("{fault}\nTRUE <- 2 # nolint"), "logical literal");
     }
 
     #[track_caller]
@@ -20056,9 +20075,7 @@ mod invalid_assignment_target_tests {
 
     fn collect_in_data_file(code: &str) -> Vec<Diagnostic> {
         let tree = parse_r(code);
-        let mut diagnostics = Vec::new();
-        collect_invalid_assignment_targets(tree.root_node(), code, true, &mut diagnostics, None);
-        diagnostics
+        syntax_and_assignment_diagnostics(tree.root_node(), code, true, None).1
     }
 
     #[test]
@@ -20823,52 +20840,47 @@ fn is_package_data_file(uri: &Url) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("r"))
 }
 
+/// A recovered assignment can borrow its target from a previous statement.
+/// Apply ignores only after replacing those targets in file coordinates so
+/// even an ignore-next outside the suffix counts exactly once.
+fn syntax_and_assignment_diagnostics(
+    root: Node,
+    text: &str,
+    in_package_data_file: bool,
+    mut suppressed_out: Option<&mut Vec<(u32, String)>>,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    let mut targets = Vec::new();
+    collect_invalid_assignment_targets(root, text, in_package_data_file, &mut targets);
+    let syntax = syntax_with_recovery(root, text, Some((&mut targets, in_package_data_file)));
+    if !targets.is_empty() {
+        let ignored = lsp_ignored_lines_from_tree(root, text);
+        let code = crate::diagnostic_code::ASSIGN_TO_STRING_LITERAL;
+        targets.retain(|d| {
+            let row = d.range.start.line;
+            if !ignored.get(&row).is_some_and(|s| s.covers(Some(code))) {
+                return true;
+            }
+            if let Some(out) = suppressed_out.as_deref_mut() {
+                out.push((row, code.to_string()));
+            }
+            false
+        });
+    }
+    (syntax, targets)
+}
+
 fn collect_invalid_assignment_targets(
     node: Node,
     text: &str,
     in_package_data_file: bool,
     diagnostics: &mut Vec<Diagnostic>,
-    mut suppressed_out: Option<&mut Vec<(u32, String)>>,
-) {
-    let ignored = lsp_ignored_lines_from_tree(node, text);
-    collect_invalid_assignment_targets_inner(
-        node,
-        text,
-        in_package_data_file,
-        &ignored,
-        diagnostics,
-        &mut suppressed_out,
-    );
-}
-
-fn collect_invalid_assignment_targets_inner(
-    node: Node,
-    text: &str,
-    in_package_data_file: bool,
-    ignored: &std::collections::HashMap<u32, crate::cross_file::types::LineSuppression>,
-    diagnostics: &mut Vec<Diagnostic>,
-    suppressed_out: &mut Option<&mut Vec<(u32, String)>>,
 ) {
     if node.kind() == "binary_operator" {
-        check_invalid_assignment_target(
-            node,
-            text,
-            in_package_data_file,
-            ignored,
-            diagnostics,
-            suppressed_out,
-        );
+        check_invalid_assignment_target(node, text, in_package_data_file, diagnostics);
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_invalid_assignment_targets_inner(
-            child,
-            text,
-            in_package_data_file,
-            ignored,
-            diagnostics,
-            suppressed_out,
-        );
+        collect_invalid_assignment_targets(child, text, in_package_data_file, diagnostics);
     }
 }
 
@@ -20983,9 +20995,7 @@ fn check_invalid_assignment_target(
     binop: Node,
     text: &str,
     in_package_data_file: bool,
-    ignored: &std::collections::HashMap<u32, crate::cross_file::types::LineSuppression>,
     diagnostics: &mut Vec<Diagnostic>,
-    suppressed_out: &mut Option<&mut Vec<(u32, String)>>,
 ) {
     let Some(op) = binop.child_by_field_name("operator") else {
         return;
@@ -21050,18 +21060,6 @@ fn check_invalid_assignment_target(
     }
 
     let row = target.start_position().row as u32;
-    if ignored
-        .get(&row)
-        .is_some_and(|s| s.covers(Some(crate::diagnostic_code::ASSIGN_TO_STRING_LITERAL)))
-    {
-        if let Some(out) = suppressed_out.as_deref_mut() {
-            out.push((
-                row,
-                crate::diagnostic_code::ASSIGN_TO_STRING_LITERAL.to_string(),
-            ));
-        }
-        return;
-    }
     let line_text = crate::utf16::line_at_byte(text, target.start_byte()).unwrap_or("");
     let start_col = crate::cross_file::types::byte_offset_to_utf16_column(
         line_text,

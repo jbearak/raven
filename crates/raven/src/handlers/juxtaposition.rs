@@ -390,18 +390,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Backport PR 11 – independent statement tails"]
     fn reports_juxtaposition_in_an_independently_parsed_suffix() {
-        // PR 11 must also remove both inputs from
-        // reports_nothing_for_a_tree_with_a_parser_error below.
         // The first error is outside the clean suffix in both cases.
         for (code, row) in [("f(\na b\n)\nx y\n", 3), ("1 %\\ a b c% 2\nx y\n", 1)] {
             assert_eq!(juxtaposed(code), [(row, 2, 3)]);
         }
     }
 
-    /// A file the parser couldn't read gets nothing from this rule, on any
-    /// line: what recovery makes of the text isn't R's reading of it.
+    /// A tree with a parser error is ineligible, unless a clean suffix
+    /// supplies independent evidence.
     #[test]
     fn reports_nothing_for_a_tree_with_a_parser_error() {
         for code in [
@@ -410,9 +407,6 @@ mod tests {
             "x <- 1 )",
             "x <- 1 y <-",
             "\"abc",
-            "f(\na b\n)\nx y\n",
-            // R reads `%\ a b c%` as one operator; the grammar doesn't.
-            "1 %\\ a b c% 2\nx y\n",
             // Valid R: one call whose string argument spans three lines.
             "1 %\\% \"hello\na b c\nworld\"\n",
             "x <- 'abc\na b\n",

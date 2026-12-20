@@ -206,7 +206,6 @@ fn recovery_keeps_continued_consequences_with_else() {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn recovery_retries_after_a_complete_conditional() {
     for prefix in ["", "result <- "] {
         assert_fault_starts(
@@ -219,7 +218,6 @@ fn recovery_retries_after_a_complete_conditional() {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn recovery_retries_a_semicolon_after_a_complete_conditional() {
     assert_fault_starts(
         "f <- function(x) {\n  sum(1 2)\n  if (x) 1\n  else 2\n  q <- 1; y <- ;\n}",
@@ -228,7 +226,6 @@ fn recovery_retries_a_semicolon_after_a_complete_conditional() {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn recovery_keeps_a_fault_at_the_end_of_a_wrapped_block() {
     assert_fault_starts(
         "f <- function(x) {\n  a <- 1 + * 2\n  if (x) 1\n  else 2\n  b <- 3 +\n}\n",
@@ -246,7 +243,6 @@ fn recovery_preserves_the_earlier_lines_terminator() {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn recovery_keeps_a_later_missing_call_closer() {
     assert_fault_starts(
         "f <- function(x) {\n  x <- 1 + * 2\n  m <- mean(x\n  print(m)\n  return(m)\n}",
@@ -1415,7 +1411,6 @@ fn recovery_maps_a_body_fault_on_the_header_line() {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn recovery_finds_an_open_call_before_an_unrelated_else() {
     let code = "f <- function(x) {\n  d <- d |>\n    filter(z > 1 |>\n    arrange(z)\n  if (y) 3\n  else 4\n}\n";
     assert_fault_starts(code, &[(3, 11)]);
@@ -1474,7 +1469,6 @@ h <- function(x, y {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn recovery_tries_the_separator_after_a_continuation() {
     let code = "f <- function(df) {\n  p <- ggplot(df aes(x)) +\n    geom_point()\n  if (a) p\n  else NULL\n  q <- (1 + )\n}\n";
     assert_fault_starts(code, &[(2, 15), (6, 5)]);
@@ -1532,7 +1526,6 @@ fn recovery_keeps_the_if_header_with_a_braceless_consequence() {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn recovery_distinguishes_an_unclosed_string_from_a_comment_hiding_a_brace() {
     assert_fault_rows(
         "f <- function() {\n  x <- list(if (a {1}), 2)\n  x <- 1; y <- \"unterminated # }\n}\n",
@@ -1569,7 +1562,6 @@ fn recovery_keeps_an_earlier_fault_before_an_unclosed_call() {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn recovery_restarts_after_a_second_fault() {
     for (last, expected) in [
         ("1", &[(1, 8), (3, 9)][..]),
@@ -1599,7 +1591,6 @@ fn recovery_anchors_an_invalid_closer_before_a_valid_call() {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn diagnostics_after_a_fault_match_the_standalone_tail() {
     for fault in [
         "x <- list(if (a {1}), 2)",
@@ -1650,7 +1641,6 @@ fn diagnostics_after_a_fault_match_the_standalone_tail() {
 }
 
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn separator_after_an_astral_string_shifts_both_endpoints() {
     let prefix = "x <- list(if (a {\"😀;\"}), 2);";
     let tail = " y <- f(1 2)\r\n";
@@ -1685,7 +1675,6 @@ fn missing_commas_before_a_separator_survive_an_earlier_fault() {
 /// comes from the isolated condition, since recovery can anchor it at
 /// different tokens. Check the independent faults and reject extra reports.
 #[test]
-#[ignore = "Backport PR 11 – independent statement tails"]
 fn semicolon_separated_statements_after_a_broken_condition() {
     let condition = "x <- list(if (a {1}), 2)";
     let isolated = collect(condition);
@@ -2073,4 +2062,29 @@ fn missing_closer_above_a_call_and_block_closer_is_reported_on_its_line() {
             }
         }
     }
+}
+
+#[test]
+fn statement_separators_inside_literals_and_operators_do_not_split_the_tail() {
+    for value in [
+        r#""x; } #""#,
+        r#"r"---(x"; } #)---""#,
+        "`x; } #`",
+        "x %; } #% y",
+    ] {
+        let code = format!("x <- 1 + * 2\nv <- {value} # ; }}\na b\n");
+        assert_fault_starts(&code, &[(1, 8), (3, 3)]);
+    }
+}
+
+#[test]
+fn an_open_call_in_a_handler_does_not_hide_the_outer_call() {
+    let code = "answer <- tryCatch({
+  build_queue(ls())
+}, error = function(e) {
+  log_result(conditionMessage(e)
+  NULL
+}
+";
+    assert_fault_starts(code, &[(1, 19), (4, 13)]);
 }
