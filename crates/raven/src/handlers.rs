@@ -17912,6 +17912,9 @@ mod syntax_error_range_tests {
     fn recovery_keeps_a_report_at_a_multiline_body_boundary() {
         let code = "f <- function(x,\n  y = list() {\n  if (x) 1\n  else 2\n  a b\n}\n";
         assert_fault_starts(code, &[(2, 14), (5, 5)]);
+        let header = &collect(code)[0];
+        assert_eq!(header.message, "Missing )");
+        assert_eq!(header.range.start, header.range.end);
     }
 
     #[test]
@@ -17935,6 +17938,129 @@ setMethod("show", "Shape", function(object) {
     fn recovery_prefers_the_boundary_before_an_argument_followed_by_a_comma() {
         let code = "f <- function(x, y {\n  z <- foo(\n    mean(x)\n    x\n    , c = 3)\n  z\n}\n";
         assert_fault_starts(code, &[(1, 14), (3, 12)]);
+    }
+
+    #[test]
+    fn recovery_drops_closed_enclosing_delimiters_around_a_handler() {
+        let code = r#"tables <- lapply(files, function(f) {
+  tryCatch(read.csv(f), error = function(e) {
+    message("skipping ", f, ": ", conditionMessage(e)
+    NULL
+  })
+})
+sizes <- vapply(tables, nrow, integer(1))
+"#;
+        assert_fault_starts(code, &[(3, 12)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_hidden_call_fault_before_later_callbacks() {
+        let code = r#"tables <- map(files, \(f) {
+  tryCatch(read_one(f), error = function(e) {
+    message("skipping ", f, ": ", conditionMessage(e)
+    NULL
+  })
+})
+
+tables <- compact(tables)
+sizes <- map_int(tables, \(t) nrow(t))
+combined <- reduce(tables, function(acc, t) {
+  common <- intersect(names(acc), names(t))
+  rbind(acc[common], t[common])
+})
+"#;
+        assert_fault_starts(code, &[(3, 12)]);
+    }
+
+    #[test]
+    fn recovery_confirms_a_body_fault_after_a_wrong_parameter_closer() {
+        let code = "f <- function(x] {\n  print(round(x, 2)))\n}\n";
+        assert_fault_starts(code, &[(1, 16), (2, 21)]);
+    }
+
+    #[test]
+    fn recovery_skips_the_body_after_a_wrong_nested_parameter_closer() {
+        let code = "f <- function(x, fun = function(y] { y }) {\n  lapply(x, function(z {\n    fun(z)\n  })\n}\n";
+        assert_fault_starts(code, &[(1, 34), (2, 21)]);
+    }
+
+    #[test]
+    fn recovery_marks_the_last_parameter_when_a_nested_error_hides_both_endpoints() {
+        let code = "f <- function(\n    g = function(x] { x },\n    z = 2 {\n  g(z)\n}\n";
+        assert_fault_starts(code, &[(2, 19), (3, 11)]);
+    }
+
+    #[test]
+    fn recovery_skips_blank_lines_before_a_missing_comma() {
+        let code = "f <- function(x {\n  list(\n    mean(x)\n\n    x\n    , na.rm = TRUE)\n}\n";
+        assert_fault_starts(code, &[(1, 14), (3, 12)]);
+    }
+
+    #[test]
+    fn recovery_finds_an_extra_closer_inside_a_map_callback() {
+        let code = r#"summarise <- function(batches, prob = 0.95) {
+  out <- purrr::map(batches, \(batch) {
+    keep <- lapply(batch, function(xs {
+      if (anyNA(xs)) {
+        xs <- na.omit(xs)
+      }
+      quantile(xs, prob)
+    })
+    unlist(keep))
+  })
+  setNames(out, names(batches))
+}
+"#;
+        assert_fault_starts(&code.replace('\n', "\r\n"), &[(3, 35), (9, 17)]);
+    }
+
+    #[test]
+    fn recovery_ignores_a_balanced_call_on_a_continuation() {
+        let code = "f <- function(x,\n  y = list() {\n  args <- c(list(file = x, sep = y,\n            names(x))\n  output <- do.call(f, args)\n  output\n}\n";
+        assert_fault_starts(code, &[(1, 14), (3, 12)]);
+    }
+
+    #[test]
+    fn recovery_ignores_a_quoted_paren_on_a_continuation() {
+        let code = "f <- function(x,\n  y = list() {\n  args <- c(list(file = x, sep = y,\n            \"a(b\")\n  output <- do.call(f, args)\n  output\n}\n";
+        assert_fault_starts(code, &[(1, 14), (3, 12)]);
+    }
+
+    #[test]
+    fn recovery_keeps_later_if_errors_after_a_callback() {
+        let code = "out <- lapply(xs, function(v {\n  y <- foo(v)\n  if (v) {\n    1\n  }\n  v\n})\nif isTRUE(z)) {\n  1\n}\n";
+        assert_fault_starts(code, &[(1, 27), (8, 1), (8, 13), (10, 1)]);
+    }
+
+    #[test]
+    fn recovery_keeps_later_if_errors_after_a_function() {
+        let code = "f <- function(v {\n  y <- foo(v)\n  if (v) {\n    1\n  }\n  v\n}\nif isTRUE(z)) {\n  1\n}\n";
+        assert_fault_starts(code, &[(1, 14), (8, 1), (8, 13), (10, 1)]);
+    }
+
+    #[test]
+    fn recovery_keeps_if_errors_inside_a_later_function() {
+        let code = "clean <- function(df, cols {\n  for (col in cols) {\n    df[[col]] <- trimws(df[[col]])\n  }\n  df\n}\n\nsummarise <- function(df) {\n  if nrow(df) == 0) {\n    return(NULL)\n  }\n  colMeans(df)\n}\n";
+        assert_fault_starts(code, &[(1, 18), (9, 3), (9, 19), (13, 1)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_later_for_error_after_a_function() {
+        let code = "clean <- function(df, cols {\n  df[cols] <- lapply(df[cols], trimws)\n  df\n}\n\ntotal <- 0\nfor (i seq_along(xs)) {\n  total <- total + xs[[i]]\n}\n";
+        assert_fault_starts(code, &[(1, 18), (7, 20)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_missing_comma_in_the_first_of_two_functions() {
+        let code =
+            "f <- function(x, y {\n  z <- c(x y)\n  z\n}\n\ng <- function(a, b {\n  a + b\n}\n";
+        assert_fault_starts(code, &[(1, 14), (2, 10), (6, 14)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_missing_comma_in_the_second_of_two_functions() {
+        let code = "f <- function(x, y {\n  z <- x + y\n  z\n}\n\ng <- function(a, b {\n  out <- c(a b)\n  out\n}\n";
+        assert_fault_starts(code, &[(1, 14), (6, 14), (7, 12)]);
     }
 
     #[test]
