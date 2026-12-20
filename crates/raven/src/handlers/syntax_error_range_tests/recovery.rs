@@ -402,7 +402,7 @@ fn recovery_deletes_an_extra_closer_in_a_nested_block() {
 #[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_keeps_a_chained_comparison_after_a_multiline_default() {
     let code = "f <- function(x,\n  y = list() {\n  1 < x < 3\n}\n";
-    assert_fault_starts(code, &[(1, 14), (3, 9)]);
+    assert_fault_starts(code, &[(2, 14), (3, 9)]);
 }
 
 #[test]
@@ -453,7 +453,7 @@ fn recovery_confirms_an_extra_closer_after_two_headers() {
 #[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_distinguishes_nested_broken_headers() {
     let code = "f <- function(x,\n  g = function(y { y },\n  z = list() {\n  g(x)\n}\n";
-    assert_fault_starts(code, &[(1, 14), (2, 15)]);
+    assert_fault_rows(code, &[2, 3]);
 }
 
 #[test]
@@ -779,7 +779,7 @@ const BROKEN_R6: &str = r#"Queue <- R6::R6Class("Queue",
 "#;
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_keeps_both_operator_faults_before_a_mismatched_subscript() {
     let code = format!("z <- * 2\nw <- * 3\n{BROKEN_R6}");
     assert_r6_faults(&code, 6, &[(1, 6), (2, 6)]);
@@ -793,7 +793,7 @@ fn recovery_preserves_the_suffix_after_earlier_operator_faults() {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_skips_valid_statements_and_comments_between_operator_faults() {
     for middle in ["ok <- 1", "# hi"] {
         let code = format!("z <- * 2\n{middle}\nw <- * 3\n{BROKEN_R6}");
@@ -804,21 +804,21 @@ fn recovery_skips_valid_statements_and_comments_between_operator_faults() {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_skips_a_clean_multiline_assignment_between_operator_faults() {
     let code = format!("x <- * 1\na <- b +\n c\ny <- * 3\n{BROKEN_R6}");
     assert_r6_faults(&code, 8, &[(1, 6), (4, 6)]);
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_keeps_distinct_operator_faults_on_the_first_row() {
     let code = format!("x <- * 1; y <- * 3\n{BROKEN_R6}");
     assert_r6_faults(&code, 5, &[(1, 6), (1, 16)]);
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_keeps_distinct_operator_faults_in_the_first_call() {
     let code = format!("x <- list(* 1, * 2)\n{BROKEN_R6}");
     assert_r6_faults(&code, 5, &[(1, 11), (1, 16)]);
@@ -882,7 +882,7 @@ fn recovery_keeps_a_missing_comma_past_a_subscript_separator() {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_keeps_a_broken_call_before_a_mismatched_subscript() {
     let code = format!("z <- * 2\nprint(* 3)\n{BROKEN_R6}");
     assert_r6_faults(&code, 6, &[(1, 6), (2, 7)]);
@@ -1709,6 +1709,39 @@ fn semicolon_separated_statements_after_a_broken_condition() {
             "{code}\n{diags:?}"
         );
     };
+    // R rejects these tails, but Raven may accept them. Recovery must
+    // preserve whatever the standalone parse reports, including ranges.
+    for tail in [
+        "q <- f(); y <- a$",
+        "q <- a + b; y <- pkg::",
+        "q <- f(); y <- df$TRUE",
+        "q <- f(); y <- x@break",
+        "q <- 1;; r <- 2",
+        "q <- 1; y <- in; r <- 2",
+        "q <- f(); x$",
+        "q <- f(); x@",
+        "q <- f(); x$1",
+        "q <- f(); x$$a",
+        "q <- f(); x$a$",
+        "q <- f(); x$(a)",
+        "q <- f(); x$ + 1",
+    ] {
+        let tail = format!("{tail}\n");
+        let code = format!("{condition}\n{tail}");
+        let (head, actual): (Vec<_>, Vec<_>) = collect(&code)
+            .into_iter()
+            .partition(|d| d.range.start.line == 0);
+        assert_eq!(head.len(), 1, "{code}");
+        assert_eq!(head[0].range.start, isolated[0].range.start, "{code}");
+        let mut expected = collect(&tail);
+        for d in &mut expected {
+            d.range.start.line += 1;
+            d.range.end.line += 1;
+        }
+        assert_eq!(actual, expected, "{code}");
+    }
+    // The extra closer can change where recovery anchors the condition.
+    assert_fault_rows(&format!("{condition}\nq <- f(x)); y <- 2\n"), &[1, 2]);
     let cases: &[(&str, &[u32])] = &[
         ("z <- 1\n{ x <- 1; y <- 2 }", &[1]),
         ("z <- 1\nfor (i in 1:3) { s <- s + i }; print(s)", &[1]),
@@ -1722,7 +1755,6 @@ fn semicolon_separated_statements_after_a_broken_condition() {
         ("q <- f(); y <- df[i, j]", &[1]),
         ("x <- 1; y <- \"unterminated", &[1, 2]),
         ("f <- function(x, y = 2 z) x; f(1)", &[1, 2]),
-        ("q <- f(x)); y <- 2", &[1, 2]),
         ("x <- f(); y <- g(); z <- 1 2", &[1, 2]),
         ("library(dplyr); d$x <- a b", &[1, 2]),
         ("n <- 10; i <- 0", &[1]),
@@ -1788,9 +1820,7 @@ fn semicolon_separated_statements_after_a_broken_condition() {
         ("q <- f(); y <- x <<- 3", &[1]),
         ("q <- a + b; r <- f(); s <- g()", &[1]),
         ("q <- a + b; y <- a +", &[1, 2]),
-        ("q <- f(); y <- a$", &[1]),
         ("q <- f(); y <- a b", &[1, 2]),
-        ("q <- a + b; y <- pkg::", &[1]),
         ("q <- a + b; y <- function(x)", &[1, 2]),
         ("q <- a + b; y <- if (x)", &[1, 2]),
         ("q <- a + b; y <- if (x) 1 else", &[1, 2]),
@@ -1819,9 +1849,7 @@ fn semicolon_separated_statements_after_a_broken_condition() {
         ("q <- f(); y <- x@for", &[1, 2]),
         ("q <- f(); y <- pkg::if", &[1, 2]),
         ("q <- f(); y <- else", &[1, 2]),
-        ("q <- f(); y <- df$TRUE", &[1]),
         ("q <- f(); y <- pkg::if()", &[1, 2]),
-        ("q <- f(); y <- x@break", &[1]),
         ("q <- f(); y <- df$else", &[1, 2]),
         ("q <- a + b; r <- df$`else`", &[1]),
         ("q <- 1; r <- 2", &[1]),
@@ -1835,9 +1863,7 @@ fn semicolon_separated_statements_after_a_broken_condition() {
         ("y <- x * ; q <- 1", &[1, 2]),
         ("q <- 1; y <- x * * 2; r <- 2", &[1, 2]),
         ("q <- 1; y <- function; r <- 2", &[1, 2]),
-        ("q <- 1;; r <- 2", &[1]),
         ("y <- else; r <- 2", &[1, 2]),
-        ("q <- 1; y <- in; r <- 2", &[1]),
         ("q <- f(); r <- 2", &[1]),
         ("q <- \"a\"; r <- 2", &[1]),
         ("q <- TRUE; r <- 2", &[1]),
@@ -1869,10 +1895,6 @@ fn semicolon_separated_statements_after_a_broken_condition() {
         } else {
             check(&code, &[1, row, row]);
         }
-    }
-    // Extraction forms the parser currently accepts on their own.
-    for tail in ["x$", "x@", "x$1", "x$$a", "x$a$", "x$(a)", "x$ + 1"] {
-        check(&format!("{condition}\nq <- f(); {tail}\n"), &[1]);
     }
     check(&format!("{condition}\nq <- f(); x$a b\n"), &[1, 2]);
     check(&format!("{condition}\r\nq <- 1 +; # c\r\n"), &[1, 2]);
