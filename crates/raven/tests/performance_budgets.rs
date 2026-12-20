@@ -1785,20 +1785,40 @@ fn budget_check_4000_nested_package_bindings() {
 
 /// Restarting the descent from `bquote` for each evaluated operand makes
 /// this sum quadratic. The deepest operand must bind `y` and the trailing
-/// use of `zz` must still be diagnosed.
+/// use of `zz` must still be diagnosed. The clock is the same sum with plain
+/// operands, which are never visited as evaluated parts: about 7x on a
+/// linear walk, 36x when each operand restarts the descent. The ratio is
+/// checked without the CI relaxation (this size is near the nesting limit,
+/// so a larger input would not be analysed at all).
 #[test]
 fn budget_check_7000_bquote_operands() {
-    let code = format!(
-        "libs <- c(\"dplyr\")\nsapply(libs, library, character.only = TRUE)\nbase::bquote(.(y <- 1){})\ny + zz\n",
-        " + .(x)".repeat(6999)
-    );
-    let (elapsed, report) = check_one_file("captures.R", &code);
-    assert!(!report.contains("y is not defined"), "{report}");
+    let sum = |operand: &str| {
+        format!(
+            "libs <- c(\"dplyr\")\nsapply(libs, library, character.only = TRUE)\nbase::bquote(.(y <- 1){})\ny + zz\n",
+            operand.repeat(6999)
+        )
+    };
+    let (unquoted, plain) = (sum(" + .(x)"), sum(" + x"));
+    let mut times = [Vec::new(), Vec::new()];
+    for _ in 0..3 {
+        let (elapsed, report) = check_one_file("captures.R", &unquoted);
+        assert!(!report.contains("y is not defined"), "{report}");
+        assert!(
+            report.contains("captures.R:4:5 warning: zz is not defined"),
+            "{report}"
+        );
+        times[0].push(elapsed);
+        times[1].push(check_one_file("captures.R", &plain).0);
+    }
+    for samples in &mut times {
+        samples.sort();
+    }
+    let (unquoted, plain) = (times[0][1], times[1][1]);
     assert!(
-        report.contains("captures.R:4:5 warning: zz is not defined"),
-        "{report}"
+        unquoted <= plain.mul_f64(15.0),
+        "check_7000_bquote_operands: {unquoted:.1?} with unquoted operands, \
+         more than 15x the {plain:.1?} with plain ones",
     );
-    assert_within_budget("check_7000_bquote_operands", elapsed, 1100);
 }
 
 /// `raven check` on 600 nested braced functions, each binding a local, the
