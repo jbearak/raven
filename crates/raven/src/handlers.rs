@@ -2642,18 +2642,19 @@ fn diagnostics_from_snapshot_counting(
     let mut suppressed_pairs: Vec<(u32, String)> = Vec::new();
 
     // Early collectors. Conditional package loaders can already query scope.
-    diagnostics.extend(r_syntax_diagnostics(tree.root_node(), &snapshot.text));
-    collect_invalid_assignment_targets(
+    let (syntax, targets) = syntax_and_assignment_diagnostics(
         tree.root_node(),
         &snapshot.text,
         is_package_data_file(uri),
-        &mut diagnostics,
         if track_unused {
             Some(&mut suppressed_pairs)
         } else {
             None
         },
     );
+
+    diagnostics.extend(syntax);
+    diagnostics.extend(targets);
 
     // Semantic checks: always-on rules that flag likely-wrong code regardless
     // of the style-lint master switch.
@@ -12917,6 +12918,17 @@ fn minimize_error_range<'t>(node: Node, utf16: &mut Utf16Cursor<'t>) -> Range {
         };
     }
 
+    // A stray closer can be an anonymous ERROR leaf before the first
+    // named content, e.g. the ')' in (1 + ) followed by a valid call.
+    if start_row < end_row
+        && let Some(first) = node.child(0)
+        && first.is_error()
+        && first.child_count() == 0
+        && matches!(node_text(first, text), ")" | "]" | "]]")
+    {
+        return node_lsp_range(first, utf16);
+    }
+
     // Phase 2: Find innermost ERROR node (NEW)
     if let Some(innermost) = find_innermost_error(first_error.unwrap_or(node)) {
         let inner_start_row = innermost.start_position().row;
@@ -13036,9 +13048,17 @@ pub(crate) fn nesting_diagnostic(error: crate::parser_pool::NestingError) -> Dia
 /// `raven check` and `raven parse`'s `errors` list both come from here, so
 /// their codes and messages agree.
 pub(crate) fn r_syntax_diagnostics(root: Node, text: &str) -> Vec<Diagnostic> {
+    syntax_with_recovery(root, text, None)
+}
+
+fn syntax_with_recovery(
+    root: Node,
+    text: &str,
+    targets: Option<(&mut Vec<Diagnostic>, bool)>,
+) -> Vec<Diagnostic> {
     let mut diagnostics = syntax_in_tree(root, text);
     if root.has_error() {
-        recovery::reparse_tails(text, &mut diagnostics);
+        recovery::reparse_tails(text, &mut diagnostics, targets);
     }
     diagnostics
 }
@@ -16268,6 +16288,8 @@ struct CollectState<'t, 'n> {
     /// `Mismatched brackets` diagnostic. The MISSING-anchoring branch
     /// skips emitting `Unclosed X` for any opener whose id appears here.
     covered_openers: std::collections::HashSet<usize>,
+    /// Check at most one earlier line hidden by the delimiter scan per tree.
+    checked_earlier_line: bool,
     /// Every line lookup and UTF-16 column in the pass goes through this
     /// one cursor: errors are visited in source order, so errors on one
     /// long line cost the distance between them, not the line's length.
@@ -16287,6 +16309,7 @@ impl<'t, 'n> CollectState<'t, 'n> {
     fn new(text: &'t str) -> Self {
         CollectState {
             covered_openers: std::collections::HashSet::new(),
+            checked_earlier_line: false,
             cursor: Utf16Cursor::new(text),
             bracket_frames: Vec::new(),
             paired_scope: None,
@@ -16765,7 +16788,35 @@ fn classify_error(
     if paired {
         return ErrorClassification::Multi(Vec::new());
     }
-    let scan = classify_via_delimiter_scan(node, text, state);
+    let mut scan = classify_via_delimiter_scan(node, text, state);
+    // A later unmatched delimiter can subsume an earlier, independently
+    // malformed statement. Require the same recovery site in isolation.
+    if !state.checked_earlier_line
+        && !scan.is_empty()
+        && scan.iter().all(|d| d.range.start.line > range.start.line)
+        && let Some(first) = first_nested_error_with_children(node)
+        && first.start_position().row == range.start.line as usize
+        && let Some(line) = state.cursor.line_at_byte(first.start_byte())
+    {
+        state.checked_earlier_line = true;
+        if let Ok(tree) = crate::parser_pool::parse_r(line)
+            && tree.root_node().has_error()
+            && let Some(error) = first_nested_error_with_children(tree.root_node())
+            && error_brackets_pair_up(tree.root_node(), line)
+            && minimize_error_range(error, &mut Utf16Cursor::new(line))
+                .start
+                .character
+                == range.start.character
+        {
+            scan.insert(
+                0,
+                ClassifiedSyntaxDiagnostic {
+                    message: "R code could not be parsed here".to_string(),
+                    range,
+                },
+            );
+        }
+    }
     ErrorClassification::Multi(scan)
 }
 
@@ -16917,12 +16968,11 @@ fn classify_via_delimiter_scan(
             Some(top) if top.kind == ev.kind => {
                 stack.pop();
             }
-            Some(_)
+            Some(top)
                 if close_beneath
-                    && stack
-                        .len()
-                        .checked_sub(2)
-                        .is_some_and(|beneath| stack[beneath].kind == ev.kind) =>
+                    && stack.len().checked_sub(2).is_some_and(|i| {
+                        closes_beneath(top.kind, top.row, stack[i].kind, stack[i].row, ev.kind)
+                    }) =>
             {
                 unclosed.extend(stack.pop());
                 stack.pop();
@@ -17037,27 +17087,46 @@ fn classify_via_delimiter_scan(
     out
 }
 
+/// A single ']' after '[[' on a later statement is a mistyped ']]',
+/// not the end of a subset on the preceding line.
+fn closes_beneath(
+    top: DelimiterKind,
+    row: u32,
+    beneath: DelimiterKind,
+    below_row: u32,
+    closer: DelimiterKind,
+) -> bool {
+    beneath == closer
+        && !(top == DelimiterKind::DoubleBracket
+            && closer == DelimiterKind::Bracket
+            && row > below_row)
+}
+
 /// The number of faults [`classify_via_delimiter_scan`] reports for `events`,
 /// reading a closer that matches the opener beneath a mismatched top as
 /// closing that opener if `close_beneath`, and as a wrong closer for the top
 /// otherwise.
 fn delimiter_scan_faults(events: &[DelimEvent], close_beneath: bool) -> usize {
-    let mut stack: Vec<DelimiterKind> = Vec::new();
+    let mut stack: Vec<&DelimEvent> = Vec::new();
     let mut faults = 0;
     for ev in events {
         if ev.is_open {
-            stack.push(ev.kind);
+            stack.push(ev);
             continue;
         }
         match stack.last() {
             None => faults += 1,
-            Some(&top) if top == ev.kind => {
+            Some(top) if top.kind == ev.kind => {
                 stack.pop();
             }
-            Some(_) => {
+            Some(&top) => {
                 faults += 1;
                 stack.pop();
-                if close_beneath && stack.last() == Some(&ev.kind) {
+                if close_beneath
+                    && stack.last().is_some_and(|below| {
+                        closes_beneath(top.kind, top.row, below.kind, below.row, ev.kind)
+                    })
+                {
                     stack.pop();
                 }
             }
@@ -17579,6 +17648,124 @@ mod syntax_error_range_tests {
         }
     }
 
+    #[track_caller]
+    fn assert_fault_starts(code: &str, expected: &[(u32, u32)]) {
+        let mut actual: Vec<_> = collect(code)
+            .iter()
+            .map(|d| (d.range.start.line + 1, d.range.start.character + 1))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{code}");
+    }
+
+    #[test]
+    fn recovery_preserves_block_context_for_else() {
+        assert_fault_starts(
+            "f <- function(x) {\n  y <- 1 + * 2\n  if (x) {\n    a <- 1\n  }\n  else {\n    a <- 2\n  }\n  a\n}",
+            &[(2, 10)],
+        );
+        for (open, close) in [
+            ("f <- function(x) {", "}"),
+            ("local({", "})"),
+            ("test_that(\"t\", {", "})"),
+        ] {
+            assert_fault_starts(
+                &format!("{open}\n  sum(1 2)\n  if (x) {{ 1 }}\n  else {{ 2 }}\n{close}"),
+                &[(2, 7)],
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_separate_else_from_its_consequence() {
+        for (open, close) in [("f <- function(x) {", "}"), ("test_that(\"t\", {", "})")] {
+            for gap in ["\n", "\n  # comment\n\n"] {
+                assert_fault_starts(
+                    &format!(
+                        "{open}\n  if (x) {{\n    c(1, 2 3)\n    a <- 1\n  }}{gap}  else {{ 2 }}\n{close}"
+                    ),
+                    &[(3, 10)],
+                );
+                assert_fault_starts(
+                    &format!("{open}\n  if (x) y <- 1 + * 2{gap}  else z <- 3\n{close}"),
+                    &[(2, 17)],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_the_if_header_with_a_braceless_consequence() {
+        for comment in ["", " # body"] {
+            assert_fault_starts(
+                &format!("f <- function(x) {{\n  y <- * if (x){comment}\n    1\n  else 2\n}}"),
+                &[(2, 8)],
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_distinguishes_an_unclosed_string_from_a_comment_hiding_a_brace() {
+        assert_fault_starts(
+            "f <- function() {\n  x <- list(if (a {1}), 2)\n  x <- 1; y <- \"unterminated # }\n}\n",
+            &[(2, 17), (3, 16)],
+        );
+    }
+
+    #[test]
+    fn recovery_does_not_report_else_after_a_stranded_block_closer() {
+        assert_fault_starts(
+            "f <- function(x) {\n  if (x) {\n    if (!x\n      y <- 2\n    y\n  }\n  else NULL\n}\n",
+            &[(1, 18), (3, 8)],
+        );
+    }
+
+    #[test]
+    fn recovery_shifts_both_endpoints_inside_a_synthetic_block() {
+        let code = "f <- function(x) {\r\n  y <- 1 + * 2; z <- f(\"😀\" 2)\r\n  if (x) 1\r\n  else 2\r\n}\r\n";
+        assert_fault_starts(code, &[(2, 10), (2, 24)]);
+        let range = collect(code)[1].range;
+        assert_eq!((range.end.line, range.end.character), (1, 27));
+    }
+
+    #[test]
+    fn recovery_keeps_an_earlier_fault_before_an_unclosed_call() {
+        for (gap, row) in [("", 2), ("print(z)\n", 3)] {
+            assert_fault_starts(
+                &format!("x <- list(if (a {{1}}), 2)\n{gap}mean(x\n"),
+                &[(1, 15), (row, 5)],
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_restarts_after_a_second_fault() {
+        for (last, expected) in [
+            ("1", &[(1, 8), (3, 9)][..]),
+            (
+                "ifelse(x > 0.5, \"hi\", \"lo\")",
+                &[(1, 8), (3, 4), (3, 9), (3, 23)][..],
+            ),
+        ] {
+            assert_fault_starts(
+                &format!(
+                    "v <- 1 + * 2\nlst <- list(a = 1)\nlst[[\"d\"]  <- lst$a * 2\nx <- seq(0, 1, by = 0.1); y <- x^2; z <- cumsum(y)\nw <- {last}\n"
+                ),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_close_a_previous_subset_with_an_extraction_closer() {
+        assert_fault_starts("x <- df[1\ny <- x[[1]\n", &[(1, 8), (2, 10)]);
+    }
+
+    #[test]
+    fn recovery_anchors_an_invalid_closer_before_a_valid_call() {
+        assert_fault_starts("x <- (1 + )\nprint(z)\nprint(y)\n", &[(1, 11)]);
+    }
+
     #[test]
     fn diagnostics_after_a_fault_match_the_standalone_tail() {
         for fault in [
@@ -17611,16 +17798,18 @@ mod syntax_error_range_tests {
                     "x <- \"😀\"; f(a b)",
                 ] {
                     for eol in ["\n", "\r\n"] {
-                        let tail = format!("{first}; {second}{eol}");
-                        let code = format!("{fault}{eol}{tail}");
-                        let mut actual = collect(&code);
-                        assert!(actual.iter().any(|d| d.range.start.line == 0), "{code}");
-                        actual.retain(|d| d.range.start.line > 0);
-                        for d in &mut actual {
-                            d.range.start.line -= 1;
-                            d.range.end.line -= 1;
+                        for last in ["", "print(y)"] {
+                            let tail = format!("{first}; {second}{eol}{last}");
+                            let code = format!("{fault}{eol}{tail}");
+                            let mut actual = collect(&code);
+                            assert!(actual.iter().any(|d| d.range.start.line == 0), "{code}");
+                            actual.retain(|d| d.range.start.line > 0);
+                            for d in &mut actual {
+                                d.range.start.line -= 1;
+                                d.range.end.line -= 1;
+                            }
+                            assert_eq!(actual, collect(&tail), "{code}");
                         }
-                        assert_eq!(actual, collect(&tail), "{code}");
                     }
                 }
             }
@@ -20935,7 +21124,7 @@ mod syntax_error_range_tests {
 
 #[cfg(test)]
 mod invalid_assignment_target_tests {
-    use super::collect_invalid_assignment_targets;
+    use super::syntax_and_assignment_diagnostics;
     use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity};
 
     fn parse_r(code: &str) -> tree_sitter::Tree {
@@ -20948,9 +21137,21 @@ mod invalid_assignment_target_tests {
 
     fn collect(code: &str) -> Vec<Diagnostic> {
         let tree = parse_r(code);
-        let mut diagnostics = Vec::new();
-        collect_invalid_assignment_targets(tree.root_node(), code, false, &mut diagnostics, None);
-        diagnostics
+        syntax_and_assignment_diagnostics(tree.root_node(), code, false, None).1
+    }
+
+    #[test]
+    fn recovery_does_not_make_a_literal_in_a_previous_statement_an_assignment_target() {
+        let fault = "x <- list(if (a {1}), 2)";
+        for tail in [
+            "L <- 5L; i <- 2i",
+            "z <- 1\nL <- 5L; i <- 2i",
+            "L <- matrix(0, n, n); L[1, 1] <- 1",
+        ] {
+            assert!(collect(&format!("{fault}\n{tail}\n")).is_empty(), "{tail}");
+        }
+        assert_one(&format!("{fault}\nq <- 1; in <- 2"), "reserved word");
+        assert_none(&format!("{fault}\n# raven: ignore-next\nTRUE <- 2"));
     }
 
     #[track_caller]
@@ -21471,9 +21672,7 @@ mod invalid_assignment_target_tests {
 
     fn collect_in_data_file(code: &str) -> Vec<Diagnostic> {
         let tree = parse_r(code);
-        let mut diagnostics = Vec::new();
-        collect_invalid_assignment_targets(tree.root_node(), code, true, &mut diagnostics, None);
-        diagnostics
+        syntax_and_assignment_diagnostics(tree.root_node(), code, true, None).1
     }
 
     #[test]
@@ -21938,6 +22137,14 @@ fn check_else(
         .rposition(|sibling| sibling.is_named() && sibling.kind() != "comment");
     if let Some(prev) = prev {
         let sibling = before[prev];
+        // Recovery may strand the consequence's closing brace inside an
+        // ERROR. That broken subtree cannot establish an orphaned else.
+        if sibling.is_error()
+            && node_text(sibling, text).trim_end().ends_with('}')
+            && !has_separator_between(&before[prev..], node, text)
+        {
+            return;
+        }
         if sibling.kind() == "if_statement"
             && !if_statement_has_else(sibling)
             && !has_separator_between(&before[prev..], node, text)
@@ -22238,52 +22445,48 @@ fn is_package_data_file(uri: &Url) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("r"))
 }
 
+/// A broken tree can bind a literal from the previous statement to an
+/// assignment arrow. Recheck targets in clean replacement trees before
+/// applying suppressions in file coordinates, including ignore-next just
+/// outside the replacement. The parse command only requests syntax errors.
+fn syntax_and_assignment_diagnostics(
+    root: Node,
+    text: &str,
+    in_package_data_file: bool,
+    mut suppressed_out: Option<&mut Vec<(u32, String)>>,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    let mut targets = Vec::new();
+    collect_invalid_assignment_targets(root, text, in_package_data_file, &mut targets);
+    let syntax = syntax_with_recovery(root, text, Some((&mut targets, in_package_data_file)));
+    if !targets.is_empty() {
+        let ignored = lsp_ignored_lines_from_tree(root, text);
+        let code = crate::diagnostic_code::ASSIGN_TO_STRING_LITERAL;
+        targets.retain(|d| {
+            let row = d.range.start.line;
+            if !ignored.get(&row).is_some_and(|s| s.covers(Some(code))) {
+                return true;
+            }
+            if let Some(out) = suppressed_out.as_deref_mut() {
+                out.push((row, code.to_string()));
+            }
+            false
+        });
+    }
+    (syntax, targets)
+}
+
 fn collect_invalid_assignment_targets(
     node: Node,
     text: &str,
     in_package_data_file: bool,
     diagnostics: &mut Vec<Diagnostic>,
-    mut suppressed_out: Option<&mut Vec<(u32, String)>>,
-) {
-    let ignored = lsp_ignored_lines_from_tree(node, text);
-    collect_invalid_assignment_targets_inner(
-        node,
-        text,
-        in_package_data_file,
-        &ignored,
-        diagnostics,
-        &mut suppressed_out,
-    );
-}
-
-fn collect_invalid_assignment_targets_inner(
-    node: Node,
-    text: &str,
-    in_package_data_file: bool,
-    ignored: &std::collections::HashMap<u32, crate::cross_file::types::LineSuppression>,
-    diagnostics: &mut Vec<Diagnostic>,
-    suppressed_out: &mut Option<&mut Vec<(u32, String)>>,
 ) {
     if node.kind() == "binary_operator" {
-        check_invalid_assignment_target(
-            node,
-            text,
-            in_package_data_file,
-            ignored,
-            diagnostics,
-            suppressed_out,
-        );
+        check_invalid_assignment_target(node, text, in_package_data_file, diagnostics);
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_invalid_assignment_targets_inner(
-            child,
-            text,
-            in_package_data_file,
-            ignored,
-            diagnostics,
-            suppressed_out,
-        );
+        collect_invalid_assignment_targets(child, text, in_package_data_file, diagnostics);
     }
 }
 
@@ -22398,9 +22601,7 @@ fn check_invalid_assignment_target(
     binop: Node,
     text: &str,
     in_package_data_file: bool,
-    ignored: &std::collections::HashMap<u32, crate::cross_file::types::LineSuppression>,
     diagnostics: &mut Vec<Diagnostic>,
-    suppressed_out: &mut Option<&mut Vec<(u32, String)>>,
 ) {
     let Some(op) = binop.child_by_field_name("operator") else {
         return;
@@ -22465,18 +22666,6 @@ fn check_invalid_assignment_target(
     }
 
     let row = target.start_position().row as u32;
-    if ignored
-        .get(&row)
-        .is_some_and(|s| s.covers(Some(crate::diagnostic_code::ASSIGN_TO_STRING_LITERAL)))
-    {
-        if let Some(out) = suppressed_out.as_deref_mut() {
-            out.push((
-                row,
-                crate::diagnostic_code::ASSIGN_TO_STRING_LITERAL.to_string(),
-            ));
-        }
-        return;
-    }
     let line_text = crate::utf16::line_at_byte(text, target.start_byte()).unwrap_or("");
     let start_col = crate::cross_file::types::byte_offset_to_utf16_column(
         line_text,

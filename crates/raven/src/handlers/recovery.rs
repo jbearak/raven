@@ -5,25 +5,22 @@
 use crate::{parser_pool, utf16};
 use tower_lsp::lsp_types::{Diagnostic, Position};
 
-/// Only disjoint slices, each visited once. A refused parse leaves the
-/// original region reports in place. Bound the search as well as the number
-/// of parsers, including on very large files with a fault on every line.
-pub(super) fn reparse_tails(text: &str, diagnostics: &mut Vec<Diagnostic>) {
+/// Bound both the number of attempts and the total bytes parsed, since a
+/// second fault inside a replacement can start a shorter overlapping parse.
+/// A refused parse leaves the original region reports in place.
+pub(super) fn reparse_tails(
+    text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    mut targets: Option<(&mut Vec<Diagnostic>, bool)>,
+) {
     const LIMIT: usize = 32;
-    let mut faults = Vec::new();
-    for d in diagnostics.iter() {
-        let pos = d.range.start;
-        if faults
-            .last()
-            .is_none_or(|last: &Position| last.line != pos.line)
-        {
-            faults.push(pos);
-            if faults.len() > LIMIT {
-                return;
-            }
-        }
-    }
+    let mut faults: Vec<_> = diagnostics.iter().map(|d| d.range.start).collect();
     faults.sort_unstable();
+    faults.dedup_by_key(|p| p.line);
+    if faults.is_empty() || faults.len() > LIMIT {
+        return;
+    }
+    let mut budget = text.len().saturating_mul(2);
     let tokens = parser_pool::recovery_tokens(text);
     let mut covered = 0;
     let starts: Vec<_> = std::iter::once(0)
@@ -33,6 +30,10 @@ pub(super) fn reparse_tails(text: &str, diagnostics: &mut Vec<Diagnostic>) {
         let line = *starts.get(pos.line as usize)?;
         let content = text[line..].split('\n').next()?;
         Some(line + utf16::utf16_column_to_byte_offset(content, pos.character))
+    };
+    let position = |byte: usize| {
+        let row = starts.partition_point(|&at| at <= byte) - 1;
+        Position::new(row as u32, utf16::utf16_len(&text[starts[row]..byte]))
     };
     // A call missing its closing paren can absorb the following line
     // before the first ERROR. Confirm the fault independently before
@@ -51,40 +52,57 @@ pub(super) fn reparse_tails(text: &str, diagnostics: &mut Vec<Diagnostic>) {
         && tree.root_node().has_error()
     {
         let mut prefix = super::syntax_in_tree(tree.root_node(), &text[previous..next]);
-        shift(&mut prefix, Position::new(first.line - 1, 0));
+        shift(&mut prefix, Position::new(first.line - 1, 0), 0);
         if let Some(d) = prefix.first() {
             faults.insert(0, d.range.start);
             diagnostics.extend(prefix);
         }
     }
-    // If recovery swallowed the block as well, its parent's remaining
-    // statements are another disjoint suffix. Resume after the real brace.
     let mut faults = faults.into_iter();
-    let mut parent = None;
+    let mut resume = None;
+    let mut retry = None;
     for _ in 0..LIMIT {
-        let Some(fault) = parent.take().or_else(|| faults.next()) else {
+        let nested = retry.is_some();
+        let Some(fault) = retry
+            .take()
+            .or_else(|| resume.take())
+            .or_else(|| faults.next())
+        else {
             break;
         };
         let Some(byte) = byte_at(fault) else { continue };
-        if byte < covered {
+        if !nested && byte < covered {
             continue;
         }
         let Some(cut) = tail(text, &tokens, byte) else {
             continue;
         };
         let slice = cut.bytes;
-        covered = slice.end;
-        if covered < text.len()
-            && text[covered + 1..]
+        // Recovery can also swallow the rest of the parent scope.
+        if slice.end > covered
+            && slice.end < text.len()
+            && text[slice.end + 1..]
                 .trim_start_matches([' ', '\t', '\r'])
                 .starts_with(['\n', ';'])
         {
-            parent = Some(position(text, covered + 1));
+            resume = Some(position(slice.end + 1));
         }
         let source = &text[slice.clone()];
-        if source.trim().is_empty() {
+        if source.trim().is_empty() || source.len() > budget {
             continue;
         }
+        budget -= source.len();
+        // Only a newline before else needs the block grammar. Otherwise
+        // an incomplete statement can swallow the synthetic closing brace.
+        let wrap = cut.wrap;
+        let wrapped;
+        let source = if wrap {
+            // Keep a trailing comment off the closing brace.
+            wrapped = format!("{{{source}\n}}");
+            &wrapped
+        } else {
+            source
+        };
         let Ok(tree) = parser_pool::parse_r(source) else {
             continue;
         };
@@ -93,45 +111,79 @@ pub(super) fn reparse_tails(text: &str, diagnostics: &mut Vec<Diagnostic>) {
         if tree.root_node().has_error() && crosses_lines(tree.root_node(), source) {
             continue;
         }
-        let start = position(text, slice.start);
+        // A refused replacement must not hide an independent later cut.
+        covered = covered.max(slice.end);
+        let start = position(slice.start);
         let replace = if text.as_bytes()[slice.start - 1] == b';' && start.character > 0 {
             Position::new(start.line, start.character - 1)
         } else {
             start
         };
-        let end = position(text, slice.end);
+        let end = position(slice.end);
         diagnostics
             .retain(|d| d.range.start <= fault || d.range.start < replace || d.range.start >= end);
         let mut reports = super::syntax_in_tree(tree.root_node(), source);
-        shift(&mut reports, start);
+        if wrap {
+            reports.retain(|d| {
+                d.range.start != Position::new(0, 0) && d.range.start.line <= end.line - start.line
+            });
+        }
+        shift(&mut reports, start, u32::from(wrap));
+        if wrap {
+            for d in &mut reports {
+                d.range.end = d.range.end.min(end);
+            }
+        }
+        retry = reports.iter().map(|d| d.range.start).min();
+        if !tree.root_node().has_error()
+            && let Some((targets, data_file)) = &mut targets
+        {
+            targets.retain(|d| d.range.start < start || d.range.start >= end);
+            let first = targets.len();
+            super::collect_invalid_assignment_targets(
+                tree.root_node(),
+                source,
+                *data_file && !cut.in_block,
+                targets,
+            );
+            shift(&mut targets[first..], start, u32::from(wrap));
+        }
         diagnostics.extend(reports);
     }
 }
 
 /// Only row zero shares the separator's UTF-16 column offset. Retaining
 /// the source bytes (including CRLF) preserves every subsequent column.
-fn shift(reports: &mut [Diagnostic], start: Position) {
+fn shift(reports: &mut [Diagnostic], start: Position, prefix: u32) {
     for d in reports {
         for p in [&mut d.range.start, &mut d.range.end] {
             if p.line == 0 {
-                p.character += start.character;
+                p.character = p.character.saturating_sub(prefix) + start.character;
             }
             p.line += start.line;
         }
     }
 }
 
-fn position(text: &str, byte: usize) -> Position {
-    let prefix = &text[..byte];
-    Position::new(
-        prefix.bytes().filter(|&b| b == b'\n').count() as u32,
-        utf16::utf16_len(prefix.rsplit('\n').next().unwrap_or_default()),
-    )
+/// Text between tokens of one conditional can include whole comment lines.
+fn only_trivia(mut source: &str) -> bool {
+    loop {
+        source = source.trim_start();
+        if !source.starts_with('#') {
+            return source.is_empty();
+        }
+        let Some((_, rest)) = source.split_once('\n') else {
+            return true;
+        };
+        source = rest;
+    }
 }
 
 struct Cut {
     bytes: std::ops::Range<usize>,
     missing_paren: bool,
+    in_block: bool,
+    wrap: bool,
 }
 
 /// The first separator after the fault whose suffix balances on its own.
@@ -157,9 +209,12 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
     let end = tokens.get(until).copied().unwrap_or(text.len());
     let mut needed = Vec::new();
     let mut cut = None;
+    let mut alternative = None;
     for &at in tokens[from..until].iter().rev() {
         match bytes[at] {
-            b'\n' | b';' if needed.is_empty() => cut = Some(at + 1),
+            // An else inside another block already has its real braces.
+            b'e' if needed.is_empty() => alternative = Some(at),
+            b'\n' | b';' if needed.is_empty() => cut = Some((at + 1, alternative)),
             b')' => needed.push(b'('),
             b']' => needed.push(b'['),
             b'}' => needed.push(b'{'),
@@ -167,7 +222,11 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
             _ => {}
         }
     }
-    let start = cut?;
+    let (start, alternative) = cut?;
+    // This includes resuming at a closing brace in the parent scope.
+    if alternative.is_some_and(|at| only_trivia(&text[start..at])) {
+        return None;
+    }
     // A balanced suffix is insufficient for a semicolon inside an
     // unclosed call. Verify the prefix reaches a statement-list scope.
     let mut open = Vec::new();
@@ -176,6 +235,21 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
             b'(' | b'[' | b'{' => open.push(at),
             b')' | b']' | b'}' => {
                 let opener = open.pop()?;
+                // The following line can be the consequence, with an
+                // attached else after it. Keep the entire if together.
+                if alternative.is_some()
+                    && bytes[at] == b')'
+                    && open.last().is_some_and(|&i| bytes[i] == b'{')
+                    && only_trivia(&text[at + 1..start])
+                    && text[..opener]
+                        .trim_end()
+                        .strip_suffix("if")
+                        .is_some_and(|s| {
+                            !s.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.'))
+                        })
+                {
+                    return None;
+                }
                 if !matches!(
                     (bytes[opener], bytes[at]),
                     (b'(', b')') | (b'[', b']') | (b'{', b'}')
@@ -204,7 +278,20 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
         open.pop();
     }
     if let Some(&at) = open.last() {
-        if bytes[at] != b'{' || at >= fault || end == text.len() && !text[start..end].contains('#')
+        if bytes[at] != b'{' || at >= fault {
+            return None;
+        }
+        // At EOF an unclosed string can have consumed the real brace.
+        // Only accept a missing block end when a comment hides a brace.
+        if end == text.len()
+            && !tokens[from..until].iter().any(|&i| {
+                i >= start
+                    && bytes[i] == b'#'
+                    && text[i..]
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.contains('}'))
+            })
         {
             return None;
         }
@@ -214,6 +301,8 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
     Some(Cut {
         bytes: start..end,
         missing_paren,
+        in_block: !open.is_empty(),
+        wrap: !open.is_empty() && alternative.is_some(),
     })
 }
 

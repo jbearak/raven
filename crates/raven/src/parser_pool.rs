@@ -671,13 +671,22 @@ fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
     scan_code(text, lexing, |_, _| {})
 }
 
-/// Offsets of statement separators and bracket tokens outside quoted text,
-/// comments and infix operators. Each `[[` or `]]` token is one level.
+/// Offsets of separators, line-initial `else`, comment starts and brackets
+/// outside quotes, comments and infix operators. Each `[[` or `]]` token is one level.
 /// The independent parser diagnoses mismatched widths such as `x[[1]`.
 pub(crate) fn recovery_tokens(text: &str) -> Vec<usize> {
     let mut tokens = Vec::new();
+    let mut line_start = 0;
     scan_code(text, Lexing::RawStrings, |at, byte| {
-        if b"()[]{};\n".contains(&byte) {
+        if byte == b'\n' {
+            line_start = at + 1;
+        }
+        if b"()[]{};#\n".contains(&byte)
+            || (byte == b'e'
+                && text[at..].starts_with("else")
+                && !text.as_bytes().get(at + 4).is_some_and(|&b| word_byte(b))
+                && text[line_start..at].trim_start().is_empty())
+        {
             tokens.push(at);
         }
     });
