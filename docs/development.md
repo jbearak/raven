@@ -1370,7 +1370,7 @@ The package walks in `state::extract_data_packages` and `cli::packages::collect_
 
 **Positions in `raven parse`.** Expression ranges and name lookups visit offsets out of order. Counting from the start of a line each time made doubling the number of statements on it cost about four times as much. The document's `LineIndex` and the resolver's `ScopePoints` use `Utf16Marks` to count from a nearby character boundary in either direction. ASCII files need no marks. Find line ends from the next line start so that converting each diagnostic back to bytes also avoids scanning the whole line. Keep the two line conventions distinct. A lone `\r` ends a document line but stays in the scope column until the next `\n`.
 
-**Statement errors in `raven parse`.** Scanning all diagnostics for every statement is quadratic even on short lines. Sort the private error spans once by start and end byte, leaving the JSON diagnostics in source order. The `statement_errors` lookup includes zero-width errors at the statement end, including a missing token at EOF. A nonempty error starting at that same byte belongs to the next statement. The release budgets cover 16,000 errors on one line and 40,000 on separate lines.
+**Statement errors in `raven parse`.** Scanning all diagnostics for every statement is quadratic even on short lines. Sort the private error spans once by start and end byte, leaving the JSON diagnostics in source order. The `statement_errors` lookup includes zero-width errors at the statement end, including a missing token at EOF. A nonempty error starting at that same byte belongs to the next statement. The release budgets cover 24,000 errors on one line and 40,000 on separate lines.
 
 ### Document outline nesting
 

@@ -852,22 +852,22 @@ fn parse_repeated(label: &str, source: &str, count: usize, errors: usize, budget
 
 #[test]
 fn budget_parse_one_line_statements() {
-    parse_repeated("one_line_statements", "1; ", 40_000, 0, 1500);
+    parse_repeated("one_line_statements", "1; ", 80_000, 0, 1500);
 }
 
 #[test]
 fn budget_parse_one_line_calls() {
-    parse_repeated("one_line_calls", "f(x); ", 16_000, 0, 1800);
+    parse_repeated("one_line_calls", "f(x); ", 32_000, 0, 1800);
 }
 
 #[test]
 fn budget_parse_one_line_astral_literals() {
-    parse_repeated("one_line_astral_literals", "\"😀\"; ", 20_000, 0, 1400);
+    parse_repeated("one_line_astral_literals", "\"😀\"; ", 40_000, 0, 1400);
 }
 
 #[test]
 fn budget_parse_one_line_errors() {
-    parse_repeated("one_line_errors", "z <- * 2; ", 16_000, 16_000, 2200);
+    parse_repeated("one_line_errors", "z <- * 2; ", 24_000, 24_000, 2200);
 }
 
 #[test]
