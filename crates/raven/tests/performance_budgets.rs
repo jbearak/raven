@@ -2706,6 +2706,28 @@ fn budget_data_packages_wide_recovery_node() {
     assert_within_budget("data_packages_wide_recovery_node", elapsed, 30);
 }
 
+/// Each ignored target on a long non-ASCII line used to rescan the line
+/// twice for each endpoint, both in the original tree and after recovery.
+#[test]
+fn budget_check_suppressed_assignment_targets() {
+    let measure = |n: usize| {
+        let source = format!("f(1 2)\n{}# raven: ignore\n", r#""é" <- 1; "#.repeat(n));
+        median_of_3(|| {
+            let (status, report, _) =
+                check_with_deadline("suppressed_targets", "targets.R", &source);
+            assert_eq!(status.code(), Some(1));
+            assert_eq!(report.matches("[syntax-error]").count(), 1);
+            assert!(!report.contains("[assign-to-string-literal]"));
+        })
+    };
+    let small = measure(8_000);
+    let large = measure(24_000);
+    assert!(
+        large < small * 5 + Duration::from_millis(150),
+        "{small:?} -> {large:?}"
+    );
+}
+
 /// A clean block tail exposes an adjacent pair. The following cluster
 /// of errors has many overlapping suffixes, each with a long valid tail.
 /// Doubling both must not quadruple the cost of rechecking statements.

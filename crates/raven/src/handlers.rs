@@ -12963,7 +12963,7 @@ pub(crate) fn r_syntax_diagnostics(root: Node, text: &str) -> Vec<Diagnostic> {
 fn syntax_with_recovery(
     root: Node,
     text: &str,
-    targets: Option<(&mut Vec<Diagnostic>, bool)>,
+    targets: Option<(&mut Vec<AssignmentTarget>, bool)>,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = syntax_in_tree(root, text);
     if root.has_error() {
@@ -19536,6 +19536,16 @@ mod invalid_assignment_target_tests {
     }
 
     #[test]
+    fn recovery_preserves_a_continued_right_arrow_target() {
+        assert_one("f(1 2) ->\n TRUE", "logical literal");
+        assert_one_with_severity(
+            "f(1 2) ->>\n 'name'",
+            DiagnosticSeverity::WARNING,
+            "string literal",
+        );
+    }
+
+    #[test]
     fn recovery_rechecks_targets_before_a_second_fault() {
         assert_none("x <- list(if (a {1}), 2)\nL <- 5L; i <- 2i\ny <- c(1 2)\nz <- 3\n");
     }
@@ -20852,35 +20862,56 @@ fn syntax_and_assignment_diagnostics(
     let mut targets = Vec::new();
     collect_invalid_assignment_targets(root, text, in_package_data_file, &mut targets);
     let syntax = syntax_with_recovery(root, text, Some((&mut targets, in_package_data_file)));
-    if !targets.is_empty() {
-        let ignored = lsp_ignored_lines_from_tree(root, text);
-        let code = crate::diagnostic_code::ASSIGN_TO_STRING_LITERAL;
-        targets.retain(|d| {
-            let row = d.range.start.line;
-            if !ignored.get(&row).is_some_and(|s| s.covers(Some(code))) {
-                return true;
-            }
+    let mut diagnostics = Vec::new();
+    if targets.is_empty() {
+        return (syntax, diagnostics);
+    }
+    let ignored = lsp_ignored_lines_from_tree(root, text);
+    let code = crate::diagnostic_code::ASSIGN_TO_STRING_LITERAL;
+    let mut utf16 = Utf16Cursor::new(text);
+    for target in targets {
+        let row = target.start_row;
+        if ignored.get(&row).is_some_and(|s| s.covers(Some(code))) {
             if let Some(out) = suppressed_out.as_deref_mut() {
                 out.push((row, code.to_string()));
             }
-            false
+            continue;
+        }
+        diagnostics.push(Diagnostic {
+            range: Range::new(
+                Position::new(row, utf16.column_at_byte(target.bytes.start)),
+                Position::new(target.end_row, utf16.column_at_byte(target.bytes.end)),
+            ),
+            severity: Some(target.classification.severity),
+            message: target.classification.format_message(&text[target.bytes]),
+            code: Some(NumberOrString::String(code.to_string())),
+            ..Default::default()
         });
     }
-    (syntax, targets)
+    (syntax, diagnostics)
+}
+
+/// Keep byte ranges until recovery and suppression are final. An ignored
+/// target needs neither a formatted message nor UTF-16 columns.
+struct AssignmentTarget {
+    bytes: std::ops::Range<usize>,
+    start_row: u32,
+    end_row: u32,
+    classification: TargetClassification,
 }
 
 fn collect_invalid_assignment_targets(
     node: Node,
     text: &str,
     in_package_data_file: bool,
-    diagnostics: &mut Vec<Diagnostic>,
+    targets: &mut Vec<AssignmentTarget>,
 ) {
     if node.kind() == "binary_operator" {
-        check_invalid_assignment_target(node, text, in_package_data_file, diagnostics);
+        check_invalid_assignment_target(node, text, in_package_data_file, targets);
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_invalid_assignment_targets(child, text, in_package_data_file, diagnostics);
+        collect_invalid_assignment_targets(child, text, in_package_data_file, targets);
     }
 }
 
@@ -20995,7 +21026,7 @@ fn check_invalid_assignment_target(
     binop: Node,
     text: &str,
     in_package_data_file: bool,
-    diagnostics: &mut Vec<Diagnostic>,
+    targets: &mut Vec<AssignmentTarget>,
 ) {
     let Some(op) = binop.child_by_field_name("operator") else {
         return;
@@ -21059,32 +21090,11 @@ fn check_invalid_assignment_target(
         return;
     }
 
-    let row = target.start_position().row as u32;
-    let line_text = crate::utf16::line_at_byte(text, target.start_byte()).unwrap_or("");
-    let start_col = crate::cross_file::types::byte_offset_to_utf16_column(
-        line_text,
-        target.start_position().column,
-    );
-    let end_row = target.end_position().row as u32;
-    let end_line_text = crate::utf16::line_at_byte(text, target.end_byte()).unwrap_or("");
-    let end_col = crate::cross_file::types::byte_offset_to_utf16_column(
-        end_line_text,
-        target.end_position().column,
-    );
-    let target_text = text
-        .get(target.start_byte()..target.end_byte())
-        .unwrap_or("");
-    diagnostics.push(Diagnostic {
-        range: Range {
-            start: Position::new(row, start_col),
-            end: Position::new(end_row, end_col),
-        },
-        severity: Some(classification.severity),
-        message: classification.format_message(target_text),
-        code: Some(NumberOrString::String(
-            crate::diagnostic_code::ASSIGN_TO_STRING_LITERAL.to_string(),
-        )),
-        ..Default::default()
+    targets.push(AssignmentTarget {
+        bytes: target.byte_range(),
+        start_row: target.start_position().row as u32,
+        end_row: target.end_position().row as u32,
+        classification,
     });
 }
 

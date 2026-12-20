@@ -17,7 +17,7 @@ pub(super) fn reparse_tails(
     root: Node,
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
-    mut targets: Option<(&mut Vec<Diagnostic>, bool)>,
+    mut targets: Option<(&mut Vec<super::AssignmentTarget>, bool)>,
 ) {
     let Some(mut faults) = fault_rows(diagnostics) else {
         return;
@@ -72,7 +72,9 @@ pub(super) fn reparse_tails(
     let mut retry = None;
     let mut resume = None;
     let mut checked_prefix = false;
-    for _ in 0..LIMIT {
+    let mut remaining = LIMIT;
+    while remaining > 0 {
+        remaining -= 1;
         let nested = retry.is_some();
         let Some(fault) = retry
             .take()
@@ -212,16 +214,41 @@ pub(super) fn reparse_tails(
         }
         retry = reports.iter().map(|d| d.range.start).min();
         let clean_end = if replacement.has_error() {
-            retry.map_or(start, |p| Position::new(p.line, 0))
+            retry
+                .and_then(|p| starts.get(p.line as usize))
+                .copied()
+                .unwrap_or(slice.start)
         } else {
-            end
+            slice.end
         };
-        if clean_end > start
+        // Juxtaposition needs a clean tree. Confirm the complete lines
+        // before the next fault independently, charging the same budgets.
+        // Keep the retry at the parser fault, past any newly found pair.
+        if replacement.has_error()
+            && clean_end > slice.start
+            && remaining > 0
+            && let prefix = &text[slice.start..clean_end]
+            && prefix.len() <= budget
+        {
+            remaining -= 1;
+            budget -= prefix.len();
+            if let Ok(tree) = parser_pool::parse_r(prefix) {
+                let mut pairs = Vec::new();
+                super::juxtaposition::collect_juxtaposed_expression_errors(
+                    tree.root_node(),
+                    prefix,
+                    &mut pairs,
+                );
+                shift(&mut pairs, start, 0);
+                reports.extend(pairs);
+            }
+        }
+        if clean_end > slice.start
             && let Some((targets, data_file)) = &mut targets
         {
             // The parser can even join `1` and a following `L <-` across
             // the cut into a single integer literal used as a target.
-            targets.retain(|d| d.range.end <= start || d.range.start >= clean_end);
+            targets.retain(|d| d.bytes.end <= slice.start || d.bytes.start >= clean_end);
             let mut recovered = Vec::new();
             super::collect_invalid_assignment_targets(
                 replacement,
@@ -229,8 +256,16 @@ pub(super) fn reparse_tails(
                 *data_file && cut.block.is_none(),
                 &mut recovered,
             );
-            shift(&mut recovered, start, u32::from(wrap));
-            targets.extend(recovered.into_iter().filter(|d| d.range.start < clean_end));
+            let offset = slice.start - usize::from(wrap);
+            for mut target in recovered {
+                target.bytes.start += offset;
+                target.bytes.end += offset;
+                target.start_row += start.line;
+                target.end_row += start.line;
+                if target.bytes.start < clean_end {
+                    targets.push(target);
+                }
+            }
         }
         diagnostics.extend(reports);
     }
@@ -450,7 +485,7 @@ fn only_trivia(mut source: &str) -> bool {
     }
 }
 
-/// A newline after a binary operator continues a consequence. Skipping
+/// A newline after an operator or open argument list continues the expression. Skipping
 /// blank and comment lines keeps the next candidate past the continuation.
 /// The scanner emits no tokens between a real comment and its newline.
 fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
@@ -462,7 +497,7 @@ fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
         .filter(|&at| text.as_bytes()[at] == b'#')
         .unwrap_or(newline);
     let code = text[line..end].trim_end();
-    code.is_empty() || code.ends_with(|c| "+-*/^:~$@=<>!&|?%".contains(c))
+    code.is_empty() || code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
 }
 
 enum Purpose {
@@ -508,11 +543,13 @@ fn tail(text: &str, tokens: &[usize], fault: usize, purpose: Purpose) -> Option<
     for index in (from..until).rev() {
         let at = tokens[index];
         match bytes[at] {
+            // Never reparse a backslash infix operator as a new error.
+            // A balanced suffix after the operator is still independent.
+            b'%' => break,
             // An else inside another block already has its real braces.
             b'e' if needed.is_empty() => alternative = Some(at),
             b'\n' | b';' if needed.is_empty() => {
                 if matches!(purpose, Purpose::Statements)
-                    && alternative.is_some()
                     && bytes[at] == b'\n'
                     && continued(text, tokens, index)
                 {
@@ -542,9 +579,8 @@ fn tail(text: &str, tokens: &[usize], fault: usize, purpose: Purpose) -> Option<
                 let opener = open.pop()?;
                 // The following line can be the consequence, with an
                 // attached else after it. Keep the entire if together.
-                if alternative.is_some()
-                    && bytes[at] == b')'
-                    && open.last().is_some_and(|&i| bytes[i] == b'{')
+                if bytes[at] == b')'
+                    && open.last().is_none_or(|&i| bytes[i] == b'{')
                     && only_trivia(&text[at + 1..start])
                     && follows_keyword(&text[..opener], "if")
                 {

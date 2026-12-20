@@ -668,11 +668,18 @@ fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
 /// Separators, delimiters, comment starts and line-initial alternatives
 /// outside strings, backticks, comments and infix operators. Each double
 /// bracket consumes one stack entry, just as in the parser's scanner.
+/// Also mark the opening `%` of an operator containing a backslash. R
+/// accepts that operator but the grammar treats its contents as code.
 pub(crate) fn recovery_tokens(text: &str) -> Vec<usize> {
     let mut tokens = Vec::new();
     let mut indented = true;
     scan_code(text, Lexing::RawStrings, |at, byte| {
-        if b"()[]{};#\n".contains(&byte)
+        let ambiguous_infix = byte == b'%'
+            && text[at + 1..]
+                .split_once('%')
+                .is_some_and(|(op, _)| op.contains('\\') && !op.contains('\n'));
+        if ambiguous_infix
+            || b"()[]{};#\n".contains(&byte)
             || (indented
                 && byte == b'e'
                 && text[at..].starts_with("else")

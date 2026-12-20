@@ -2088,3 +2088,38 @@ fn an_open_call_in_a_handler_does_not_hide_the_outer_call() {
 ";
     assert_fault_starts(code, &[(1, 19), (4, 13)]);
 }
+
+#[test]
+fn recovery_keeps_the_operand_before_an_inline_else() {
+    for op in ["+", "<-", "|>", "~", "%op%"] {
+        let rhs = if op == "|>" { "g()" } else { "3" };
+        assert_fault_rows(&format!("if (ok) f(1 2) {op}\n {rhs} else 4"), &[1]);
+    }
+    assert_fault_rows("if (ok) f(1 2) + # sum\n # continued\n\n 3 else 4", &[1]);
+}
+
+#[test]
+fn recovery_keeps_the_consequence_after_a_broken_if_header() {
+    assert_fault_rows("if (f(1 2))\n 3 else 4", &[1]);
+    assert_fault_rows("{ if (f(1 2))\n 3 else 4 }", &[1]);
+}
+
+#[test]
+fn recovery_checks_juxtaposition_between_parser_faults() {
+    assert_fault_starts("f(1 2)\na b\nf(3 4)", &[(1, 3), (2, 3), (3, 3)]);
+}
+
+#[test]
+fn recovery_does_not_amplify_a_backslash_infix_grammar_error() {
+    for op in [r"%\%", r"%\\%"] {
+        assert_fault_rows(&format!("f(1 {op} 2)\n1 {op} 2"), &[1]);
+    }
+}
+
+#[test]
+fn recovery_resumes_after_a_faulty_block() {
+    assert_fault_starts(
+        "f <- function() {\n  x <- 1 + * 2\n}\ny <- 1 z <- 2\n",
+        &[(2, 10), (4, 8)],
+    );
+}
