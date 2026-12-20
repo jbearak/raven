@@ -2706,6 +2706,55 @@ fn budget_data_packages_wide_recovery_node() {
     assert_within_budget("data_packages_wide_recovery_node", elapsed, 30);
 }
 
+/// Each ignored target on a long non-ASCII line used to rescan the line
+/// twice for each endpoint, both in the original tree and after recovery.
+#[test]
+fn budget_check_suppressed_assignment_targets() {
+    let measure = |n: usize| {
+        let source = format!("f(1 2)\n{}# raven: ignore\n", r#""é" <- 1; "#.repeat(n));
+        median_of_3(|| {
+            let (status, report, _) =
+                check_with_deadline("suppressed_targets", "targets.R", &source);
+            assert_eq!(status.code(), Some(1));
+            assert_eq!(report.matches("[syntax-error]").count(), 1);
+            assert!(!report.contains("[assign-to-string-literal]"));
+        })
+    };
+    let small = measure(8_000);
+    let large = measure(24_000);
+    assert!(
+        large < small * 5 + Duration::from_millis(150),
+        "{small:?} -> {large:?}"
+    );
+}
+
+/// A clean block tail exposes an adjacent pair. The following cluster
+/// of errors has many overlapping suffixes, each with a long valid tail.
+/// Doubling both must not quadruple the cost of rechecking statements.
+#[test]
+fn budget_check_overlapping_statement_tails() {
+    let measure = |n: usize| {
+        let source = format!(
+            "f <- function() {{\n  x <- 1 + * 2\n  a b\n}}\n{}\n{}",
+            "z <- * 2; ".repeat(n),
+            "q <- 1\n".repeat(n),
+        );
+        median_of_3(|| {
+            let (status, report, _) = check_with_deadline("statement_tails", "tails.R", &source);
+            assert_eq!(status.code(), Some(1));
+            assert!(report.contains("tails.R:3:5 error: Unexpected expression"));
+            assert_eq!(report.matches("[syntax-error]").count(), n + 2);
+        })
+    };
+    let small = measure(8_000);
+    let large = measure(16_000);
+    assert!(
+        large < small * 3 + Duration::from_millis(150),
+        "{small:?} -> {large:?}"
+    );
+    assert_within_budget("check_overlapping_statement_tails", large, 5_000);
+}
+
 /// 1 MB of `)\n`: 500,000 lines, each a stray closer and so a syntax error.
 /// The root has one child per line, so any per-error step that walks the
 /// file or the root's children makes the pass quadratic in the number of
