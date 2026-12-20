@@ -20,6 +20,11 @@ updates:
       cargo:
         applies-to: version-updates
         update-types: ["minor", "patch"]
+    ignore:
+      # tree-sitter 0.27's error recovery produces wide root ERROR nodes that
+      # misplace syntax diagnostics (#962). 0.26.x patches still arrive.
+      - dependency-name: "tree-sitter"
+        versions: [">= 0.27"]
 
   # The VS Code extension. dompurify is exact-pinned on purpose (see
   # CLAUDE.md); Dependabot keeps an exact pin exact, and CI's sanitizer tests
