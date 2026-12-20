@@ -68,6 +68,9 @@ pub(super) fn reparse_tails(
         &mut faults,
         position,
     );
+    // A later header trial may still have a parser error, disabling
+    // checks that ran on an independently parsed, clean statement.
+    let mut independent = std::collections::BTreeSet::new();
     let mut faults = faults.into_values();
     let mut covered = 0;
     let mut budget = text.len().saturating_mul(2);
@@ -247,6 +250,7 @@ pub(super) fn reparse_tails(
                     &mut found,
                 );
                 shift(&mut found, start, 0);
+                independent.extend(found.iter().map(|d| d.range.start));
                 diagnostics.extend(found);
             }
         }
@@ -274,11 +278,20 @@ pub(super) fn reparse_tails(
                 }
             }
         }
+        if !replacement.has_error() {
+            independent.extend(reports.iter().map(|d| d.range.start));
+        }
         diagnostics.extend(reports);
     }
-    if let Some(reports) =
-        headers::confirm(root, text, &tokens, diagnostics, position, &mut targets)
-    {
+    if let Some(reports) = headers::confirm(
+        root,
+        text,
+        &tokens,
+        diagnostics,
+        independent,
+        position,
+        &mut targets,
+    ) {
         *diagnostics = reports;
     }
 }

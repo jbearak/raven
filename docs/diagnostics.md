@@ -473,7 +473,7 @@ totals <- c(10, 20, 30)
 
 `syntax-error` is an umbrella code. Most parse errors carry it directly; [`chained-comparison`](#chained-comparison) is a sub-kind with its own code.
 
-A broken function header can make R code in the body look wrong. For example, in `f <- function(x { x + 1 }`, the missing `)` belongs after `x`. Raven checks whether closing the parameter list there explains the error. This also works for the short form `\(x) { x + 1 }`. A separate error in the body can still appear alongside the header diagnostic.
+A broken function header can make R code in the body look wrong. For example, in `f <- function(x { x + 1 }`, the missing `)` belongs after `x`. Raven checks whether closing the parameter list there explains the error. This also works for the short form `\(x { x + 1 }`. A separate error in the body can still appear alongside the header diagnostic.
 
 An R syntax error can make later statements look like part of the same call. When Raven can identify a separate statement after a newline or `;`, it checks the rest of that block or file again. This can reveal a second error, such as `x <- 1 y <- 2`, or clear a misleading assignment warning. If the boundary is unclear, fix the first error and check again.
 

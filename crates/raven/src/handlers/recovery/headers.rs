@@ -6,6 +6,7 @@ use crate::{
     handlers::{self, byte_offset_to_position as position},
     parser_pool, utf16,
 };
+use std::collections::BTreeSet;
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 use tree_sitter::Node;
 
@@ -30,6 +31,8 @@ fn report(range: Range, message: &str) -> Diagnostic {
     }
 }
 
+const MISMATCHED_PAREN: &str = "Mismatched brackets: `(` opened here; close with `)` not `]`.";
+
 impl Header {
     fn replaces(&self, text: &str) -> bool {
         text.as_bytes()[self.at] == b']' && self.token == ')'
@@ -38,17 +41,19 @@ impl Header {
     fn diagnostic(&self, text: &str, position: impl Fn(usize) -> Position) -> Diagnostic {
         let at = position(self.at);
         if self.replaces(text) {
-            return report(
-                Range::new(at, position(self.at + 1)),
-                "Mismatched brackets: `(` opened here; close with `)` not `]`.",
-            );
+            return report(Range::new(at, position(self.at + 1)), MISMATCHED_PAREN);
         }
         let start = position(self.open);
         let line = &text[utf16::line_start_at_byte(text, self.at)..self.at];
         let message = match self.token {
             ',' => "Missing comma between parameters",
             '0' => "Missing default expression",
-            _ if start.line != at.line && !line.trim().is_empty() => "Missing )",
+            // A brace immediately below a single-line parameter list
+            // still has an unambiguous opener. For multiline parameters
+            // mark the body boundary, even if the brace is on its own.
+            _ if at.line > start.line + 1 || (at.line != start.line && !line.trim().is_empty()) => {
+                "Missing )"
+            }
             _ => {
                 let first = text[utf16::line_start_at_byte(text, self.open)..]
                     .lines()
@@ -158,8 +163,8 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Vec<Header> {
 
 /// At most two header edits, in source order. Check that each new closer
 /// belongs to precisely the expected parameters, including nested lists.
-/// One whole-file parse and at most two secondary parses fit within
-/// the six-trial ceiling. None starts recovery again.
+/// At most three parses: one header trial and two secondary checks.
+/// None starts recovery again.
 /// The header trial, never a speculative secondary edit, supplies
 /// assignment targets. Undo insertions left to right in original
 /// coordinates. Neither the inserted bytes nor replacements add rows.
@@ -168,6 +173,7 @@ pub(super) fn confirm(
     text: &str,
     tokens: &[usize],
     original: &[Diagnostic],
+    mut independent: BTreeSet<Position>,
     position: impl Fn(usize) -> Position,
     targets: &mut Option<(&mut Vec<handlers::AssignmentTarget>, bool)>,
 ) -> Option<Vec<Diagnostic>> {
@@ -205,15 +211,46 @@ pub(super) fn confirm(
     }
     let mut reports = handlers::syntax_in_tree(trial, &source);
     if trial.has_error() {
-        if headers.iter().any(|h| h.token != ')') {
+        if headers.iter().any(|h| h.token == ',') {
             return None;
         }
         confirm_remaining(trial, &source, &mut reports, definition?, original)?;
+        // A trial can join a call or subscript to the next statement,
+        // hiding the independently reported extra closer on that line.
+        let first = reports.first()?;
+        let row = first.range.start.line;
+        if original.iter().any(|d| {
+            d.range.start.line == row
+                && (d.message == "Missing )" || d.message.starts_with("Unclosed `[`"))
+        }) && original.iter().any(|d| {
+            d.range.start.line == row + 1
+                && d.message != first.message
+                && matches!(
+                    d.message.as_str(),
+                    "Missing opening `(`" | "Missing opening `[`"
+                )
+        }) {
+            return None;
+        }
     }
     let mut result: Vec<_> = headers
         .iter()
         .map(|h| h.diagnostic(text, &position))
         .collect();
+    // A placeholder operand cannot explain a separate missing closer.
+    if headers.iter().any(|h| h.token == '0') {
+        let mut missing: BTreeSet<_> = original
+            .iter()
+            .filter(|d| d.message == "Missing )")
+            .map(|d| d.range.start.line)
+            .collect();
+        for d in result.iter().chain(&reports) {
+            missing.remove(&d.range.start.line);
+        }
+        if !missing.is_empty() {
+            return None;
+        }
+    }
     if let Some((targets, data)) = targets {
         targets.clear();
         handlers::collect_invalid_assignment_targets(trial, &source, *data, targets);
@@ -224,11 +261,13 @@ pub(super) fn confirm(
             }
         }
     }
-    // Avoid reclassifying faults already localized to the same rows.
-    // New faults can share a line with an existing one.
-    if headers.iter().all(|h| h.token == ')')
-        && original.len() >= result.len() + reports.len()
-        && let Some(mut rows) = super::fault_rows(original)
+    // Keep an existing header report only when it names the same fault
+    // at the confirmed delimiter. A body brace can share the header row.
+    if result.iter().all(|header| {
+        original
+            .iter()
+            .any(|d| d.range.start == header.range.start && d.message == header.message)
+    }) && let Some(mut rows) = super::fault_rows(original)
         && result
             .iter()
             .chain(&reports)
@@ -246,6 +285,24 @@ pub(super) fn confirm(
                 }
             }
         }
+    }
+    if !independent.is_empty() {
+        for d in &reports {
+            independent.remove(&d.range.start);
+        }
+        let spans: Vec<_> = headers
+            .iter()
+            .map(|h| position(h.open)..=position(h.close))
+            .collect();
+        result.extend(
+            original
+                .iter()
+                .filter(|d| {
+                    independent.contains(&d.range.start)
+                        && !spans.iter().any(|span| span.contains(&d.range.start))
+                })
+                .cloned(),
+        );
     }
     result.extend(reports);
     Some(result)
@@ -343,6 +400,9 @@ fn confirm_remaining(
     fixed.replace_range(close..close + 1, expected);
     if first.range.start == at && clean(&fixed)? {
         reports.truncate(1);
+        if wrong == b']' {
+            reports[0].message = MISMATCHED_PAREN.into();
+        }
         return Some(());
     }
     if wrong != b')' {

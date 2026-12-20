@@ -916,7 +916,6 @@ fn recovery_keeps_r_syntax_errors_when_closing_a_for_header() {
 }
 
 #[test]
-#[ignore = "Backport PR 13 – loop headers"]
 fn recovery_skips_loop_bodies_in_for_sequences_before_a_broken_function() {
     for sequence in [
         "while (FALSE) { print(0) }",
@@ -2180,4 +2179,81 @@ fn recovery_confirms_a_missing_default_operand() {
 #[test]
 fn recovery_confirms_a_missing_formal_separator() {
     assert_fault_starts("f <- function(x\n  y = 2) { x + y }\n", &[(1, 16)]);
+}
+
+#[test]
+fn recovery_keeps_independent_faults_between_a_header_and_an_unclosed_call() {
+    for (statement, column) in [("x <- 1 y <- 2", 10), ("z <- 0x", 8)] {
+        let code = format!(
+            "f <- function(x {{\n  q <- foo(x y)\n  {statement}\n}}\nif (x) {{\n  mean(x\n}}\n"
+        );
+        assert_fault_starts(&code, &[(1, 14), (2, 12), (3, column), (6, 7)]);
+    }
+}
+
+#[test]
+fn recovery_reports_the_missing_parameter_closer_in_a_one_line_function() {
+    let code = "f <- function(x { print(x) }";
+    assert_fault_starts(code, &[(1, 14)]);
+    assert_eq!(
+        collect(code)[0].message,
+        "Unclosed `(`: missing matching `)`"
+    );
+}
+
+#[test]
+fn recovery_reports_the_wrong_parameter_closer_in_a_one_line_function() {
+    let code = "f <- function(x] { x }";
+    assert_fault_starts(code, &[(1, 16)]);
+    assert_eq!(
+        collect(code)[0].message,
+        "Mismatched brackets: `(` opened here; close with `)` not `]`."
+    );
+}
+
+#[test]
+fn recovery_marks_a_body_brace_on_its_own_line() {
+    let code = "f <- function(x,\n  y = 1\n{\n  z <- 1\n  print(z)\n  x\n}\n";
+    for eol in ["\n", "\r\n"] {
+        let source = code.replace('\n', eol);
+        assert_fault_starts(&source, &[(3, 1)]);
+        assert_eq!(collect(&source)[0].message, "Missing )");
+    }
+}
+
+#[test]
+fn recovery_confirms_a_missing_default_and_a_body_comma() {
+    let code = "f <- function(x, y = 1 + ) {\n  print(x)\n  q <- foo(x y)\n}\n";
+    assert_fault_starts(code, &[(1, 26), (3, 12)]);
+    assert_eq!(collect(code)[0].message, "Missing default expression");
+}
+
+#[test]
+fn recovery_keeps_a_mismatch_before_a_broken_header() {
+    let code = "a <- foo(x]\nf <- function(x {\n  print(x)\n}\n";
+    assert_fault_starts(code, &[(1, 11), (2, 14)]);
+    assert!(
+        collect(code)
+            .iter()
+            .any(|d| d.message == "Mismatched brackets: `(` opened here; close with `)` not `]`.")
+    );
+}
+
+#[test]
+fn recovery_does_not_join_independently_reported_delimiters_with_a_comma() {
+    for (body, closer) in [("mean(x\n  print(x))", 11), ("x[1\n  q <- x[2]]", 12)] {
+        let code = format!("f <- function(x {{\n  {body}\n}}\nprint(x)\n");
+        assert!(
+            collect(&code)
+                .iter()
+                .any(|d| d.range.start.line == 2 && d.range.start.character + 1 == closer),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn recovery_keeps_a_body_error_after_an_incomplete_default() {
+    let code = "f <- function(x, y = 1 + ) {\n  x <- 1 y <- 2\n  q <- foo(x y)\n}\nif (x) {\n  mean(x\n}\n";
+    assert!(collect(code).iter().any(|d| d.range.start.line == 1));
 }
