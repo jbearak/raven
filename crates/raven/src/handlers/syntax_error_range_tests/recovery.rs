@@ -2137,6 +2137,24 @@ fn recovery_keeps_line_final_keywords_with_their_operands() {
 }
 
 #[test]
+fn recovery_keeps_line_final_headers_with_their_bodies() {
+    for header in [
+        "function(x)",
+        "\\(x)",
+        "while (ok)",
+        "for (x in xs)",
+        "if (ok)",
+    ] {
+        for comment in ["", " # body follows"] {
+            for eol in ["\n", "\r\n"] {
+                let code = format!("if (f(1 2)){eol} {header}{comment}{eol} x else 2");
+                assert_fault_starts(&code, &[(1, 7)]);
+            }
+        }
+    }
+}
+
+#[test]
 fn recovery_resumes_after_a_line_initial_else() {
     for eol in ["\n", "\r\n"] {
         let code = "{ if # hi\n (f(1 2))\n 3\n else 4\na b }".replace('\n', eol);

@@ -453,9 +453,16 @@ fn follows_keyword(prefix: &str, keyword: &str) -> bool {
         .is_some_and(|s| !s.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.')))
 }
 
-fn function_paren(text: &str, at: usize) -> bool {
-    let prefix = &text[..at];
+fn follows_function(prefix: &str) -> bool {
     prefix.trim_end().ends_with('\\') || follows_keyword(prefix, "function")
+}
+
+/// These forms need both a parenthesized header and a body after it.
+fn expects_header_paren(prefix: &str) -> bool {
+    follows_function(prefix)
+        || ["if", "while", "for"]
+            .iter()
+            .any(|keyword| follows_keyword(prefix, keyword))
 }
 
 /// Only row zero shares the separator's UTF-16 column offset. Retaining
@@ -487,8 +494,8 @@ fn only_trivia(mut source: &str) -> bool {
 
 /// Match a line-final `)` back to its opener, which can precede the fault.
 /// Only balanced suffix boundaries are checked, so the walks over successive
-/// conditions don't overlap. Scanner tokens distinguish comments from quoted `#`.
-fn ends_if_condition(text: &str, tokens: &[usize]) -> bool {
+/// headers don't overlap. Scanner tokens distinguish comments from quoted `#`.
+fn ends_header(text: &str, tokens: &[usize]) -> bool {
     let mut depth = 0;
     for (index, &at) in tokens.iter().enumerate().rev() {
         match text.as_bytes()[at] {
@@ -503,7 +510,7 @@ fn ends_if_condition(text: &str, tokens: &[usize]) -> bool {
                     }
                     prefix = &text[..before];
                 }
-                return follows_keyword(prefix, "if");
+                return expects_header_paren(prefix);
             }
             b'(' => depth -= 1,
             _ => {}
@@ -512,8 +519,8 @@ fn ends_if_condition(text: &str, tokens: &[usize]) -> bool {
     false
 }
 
-/// An operator, open argument list, control keyword, lambda or `if`
-/// condition still needs an operand or body. Skip blank and comment
+/// An operator, open argument list, control keyword or header
+/// still needs an operand or body. Skip blank and comment
 /// lines too, keeping the next candidate past the continuation.
 /// The scanner emits no tokens between a real comment and its newline.
 fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
@@ -526,11 +533,11 @@ fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
         .unwrap_or(newline);
     let code = text[line..end].trim_end();
     code.is_empty()
-        || code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,\\".contains(c))
-        || ["if", "else", "while", "for", "function", "repeat"]
-            .iter()
-            .any(|keyword| follows_keyword(code, keyword))
-        || (code.ends_with(')') && ends_if_condition(text, &tokens[..index]))
+        || code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
+        || expects_header_paren(code)
+        || follows_keyword(code, "else")
+        || follows_keyword(code, "repeat")
+        || (code.ends_with(')') && ends_header(text, &tokens[..index]))
 }
 
 enum Purpose {
@@ -667,7 +674,7 @@ fn tail(text: &str, tokens: &[usize], fault: usize, purpose: Purpose) -> Option<
     // A wrapper supplies only the block. Its closing brace can still
     // carry a report for a missing parenthesis outside that block.
     let outer_unclosed = alternative.is_some()
-        && matches!(open.as_slice(), [.., paren, _] if bytes[*paren] == b'(' && !function_paren(text, *paren))
+        && matches!(open.as_slice(), [.., paren, _] if bytes[*paren] == b'(' && !follows_function(&text[..*paren]))
         && {
             let mut depth = 0usize;
             !tokens.iter().skip(until + 1).any(|&at| {
