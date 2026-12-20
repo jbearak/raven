@@ -389,6 +389,17 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "Backport PR 11 – independent statement tails"]
+    fn reports_juxtaposition_in_an_independently_parsed_suffix() {
+        // PR 11 must also remove both inputs from
+        // reports_nothing_for_a_tree_with_a_parser_error below.
+        // The first error is outside the clean suffix in both cases.
+        for (code, row) in [("f(\na b\n)\nx y\n", 3), ("1 %\\ a b c% 2\nx y\n", 1)] {
+            assert_eq!(juxtaposed(code), [(row, 2, 3)]);
+        }
+    }
+
     /// A file the parser couldn't read gets nothing from this rule, on any
     /// line: what recovery makes of the text isn't R's reading of it.
     #[test]
