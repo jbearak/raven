@@ -174,6 +174,21 @@ pub(super) fn reparse_tails(
         if !nested && byte < covered {
             continue;
         }
+        // A missing `in` can put the end of a for header and its body
+        // opener in one ERROR leaf. Start the suffix search inside that
+        // block so the first cut can recover the body as well.
+        let byte = if text.as_bytes().get(byte) == Some(&b')')
+            && let Some((keyword, _)) = text[starts[fault.line as usize]..byte].split_once('(')
+            && keyword.trim() == "for"
+            && let Some(error) = root.descendant_for_byte_range(byte, byte + 1)
+            && error.is_error()
+            && error.child_count() == 0
+            && text[error.byte_range()].ends_with('{')
+        {
+            error.end_byte()
+        } else {
+            byte
+        };
         let Some(cut) = tail(text, &tokens, byte, Purpose::ReplaceSuffix) else {
             continue;
         };
@@ -981,7 +996,7 @@ fn before_block<'a>(text: &'a str, tokens: &[usize], brace: usize) -> &'a str {
 }
 
 /// Look for a body opening directly in a parameter list or `for` header.
-/// Skip blocks in defaults and a braced loop sequence after `in`.
+/// Skip blocks in defaults and loop sequences, including nested loop bodies.
 /// A call like `list()` can itself finish the final default. Keep a
 /// second candidate in case the first block was part of an expression.
 fn broken_headers(text: &str, tokens: &[usize]) -> Vec<Header> {
@@ -1000,6 +1015,7 @@ fn broken_headers(text: &str, tokens: &[usize]) -> Vec<Header> {
                     && !ends_with_operator(prefix)
                     && !follows_keyword(prefix, "else")
                     && !follows_keyword(prefix, "in")
+                    && !follows_keyword(prefix, "repeat")
                     && !body_after.is_some_and(|end| only_trivia(&text[end..at]))
                 {
                     // The next broken header can enclose this one when
@@ -1020,8 +1036,12 @@ fn broken_headers(text: &str, tokens: &[usize]) -> Vec<Header> {
                         candidates.push(Header { opener: start, at });
                         return Some(at + 1);
                     }
-                    (bytes[at] == b')' && (function || follows_keyword(&text[..start], "if")))
-                        .then_some(at + 1)
+                    (bytes[at] == b')'
+                        && (function
+                            || ["if", "while", "for"]
+                                .iter()
+                                .any(|keyword| follows_keyword(&text[..start], keyword))))
+                    .then_some(at + 1)
                 });
             }
             _ => {}
@@ -1086,15 +1106,26 @@ fn confirm_headers(
         let offset = |byte| byte + inserted.partition_point(|&i| i < byte);
         let range = offset(opener)..offset(at) + 1;
         // A for header has no parameters node. Only accept a single
-        // insertion that closes this loop and clears every error.
+        // insertion that closes this loop and clears every parser error.
+        // Raven can still reject expressions the grammar accepts.
         if follows_keyword(&text[..opener], "for") {
             let stmt = root.named_descendant_for_byte_range(range.start, range.end)?;
-            return (edits.len() == 1
+            if !(edits.len() == 1
                 && !root.has_error()
                 && stmt.kind() == "for_statement"
                 && stmt.child_by_field_name("open")?.start_byte() == opener
                 && stmt.child_by_field_name("close")?.start_byte() == at)
-                .then(Vec::new);
+            {
+                return None;
+            }
+            let mut reports = super::syntax_in_tree(root, &repaired);
+            undo_insertion(&mut reports, position(at));
+            if let Some((targets, data_file)) = targets {
+                targets.clear();
+                super::collect_invalid_assignment_targets(root, &repaired, *data_file, targets);
+                undo_insertion(targets, position(at));
+            }
+            return Some(reports);
         }
         let params = repaired_list(&tree, "parameters", range)?;
         if original_faults.is_some() {

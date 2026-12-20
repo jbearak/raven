@@ -16912,7 +16912,8 @@ fn with_earlier_faults(
                         break;
                     };
                     let Some(fault) = first_nested_error_with_children(tree.root_node()) else {
-                        break;
+                        // A clean statement says nothing about later siblings.
+                        continue;
                     };
                     Some(child.start_byte() + fault.start_byte())
                 } else {
@@ -18364,7 +18365,7 @@ grid::grid.draw(draw_legend(ids, cols)[[1]]]
     }
 
     #[test]
-    fn recovery_stops_at_a_loose_subscript_before_a_binary_expression() {
+    fn recovery_skips_a_clean_binary_expression_after_a_loose_subscript() {
         let code = r#"x <- * 1
 a <- b +
  c
@@ -18376,6 +18377,19 @@ g <- function(y) {
 }
 "#;
         assert_fault_starts(code, &[(1, 6), (4, 8), (8, 11)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_missing_comma_after_a_clean_isolated_child() {
+        let code = r#"f <- function() {
+x <- * 1
+x <- foo(x,
+a * b; c * d
+q <- g(x y)
+m <- v[[1]
+}
+"#;
+        assert_fault_starts(code, &[(2, 6), (3, 9), (5, 8), (6, 10)]);
     }
 
     #[test]
@@ -18432,6 +18446,50 @@ for (i in seq_len(n) {
 print(cost)
 "#;
         assert_fault_starts(code, &[(6, 5)]);
+    }
+
+    #[test]
+    fn recovery_keeps_r_syntax_errors_when_closing_a_for_header() {
+        for (prefix, column) in [("a < b < c", 7), ("a == b == c", 8), ("g(x) h(y)", 6)] {
+            let code = format!("{prefix}\nfor (i in 1:3 {{\n print(i)\n}}\n");
+            assert_fault_starts(&code, &[(1, column), (2, 5)]);
+        }
+        assert_fault_starts(
+            "if (a) { x }\nelse y\nfor (i in 1:3 {\n print(i)\n}\n",
+            &[(2, 1), (3, 5)],
+        );
+        assert_fault_starts("for (i in xs { a < b < c }\n", &[(1, 5), (1, 22)]);
+    }
+
+    #[test]
+    fn recovery_skips_loop_bodies_in_for_sequences_before_a_broken_function() {
+        for sequence in [
+            "while (FALSE) { print(0) }",
+            "repeat { break }",
+            "for (j in xs) { print(j) }",
+        ] {
+            let loops = format!("for (i in {sequence}) {{ print(i) }}\n").repeat(2);
+            let code = format!("{loops}f <- function(x {{\n  print(x)\n}}\n");
+            assert_fault_starts(&code, &[(3, 14)]);
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_a_missing_comma_in_a_loop_missing_in() {
+        let code = r#"values <- numeric(50)
+for (interval list(c(2, 10), c(15, 22))) {
+  lo <- interval[1]; hi <- interval[2]
+  for (k in lo:hi) {
+    quantity <- runif(1, min = 0, max = 2)
+    while (quantity > 1) {
+      quantity <- quantity / 2
+    }
+    values[k] <- round(quantity 3)
+  }
+}
+hist(values, breaks = 12)
+"#;
+        assert_fault_starts(code, &[(2, 38), (9, 24)]);
     }
 
     #[test]
@@ -22380,6 +22438,15 @@ mod invalid_assignment_target_tests {
     fn collect(code: &str) -> Vec<Diagnostic> {
         let tree = parse_r(code);
         syntax_and_assignment_diagnostics(tree.root_node(), code, false, None).1
+    }
+
+    #[test]
+    fn recovery_rechecks_targets_when_closing_a_for_header() {
+        let targets = collect("for (i in 1:3 { TRUE <- 2 }\n");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].range.start.character, 16);
+        assert_eq!(targets[0].range.end.character, 20);
+        assert_none("for (i in 1:3 { L <- 5L; i <- 2i }\n");
     }
 
     #[test]
