@@ -13058,7 +13058,7 @@ fn syntax_with_recovery(
 ) -> Vec<Diagnostic> {
     let mut diagnostics = syntax_in_tree(root, text);
     if root.has_error() {
-        recovery::reparse_tails(text, &mut diagnostics, targets);
+        recovery::reparse_tails(root, text, &mut diagnostics, targets);
     }
     diagnostics
 }
@@ -16796,9 +16796,12 @@ fn classify_error(
         && scan.iter().all(|d| d.range.start.line > range.start.line)
         && let Some(first) = first_nested_error_with_children(node)
         && first.start_position().row == range.start.line as usize
-        && let Some(line) = state.cursor.line_at_byte(first.start_byte())
     {
         state.checked_earlier_line = true;
+        // EOF and a real line break can make the parser choose different
+        // recovery tokens (e.g. the + or the * in `1 + * 2`).
+        let start = first.start_byte() - first.start_position().column;
+        let line = text[start..].split_inclusive('\n').next().unwrap_or("");
         if let Ok(tree) = crate::parser_pool::parse_r(line)
             && tree.root_node().has_error()
             && let Some(error) = first_nested_error_with_children(tree.root_node())
@@ -17656,6 +17659,83 @@ mod syntax_error_range_tests {
             .collect();
         actual.sort_unstable();
         assert_eq!(actual, expected, "{code}");
+    }
+
+    #[test]
+    fn recovery_keeps_continued_consequences_with_else() {
+        for consequence in [
+            "sum(1 2) +\n    z",
+            "sum(1 2) |> # pipe\n    z()\n  # fallback",
+        ] {
+            assert_fault_starts(
+                &format!("f <- function(x) {{\n  if (x) {consequence}\n  else 3\n}}"),
+                &[(2, 14)],
+            );
+            assert_fault_starts(
+                &format!("f <- function(x) {{\n  sum(1 2)\n  if (x) {consequence}\n  else 3\n}}"),
+                &[(2, 7), (3, 14)],
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_retries_after_a_complete_conditional() {
+        for prefix in ["", "result <- "] {
+            assert_fault_starts(
+                &format!(
+                    "f <- function(x) {{\n  sum(1 2)\n  {prefix}if (x) 1\n  else 2\n  v <- (n + )\n}}"
+                ),
+                &[(2, 3), (5, 5)],
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_retries_a_semicolon_after_a_complete_conditional() {
+        assert_fault_starts(
+            "f <- function(x) {\n  sum(1 2)\n  if (x) 1\n  else 2\n  q <- 1; y <- ;\n}",
+            &[(2, 3), (5, 13)],
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_a_fault_at_the_end_of_a_wrapped_block() {
+        assert_fault_starts(
+            "f <- function(x) {\n  a <- 1 + * 2\n  if (x) 1\n  else 2\n  b <- 3 +\n}\n",
+            &[(2, 10), (5, 11)],
+        );
+    }
+
+    #[test]
+    fn recovery_preserves_the_earlier_lines_terminator() {
+        let code = "f <- function(x) {\n  x <- 1 + * 2\n  m <- mean(x\n  return(m)\n}";
+        for eol in ["\n", "\r\n"] {
+            assert_fault_starts(&code.replace('\n', eol), &[(2, 10), (3, 12)]);
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_a_later_missing_call_closer() {
+        assert_fault_starts(
+            "f <- function(x) {\n  x <- 1 + * 2\n  m <- mean(x\n  print(m)\n  return(m)\n}",
+            &[(2, 10), (3, 12)],
+        );
+    }
+
+    #[test]
+    fn recovery_does_not_blame_a_balanced_body_for_a_broken_header() {
+        let code =
+            "f <- function(x, y {\n  z <- 1\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
+        assert_fault_starts(code, &[(1, 14)]);
+        assert_eq!(
+            collect(code)[0].message,
+            "Unclosed `(`: missing matching `)`"
+        );
+    }
+
+    #[test]
+    fn recovery_reports_an_orphan_else_after_an_extra_closer() {
+        assert_fault_starts("if (x) {\n  print(x)\n}}\nelse print(y)", &[(3, 2), (4, 1)]);
     }
 
     #[test]
@@ -20873,8 +20953,9 @@ mod syntax_error_range_tests {
     /// These are the diagnostics the syntax-error pass produced before the
     /// delimiter scan and the `else` check were made linear, and before its
     /// columns were counted with a `Utf16Cursor`, so those changes kept every
-    /// message, range, and order. One entry has changed since, with the
-    /// parser: tree-sitter 0.27 recovers the dense error line repeated three
+    /// message, range, and order. Two entries have changed since. A
+    /// confirmed missing parameter-list closer no longer implicates the
+    /// body's braces. Tree-sitter 0.27 recovers the dense error line repeated three
     /// times as one root `ERROR`, not a `program` holding a call with a
     /// `MISSING` `)`, so that line reports only its unclosed brackets.
     #[test]
@@ -20975,8 +21056,6 @@ mod syntax_error_range_tests {
   2:27-2:31 [syntax-error] Unclosed `(`: missing matching `)`
 "outer <- function(x {\n  inner <- function(y) {\n    x + y\n  }\n  inner\n}\n"
   0:17-0:20 [syntax-error] Unclosed `(`: missing matching `)`
-  0:20-0:21 [syntax-error] Unclosed `{`: missing matching `}`
-  5:0-5:1 [syntax-error] Missing opening `{`
 "x <- f(a, b\ny <- g(c)\n"
   0:6-0:11 [syntax-error] Unclosed `(`: missing matching `)`
 "x[a, b\ny <- g[c]\n"
@@ -21087,8 +21166,6 @@ mod syntax_error_range_tests {
   2:27-2:31 [syntax-error] Unclosed `(`: missing matching `)`
 "outer <- function(x {\r\n  inner <- function(y) {\r\n    x + y\r\n  }\r\n  inner\r\n}\r\n"
   0:17-0:20 [syntax-error] Unclosed `(`: missing matching `)`
-  0:20-0:21 [syntax-error] Unclosed `{`: missing matching `}`
-  5:0-5:1 [syntax-error] Missing opening `{`
 "x <- f(a, b\r\ny <- g(c)\r\n"
   0:6-0:11 [syntax-error] Unclosed `(`: missing matching `)`
 "x[a, b\r\ny <- g[c]\r\n"
@@ -21138,6 +21215,11 @@ mod invalid_assignment_target_tests {
     fn collect(code: &str) -> Vec<Diagnostic> {
         let tree = parse_r(code);
         syntax_and_assignment_diagnostics(tree.root_node(), code, false, None).1
+    }
+
+    #[test]
+    fn recovery_rechecks_targets_before_a_second_fault() {
+        assert_none("x <- list(if (a {1}), 2)\nL <- 5L; i <- 2i\ny <- c(1 2)\nz <- 3\n");
     }
 
     #[test]
@@ -22115,7 +22197,9 @@ fn collect_else_newline_errors_in(
             && node_text(child, text) == "else"
             && !child.is_error()
         {
-            check_else(child, &children[..index], utf16, diagnostics);
+            let at_top_level =
+                node.kind() == "program" && !children.get(index + 1).is_some_and(Node::has_error);
+            check_else(child, at_top_level, &children[..index], utf16, diagnostics);
         }
         collect_else_newline_errors_in(child, utf16, diagnostics);
     }
@@ -22125,6 +22209,7 @@ fn collect_else_newline_errors_in(
 /// siblings are `before` in order.
 fn check_else(
     node: Node,
+    at_top_level: bool,
     before: &[Node],
     utf16: &mut Utf16Cursor<'_>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -22139,7 +22224,10 @@ fn check_else(
         let sibling = before[prev];
         // Recovery may strand the consequence's closing brace inside an
         // ERROR. That broken subtree cannot establish an orphaned else.
+        // A clean alternative on a new line at program scope cannot
+        // bind across the newline, even if a stray brace precedes it.
         if sibling.is_error()
+            && (!at_top_level || sibling.end_position().row == node.start_position().row)
             && node_text(sibling, text).trim_end().ends_with('}')
             && !has_separator_between(&before[prev..], node, text)
         {
@@ -22446,7 +22534,7 @@ fn is_package_data_file(uri: &Url) -> bool {
 }
 
 /// A broken tree can bind a literal from the previous statement to an
-/// assignment arrow. Recheck targets in clean replacement trees before
+/// assignment arrow. Recheck targets in clean replacement prefixes before
 /// applying suppressions in file coordinates, including ignore-next just
 /// outside the replacement. The parse command only requests syntax errors.
 fn syntax_and_assignment_diagnostics(

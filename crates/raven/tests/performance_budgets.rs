@@ -2088,6 +2088,23 @@ fn budget_check_128000_recovered_calls() {
     assert_within_budget("check_128000_recovered_calls", elapsed, 8000);
 }
 
+/// A syntax fault triggers the recovery lexer. Each inline `else` used to
+/// rescan the same long indentation to see if it started the line.
+#[test]
+fn budget_check_32000_inline_alternatives() {
+    let code = format!(
+        "{}{}\nsum(a b)\n",
+        " ".repeat(320_000),
+        "if (x) 1 else 2; ".repeat(32_000)
+    );
+    let (elapsed, report) = check_one_file("inline.R", &code);
+    assert!(
+        report.contains("inline.R:2:") && report.contains("[syntax-error]"),
+        "{report}"
+    );
+    assert_within_budget("check_32000_inline_alternatives", elapsed, 4200);
+}
+
 /// Recovery can fold the two statements on either side of each separator
 /// into one number with an imaginary suffix. Checking this line took 8 s.
 #[test]

@@ -676,16 +676,20 @@ fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
 /// The independent parser diagnoses mismatched widths such as `x[[1]`.
 pub(crate) fn recovery_tokens(text: &str) -> Vec<usize> {
     let mut tokens = Vec::new();
-    let mut line_start = 0;
+    let mut line_start = Some(0);
     scan_code(text, Lexing::RawStrings, |at, byte| {
+        // Only the first candidate can follow indentation alone. Never
+        // rescan a long prefix for every inline alternative on this line.
         if byte == b'\n' {
-            line_start = at + 1;
+            line_start = Some(at + 1);
         }
         if b"()[]{};#\n".contains(&byte)
             || (byte == b'e'
                 && text[at..].starts_with("else")
                 && !text.as_bytes().get(at + 4).is_some_and(|&b| word_byte(b))
-                && text[line_start..at].trim_start().is_empty())
+                && line_start
+                    .take()
+                    .is_some_and(|start| text[start..at].trim_start().is_empty()))
         {
             tokens.push(at);
         }

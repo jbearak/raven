@@ -3,12 +3,13 @@
 //! grammar itself decides where statements and arguments end.
 
 use crate::{parser_pool, utf16};
-use tower_lsp::lsp_types::{Diagnostic, Position};
+use tower_lsp::lsp_types::{Diagnostic, Position, Range};
 
 /// Bound both the number of attempts and the total bytes parsed, since a
 /// second fault inside a replacement can start a shorter overlapping parse.
 /// A refused parse leaves the original region reports in place.
 pub(super) fn reparse_tails(
+    root: tree_sitter::Node,
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
     mut targets: Option<(&mut Vec<Diagnostic>, bool)>,
@@ -35,6 +36,34 @@ pub(super) fn reparse_tails(
         let row = starts.partition_point(|&at| at <= byte) - 1;
         Position::new(row as u32, utf16::utf16_len(&text[starts[row]..byte]))
     };
+    if let Some((opener, brace)) = broken_header(text, &tokens) {
+        budget -= text.len();
+        if confirm_header(text, brace, position(brace), &mut targets) {
+            let start = position(opener);
+            // Preserve the original opener range when the delimiter
+            // scan found it, including its same-line tie breaking.
+            let message = "Unclosed `(`: missing matching `)`";
+            let report = diagnostics
+                .iter()
+                .find(|d| d.range.start == start && d.message == message)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let line = text[starts[start.line as usize]..]
+                        .lines()
+                        .next()
+                        .unwrap_or("");
+                    let end = Position::new(start.line, super::end_of_meaningful_content(line))
+                        .min(position(brace));
+                    Diagnostic {
+                        message: message.to_owned(),
+                        ..super::recovery_diagnostic(Range::new(start, end))
+                    }
+                });
+            diagnostics.clear();
+            diagnostics.push(report);
+            return;
+        }
+    }
     // A call missing its closing paren can absorb the following line
     // before the first ERROR. Confirm the fault independently before
     // moving the boundary back to the unclosed call.
@@ -56,6 +85,35 @@ pub(super) fn reparse_tails(
         if let Some(d) = prefix.first() {
             faults.insert(0, d.range.start);
             diagnostics.extend(prefix);
+        }
+    }
+    // A MISSING closer in a later statement inside the same ERROR
+    // is invisible to the delimiter scan. Require an unclosed call both
+    // in the original text and in an independent parse of its line.
+    if let Some(missing) = super::find_first_missing_descendant(root)
+        && missing.kind() == ")"
+        && let Some(args) = missing.parent()
+        && args.kind() == "arguments"
+        && args.start_position().row == missing.start_position().row
+        && let row = args.start_position().row
+        && faults[0].line < row as u32
+        && !faults.iter().any(|p| p.line == row as u32)
+        && let Some(cut) = tail(text, &tokens, args.start_byte())
+        && cut.missing_paren
+        && let line = &text[starts[row]..cut.bytes.start]
+        && let Ok(tree) = parser_pool::parse_r(line)
+        && tree.root_node().has_error()
+    {
+        let mut reports = super::syntax_in_tree(tree.root_node(), line);
+        shift(&mut reports, Position::new(row as u32, 0), 0);
+        let start = position(args.start_byte());
+        if let Some(report) = reports
+            .into_iter()
+            .find(|d| d.range.start == start && d.message.starts_with("Unclosed `(`"))
+        {
+            diagnostics.push(report);
+            faults.push(start);
+            faults.sort_unstable();
         }
     }
     let mut faults = faults.into_iter();
@@ -94,11 +152,16 @@ pub(super) fn reparse_tails(
         budget -= source.len();
         // Only a newline before else needs the block grammar. Otherwise
         // an incomplete statement can swallow the synthetic closing brace.
-        let wrap = cut.wrap;
+        let wrap = cut.alternative.is_some();
         let wrapped;
         let source = if wrap {
-            // Keep a trailing comment off the closing brace.
-            wrapped = format!("{{{source}\n}}");
+            // Keep the real closing brace at its original offset.
+            // At EOF a comment may have swallowed it.
+            wrapped = if slice.end < text.len() {
+                format!("{{{source}}}")
+            } else {
+                format!("{{{source}\n}}")
+            };
             &wrapped
         } else {
             source
@@ -109,6 +172,19 @@ pub(super) fn reparse_tails(
         // A second recovery that itself crosses lines is ambiguous.
         // Its parser may have consumed another statement as an argument.
         if tree.root_node().has_error() && crosses_lines(tree.root_node(), source) {
+            // A block-wide ERROR can contain a complete conditional
+            // followed by an independent fault. Find the whole statement
+            // containing the alternative (possibly an assignment). The
+            // synthetic opening brace adds one byte to both offsets.
+            if let Some(at) = cut.alternative
+                && let Some(block) = tree.root_node().named_child(0)
+                && let offset = at - slice.start + 1
+                && let Some(stmt) = block.named_children(&mut block.walk()).find(|n| {
+                    !n.has_error() && n.start_byte() < offset && n.end_byte() > offset + 4
+                })
+            {
+                retry = Some(position(slice.start + stmt.end_byte() - 1));
+            }
             continue;
         }
         // A refused replacement must not hide an independent later cut.
@@ -120,8 +196,14 @@ pub(super) fn reparse_tails(
             start
         };
         let end = position(slice.end);
-        diagnostics
-            .retain(|d| d.range.start <= fault || d.range.start < replace || d.range.start >= end);
+        let limit = if wrap && slice.end < text.len() {
+            Position::new(end.line, end.character + 1)
+        } else {
+            end
+        };
+        diagnostics.retain(|d| {
+            d.range.start <= fault || d.range.start < replace || d.range.start >= limit
+        });
         let mut reports = super::syntax_in_tree(tree.root_node(), source);
         if wrap {
             reports.retain(|d| {
@@ -131,25 +213,93 @@ pub(super) fn reparse_tails(
         shift(&mut reports, start, u32::from(wrap));
         if wrap {
             for d in &mut reports {
-                d.range.end = d.range.end.min(end);
+                d.range.end = d.range.end.min(limit);
             }
         }
         retry = reports.iter().map(|d| d.range.start).min();
-        if !tree.root_node().has_error()
+        let clean_end = if tree.root_node().has_error() {
+            retry.map_or(start, |p| Position::new(p.line, 0))
+        } else {
+            end
+        };
+        if clean_end > start
             && let Some((targets, data_file)) = &mut targets
         {
-            targets.retain(|d| d.range.start < start || d.range.start >= end);
-            let first = targets.len();
+            targets.retain(|d| d.range.start < start || d.range.start >= clean_end);
+            let mut recovered = Vec::new();
             super::collect_invalid_assignment_targets(
                 tree.root_node(),
                 source,
                 *data_file && !cut.in_block,
-                targets,
+                &mut recovered,
             );
-            shift(&mut targets[first..], start, u32::from(wrap));
+            shift(&mut recovered, start, u32::from(wrap));
+            targets.extend(recovered.into_iter().filter(|d| d.range.start < clean_end));
         }
         diagnostics.extend(reports);
     }
+}
+
+/// Look for a body opening directly in a function's parameter list.
+/// A braced default value also starts here, but follows an equals sign.
+/// Only one candidate is tried, even in files with many functions.
+fn broken_header(text: &str, tokens: &[usize]) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut open = Vec::new();
+    for &at in tokens {
+        match bytes[at] {
+            b'{' if let Some(&paren) = open.last()
+                && bytes[paren] == b'('
+                && text[..paren]
+                    .trim_end()
+                    .strip_suffix("function")
+                    .is_some_and(|s| {
+                        !s.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.'))
+                    })
+                && !text[paren..at].trim_end().ends_with('=') =>
+            {
+                return Some((paren, at));
+            }
+            b'(' | b'[' | b'{' => open.push(at),
+            b')' | b']' | b'}' => {
+                open.pop()?;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A broken header can borrow the body's first call closer and strand
+/// balanced brackets throughout the body. Require one insertion to repair
+/// the entire file before replacing any of its reports.
+fn confirm_header(
+    text: &str,
+    brace: usize,
+    inserted: Position,
+    targets: &mut Option<(&mut Vec<Diagnostic>, bool)>,
+) -> bool {
+    let mut repaired = text.to_owned();
+    repaired.insert(brace, ')');
+    let Ok(tree) = parser_pool::parse_r(&repaired) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() || !super::syntax_in_tree(root, &repaired).is_empty() {
+        return false;
+    }
+    if let Some((targets, data_file)) = targets {
+        targets.clear();
+        super::collect_invalid_assignment_targets(root, &repaired, *data_file, targets);
+        for d in targets.iter_mut() {
+            for p in [&mut d.range.start, &mut d.range.end] {
+                if p.line == inserted.line && p.character > inserted.character {
+                    p.character -= 1;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Only row zero shares the separator's UTF-16 column offset. Retaining
@@ -183,7 +333,8 @@ struct Cut {
     bytes: std::ops::Range<usize>,
     missing_paren: bool,
     in_block: bool,
-    wrap: bool,
+    /// First line-initial else that needs an enclosing block in this slice.
+    alternative: Option<usize>,
 }
 
 /// The first separator after the fault whose suffix balances on its own.
@@ -226,6 +377,22 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
     // This includes resuming at a closing brace in the parent scope.
     if alternative.is_some_and(|at| only_trivia(&text[start..at])) {
         return None;
+    }
+    if alternative.is_some() && bytes[start - 1] == b'\n' {
+        // A newline after a binary operator continues the consequence.
+        // Ignore only a real comment, never a hash inside a string.
+        let line = utf16::line_start_at_byte(text, start - 1);
+        let end = tokens[tokens.partition_point(|&at| at < line)..]
+            .iter()
+            .copied()
+            .find(|&at| matches!(bytes[at], b'#' | b'\n'))
+            .unwrap_or(start - 1);
+        if text[line..end]
+            .trim_end()
+            .ends_with(|c| "+-*/^:~$@=<>!&|?%".contains(c))
+        {
+            return None;
+        }
     }
     // A balanced suffix is insufficient for a semicolon inside an
     // unclosed call. Verify the prefix reaches a statement-list scope.
@@ -302,7 +469,7 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
         bytes: start..end,
         missing_paren,
         in_block: !open.is_empty(),
-        wrap: !open.is_empty() && alternative.is_some(),
+        alternative: alternative.filter(|_| !open.is_empty()),
     })
 }
 
