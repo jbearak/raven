@@ -1826,6 +1826,25 @@ fn budget_library_walk_2000_calls() {
     assert_within_budget("library_walk_2000_calls", elapsed, 8);
 }
 
+/// A source call at each depth of a sum used to trigger several root
+/// descents per call. Keep lines short to isolate the walk from UTF-16 costs.
+#[test]
+fn budget_source_walk_2000_calls() {
+    let elapsed = on_analysis_stack(|| {
+        let code = format!("1{}\n", " +\nsource(\"b.R\", local = TRUE)".repeat(2000));
+        let tree = make_r_parser().parse(&code, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        median_of_3(|| {
+            let calls = raven::cross_file::source_detect::detect_source_calls(&tree, &code);
+            assert_eq!(calls.len(), 2000);
+            assert!(calls.iter().all(|call| call.path == "b.R"
+                && call.locality == raven::cross_file::SourceLocality::CurrentFrame
+                && !call.is_function_scoped));
+        })
+    });
+    assert_within_budget("source_walk_2000_calls", elapsed, 12);
+}
+
 /// Enter on the first continuation line of a 2100-step pipeline. Every
 /// operator of the chain starts on the assignment's row, so the indentation
 /// change collector visits all 2100 for a request about rows 2 and 3. It used
