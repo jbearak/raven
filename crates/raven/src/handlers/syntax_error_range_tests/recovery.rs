@@ -896,7 +896,6 @@ fn recovery_finds_the_missing_else_if_opener_before_an_alternative() {
 }
 
 #[test]
-#[ignore = "Backport PR 13 – loop headers"]
 fn recovery_confirms_a_missing_for_header_closer_before_a_nested_loop() {
     let code = r#"seed <- 1; n <- 20
 links <- vector("list", n)
@@ -919,7 +918,6 @@ print(cost)
 }
 
 #[test]
-#[ignore = "Backport PR 13 – loop headers"]
 fn recovery_keeps_r_syntax_errors_when_closing_a_for_header() {
     for (prefix, column) in [("a < b < c", 7), ("a == b == c", 8), ("g(x) h(y)", 6)] {
         let code = format!("{prefix}\nfor (i in 1:3 {{\n print(i)\n}}\n");
@@ -946,7 +944,7 @@ fn recovery_skips_loop_bodies_in_for_sequences_before_a_broken_function() {
 }
 
 #[test]
-#[ignore = "Backport PR 13 – loop headers"]
+#[ignore = "Backport PR 13b – missing in with a second parser fault"]
 fn recovery_keeps_a_missing_comma_in_a_loop_missing_in() {
     let code = r#"values <- numeric(50)
 for (interval list(c(2, 10), c(15, 22))) {
@@ -1348,7 +1346,7 @@ fn recovery_keeps_if_errors_inside_a_later_function() {
 }
 
 #[test]
-#[ignore = "Backport PR 13 – loop headers"]
+#[ignore = "Backport PR 13b – missing in with a second parser fault"]
 fn recovery_keeps_a_later_for_error_after_a_function() {
     let code = "clean <- function(df, cols {\n  df[cols] <- lapply(df[cols], trimws)\n  df\n}\n\ntotal <- 0\nfor (i seq_along(xs)) {\n  total <- total + xs[[i]]\n}\n";
     assert_fault_starts(code, &[(1, 18), (7, 20)]);
@@ -2382,4 +2380,12 @@ fn recovery_drops_spurious_delimiters_in_a_callback() {
 #[test]
 fn recovery_drops_a_spurious_unclosed_body_brace() {
     assert_fault_starts("f <- function(x {\n  a()\n}\n", &[(1, 14)]);
+}
+
+#[test]
+fn recovery_ignores_loop_keywords_in_comments_before_a_call() {
+    for comment in ["note", "while", "for", "repeat", "waiting for"] {
+        let code = format!("for (i in seq_along # {comment}\n  (xs) {{\n  print(i)\n}}\n");
+        assert_fault_starts(&code, &[(2, 8)]);
+    }
 }

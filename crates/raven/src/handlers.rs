@@ -19526,7 +19526,6 @@ mod invalid_assignment_target_tests {
     }
 
     #[test]
-    #[ignore = "Backport PR 13 – loop headers"]
     fn recovery_rechecks_targets_when_closing_a_for_header() {
         let targets = collect("for (i in 1:3 { TRUE <- 2 }\n");
         assert_eq!(targets.len(), 1);

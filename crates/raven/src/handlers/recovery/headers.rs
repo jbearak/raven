@@ -1,7 +1,7 @@
-//! Verify a suspected parameter-list fault against the grammar before
+//! Verify a suspected function or loop header fault against the grammar before
 //! replacing any of the reports from the body it swallowed.
 
-use super::{before_token, expects_header_paren, follows_function, needs_operand};
+use super::{HeaderKind, before_token, follows_keyword, header_kind, needs_operand};
 use crate::{
     handlers::{self, byte_offset_to_position as position},
     parser_pool,
@@ -12,6 +12,7 @@ use tree_sitter::Node;
 /// Original byte offsets. A missing closer goes at the body brace.
 /// A comma or placeholder operand is inserted before an existing closer.
 struct Header {
+    kind: HeaderKind,
     open: usize,
     close: usize,
     at: usize,
@@ -55,7 +56,13 @@ impl Header {
                 if end.line > start.line {
                     return report(Range::new(at, at), "Missing )");
                 }
-                let end = if at.line == start.line { at } else { end };
+                // The unclosed loop diagnostic includes the unexpected
+                // brace when it is on the opener's line.
+                let end = match (at.line == start.line, self.kind) {
+                    (false, _) => end,
+                    (true, HeaderKind::Loop) => position(self.at + 1),
+                    (true, _) => at,
+                };
                 return report(Range::new(start, end), "Unclosed `(`: missing matching `)`");
             }
         };
@@ -63,18 +70,20 @@ impl Header {
     }
 }
 
-/// A brace at parameter depth can begin the body, or be part of a
-/// default. A preceding operator or control header still needs its operand.
+/// Scan once for a body brace at header depth. Skip blocks that supply a
+/// default, sequence or condition, including bodies of nested control forms.
+/// Only a function can have an empty header. After `in` a sequence must follow.
 /// Decline paired faults, including nested ones.
 fn candidate(root: Node, text: &str, tokens: &[usize]) -> Option<Header> {
     let bytes = text.as_bytes();
     let mut stack = Vec::new();
     let mut candidate = None;
-    let mut record = |open, at, token| {
+    let mut record = |kind, open, at, token| {
         if candidate.is_some() {
             return None;
         }
         candidate = Some(Header {
+            kind,
             open,
             close: at,
             at,
@@ -89,42 +98,44 @@ fn candidate(root: Node, text: &str, tokens: &[usize]) -> Option<Header> {
         match bytes[at] {
             b'{' => {
                 braces += 1;
-                if let Some(&(open, true, _)) = stack.last()
+                if let Some(&(open, Some(kind))) = stack.last()
+                    && kind != HeaderKind::If
                     && let code = before_token(text, tokens, i)
-                    && (code.len() == open + 1 || !needs_operand(code))
+                    && (kind == HeaderKind::Function && code.len() == open + 1
+                        || !needs_operand(code) && !follows_keyword(code, "in"))
                     && body_after != Some(code.len())
                 {
-                    record(open, at, ')')?;
+                    record(kind, open, at, ')')?;
                     stack.pop();
                 }
-                stack.push((at, false, false));
+                stack.push((at, None));
             }
             b'(' => {
                 let prefix = before_token(text, tokens, i);
-                stack.push((at, follows_function(prefix), expects_header_paren(prefix)));
+                stack.push((at, header_kind(prefix)));
             }
-            b'[' => stack.push((at, false, false)),
+            b'[' => stack.push((at, None)),
             b'}' if braces == 0 => return None,
             b')' | b']' | b'}' => {
                 if bytes[at] == b'}' {
                     braces -= 1;
                 }
-                let Some((open, function, header)) = stack.pop() else {
+                let Some((open, header)) = stack.pop() else {
                     continue;
                 };
                 if bytes[open] != b'(' {
                     continue;
                 }
-                body_after = header.then_some(at + 1);
-                if !function {
+                body_after = header.map(|_| at + 1);
+                if header != Some(HeaderKind::Function) {
                     continue;
                 }
                 if bytes[at] == b']' {
-                    record(open, at, ')')?;
+                    record(HeaderKind::Function, open, at, ')')?;
                 } else if bytes[at] == b')' {
                     let code = before_token(text, tokens, i);
                     if needs_operand(code) && !code.ends_with(['(', ',']) {
-                        record(open, at, '0')?;
+                        record(HeaderKind::Function, open, at, '0')?;
                     } else {
                         has_formals = true;
                     }
@@ -144,6 +155,7 @@ fn candidate(root: Node, text: &str, tokens: &[usize]) -> Option<Header> {
         && error.end_byte() < params.end_byte() - 1
     {
         candidate = Some(Header {
+            kind: HeaderKind::Function,
             open: params.start_byte(),
             close: params.end_byte() - 1,
             at: error.end_byte(),
@@ -155,7 +167,7 @@ fn candidate(root: Node, text: &str, tokens: &[usize]) -> Option<Header> {
 
 /// Try a single header edit. A parser error anywhere disables juxtaposition
 /// checks and can change assignment targets even outside the error node.
-/// Commit only after the entire tree is clean and the parameter span matches.
+/// Commit only after the entire tree is clean and the header span matches.
 /// The inserted ASCII token shifts one UTF-16 column and one byte, never rows.
 pub(super) fn confirm(
     root: Node,
@@ -178,9 +190,15 @@ pub(super) fn confirm(
     }
     // An inserted comma or default precedes the original closing paren.
     let end = header.close + 1 + usize::from(header.token != ')');
-    let params = trial.named_descendant_for_byte_range(header.open, end)?;
-    if params.kind() != "parameters" || params.byte_range() != (header.open..end) {
-        return None;
+    let node = trial.named_descendant_for_byte_range(header.open, end)?;
+    // A loop has no separate parameter node. Both delimiters must belong
+    // to this statement, even for a sequence containing another loop.
+    match (header.kind, node.kind()) {
+        (HeaderKind::Function, "parameters") if node.byte_range() == (header.open..end) => {}
+        (HeaderKind::Loop, "for_statement" | "while_statement")
+            if node.child_by_field_name("open")?.start_byte() == header.open
+                && node.child_by_field_name("close")?.end_byte() == end => {}
+        _ => return None,
     }
 
     let mut reports = handlers::syntax_in_tree(trial, &source);
@@ -197,13 +215,13 @@ pub(super) fn confirm(
         if placeholder {
             // A comparison report highlights only the operator. Check
             // whether its expression contains the synthetic operand.
-            let operand = params.named_descendant_for_byte_range(header.at, header.at + 1)?;
+            let operand = node.named_descendant_for_byte_range(header.at, header.at + 1)?;
             if trial_targets.iter().any(|t| t.bytes.contains(&header.at))
                 || reports
                     .iter()
                     .any(|d| (d.range.start..d.range.end).contains(&at))
                 || parser_pool::ancestors(operand)
-                    .take_while(|&node| node != params)
+                    .take_while(|&ancestor| ancestor != node)
                     .any(|node| handlers::chained_comparison(node).is_some())
             {
                 return None;

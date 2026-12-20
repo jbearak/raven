@@ -1,5 +1,5 @@
-//! An ERROR can swallow independent statements. Try a single function
-//! header repair first, then fall back to checking balanced suffixes.
+//! An ERROR can swallow independent statements. Try one function or
+//! loop header repair first, then fall back to checking balanced suffixes.
 //! All other analysis keeps the original tree.
 
 use crate::{parser_pool, utf16};
@@ -480,12 +480,24 @@ fn follows_function(prefix: &str) -> bool {
     prefix.trim_end().ends_with('\\') || follows_keyword(prefix, "function")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    Function,
+    Loop,
+    If,
+}
+
 /// These forms need both a parenthesized header and a body after it.
-fn expects_header_paren(prefix: &str) -> bool {
-    follows_function(prefix)
-        || ["if", "while", "for"]
-            .iter()
-            .any(|keyword| follows_keyword(prefix, keyword))
+fn header_kind(prefix: &str) -> Option<HeaderKind> {
+    if follows_function(prefix) {
+        Some(HeaderKind::Function)
+    } else if follows_keyword(prefix, "while") || follows_keyword(prefix, "for") {
+        Some(HeaderKind::Loop)
+    } else if follows_keyword(prefix, "if") {
+        Some(HeaderKind::If)
+    } else {
+        None
+    }
 }
 
 /// Only row zero shares the separator's UTF-16 column offset. Retaining
@@ -530,7 +542,7 @@ fn before_token<'a>(text: &'a str, tokens: &[usize], index: usize) -> &'a str {
 
 fn needs_operand(code: &str) -> bool {
     code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
-        || expects_header_paren(code)
+        || header_kind(code).is_some()
         || follows_keyword(code, "else")
         || follows_keyword(code, "repeat")
 }
@@ -544,7 +556,7 @@ fn ends_header(text: &str, tokens: &[usize]) -> bool {
         match text.as_bytes()[at] {
             b')' => depth += 1,
             b'(' if depth == 1 => {
-                return expects_header_paren(before_token(text, tokens, index));
+                return header_kind(before_token(text, tokens, index)).is_some();
             }
             b'(' => depth -= 1,
             _ => {}
