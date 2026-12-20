@@ -902,14 +902,14 @@ fn check_source_shadow_chain(scopes: usize) {
         writeln!(code, "g{i} <- function() {{ T <- FALSE }}").unwrap();
     }
     code.push('1');
-    code.push_str(&" + source(\"b.R\",local=T)".repeat(800));
+    code.push_str(&" + source(\"b.R\",local=T)".repeat(1000));
     // Only the standalone source lends scope. Verify analysis reached it.
     code.push_str("\nsource(\"b.R\",local=T)\nprint(leaf + missing_probe)\n");
     std::fs::write(dir.path().join("a.R"), code).unwrap();
     check_fanout_file(
         dir.path(),
         "a.R",
-        &format!("800 chained sources with T bound in {scopes} unrelated functions"),
+        &format!("1000 chained sources with T bound in {scopes} unrelated functions"),
         false,
     );
 }
