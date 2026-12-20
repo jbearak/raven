@@ -167,6 +167,7 @@ pub(crate) async fn build_graph_report(
     let prepared = prepare_workspace(WorkspaceSetup {
         trust,
         command: "raven graph",
+        retain_oversized: false,
         root: &root,
         workspace_url: &workspace_url,
         no_config: args.no_config,
@@ -1448,6 +1449,7 @@ mod tests {
             .block_on(prepare_workspace(WorkspaceSetup {
                 trust: WorkspaceTrust::Trusted,
                 command: "raven graph",
+                retain_oversized: false,
                 root: &root,
                 workspace_url: &workspace_url,
                 no_config,

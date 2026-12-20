@@ -144,6 +144,7 @@ pub async fn run(args: ParseArgs, trust: WorkspaceTrust) -> i32 {
     let mut prepared = match prepare_workspace(WorkspaceSetup {
         trust,
         command: "raven parse",
+        retain_oversized: false,
         root: &root,
         workspace_url: &workspace_url,
         no_config: args.no_config,

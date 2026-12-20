@@ -8885,7 +8885,7 @@ impl WorldState {
         lifecycle_epoch: Option<DiagnosticsEpoch>,
     ) -> Arc<OpenDocumentRecord> {
         let document = Document::new_with_language_id(text, version, &uri, language_id);
-        self.install_open_document(uri, document, metadata, lifecycle_epoch, None)
+        self.install_open_document(uri, document, metadata, lifecycle_epoch, None, None)
     }
 
     /// [`Self::open_document_with_language_id_and_metadata`] with no
@@ -8894,18 +8894,17 @@ impl WorldState {
     ///
     /// `raven check` resolves the aliases of every file it opens from disk in
     /// one pass, under one `DirListingScope`, so a directory they share is
-    /// read once instead of once per file.
+    /// read once instead of once per file. Prepared artifacts must come from
+    /// this same document and finalized metadata.
     pub(crate) fn open_document_with_prepared_aliases(
         &mut self,
         uri: Url,
-        text: &str,
-        version: Option<i32>,
-        language_id: Option<&str>,
+        document: Document,
         metadata: Arc<crate::cross_file::CrossFileMetadata>,
         aliases: Vec<Url>,
+        artifacts: Option<Arc<crate::cross_file::scope::ScopeArtifacts>>,
     ) -> Arc<OpenDocumentRecord> {
-        let document = Document::new_with_language_id(text, version, &uri, language_id);
-        self.install_open_document(uri, document, metadata, None, Some(aliases))
+        self.install_open_document(uri, document, metadata, None, Some(aliases), artifacts)
     }
 
     /// `prepared_aliases` must be what [`Self::resolve_open_alias_candidates`]
@@ -8917,6 +8916,7 @@ impl WorldState {
         metadata: Arc<crate::cross_file::CrossFileMetadata>,
         lifecycle_epoch: Option<DiagnosticsEpoch>,
         prepared_aliases: Option<Vec<Url>>,
+        artifacts: Option<Arc<crate::cross_file::scope::ScopeArtifacts>>,
     ) -> Arc<OpenDocumentRecord> {
         let mut tar_watch_parents = vec![uri.clone()];
         tar_watch_parents.extend(self.canonical_uris_for_open_document(&uri));
@@ -8933,9 +8933,15 @@ impl WorldState {
         for alias in aliases {
             self.cross_file_file_cache.invalidate(&alias);
         }
-        let record = self
-            .documents
-            .open(uri, document, metadata, lifecycle_epoch);
+        let record = match artifacts {
+            Some(artifacts) => {
+                self.documents
+                    .open_prepared(uri, document, metadata, artifacts, lifecycle_epoch)
+            }
+            None => self
+                .documents
+                .open(uri, document, metadata, lifecycle_epoch),
+        };
         self.advance_open_context_authority_generation();
         self.refresh_tar_source_watch_registry(TarSourceWatchRegistryRefresh::Parents(
             tar_watch_parents,
@@ -8959,7 +8965,7 @@ impl WorldState {
         let document = Document::new_with_language_id(text, version, &uri, language_id);
         let metadata = Arc::new(document.cross_file_metadata());
         let lifecycle_epoch = self.diagnostics_gate.current_epoch(&uri);
-        self.install_open_document(uri, document, metadata, lifecycle_epoch, None);
+        self.install_open_document(uri, document, metadata, lifecycle_epoch, None, None);
     }
 
     pub fn close_document(&mut self, uri: &Url) -> Vec<Url> {

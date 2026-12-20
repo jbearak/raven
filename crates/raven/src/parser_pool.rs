@@ -11,6 +11,9 @@ use std::ops::ControlFlow;
 use tree_sitter::{ParseOptions, ParseState, Parser, Tree};
 
 thread_local! {
+    #[cfg(test)]
+    pub(crate) static PARSE_COUNT: Cell<usize> = const { Cell::new(0) };
+
     static PARSER: RefCell<Parser> = RefCell::new({
         let mut parser = Parser::new();
         parser.set_language(&tree_sitter_r::LANGUAGE.into())
@@ -114,6 +117,8 @@ pub(crate) fn parse_within_budget(
     text: &str,
     old_tree: Option<&Tree>,
 ) -> Result<Tree, NestingError> {
+    #[cfg(test)]
+    PARSE_COUNT.set(PARSE_COUNT.get() + 1);
     check_brackets(text)?;
     check_raw_strings(text)?;
     let mut parser = Parser::new();

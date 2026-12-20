@@ -203,12 +203,14 @@ pub(crate) fn open_disk_fallback_target(
     prepared: Option<PreparedDiskOpen>,
 ) {
     let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
-    let aliases = prepared.map(|prepared| {
-        if let Some((root, entries)) = prepared.shiny_application {
-            crate::cross_file::shiny::seed_application_entries(&root, entries);
-        }
-        prepared.aliases
-    });
+    let (aliases, scan) = prepared
+        .map(|prepared| {
+            if let Some((root, entries)) = prepared.shiny_application {
+                crate::cross_file::shiny::seed_application_entries(&root, entries);
+            }
+            (Some(prepared.aliases), prepared.scan)
+        })
+        .unwrap_or_default();
     // Pass an honest language id so the Document classifies the chunk kind
     // correctly: "rmd" for `.Rmd`/`.Rmarkdown`/`.qmd` (the constructor reads
     // the URI to classify it as Rmd and masks the prose), "r" otherwise.
@@ -227,7 +229,10 @@ pub(crate) fn open_disk_fallback_target(
     };
     let workspace_root = state.workspace_folders.first().cloned();
     let max_chain_depth = state.cross_file_config.max_chain_depth;
-    let mut meta = if is_non_r {
+    let mut meta = if let Some(entry) = &scan {
+        // Only plain R files are retained, so the analysis text is the raw text.
+        crate::cross_file::extract_metadata_with_tree(text, entry.tree.as_ref())
+    } else if is_non_r {
         crate::cross_file::CrossFileMetadata::default()
     } else {
         crate::cross_file::extract_metadata_for_path(uri.path(), text)
@@ -257,14 +262,35 @@ pub(crate) fn open_disk_fallback_target(
     }
     let metadata = std::sync::Arc::new(meta.clone());
     match aliases {
-        Some(aliases) => state.open_document_with_prepared_aliases(
-            uri.clone(),
-            text,
-            Some(1),
-            Some(language_id),
-            metadata,
-            aliases,
-        ),
+        Some(aliases) => {
+            let (document, artifacts) = if let Some(entry) = scan {
+                let mut document = crate::state::document_from_workspace_entry(
+                    uri,
+                    &entry,
+                    crate::chunks::classify_chunk_document(uri.path()),
+                );
+                document.version = Some(1);
+                let artifacts = (*entry.metadata == meta).then_some(entry.artifacts);
+                (document, artifacts)
+            } else {
+                (
+                    crate::state::Document::new_with_language_id(
+                        text,
+                        Some(1),
+                        uri,
+                        Some(language_id),
+                    ),
+                    None,
+                )
+            };
+            state.open_document_with_prepared_aliases(
+                uri.clone(),
+                document,
+                metadata,
+                aliases,
+                artifacts,
+            )
+        }
         None => state.open_document_with_language_id_and_metadata(
             uri.clone(),
             text,
@@ -306,6 +332,36 @@ pub(crate) fn open_disk_fallback_target(
     );
 }
 
+/// Keep at most one parsed R file across full-index admission, outside the
+/// index. The largest candidate wins, with a stable tie-break by URI.
+struct OversizedScan {
+    uri: Url,
+    entry: crate::workspace_index::IndexEntry,
+}
+
+impl OversizedScan {
+    /// Consume only at the matching report target's ordinary disk open. The
+    /// scan record must still own both projections and the freshly decoded
+    /// text must match exactly. Reuse the parse, then derive metadata and
+    /// edges in disk-open order: the scan may have inherited a different
+    /// working directory or seen different contextual providers. Only reuse
+    /// scope artifacts if finalizing the metadata again yields the same value.
+    fn validated_entry(
+        self,
+        state: &crate::state::WorldState,
+        text: &str,
+    ) -> Option<crate::workspace_index::IndexEntry> {
+        let record = state.workspace_index.get_artifact_entry(&self.uri)?;
+        if !std::sync::Arc::ptr_eq(&record.metadata, &self.entry.metadata)
+            || !std::sync::Arc::ptr_eq(&record.artifacts, &self.entry.artifacts)
+            || self.entry.contents != text
+        {
+            return None;
+        }
+        Some(self.entry)
+    }
+}
+
 /// What opening a disk-fallback target reads from directory listings: its
 /// case and symlink aliases, which read every directory from the workspace
 /// root down to the file, and the Shiny application directory beside an
@@ -315,8 +371,9 @@ pub(crate) fn open_disk_fallback_target(
 /// them, so no `DirListingScope` can span the opens. It reads them for all
 /// targets first, under one scope, so a directory the targets share is read
 /// once rather than once per file.
-#[derive(Debug)]
 pub(crate) struct PreparedDiskOpen {
+    /// Filled after the disk read for at most one matching plain R target.
+    scan: Option<Box<crate::workspace_index::IndexEntry>>,
     aliases: Vec<Url>,
     shiny_application: Option<(PathBuf, crate::cross_file::shiny::ApplicationEntries)>,
 }
@@ -326,6 +383,7 @@ impl PreparedDiskOpen {
     /// the calls for a batch of files.
     pub(crate) fn read(uri: &Url, workspace_folders: &[Url]) -> Self {
         Self {
+            scan: None,
             aliases: crate::state::WorldState::resolve_open_alias_candidates(
                 uri,
                 workspace_folders,
@@ -525,9 +583,11 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
         shipped_db_load,
         scan,
         package_data: _,
+        oversized,
     } = match prepare_workspace(WorkspaceSetup {
         trust,
         command: "raven check",
+        retain_oversized: true,
         root: &root,
         workspace_url: &workspace_url,
         no_config: args.no_config,
@@ -587,7 +647,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
     state.alias_declarations = std::sync::Arc::new(read_alias_declarations(&state, &targets));
 
     let (all_diags, reported_loaded_packages, collect_operator_error) =
-        collect_target_diagnostics(&mut state, &targets).await;
+        collect_target_diagnostics(&mut state, &targets, oversized).await;
     operator_error |= collect_operator_error;
 
     // Issue #483 (WI2b): report standalone-scope cache effectiveness at trace
@@ -717,9 +777,10 @@ fn build_indexed_state(
     config_path: Option<&Path>,
     explicit_config_base: &Path,
 ) -> Result<crate::state::WorldState, i32> {
-    let (state, _, notes) = build_indexed_state_reporting(&WorkspaceSetup {
+    let (state, _, notes, _) = build_indexed_state_reporting(&WorkspaceSetup {
         trust: WorkspaceTrust::Trusted,
         command: "raven check",
+        retain_oversized: false,
         root,
         workspace_url,
         no_config,
@@ -768,6 +829,8 @@ pub(crate) struct WorkspaceSetup<'a> {
     pub(crate) trust: WorkspaceTrust,
     /// For messages, e.g. `"raven check"`.
     pub(crate) command: &'a str,
+    /// Keep one scanned tree for `check`'s disk opens.
+    pub(crate) retain_oversized: bool,
     /// The canonicalized workspace root.
     pub(crate) root: &'a Path,
     pub(crate) workspace_url: &'a Url,
@@ -796,6 +859,7 @@ pub(crate) struct PreparedWorkspace {
     pub(crate) scan: crate::state::WorkspaceScanReport,
     /// Which package data the run has, for `raven parse`'s `package_data`.
     pub(crate) package_data: PackageData,
+    oversized: Option<OversizedScan>,
 }
 
 /// Which sources of package export names a run has: the input a consumer
@@ -825,7 +889,7 @@ pub(crate) struct PackageData {
 /// `Err(EXIT_OPERATOR_ERROR)`; config warnings print as before. Every other
 /// note is returned, not printed.
 pub(crate) async fn prepare_workspace(setup: WorkspaceSetup<'_>) -> Result<PreparedWorkspace, i32> {
-    let (mut state, scan, mut startup_notes) = build_indexed_state_reporting(&setup)?;
+    let (mut state, scan, mut startup_notes, oversized) = build_indexed_state_reporting(&setup)?;
 
     // Auto-detect R for installed-package / base-symbol awareness. Any failure
     // (R absent, init error, no library paths) degrades gracefully with a
@@ -850,11 +914,11 @@ pub(crate) async fn prepare_workspace(setup: WorkspaceSetup<'_>) -> Result<Prepa
         shipped_db_load,
         scan,
         package_data,
+        oversized,
     })
 }
 
-/// The config, scan, and package-mode half of [`prepare_workspace`]. Returns
-/// the state, the scan report, and the prefixed startup notes so far.
+/// The config, scan, and package-mode half of [`prepare_workspace`].
 fn build_indexed_state_reporting(
     setup: &WorkspaceSetup<'_>,
 ) -> Result<
@@ -862,6 +926,7 @@ fn build_indexed_state_reporting(
         crate::state::WorldState,
         crate::state::WorkspaceScanReport,
         Vec<String>,
+        Option<OversizedScan>,
     ),
     i32,
 > {
@@ -977,6 +1042,23 @@ fn build_indexed_state_reporting(
             Some((uri.clone(), path, kind, entry.contents.clone()))
         })
         .collect();
+    let limit = state.workspace_index.config().max_file_size_bytes;
+    let oversized = if setup.retain_oversized && limit > 0 {
+        entries
+            .iter()
+            .filter(|(uri, entry)| {
+                entry.snapshot.size > limit as u64
+                    && entry.tree.is_some()
+                    && is_r_file(Path::new(uri.path()))
+            })
+            .max_by_key(|(uri, entry)| (entry.snapshot.size, uri.as_str()))
+            .map(|(uri, entry)| OversizedScan {
+                uri: uri.clone(),
+                entry: entry.clone(),
+            })
+    } else {
+        None
+    };
     state.apply_workspace_index(entries);
     let evicted_package_inputs = scanned_package_files
         .into_iter()
@@ -1018,7 +1100,7 @@ fn build_indexed_state_reporting(
         &workspace_exclusions,
     );
 
-    Ok((state, scan, notes))
+    Ok((state, scan, notes, oversized))
 }
 
 /// Discover and load the project config at or above `search_start` (the search
@@ -2111,6 +2193,7 @@ async fn compute_file_diagnostics(
 async fn collect_target_diagnostics(
     state: &mut crate::state::WorldState,
     targets: &[PathBuf],
+    oversized: Option<OversizedScan>,
 ) -> (
     Vec<(PathBuf, Diagnostic)>,
     std::collections::BTreeSet<String>,
@@ -2129,6 +2212,12 @@ async fn collect_target_diagnostics(
     let mut all_diags: Vec<(PathBuf, Diagnostic)> = Vec::new();
     let mut reported_loaded_packages = std::collections::BTreeSet::new();
     let mut operator_error = false;
+    // Drop a non-target before starting any diagnostic work.
+    let mut oversized = oversized.filter(|scan| {
+        scan.uri
+            .to_file_path()
+            .is_ok_and(|path| targets.contains(&path))
+    });
     let mut contextual_provider_plans = std::collections::HashMap::new();
     let mut active_conditional_packages = std::collections::HashMap::new();
     for path in targets {
@@ -2202,8 +2291,8 @@ async fn collect_target_diagnostics(
     // `.Rmd`/`.Rmarkdown`/`.qmd` chunk file outside the R-only scan, or a file
     // the bounded index (1,000 files by default) evicted, which in a large
     // workspace is most of them).
-    // The existing open → compute → close path (which uses `state.documents`)
-    // is preserved verbatim, so behavior for these is unchanged.
+    // An oversized tree is consumed at its normal open and released at
+    // close, without moving the target ahead of earlier disk opens.
     //
     // Read the directory listings each open needs for all fallback targets
     // first, under one pass (see `PreparedDiskOpen`). The pass must end before
@@ -2257,6 +2346,7 @@ async fn collect_target_diagnostics(
         {
             continue;
         }
+        let scan = oversized.take_if(|scan| scan.uri == uri);
         let text = match crate::state::read_source(path) {
             Ok(t) => t,
             Err(crate::state::SourceReadError::Io(e)) => {
@@ -2273,7 +2363,12 @@ async fn collect_target_diagnostics(
                 continue;
             }
         };
-        let prepared = prepared_opens.remove(&uri);
+        let mut prepared = prepared_opens.remove(&uri);
+        if let Some(open) = &mut prepared {
+            open.scan = scan
+                .and_then(|scan| scan.validated_entry(state, &text))
+                .map(Box::new);
+        }
         open_disk_fallback_target(state, &uri, path, &text, prepared);
         let mut loaded_packages = state
             .documents
@@ -2387,6 +2482,158 @@ mod tests {
         tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(run(args, WorkspaceTrust::Trusted))
+    }
+
+    #[test]
+    fn check_parses_once_across_the_full_index_limit() {
+        // Keep the scan, parallel diagnostics and disk opens on the same
+        // thread so the parser counter sees them all and no unrelated test.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(crate::analysis_stack::stack_size())
+            .build()
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("raven.toml"), "[packages]\nenabled = false\n").unwrap();
+        let mut args = base_args(root);
+        args.no_config = false;
+        let limit = crate::workspace_index::WorkspaceIndexConfig::default().max_file_size_bytes;
+        let counts = [limit - 1, limit, limit + 1].map(|size| {
+            let prefix = "x <- 1\n#";
+            let code = prefix.to_owned() + &" ".repeat(size - prefix.len());
+            fs::write(root.join("file.R"), code).unwrap();
+            pool.install(|| {
+                use crate::parser_pool::PARSE_COUNT;
+                PARSE_COUNT.set(0);
+                assert_eq!(run_blocking(args.clone()), EXIT_OK);
+                PARSE_COUNT.get()
+            })
+        });
+        assert_eq!(counts, [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn oversized_scan_matches_disk_opens() {
+        use crate::parser_pool::PARSE_COUNT;
+        use std::sync::Arc;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let url = Url::from_file_path(&root).unwrap();
+        let target = root.join("_targets.R");
+        let uri = Url::from_file_path(&target).unwrap();
+        let other = root.join("other.R");
+        let other_uri = Url::from_file_path(&other).unwrap();
+        fs::write(root.join("raven.toml"), "[packages]\nenabled = false\n").unwrap();
+        fs::create_dir(root.join("runtime")).unwrap();
+        fs::write(root.join("child.R"), "source(\"config.R\")\n").unwrap();
+        fs::write(root.join("config.R"), "a <- 1\n").unwrap();
+        fs::write(root.join("runtime/config.R"), "b <- 1\n").unwrap();
+        let padding =
+            " ".repeat(crate::workspace_index::WorkspaceIndexConfig::default().max_file_size_bytes);
+        fs::write(&other, format!("other_missing\n#{padding}")).unwrap();
+        let code = format!(
+            "# raven: cd runtime\n\
+             targets::tar_source(\"../child.R\", change_directory = FALSE)\n\
+             targets::tar_source(\"../child.R\", change_directory = TRUE)\n\
+             a + b + old_missing\n#{padding}"
+        );
+        for case in [
+            "both",
+            "restricted",
+            "non-target",
+            "changed",
+            "evicted",
+            "metadata",
+            "artifacts",
+        ] {
+            let mut results = Vec::new();
+            let mut counts = Vec::new();
+            for retain_oversized in [false, true] {
+                fs::write(&target, &code).unwrap();
+                let PreparedWorkspace {
+                    mut state,
+                    oversized,
+                    ..
+                } = prepare_workspace(WorkspaceSetup {
+                    trust: if case == "restricted" {
+                        WorkspaceTrust::Restricted
+                    } else {
+                        WorkspaceTrust::Trusted
+                    },
+                    command: "raven check",
+                    retain_oversized,
+                    root: &root,
+                    workspace_url: &url,
+                    no_config: false,
+                    config_path: None,
+                    explicit_config_base: &root,
+                    trace_graph: false,
+                })
+                .await
+                .unwrap();
+                for key in [&uri, &other_uri] {
+                    assert!(!state.workspace_index.contains(key));
+                    assert!(state.workspace_index.contains_artifacts(key));
+                }
+                let mut targets = vec![other.clone()];
+                match case {
+                    "changed" => {
+                        fs::write(&target, code.replace("old_missing", "new_missing")).unwrap()
+                    }
+                    "evicted" => {
+                        assert!(state.workspace_index.invalidate(&uri));
+                    }
+                    "metadata" => {
+                        let metadata = state.workspace_index.get_metadata(&uri).unwrap();
+                        assert!(
+                            state
+                                .workspace_index
+                                .replace_complete_metadata(&uri, Arc::new((*metadata).clone()))
+                        );
+                    }
+                    "artifacts" => {
+                        if let Some(scan) = &oversized {
+                            let mut entry = scan.entry.clone();
+                            entry.artifacts = Arc::new((*entry.artifacts).clone());
+                            state
+                                .workspace_index
+                                .install_complete_preserving_provenance(uri.clone(), entry);
+                        }
+                    }
+                    _ => {}
+                }
+                if case != "non-target" {
+                    targets.insert(0, target.clone());
+                }
+                PARSE_COUNT.set(0);
+                let result = collect_target_diagnostics(&mut state, &targets, oversized).await;
+                counts.push(PARSE_COUNT.get());
+                assert!(!result.2);
+                let messages: Vec<_> = result.0.iter().map(|(_, d)| d.message.as_str()).collect();
+                assert!(
+                    messages.contains(&"other_missing is not defined"),
+                    "{case}: {messages:?}"
+                );
+                if case == "changed" {
+                    assert!(
+                        messages.contains(&"new_missing is not defined"),
+                        "{messages:?}"
+                    );
+                }
+                assert!(!state.workspace_index.contains(&uri));
+                assert!(!state.workspace_index.contains(&other_uri));
+                results.push(result);
+            }
+            assert_eq!(results[0], results[1], "{case}");
+            let saved = if matches!(case, "both" | "restricted") {
+                2
+            } else {
+                0
+            };
+            assert_eq!(counts[0], counts[1] + saved, "{case}: {counts:?}");
+        }
     }
 
     // ---- disk-fallback opens prepared in one listing pass ------------------
@@ -3948,6 +4195,7 @@ infixContinuationStyle = "indented"
         let mut state = prepare_workspace(WorkspaceSetup {
             trust: WorkspaceTrust::Trusted,
             command: "raven check",
+            retain_oversized: false,
             root: &root,
             workspace_url: &workspace_url,
             no_config: args.no_config,
@@ -4329,7 +4577,8 @@ infixContinuationStyle = "indented"
     fn collect_diagnostics_parallel_blocking(args: &CheckArgs) -> Vec<(PathBuf, Diagnostic)> {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (mut state, targets) = setup_check_state_and_targets(args).await;
-            let (all, _packages, _oe) = collect_target_diagnostics(&mut state, &targets).await;
+            let (all, _packages, _oe) =
+                collect_target_diagnostics(&mut state, &targets, None).await;
             all
         })
     }
