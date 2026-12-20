@@ -3922,9 +3922,6 @@ fn budget_check_broken_closers() {
     };
     let small = measure(500);
     let large = measure(1_000);
-    assert!(
-        large < small * 3 + Duration::from_millis(150),
-        "{small:?} -> {large:?}"
-    );
+    assert!(large < small * 3, "{small:?} -> {large:?}");
     assert_within_budget("check_broken_closers", large, 5_000);
 }

@@ -200,37 +200,94 @@ fn condition(text: &str, close: usize) -> Option<Repair> {
     )
 }
 
-/// Close a complete callback body at the opposing brace. For a simple
-/// call or subscript, R can instead stop at the first token of the next
-/// statement. Don't split a possible continuation or a multi-argument
-/// list where the next argument's owner is uncertain.
-fn closing_point(
+/// Bound the total whole-file work, including unsuccessful alternatives.
+/// Never choose a winner from a truncated set.
+const MAX_TRIALS: usize = 12;
+
+fn bounded(repairs: impl Iterator<Item = Repair>) -> Option<Vec<Repair>> {
+    let choices: Vec<_> = repairs.take(MAX_TRIALS + 1).collect();
+    (1..=MAX_TRIALS).contains(&choices.len()).then_some(choices)
+}
+
+/// Walk from the unmatched opener to the conflict. A closer can also
+/// belong to a nested opener of the same kind, shifting the remaining
+/// closers out one level. A different delimiter blocks that shift.
+/// For headers, the body brace fixes the outer boundary.
+fn insertions(
     text: &str,
-    tokens: &[usize],
     open: usize,
-    index: usize,
+    end: usize,
     kind: DelimiterKind,
-) -> Option<usize> {
-    let code = before_token(text, tokens, index);
-    if kind == DelimiterKind::Paren && code.ends_with('}') {
-        return Some(code.len());
+    header: Option<Header>,
+) -> Option<Vec<Repair>> {
+    let mut choices = Vec::new();
+    let mut stack = Vec::new();
+    let mut blocked = 0;
+    let mut operand = false;
+    let token = kind.closer_str();
+    parser_pool::scan_recovery_code(&text[open..end], |offset, byte| {
+        if choices.len() > MAX_TRIALS {
+            return;
+        }
+        let at = open + offset;
+        if blocked == 0
+            && let Some(&owner) = stack.last()
+        {
+            // In a callback, try every block whose brace may have
+            // closed its parent, and the boundary before a later argument.
+            let candidate = if kind == DelimiterKind::Brace {
+                byte == b'}' || (byte == b',' && owner == open)
+            } else {
+                operand
+                    && !parser_pool::word_byte(byte)
+                    && (owner != open || header.is_none())
+                    && !text[at..].starts_with(token)
+            };
+            if candidate {
+                choices.push(Repair::Missing {
+                    kind,
+                    open: owner,
+                    at,
+                });
+            }
+        }
+        match byte {
+            b'(' | b'[' | b'{' => {
+                let matches = byte == text.as_bytes()[open]
+                    && (byte != b'['
+                        || text[at..].starts_with("[[") == (kind == DelimiterKind::DoubleBracket));
+                if blocked == 0 && matches {
+                    stack.push(at);
+                } else {
+                    blocked += 1;
+                }
+            }
+            b')' | b']' | b'}' if blocked > 0 => blocked -= 1,
+            b')' | b']' | b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        operand = parser_pool::word_byte(byte) || b")]}\"'`,".contains(&byte);
+        // Empty calls and subscripts can also precede an operator,
+        // e.g. both x[-1] and x[]-1 parse. Don't split a word or number.
+        if matches!(byte, b'(' | b'[') && blocked == 0 {
+            let after = at + kind.opener_str().len();
+            operand = text[after..end]
+                .trim_start_matches([' ', '\t', '\r'])
+                .starts_with(['+', '-', '~', '?', '(', '[', '#', '\n']);
+        }
+    });
+    if let Some(h) = header {
+        choices.push(Repair::Header(h));
+    } else if operand && kind != DelimiterKind::Brace {
+        choices.push(Repair::Missing {
+            kind,
+            open,
+            at: end,
+        });
     }
-    let close = tokens[index];
-    let line_end = text[open..close].find('\n').map_or(close, |n| open + n);
-    let boundary = tokens.partition_point(|&p| p < line_end);
-    // A newline in a quoted string isn't a scanner token.
-    if tokens[boundary] != line_end {
-        return None;
-    }
-    let prefix = before_token(text, tokens, boundary);
-    if prefix.len() <= open
-        || needs_operand(prefix)
-        || prefix[open..].contains(',')
-        || skip_trivia(&text[prefix.len()..close]).starts_with(['+', '-', '~', '?', '(', '['])
-    {
-        return None;
-    }
-    Some(prefix.len())
+    bounded(choices.into_iter())
 }
 
 /// Save only the first unmatched closer, along with the surrounding
@@ -240,12 +297,10 @@ struct Conflict {
     open: Option<usize>,
     parent: Option<usize>,
     inside_call: bool,
-    last_block: Option<(usize, usize)>,
-    early: Option<usize>,
 }
 
 impl Conflict {
-    fn repair(self, text: &str, tokens: &[usize], braces: isize) -> Option<Repair> {
+    fn repairs(self, text: &str, tokens: &[usize], braces: isize) -> Option<Vec<Repair>> {
         use DelimiterKind::*;
         let bytes = text.as_bytes();
         let at = tokens[self.index];
@@ -253,56 +308,52 @@ impl Conflict {
         if close == b')'
             && let Some(repair) = condition(text, at)
         {
-            return Some(repair);
+            return Some(vec![repair]);
         }
         let open = self.open?;
         let parent = self.parent.map(|p| bytes[p]);
+        let first = tokens.partition_point(|&p| p <= open);
+        let region = &tokens[first..=self.index];
+        let extra = |kind: DelimiterKind| {
+            let token = kind.closer_str();
+            // Deleting any copy in a run like `))` yields identical input.
+            // Keep the last copy, where the unmatched closer occurs.
+            bounded(
+                region
+                    .iter()
+                    .copied()
+                    .filter(|&p| {
+                        text[p..].starts_with(token) && !text[p + token.len()..].starts_with(token)
+                    })
+                    .map(|at| Repair::Extra { kind, at }),
+            )
+        };
         match (bytes[open], close) {
             (b'{', b')' | b']') => {
                 if braces == 1 && close == b')' && parent == Some(b'(') {
-                    // The call ends in `})`, but the brace closed a nested
-                    // block. Insert immediately before that brace.
-                    let (inner, end) = self.last_block?;
-                    if end + 1 == at && inner > open {
-                        return Some(Repair::Missing {
-                            kind: Brace,
-                            open: inner,
-                            at: end,
-                        });
+                    // Hold the callback's `})` fixed. Any nested block at
+                    // call depth could have consumed the next outer brace.
+                    if !text[..at].ends_with('}') {
+                        return None;
                     }
+                    return insertions(text, open, at, Brace, None);
                 }
-                // Inside a callback the enclosing call still needs its own
-                // closer. Outside it, a missing opener in a multiline call
-                // can look just like an extra closer. Keep the original
-                // unless the preceding call itself ends in a block.
-                if parent != Some(b'(') && !text[..at].trim_end().ends_with("})") {
+                // A block detached from its call can instead be missing
+                // the call opener. Keep that case on the ordinary path.
+                if parent != Some(b'(') && !text[..at].trim_end().ends_with("})")
+                    || text[..at].trim_end().ends_with('}')
+                {
                     return None;
                 }
-                // `local{...})` can be missing the call opener. Do not
-                // detach a block from the call that may own it.
-                if text[..at].trim_end().ends_with('}') {
-                    return None;
-                }
-                let kind = if close == b')' {
+                extra(if close == b')' {
                     Paren
                 } else if text[at..].starts_with("]]") {
                     DoubleBracket
                 } else {
                     Bracket
-                };
-                // In `f(x), y = 1)` at block depth R stops at the
-                // comma. Only the closer before it can own that fault.
-                let early = self
-                    .early
-                    .filter(|&p| close == b')' && p > open && !text[p..at].contains(['\n', ';']));
-                Some(Repair::Extra {
-                    kind,
-                    at: early.unwrap_or(at),
                 })
             }
-            (b'(', b'}') if braces == -1 && text[..at].trim_end().ends_with('}') => {
-                Some(Repair::Extra { kind: Brace, at })
-            }
+            (b'(', b'}') if braces == -1 && text[..at].trim_end().ends_with('}') => extra(Brace),
             (b'(', b'}') | (b'[', b'}' | b')' | b']') => {
                 let kind = if bytes[open] == b'(' {
                     Paren
@@ -312,33 +363,26 @@ impl Conflict {
                     Bracket
                 };
                 if close == b']' {
-                    // A partial `]]` can swallow the rest of a callback.
-                    // Leave standalone bracket classification to the
-                    // ordinary collector.
-                    return self.inside_call.then_some(Repair::HalfBracket { open, at });
+                    // R allows trivia between the halves of `]]`. The
+                    // grammar requires adjacent bytes, so it cannot try
+                    // closing an outer subscript after a split pair.
+                    if !self.inside_call || skip_trivia(&text[at + 1..]).starts_with(']') {
+                        return None;
+                    }
+                    return Some(vec![Repair::HalfBracket { open, at }]);
                 }
-                let end = closing_point(text, tokens, open, self.index, kind)?;
-                Some(Repair::Missing {
-                    kind,
-                    open,
-                    at: end,
-                })
+                insertions(text, open, at, kind, None)
             }
             _ => None,
         }
     }
 }
 
-/// A run of malformed statements separated by semicolons can fit on
-/// one fault row. Avoid a second whole-file parse for a closer in such
-/// files. Count only real separators, never those in strings or comments.
-const MAX_SEPARATORS_PER_LINE: usize = 1024;
-
 /// Scan once for a body brace at header depth. Skip blocks that supply a
 /// default, sequence or condition, including bodies of nested control forms.
 /// Only a function can have an empty header. After `in` a sequence must follow.
 /// Decline paired faults, including nested ones.
-fn candidate(root: Node, text: &str, tokens: &[usize]) -> Option<Repair> {
+fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
     let bytes = text.as_bytes();
     let mut stack = Vec::new();
     let mut candidate = None;
@@ -358,19 +402,10 @@ fn candidate(root: Node, text: &str, tokens: &[usize]) -> Option<Repair> {
     let mut body_after = None;
     let mut braces = 0isize;
     let mut conflict = None;
-    let mut last_block = None;
-    let mut early = None;
     let mut comma = None;
     let mut has_formals = false;
-    let mut separators = 0;
-    let mut dense = false;
     for (i, &at) in tokens.iter().enumerate() {
         match bytes[at] {
-            b'\n' => separators = 0,
-            b';' => {
-                separators += 1;
-                dense |= separators > MAX_SEPARATORS_PER_LINE;
-            }
             b'{' => {
                 braces += 1;
                 if let Some(&(open, Some(kind))) = stack.last()
@@ -424,24 +459,13 @@ fn candidate(root: Node, text: &str, tokens: &[usize]) -> Option<Repair> {
                             .iter()
                             .any(|&(p, kind)| bytes[p] == b'(' && kind.is_none()),
                         parent: stack.last().map(|&(p, _)| p),
-                        last_block,
-                        early,
                     });
                 }
                 let Some((open, header)) = frame else {
                     continue;
                 };
-                if bytes[open] == b'{' && bytes[at] == b'}' {
-                    last_block = Some((open, at));
-                }
                 if bytes[open] != b'(' {
                     continue;
-                }
-                if bytes[at] == b')'
-                    && text[at + 1..].trim_start().starts_with(',')
-                    && stack.last().is_some_and(|&(p, _)| bytes[p] == b'{')
-                {
-                    early = Some(at);
                 }
                 body_after = header.map(|_| at + 1);
                 if header != Some(HeaderKind::Function) {
@@ -477,23 +501,32 @@ fn candidate(root: Node, text: &str, tokens: &[usize]) -> Option<Repair> {
             token: ",",
         });
     }
-    // Preserve the existing function and loop trials even on dense input.
     if let Some(header) = candidate {
-        return (braces == 0 && (!dense || header.kind != HeaderKind::If))
-            .then_some(Repair::Header(header));
-    }
-    if dense {
-        return None;
+        if braces != 0 {
+            return None;
+        }
+        // Function and loop headers use main's established body-brace
+        // repair. Only the new if-condition repair competes with calls.
+        if header.kind == HeaderKind::If {
+            return insertions(
+                text,
+                header.open,
+                header.at,
+                DelimiterKind::Paren,
+                Some(header),
+            );
+        }
+        return Some(vec![Repair::Header(header)]);
     }
     if let Some(conflict) = conflict {
-        return conflict.repair(text, tokens, braces);
+        return conflict.repairs(text, tokens, braces);
     }
-    comma
+    Some(vec![comma?])
 }
 
-/// One scan and at most one whole-file parse, even for a dense cluster
-/// followed by a long suffix. Never recurse or compare dirty trees. Only
-/// remap the normal collectors after a clean trial with a verified span.
+/// Only a unique clean whole-file trial may replace the original reports.
+/// A refused parse leaves uniqueness unknown. Never recurse, compare dirty
+/// trees or collect from an alternative before establishing uniqueness.
 /// Edits are ASCII on a single line, so the byte and UTF-16 deltas agree.
 pub(super) fn confirm(
     root: Node,
@@ -501,15 +534,23 @@ pub(super) fn confirm(
     tokens: &[usize],
     targets: &mut Option<(&mut Vec<handlers::AssignmentTarget>, bool)>,
 ) -> Option<Vec<Diagnostic>> {
-    let repair = candidate(root, text, tokens)?;
-    let (offset, removed, insert) = repair.edit(text);
-    let mut source = text.to_owned();
-    source.replace_range(offset..offset + removed, insert);
-    let tree = parser_pool::parse_r(&source).ok()?;
-    let trial = tree.root_node();
-    if trial.has_error() {
-        return None;
+    let mut clean = None;
+    for repair in candidates(root, text, tokens)? {
+        let (offset, removed, insert) = repair.edit(text);
+        let mut source = text.to_owned();
+        source.replace_range(offset..offset + removed, insert);
+        let tree = parser_pool::parse_r(&source).ok()?;
+        if tree.root_node().has_error() {
+            continue;
+        }
+        if clean.is_some() {
+            return None;
+        }
+        clean = Some((repair, source, tree));
     }
+    let (repair, source, tree) = clean?;
+    let (offset, removed, insert) = repair.edit(text);
+    let trial = tree.root_node();
     repair.verify(trial)?;
     let mut reports = handlers::syntax_in_tree(trial, &source);
     let mut trial_targets = Vec::new();

@@ -9,6 +9,7 @@ use tower_lsp::lsp_types::Position;
 enum Trial {
     None,
     Dirty,
+    Ambiguous,
     Clean,
 }
 
@@ -24,17 +25,22 @@ fn check(text: &str) -> Trial {
     let mut expected_targets = Vec::new();
     let mut kind = Trial::None;
     if root.has_error()
-        && let Some(repair) = candidate(root, text, &tokens)
+        && let Some(repairs) = candidates(root, text, &tokens)
     {
-        // Apply the proposed edit independently of confirmation.
-        let mut fixed = text.to_owned();
-        let (offset, width, token) = repair.edit(text);
-        fixed.replace_range(offset..offset + width, token);
-        let repaired = parser_pool::parse_r(&fixed).unwrap();
-        let trial = repaired.root_node();
-        if trial.has_error() {
-            kind = Trial::Dirty;
-        } else {
+        kind = Trial::Dirty;
+        let mut clean = repairs.into_iter().filter_map(|repair| {
+            let mut fixed = text.to_owned();
+            let (offset, width, token) = repair.edit(text);
+            fixed.replace_range(offset..offset + width, token);
+            let repaired = parser_pool::parse_r(&fixed).unwrap();
+            (!repaired.root_node().has_error()).then_some((repair, fixed, repaired))
+        });
+        let first = clean.next();
+        if clean.next().is_some() {
+            kind = Trial::Ambiguous;
+        } else if let Some((repair, fixed, repaired)) = first {
+            let (offset, width, token) = repair.edit(text);
+            let trial = repaired.root_node();
             // P2. Run the normal collectors on the repaired document, then
             // undo the edit on both endpoints of each report and target.
             expected = handlers::r_syntax_diagnostics(trial, &fixed);
@@ -124,6 +130,7 @@ fn sweep(stride: usize) -> (usize, usize) {
                 Trial::Clean => clean += 1,
                 Trial::Dirty => dirty += 1,
                 Trial::None => {}
+                Trial::Ambiguous => panic!("ambiguous header {text}"),
             }
         }
         n += 1;
@@ -260,7 +267,7 @@ fn assert_declined(text: &str) {
     let root = tree.root_node();
     assert!(root.has_error());
     let tokens = parser_pool::recovery_tokens(text);
-    let repair = candidate(root, text, &tokens).unwrap();
+    let repair = candidates(root, text, &tokens).unwrap().pop().unwrap();
     let mut fixed = text.to_owned();
     let (offset, width, token) = repair.edit(text);
     fixed.replace_range(offset..offset + width, token);
@@ -338,7 +345,7 @@ fn loop_header_trial_properties() {
                         match check(code) {
                             Trial::Clean => clean += 1,
                             Trial::Dirty => dirty += 1,
-                            Trial::None => panic!("no loop trial for {code}"),
+                            Trial::Ambiguous | Trial::None => panic!("no loop trial for {code}"),
                         }
                     }
                 }
@@ -366,6 +373,9 @@ fn closer_trial_properties() {
     let mut clean = 0;
     let mut dirty = 0;
     for fault in [
+        "if (ok) { print(x)",
+        "local({ print(x) }",
+        "if (ok) { x\n  } else if ready) { y }",
         "print(x))",
         "print(x)]",
         "print(x)]]",
@@ -390,16 +400,16 @@ fn closer_trial_properties() {
                 match check(&text) {
                     Trial::Clean => clean += 1,
                     Trial::Dirty => dirty += 1,
-                    Trial::None => panic!("no trial for {text}"),
+                    Trial::Ambiguous | Trial::None => panic!("no unique trial for {text}"),
                 }
             }
         }
     }
-    assert_eq!((clean, dirty), (72, 24));
+    assert_eq!((clean, dirty), (90, 30));
 
     // Exercise the edit line as well as later lines. Both byte and UTF-16
     // endpoints must map through a two-byte insertion or deletion.
-    for fault in ["x[[1", "print(x)]]", "print(x))", "if (ok { x }", "f(x) }"] {
+    for fault in ["x[[1", "print(x)]]", "print(x))", "if (ok { x }"] {
         let code = format!("observe({{ {fault} }})");
         for (tail, expected) in [
             ("\"😀\"; TRUE <- 1; a b", Trial::Clean),
@@ -408,12 +418,12 @@ fn closer_trial_properties() {
             assert_eq!(check(&format!("{code}; {tail}")), expected, "{code}");
         }
     }
-    let dense = "z <- * 2; ".repeat(MAX_SEPARATORS_PER_LINE + 1);
+    let dense = "z <- * 2; ".repeat(1025);
     for code in [
         format!("{dense}\nobserve({{ print(x)) }})"),
         format!("while x) {{ break }}; {dense}"),
     ] {
-        assert_eq!(check(&code), Trial::None);
+        assert_eq!(check(&code), Trial::Dirty);
     }
 
     // Removing the closer would join the two halves of an invalid target.
@@ -421,9 +431,109 @@ fn closer_trial_properties() {
     for ambiguous in [
         "observe({ f(x\n + y\n })",
         "observe({ f(x # comment\n + y\n })",
+        "observe({ f(x) } })",
+    ] {
+        assert_eq!(check(ambiguous), Trial::Ambiguous, "{ambiguous}");
+    }
+    for ambiguous in [
         "observe({ local{ x }) })",
         "if (ok) { stopsprintf(\n x\n )) }",
     ] {
         assert_eq!(check(ambiguous), Trial::None, "{ambiguous}");
     }
+}
+
+#[test]
+fn ambiguous_closer_positions_keep_original_reports() {
+    for code in [
+        "f(x[-1\n)",
+        "f(x[1\n <- 1)",
+        "f(x[[1\n <- 1)",
+        "f(x[y[[i]\n ] + z)",
+        "res <- lapply(xs, function(x) {\n  for (i in x) {\n    if (i > 0) {\n      print(i)\n  }\n})",
+        "observe({ if (a) { if (b) { go() } })",
+        "local({ for (i in x) { if (i) { go() } })",
+    ] {
+        for text in [code.to_owned(), code.replace('\n', "\r\n")] {
+            let tree = parser_pool::parse_r(&text).unwrap();
+            let tokens = parser_pool::recovery_tokens(&text);
+            assert!(tree.root_node().has_error());
+            assert!(
+                confirm(tree.root_node(), &text, &tokens, &mut None).is_none(),
+                "{text}"
+            );
+        }
+    }
+}
+
+// Balanced ASCII sources without delimiters in strings or comments. Compute
+// the expected position from the intact pair, independently of the scanner,
+// the proposed edit and the repair's diagnostic.
+#[test]
+fn closer_positions_from_deletions() {
+    let mut accepted = 0;
+    let mut cases = 0;
+
+    for base in [
+        "res <- lapply(xs, function(x) {\n  for (i in x) {\n    if (i > 0) {\n      print(i)\n    }\n  }\n})\n",
+        "server <- function(input) {\n  observe({\n    if (a) {\n      if (b) {\n        go(x[1])\n      }\n    }\n  })\n}\n",
+        "local({\n  ids <- seq_along(xs) + 1\n  for (i in ids) {\n    if (ok(i) && ready) {\n      print(xs[i])\n    }\n  }\n})\n",
+        "f <- function(x) {\n  tryCatch({\n    if (ok) {\n      log(x)\n    } else if (ready) {\n      g(x)\n    }\n  }, error = function(e) {\n    print(e)\n  })\n}\n",
+        "observe({\n  while (ready) {\n    y <- f(x[1\n      + z])\n    print(y)\n  }\n})\n",
+        "local({\n  lapply(xs, function(x) {\n    y <- f(x[1\n      <- 1])\n    print(y)\n  })\n})\n",
+    ] {
+        assert!(!parser_pool::parse_r(base).unwrap().root_node().has_error());
+        for (deleted, expected) in deletion_positions(base) {
+            let mut code = base.to_owned();
+            code.remove(deleted);
+            let prefix = &code[..expected];
+            let want = Position::new(
+                prefix.matches('\n').count() as u32,
+                prefix.rsplit('\n').next().unwrap().len() as u32,
+            );
+            for tail in ["", "a b\n", "z <- * 2\n", "a < b < c\n", "TRUE <- 1\n"] {
+                for eol in ["\n", "\r\n"] {
+                    let text = format!("{code}{tail}").replace('\n', eol);
+                    cases += 1;
+                    let tree = parser_pool::parse_r(&text).unwrap();
+                    let root = tree.root_node();
+                    if root.has_error()
+                        && let Some(reports) =
+                            confirm(root, &text, &parser_pool::recovery_tokens(&text), &mut None)
+                    {
+                        accepted += 1;
+                        assert_eq!(reports[0].range.start, want, "{text}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((cases, accepted), (1120, 288));
+}
+
+fn deletion_positions(base: &str) -> Vec<(usize, usize)> {
+    let mut stack = Vec::new();
+    let mut positions = Vec::new();
+    for (close, byte) in base.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => stack.push(close),
+            b')' | b']' | b'}' => {
+                let open = stack.pop().unwrap();
+                positions.push((close, open));
+                // Report an absent condition opener at its insertion point.
+                // Otherwise the now-stray closer shifted left by one byte.
+                let condition = base[..open].ends_with("if ") || base[..open].ends_with("while ");
+                positions.push((open, if condition { open } else { close - 1 }));
+            }
+            _ => {}
+        }
+    }
+    positions
+}
+
+#[test]
+fn declines_instead_of_truncating_the_search() {
+    let code = |n| format!("observe({{ {}print(x)) }})", "f(x); ".repeat(n));
+    assert_eq!(check(&code(MAX_TRIALS - 1)), Trial::Clean);
+    assert_eq!(check(&code(MAX_TRIALS)), Trial::None);
 }

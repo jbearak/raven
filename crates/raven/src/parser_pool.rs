@@ -618,7 +618,7 @@ fn may_hold_raw_string(text: &str) -> bool {
 
 /// Whether `byte` can end an identifier or number, so an `r` after it does
 /// not start a token.
-fn word_byte(byte: u8) -> bool {
+pub(crate) fn word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte >= 0x80
 }
 
@@ -699,6 +699,13 @@ pub(crate) fn recovery_tokens(full: &str) -> Vec<usize> {
         }
     });
     tokens
+}
+
+/// Visit code bytes using exactly the lexical rules of [`recovery_tokens`].
+/// Only the first byte of a string, comment, infix operator or double
+/// bracket is visited.
+pub(crate) fn scan_recovery_code(text: &str, visit: impl FnMut(usize, u8)) {
+    scan_code(text, Lexing::Recovery, visit);
 }
 
 fn scan_code(text: &str, lexing: Lexing, mut visit: impl FnMut(usize, u8)) -> BracketScan {
