@@ -1,5 +1,5 @@
-//! An ERROR can swallow independent statements. Try one function or
-//! loop header repair first, then fall back to checking balanced suffixes.
+//! An ERROR can swallow independent statements. Try one header or
+//! delimiter repair first, then fall back to checking balanced suffixes.
 //! All other analysis keeps the original tree.
 
 use crate::{parser_pool, utf16};
@@ -514,14 +514,18 @@ fn shift(reports: &mut [Diagnostic], start: Position, prefix: u32) {
 }
 
 /// Text between tokens of one conditional can include whole comment lines.
-fn only_trivia(mut source: &str) -> bool {
+fn only_trivia(source: &str) -> bool {
+    skip_trivia(source).is_empty()
+}
+
+fn skip_trivia(mut source: &str) -> &str {
     loop {
         source = source.trim_start();
         if !source.starts_with('#') {
-            return source.is_empty();
+            return source;
         }
         let Some((_, rest)) = source.split_once('\n') else {
-            return true;
+            return "";
         };
         source = rest;
     }

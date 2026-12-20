@@ -24,12 +24,12 @@ fn check(text: &str) -> Trial {
     let mut expected_targets = Vec::new();
     let mut kind = Trial::None;
     if root.has_error()
-        && let Some(header) = candidate(root, text, &tokens)
+        && let Some(repair) = candidate(root, text, &tokens)
     {
         // Apply the proposed edit independently of confirmation.
         let mut fixed = text.to_owned();
-        let width = usize::from(header.replaces(text));
-        fixed.replace_range(header.at..header.at + width, &header.token.to_string());
+        let (offset, width, token) = repair.edit(text);
+        fixed.replace_range(offset..offset + width, token);
         let repaired = parser_pool::parse_r(&fixed).unwrap();
         let trial = repaired.root_node();
         if trial.has_error() {
@@ -44,29 +44,31 @@ fn check(text: &str) -> Trial {
                 false,
                 &mut expected_targets,
             );
-            if width == 0 {
-                let at = position(text, header.at);
+            if width != token.len() {
+                let at = position(text, offset);
                 for d in &mut expected {
+                    let after = d.range.start >= at;
                     for p in [&mut d.range.start, &mut d.range.end] {
-                        if p.line == at.line && *p > at {
-                            p.character -= 1;
+                        if p.line == at.line && after {
+                            p.character = (p.character as usize + width - token.len()) as u32;
                         }
                     }
                 }
                 for target in &mut expected_targets {
+                    let after = target.bytes.start >= offset;
                     for byte in [&mut target.bytes.start, &mut target.bytes.end] {
-                        if *byte > header.at {
-                            *byte -= 1;
+                        if after {
+                            *byte = *byte + width - token.len();
                         }
                     }
                 }
             }
-            expected.insert(0, header.diagnostic(text, &tokens));
+            expected.insert(0, repair.diagnostic(text, &tokens));
             kind = Trial::Clean;
         }
     }
     if kind != Trial::Clean {
-        // P1. Bypass header confirmation altogether. Valid headers also
+        // P1. Bypass single-edit confirmation altogether. Valid headers also
         // take this path when the scanner proposes no edit.
         handlers::collect_invalid_assignment_targets(root, text, false, &mut expected_targets);
         if root.has_error()
@@ -93,7 +95,7 @@ fn check(text: &str) -> Trial {
 #[test]
 fn header_trial_properties() {
     // A stride coprime to both grid sizes samples every axis.
-    assert_eq!(sweep(37), (24, 335));
+    assert_eq!(sweep(37), (24, 361));
     // Include actual assignment targets on both paths and a same-line
     // insertion before a non-BMP character and a juxtaposition report.
     assert_eq!(
@@ -109,7 +111,7 @@ fn header_trial_properties() {
 #[test]
 #[ignore = "Full header trial sweep, 21,696 inputs"]
 fn all_header_trial_properties() {
-    assert_eq!(sweep(1), (768, 12_372));
+    assert_eq!(sweep(1), (768, 13_440));
 }
 
 fn sweep(stride: usize) -> (usize, usize) {
@@ -258,12 +260,10 @@ fn assert_declined(text: &str) {
     let root = tree.root_node();
     assert!(root.has_error());
     let tokens = parser_pool::recovery_tokens(text);
-    let header = candidate(root, text, &tokens).unwrap();
+    let repair = candidate(root, text, &tokens).unwrap();
     let mut fixed = text.to_owned();
-    fixed.replace_range(
-        header.at..header.at + usize::from(header.replaces(text)),
-        &header.token.to_string(),
-    );
+    let (offset, width, token) = repair.edit(text);
+    fixed.replace_range(offset..offset + width, token);
     assert!(
         !parser_pool::parse_r(&fixed)
             .unwrap()
@@ -358,5 +358,72 @@ fn loop_header_trial_properties() {
         for code in [valid.to_owned(), valid.replace('\n', "\r\n")] {
             assert_eq!(check(&code), Trial::None, "{code}");
         }
+    }
+}
+
+#[test]
+fn closer_trial_properties() {
+    let mut clean = 0;
+    let mut dirty = 0;
+    for fault in [
+        "print(x))",
+        "print(x)]",
+        "print(x)]]",
+        "x[[1]",
+        "x[[1",
+        "x[1",
+        "print(x",
+        "if ok) { x }",
+        "while ok) { break }",
+        "if (ok { x }",
+        "data.frame(x), y = 1)",
+        "test_that(\"title\" { x })",
+    ] {
+        for tail in [
+            "print(x)",
+            "\"😀\"; TRUE <- 1; a b",
+            "a < b < c",
+            "z <- * 2",
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let text = format!("observe({{\n  {fault}\n  {tail}\n}})\n").replace('\n', eol);
+                match check(&text) {
+                    Trial::Clean => clean += 1,
+                    Trial::Dirty => dirty += 1,
+                    Trial::None => panic!("no trial for {text}"),
+                }
+            }
+        }
+    }
+    assert_eq!((clean, dirty), (72, 24));
+
+    // Exercise the edit line as well as later lines. Both byte and UTF-16
+    // endpoints must map through a two-byte insertion or deletion.
+    for fault in ["x[[1", "print(x)]]", "print(x))", "if (ok { x }", "f(x) }"] {
+        let code = format!("observe({{ {fault} }})");
+        for (tail, expected) in [
+            ("\"😀\"; TRUE <- 1; a b", Trial::Clean),
+            ("z <- * 2", Trial::Dirty),
+        ] {
+            assert_eq!(check(&format!("{code}; {tail}")), expected, "{code}");
+        }
+    }
+    let dense = "z <- * 2; ".repeat(MAX_SEPARATORS_PER_LINE + 1);
+    for code in [
+        format!("{dense}\nobserve({{ print(x)) }})"),
+        format!("while x) {{ break }}; {dense}"),
+    ] {
+        assert_eq!(check(&code), Trial::None);
+    }
+
+    // Removing the closer would join the two halves of an invalid target.
+    assert_declined("observe({ 1)2 <- x })");
+    for ambiguous in [
+        "observe({ f(x\n + y\n })",
+        "observe({ f(x # comment\n + y\n })",
+        "observe({ local{ x }) })",
+        "if (ok) { stopsprintf(\n x\n )) }",
+    ] {
+        assert_eq!(check(ambiguous), Trial::None, "{ambiguous}");
     }
 }
