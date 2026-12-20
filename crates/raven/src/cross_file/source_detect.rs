@@ -351,12 +351,18 @@ pub(crate) fn detect_source_calls_with_bindings_and_frames<'tree, 'text>(
 ) -> Vec<FramedSource> {
     log::trace!("Starting tree-sitter parsing for source() call detection");
     let mut sources = Vec::new();
+    let root = tree.root_node();
     visit_node(
-        tree.root_node(),
+        root,
         content,
         bindings,
-        CaptureEvaluationFrame::Caller,
-        RuntimeFunctionScope::Lexical,
+        SourceContext {
+            scope: WalkFunctionScope::starting_at(root),
+            frame: CaptureEvaluationFrame::Caller,
+            immediate: false,
+            in_file_frame: false,
+        },
+        None,
         true,
         &mut sources,
     );
@@ -405,51 +411,140 @@ fn static_source_events_with_bindings<'tree, 'text>(
         .collect()
 }
 
+/// Facts shared by siblings in the source walk. Looking them up at each
+/// call requires a root descent per call, quadratic on a sum of sources.
+#[derive(Clone, Copy)]
+struct SourceContext {
+    scope: WalkFunctionScope,
+    frame: CaptureEvaluationFrame,
+    /// Only braces and parentheses preserve top-level execution order.
+    immediate: bool,
+    /// Whether `local = TRUE` provably refers to the file's frame. Loops,
+    /// conditions and assignments preserve that frame even when execution
+    /// order is uncertain. Calls, functions and other operators can change it.
+    in_file_frame: bool,
+}
+
+impl SourceContext {
+    /// Evaluated controls and splices are arguments or unquote operands
+    /// inside a call. Neither file-level proof nor an outer guard survives
+    /// the jump across quoted syntax.
+    fn capture_part(scope: WalkFunctionScope, frame: CaptureEvaluationFrame) -> Self {
+        Self {
+            scope,
+            frame,
+            immediate: false,
+            in_file_frame: false,
+        }
+    }
+
+    fn for_children(self, node: Node, kind: &str, content: &str) -> Self {
+        let (immediate, in_file_frame) = match kind {
+            "program" => (true, true),
+            "braced_expression" | "parenthesized_expression" => {
+                (self.immediate, self.in_file_frame)
+            }
+            "if_statement" | "for_statement" | "while_statement" | "repeat_statement" => {
+                (false, self.in_file_frame)
+            }
+            "binary_operator" if self.in_file_frame => (
+                false,
+                node.child_by_field_name("operator").is_some_and(|op| {
+                    matches!(node_text(op, content), "<-" | "<<-" | "=" | "->" | "->>")
+                }),
+            ),
+            _ => (false, false),
+        };
+        Self {
+            scope: self.scope.for_children(node),
+            // A closure's defaults and body run later in its own frame.
+            frame: if kind == "function_definition" {
+                CaptureEvaluationFrame::Caller
+            } else {
+                self.frame
+            },
+            immediate,
+            in_file_frame,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceGuard<'tree> {
+    if_node: Node<'tree>,
+    immediate: bool,
+}
+
+/// Only the consequence can inherit an `if` guard, through at most one
+/// pair of braces. Find the sole expression once per block, since searching
+/// the body for each child would repeatedly scan all its comments.
+fn guarded_child<'tree>(
+    node: Node<'tree>,
+    kind: &str,
+    immediate: bool,
+    guard: Option<SourceGuard<'tree>>,
+) -> Option<(usize, SourceGuard<'tree>)> {
+    match kind {
+        "if_statement" => {
+            let consequence = node.child_by_field_name("consequence")?;
+            Some((
+                consequence.id(),
+                SourceGuard {
+                    if_node: node,
+                    immediate,
+                },
+            ))
+        }
+        "braced_expression" => {
+            let guard = guard?;
+            let call = singleton_braced_expression(node)?;
+            (call.kind() == "call").then_some((call.id(), guard))
+        }
+        _ => None,
+    }
+}
+
 fn visit_node<'tree, 'text>(
     node: Node<'tree>,
     content: &'text str,
     capture_bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
-    evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    context: SourceContext,
+    guard: Option<SourceGuard<'tree>>,
     scope_orderable: bool,
     sources: &mut Vec<FramedSource>,
 ) {
-    if node.kind() == "call" {
-        if let Some(mut source) = try_parse_source_call(
-            node,
-            content,
-            capture_bindings,
-            evaluation_frame,
-            runtime_function_scope,
-        ) {
+    let kind = node.kind();
+    if kind == "call" {
+        if let Some(mut source) = try_parse_source_call(node, content, capture_bindings, context) {
+            #[cfg(test)]
+            assert_eq!(guard, guard_by_climbing(node), "{node:?}");
             source.guarded_by_file_exists = source_is_guarded_by_matching_file_exists(
-                node,
+                guard,
                 &source.path,
                 content,
                 capture_bindings,
-                runtime_function_scope,
+                context.scope,
             );
             sources.push(FramedSource {
                 source,
-                runtime_function_scope,
+                runtime_function_scope: context.scope.runtime(),
                 scope_lending: scope_orderable,
             });
         }
         if let Some(capture) = capture_bindings.capturing_call_kind_at(node) {
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = context.scope.for_evaluated_capture_part(node);
             let capture_scope_orderable = scope_orderable
                 && !super::binding::capture_evaluation_order_has_source_inversion_with_effect(
                     node,
                     content,
                     capture,
-                    evaluation_frame,
+                    context.frame,
                     &mut |root, frame| {
                         capture_root_has_global_source_effect(
                             root,
                             content,
                             capture_bindings,
-                            frame,
-                            captured_runtime_scope,
+                            SourceContext::capture_part(captured_scope, frame),
                         )
                     },
                 );
@@ -462,8 +557,11 @@ fn visit_node<'tree, 'text>(
                         evaluated,
                         content,
                         capture_bindings,
-                        relative_frame.relative_to(evaluation_frame),
-                        captured_runtime_scope,
+                        SourceContext::capture_part(
+                            captured_scope,
+                            relative_frame.relative_to(context.frame),
+                        ),
+                        None,
                         capture_scope_orderable,
                         sources,
                     )
@@ -473,26 +571,20 @@ fn visit_node<'tree, 'text>(
         }
     }
 
-    let enters_function = node.kind() == "function_definition";
-    let child_frame = if enters_function {
-        // Closure creation happens in the surrounding capture frame, while
-        // formals, defaults, and the body execute later in the function frame.
-        CaptureEvaluationFrame::Caller
-    } else {
-        evaluation_frame
-    };
-    let child_runtime_scope = if enters_function {
-        runtime_function_scope.enter_function()
-    } else {
-        runtime_function_scope
-    };
+    let children = context.for_children(node, kind, content);
+    let guarded = guarded_child(node, kind, context.immediate, guard);
     for child in node.children(&mut node.walk()) {
+        if child.child_count() == 0 {
+            continue;
+        }
         visit_node(
             child,
             content,
             capture_bindings,
-            child_frame,
-            child_runtime_scope,
+            children,
+            guarded
+                .filter(|(id, _)| *id == child.id())
+                .map(|(_, guard)| guard),
             scope_orderable,
             sources,
         );
@@ -510,28 +602,21 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
     node: Node<'tree>,
     content: &'text str,
     capture_bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
-    evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    context: SourceContext,
 ) -> bool {
     if node.kind() == "function_definition" {
         return false;
     }
 
     if node.kind() == "call" {
-        if try_parse_source_call(
-            node,
-            content,
-            capture_bindings,
-            evaluation_frame,
-            runtime_function_scope,
-        )
-        .is_some_and(|source| source.locality == SourceLocality::Global)
+        if try_parse_source_call(node, content, capture_bindings, context)
+            .is_some_and(|source| source.locality == SourceLocality::Global)
         {
             return true;
         }
 
         if let Some(capture) = capture_bindings.capturing_call_kind_at(node) {
-            let captured_runtime_scope = runtime_function_scope.for_evaluated_capture_part(node);
+            let captured_scope = context.scope.for_evaluated_capture_part(node);
             let mut found = false;
             super::binding::visit_evaluated_capture_parts(
                 node,
@@ -542,8 +627,10 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
                         evaluated,
                         content,
                         capture_bindings,
-                        relative_frame.relative_to(evaluation_frame),
-                        captured_runtime_scope,
+                        SourceContext::capture_part(
+                            captured_scope,
+                            relative_frame.relative_to(context.frame),
+                        ),
                     );
                 },
             );
@@ -552,13 +639,7 @@ fn capture_root_has_global_source_effect<'tree, 'text>(
     }
 
     node.children(&mut node.walk()).any(|child| {
-        capture_root_has_global_source_effect(
-            child,
-            content,
-            capture_bindings,
-            evaluation_frame,
-            runtime_function_scope,
-        )
+        capture_root_has_global_source_effect(child, content, capture_bindings, context)
     })
 }
 
@@ -635,8 +716,7 @@ fn try_parse_source_call<'tree, 'text>(
     node: Node<'tree>,
     content: &'text str,
     bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
-    evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    context: SourceContext,
 ) -> Option<ForwardSource> {
     let func_node = node.child_by_field_name("function")?;
     let is_sys_source = classify_source_callee(func_node, content)?;
@@ -672,7 +752,20 @@ fn try_parse_source_call<'tree, 'text>(
         return None;
     }
 
-    let deferred_use = !super::binding::is_known_immediate_context(node);
+    #[cfg(test)]
+    {
+        assert_eq!(
+            context.immediate,
+            super::binding::is_known_immediate_context(node),
+            "{node:?}"
+        );
+        assert_eq!(
+            context.in_file_frame,
+            runs_in_file_frame(node, content),
+            "{node:?}"
+        );
+    }
+    let deferred_use = !context.immediate;
     let mut alias_is_unshadowed = |name: &str| {
         !bindings
             .get()
@@ -709,15 +802,15 @@ fn try_parse_source_call<'tree, 'text>(
             BoolArgument::Unknown => SourceLocality::NonInheriting,
         }
     };
-    let locality = locality.relative_to(evaluation_frame);
+    let locality = locality.relative_to(context.frame);
     // `local = TRUE` names the frame that calls `source()`. When that call
     // provably runs in the file's own frame, that frame is the one the file's
     // top-level definitions live in, so the child's definitions land beside
     // them exactly as with `local = FALSE`.
     let locality = if locality == SourceLocality::CurrentFrame
-        && evaluation_frame == CaptureEvaluationFrame::Caller
-        && runtime_function_scope == RuntimeFunctionScope::Lexical
-        && runs_in_file_frame(node, content)
+        && context.frame == CaptureEvaluationFrame::Caller
+        && context.scope.runtime() == RuntimeFunctionScope::Lexical
+        && context.in_file_frame
     {
         SourceLocality::Global
     } else {
@@ -749,7 +842,7 @@ fn try_parse_source_call<'tree, 'text>(
         explicit_line: false,  // AST-detected sources never have explicit line=N
         directive_line: 0,     // Not applicable for AST-detected sources
         user_line_zero: false, // Not applicable for AST-detected sources
-        is_function_scoped: runtime_function_scope.is_function_scoped_at(node),
+        is_function_scoped: context.scope.is_function_scoped_at(node),
         system_file,
         resolved_uri: None,
         tar_source_ordinal: None,
@@ -769,20 +862,10 @@ pub(crate) fn is_url_source_path(path: &str) -> bool {
         .any(|scheme| path.starts_with(scheme))
 }
 
-/// True when `node` provably evaluates in the frame running the file's
-/// top-level code: every ancestor up to the root is syntax that evaluates its
-/// operands in place (braces, parentheses, `if`, loops, and assignments).
-///
-/// Any call ancestor fails the proof, because a call may evaluate its argument
-/// in another frame (`local()`, `with()`, a Shiny `observe()` body) or not at
-/// all. A function definition fails it too. So does a binary operator other
-/// than an assignment: `%do%` runs its body in foreach's frame, and `~`
-/// doesn't evaluate. A failed proof leaves `local = TRUE` as
-/// [`SourceLocality::CurrentFrame`], which the scope resolver places in the
-/// enclosing function or synthetic frame.
+/// Independent ancestor check for [`SourceContext::in_file_frame`].
+#[cfg(test)]
 fn runs_in_file_frame(node: Node, content: &str) -> bool {
-    let mut current = node;
-    while let Some(parent) = current.parent() {
+    for parent in crate::parser_pool::ancestors(node) {
         match parent.kind() {
             "program" => return true,
             "braced_expression"
@@ -801,7 +884,6 @@ fn runs_in_file_frame(node: Node, content: &str) -> bool {
             }
             _ => return false,
         }
-        current = parent;
     }
     false
 }
@@ -816,56 +898,53 @@ fn runs_in_file_frame(node: Node, content: &str) -> bool {
 /// irrelevant to dominance of the consequence and may be present. Broader
 /// conditions would require control-flow analysis and therefore fail closed.
 fn source_is_guarded_by_matching_file_exists<'tree, 'text>(
-    source_call: Node<'tree>,
+    guard: Option<SourceGuard<'tree>>,
     source_path: &str,
     content: &'text str,
     bindings: &mut super::static_path::LazyStaticBindings<'tree, 'text>,
-    runtime_function_scope: RuntimeFunctionScope,
+    scope: WalkFunctionScope,
 ) -> bool {
-    let Some(parent) = source_call.parent() else {
+    let Some(SourceGuard { if_node, immediate }) = guard else {
         return false;
     };
-    let if_node = if parent.kind() == "if_statement"
-        && parent
-            .child_by_field_name("consequence")
-            .is_some_and(|consequence| consequence.id() == source_call.id())
-    {
-        parent
-    } else if parent.kind() == "braced_expression"
-        && singleton_braced_expression(parent, source_call)
-        && parent.parent().is_some_and(|candidate| {
-            candidate.kind() == "if_statement"
-                && candidate
-                    .child_by_field_name("consequence")
-                    .is_some_and(|consequence| consequence.id() == parent.id())
-        })
-    {
-        parent.parent().expect("parent checked above")
-    } else {
-        return false;
-    };
-
     if if_node.has_error() {
         return false;
     }
     let Some(condition) = if_node.child_by_field_name("condition") else {
         return false;
     };
-    let deferred_use = runtime_function_scope.is_function_scoped_at(condition)
-        || !super::binding::is_known_immediate_context(if_node);
+    let deferred_use = scope.is_function_scoped_at(condition) || !immediate;
     matching_file_exists_path(condition, content, bindings, deferred_use)
         .is_some_and(|guarded_path| guarded_path == source_path)
 }
 
-fn singleton_braced_expression(braced: Node<'_>, expected: Node<'_>) -> bool {
+/// Reconstruct the guard from the source call, independently of the walk.
+#[cfg(test)]
+fn guard_by_climbing(call: Node<'_>) -> Option<SourceGuard<'_>> {
+    let mut ancestors = crate::parser_pool::ancestors(call);
+    let parent = ancestors.next()?;
+    let (if_node, consequence) = if parent.kind() == "braced_expression" {
+        if singleton_braced_expression(parent)? != call {
+            return None;
+        }
+        (ancestors.next()?, parent)
+    } else {
+        (parent, call)
+    };
+    (if_node.kind() == "if_statement" && if_node.child_by_field_name("consequence")? == consequence)
+        .then(|| SourceGuard {
+            if_node,
+            immediate: super::binding::is_known_immediate_context(if_node),
+        })
+}
+
+fn singleton_braced_expression(braced: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = braced.walk();
     let mut expressions = braced
         .children_by_field_name("body", &mut cursor)
         .filter(|child| child.is_named());
-    expressions
-        .next()
-        .is_some_and(|expression| expression.id() == expected.id())
-        && expressions.next().is_none()
+    let only = expressions.next()?;
+    expressions.next().is_none().then_some(only)
 }
 
 fn matching_file_exists_path<'tree, 'text>(
@@ -4002,6 +4081,9 @@ mod tests {
     fn matching_file_exists_guard_marks_only_the_source_diagnostic() {
         for code in [
             r#"if (file.exists("scripts/config.R")) source("scripts/config.R")"#,
+            r#"bquote(.(if (file.exists("scripts/config.R")) {
+                sys.source("scripts/config.R", envir = .GlobalEnv)
+            }))"#,
             r#"if (base::file.exists("scripts/config.R")) { source("scripts/config.R") }"#,
             r#"if (base:::file.exists("scripts/config.R")) {
                 # A comment does not make this a multi-expression consequence.
@@ -4034,6 +4116,8 @@ mod tests {
             r#"if (file.exists(file = "config.R")) source("config.R")"#,
             r#"if (file.exists("config.R")) { x <- 1; source("config.R") }"#,
             r#"if (file.exists("config.R")) NULL else source("config.R")"#,
+            r#"if (file.exists("config.R")) {{ source("config.R") }}"#,
+            r#"if (file.exists("config.R")) bquote(.(source("config.R")))"#,
             r#"file.exists <- function(...) TRUE
                if (file.exists("config.R")) source("config.R")"#,
             r#"name <- "file.exists"

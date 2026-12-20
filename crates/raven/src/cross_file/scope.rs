@@ -4712,6 +4712,9 @@ fn push_local_block_scopes<'tree, 'text>(
 /// The `expr` argument of a `local(expr)` / `base::local(expr)` call that
 /// evaluates in a fresh environment, or `None` (see
 /// [`push_local_block_scopes`]).
+///
+/// Reject unrelated names before checking execution context. Even finding
+/// one parent requires a descent from the root for each candidate call.
 fn local_call_body<'tree>(
     node: Node<'tree>,
     text: &str,
@@ -4724,13 +4727,14 @@ fn local_call_body<'tree>(
     let function = node.child_by_field_name("function")?;
     match function.kind() {
         "identifier" => {
-            let deferred = !super::binding::is_known_immediate_context(node);
             if node_text(function, text) != "local"
                 || local_defs.contains_key("local")
                 || lexical_bindings
                     .get()
                     .named_local_binding_may_shadow_without_helper_uncertainty(
-                        "local", node, deferred,
+                        "local",
+                        node,
+                        !super::binding::is_known_immediate_context(node),
                     )
             {
                 return None;
@@ -5001,6 +5005,8 @@ fn collect_shiny_deferred_scope_at_node(
     }
 }
 
+/// As in [`local_call_body`], only look up execution context after the
+/// callee name and local definitions have passed the cheap checks.
 #[allow(clippy::too_many_arguments)]
 fn collect_bare_shiny_deferred_scope_at_node(
     node: Node,
@@ -5023,12 +5029,15 @@ fn collect_bare_shiny_deferred_scope_at_node(
         return;
     }
     let name = node_text(function, text);
-    let deferred = !super::binding::is_known_immediate_context(node);
     if !crate::nse::is_shiny_deferred_helper(name)
         || local_defs.contains_key(name)
         || lexical_bindings
             .get()
-            .named_local_binding_may_shadow_without_helper_uncertainty(name, node, deferred)
+            .named_local_binding_may_shadow_without_helper_uncertainty(
+                name,
+                node,
+                !super::binding::is_known_immediate_context(node),
+            )
     {
         return;
     }
