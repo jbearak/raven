@@ -1808,6 +1808,24 @@ fn on_analysis_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) 
         .unwrap()
 }
 
+/// The library walk checks even ordinary calls for top-level package
+/// effects. Climbing from each call in a left-nested sum makes that
+/// quadratic. Put a real load at the deepest point and time the walk alone.
+#[test]
+fn budget_library_walk_2000_calls() {
+    let elapsed = on_analysis_stack(|| {
+        let code = format!("library(stats){}\n", " + f(1)".repeat(2000));
+        let tree = make_r_parser().parse(&code, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        median_of_3(|| {
+            let calls = raven::cross_file::source_detect::detect_library_calls(&tree, &code);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].package, "stats");
+        })
+    });
+    assert_within_budget("library_walk_2000_calls", elapsed, 8);
+}
+
 /// Enter on the first continuation line of a 2100-step pipeline. Every
 /// operator of the chain starts on the assignment's row, so the indentation
 /// change collector visits all 2100 for a request about rows 2 and 3. It used
