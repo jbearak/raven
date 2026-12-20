@@ -2094,15 +2094,24 @@ fn budget_check_128000_recovered_calls() {
 /// `if`, which does not qualify for this trial, to account for CPU speed.
 #[test]
 fn budget_check_clustered_errors_after_condition() {
+    check_clustered_errors_after_condition("\n", "7:6");
+}
+
+#[test]
+fn budget_check_clustered_errors_after_condition_semicolon() {
+    check_clustered_errors_after_condition("; ", "6:9");
+}
+
+fn check_clustered_errors_after_condition(separator: &str, first_fault: &str) {
     let row = "z <- * 2; ".repeat(128_000);
     let measure = |keyword: &str| {
         let code = format!(
-            "f <- function(x) {{\n  {keyword} x > 1) {{\n    x <- x - 1\n  }}\n  x\n}}\n{row}\n"
+            "f <- function(x) {{\n  {keyword} x > 1) {{\n    x <- x - 1\n  }}\n  x\n}}{separator}{row}\n"
         );
         median_of_3(|| {
             let (_, report) = check_one_file("condition.R", &code);
             assert_eq!(report.matches("[syntax-error]").count(), 128_003);
-            assert!(report.contains("condition.R:7:6 error:"));
+            assert!(report.contains(&format!("condition.R:{first_fault} error:")));
         })
     };
     let baseline = measure("if   ");

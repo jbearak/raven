@@ -439,7 +439,9 @@ fn error_outside_statement(
         match text.as_bytes()[i] {
             b'{' | b'(' | b'[' => depth += 1,
             b'}' | b')' | b']' if i != at => depth = depth.saturating_sub(1),
-            b'\n' if depth == 0 && !continued(text, tokens, index) => {
+            sep @ (b';' | b'\n')
+                if depth == 0 && (sep == b';' || !continued(text, tokens, index)) =>
+            {
                 if i > at {
                     return outside(root, start, i + 1);
                 }
@@ -544,14 +546,25 @@ fn unreported_multiline_closer(
     close: usize,
     original: &[Diagnostic],
 ) -> bool {
+    // The parsed call may end immediately before the stray closer
+    // or at the end of the preceding line.
+    let before = text[..close].trim_end_matches([' ', '\t']);
+    let end = before
+        .strip_suffix('\n')
+        .unwrap_or(before)
+        .trim_end_matches([' ', '\t', '\r']);
+    if !end.ends_with(')') {
+        return false;
+    }
+    let call_end = end.len();
     let pos = report_position(text, close);
     !original.iter().any(|d| d.range.start == pos)
         && root
-            .named_descendant_for_byte_range(close - 1, close)
+            .named_descendant_for_byte_range(call_end - 1, call_end)
             .and_then(|args| args.parent())
             .is_some_and(|call| {
                 call.kind() == "call"
-                    && call.end_byte() == close
+                    && call.end_byte() == call_end
                     && call.start_position().row < call.end_position().row
             })
 }
@@ -633,11 +646,11 @@ fn confirm_block_mismatch(
                 *parses = parses.checked_sub(1)?;
                 return missing_inner_brace(text, open, close, targets);
             } else {
-                // A line of closers alone is ambiguous. For `))`, require
-                // the first parenthesis to end a parsed multiline call.
+                // For `))` or a lone `)`, require the preceding parenthesis
+                // to end a parsed multiline call.
                 let prefix = prefix.trim();
                 if prefix.chars().all(|c| ")]}".contains(c)) {
-                    let multiline_call = prefix == ")"
+                    let multiline_call = matches!(prefix, "" | ")")
                         && unreported_multiline_closer(original_root, text, close, original);
                     if wrong != b')'
                         || (prefix != "})" && !multiline_call)
@@ -1609,20 +1622,24 @@ mod tests {
 
     #[test]
     fn recovery_skips_the_condition_trial_with_an_independent_error() {
-        let text = "f <- function(x) {\n  while x > 1) {\n    x <- x - 1\n  }\n  x\n}\nz <- * 2; z <- * 2;\n";
-        let mut parses = 6;
-        let tree = parser_pool::parse_r(text).unwrap();
-        assert!(
-            confirm_condition(
-                tree.root_node(),
-                text,
-                &parser_pool::recovery_tokens(text),
-                &mut parses,
-                &mut None
-            )
-            .is_none()
-        );
-        assert_eq!(parses, 6);
+        for separator in ["\n", "; "] {
+            let text = &format!(
+                "f <- function(x) {{\n  while x > 1) {{\n    x <- x - 1\n  }}\n  x\n}}{separator}z <- * 2; z <- * 2;\n"
+            );
+            let mut parses = 6;
+            let tree = parser_pool::parse_r(text).unwrap();
+            assert!(
+                confirm_condition(
+                    tree.root_node(),
+                    text,
+                    &parser_pool::recovery_tokens(text),
+                    &mut parses,
+                    &mut None
+                )
+                .is_none()
+            );
+            assert_eq!(parses, 6);
+        }
     }
 
     #[test]

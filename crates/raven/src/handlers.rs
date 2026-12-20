@@ -12654,7 +12654,11 @@ fn find_first_missing_descendant(node: Node) -> Option<Node> {
             if child.is_missing() {
                 return Some(child);
             }
-            stack.push(child);
+            // MISSING also sets has_error on every ancestor. Skip the
+            // clean operands of long runs of malformed statements.
+            if child.has_error() {
+                stack.push(child);
+            }
         }
     }
 
@@ -12713,27 +12717,31 @@ fn find_innermost_error(node: Node) -> Option<Node> {
 /// lines on, so neither the deepest ERROR nor the first MISSING token always
 /// marks the broken line.
 fn first_nested_error_with_children(node: Node) -> Option<Node> {
+    nested_errors_with_children(node).next()
+}
+
+/// Disjoint recovery sites inside a statement, in source order. After
+/// yielding an ERROR, skip its descendants: minimizing its range already
+/// accounts for errors nested inside that same site.
+fn nested_errors_with_children(node: Node) -> impl Iterator<Item = Node> {
     let mut cursor = node.walk();
-    if !cursor.goto_first_child() {
-        return None;
-    }
-    loop {
-        let current = cursor.node();
-        if current.is_error() && current.child_count() > 0 {
-            return Some(current);
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
+    let mut descend = true;
+    std::iter::from_fn(move || {
         loop {
-            if cursor.goto_next_sibling() {
-                break;
+            if !descend || !cursor.goto_first_child() {
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        return None;
+                    }
+                }
             }
-            if !cursor.goto_parent() || cursor.node().id() == node.id() {
-                return None;
+            let current = cursor.node();
+            descend = !current.is_error();
+            if !descend && current.child_count() > 0 {
+                return Some(current);
             }
         }
-    }
+    })
 }
 
 /// Recursively descend into a node (including ERROR nodes) to find the row of
@@ -16836,6 +16844,20 @@ fn with_earlier_faults(
         // recovery tokens (e.g. the + or the * in `1 + * 2`).
         let start = first.start_byte() - first.start_position().column;
         let line = text[start..].split_inclusive('\n').next().unwrap_or("");
+        // A semicolon immediately after the first parsed statement is
+        // already a terminator. Don't reparse thousands of later faults
+        // on that line just to confirm the first one.
+        let line = if let Some(stmt) = node.named_child(0)
+            && stmt.start_byte() >= start
+            && text[start..stmt.start_byte()].trim().is_empty()
+            && stmt.end_byte() >= first.end_byte()
+            && stmt.end_byte() < start + line.len()
+            && text.as_bytes()[stmt.end_byte()] == b';'
+        {
+            &text[start..=stmt.end_byte()]
+        } else {
+            line
+        };
         if let Ok(tree) = crate::parser_pool::parse_r(line)
             && tree.root_node().has_error()
             && let Some(error) = first_nested_error_with_children(tree.root_node())
@@ -16851,20 +16873,33 @@ fn with_earlier_faults(
             };
             let mut earlier = vec![generic(range)];
             // Loose enclosing delimiters can precede the first statement.
-            // Stop at the first multiline or unpaired named child.
+            // A clean continuation can separate independent faults.
+            // Stop at unpaired brackets or a fault spanning lines.
             for child in node.named_children(&mut node.walk()) {
                 let row = child.start_position().row;
-                if child.end_position().row != row || !error_brackets_pair_up(child, text) {
+                if (child.has_error() && child.end_position().row != row)
+                    || !error_brackets_pair_up(child, text)
+                {
                     break;
                 }
                 // Require a fault inside the child. A loose ERROR such
                 // as a comma can belong to a surrounding broken call.
-                if child.has_error()
-                    && row > range.start.line as usize
-                    && let Some(error) = first_nested_error_with_children(child)
-                {
-                    earlier.push(generic(minimize_error_range(error, &mut state.cursor)));
-                    state.recovered_rows = range.start.line + 1..row as u32 + 1;
+                if !child.has_error() {
+                    continue;
+                }
+                for error in nested_errors_with_children(child) {
+                    // An unclosed subscript can make a valid statement
+                    // separator look like a fault inside an argument.
+                    if error.start_byte() > first.start_byte()
+                        && !(child.kind() == "argument" && node_text(error, text).starts_with(';'))
+                    {
+                        earlier.push(generic(minimize_error_range(error, &mut state.cursor)));
+                        state.recovered_rows = range.start.line + 1..row as u32 + 1;
+                    }
+                    // Only the first faulty line was checked in isolation.
+                    if row != first.start_position().row {
+                        break;
+                    }
                 }
             }
             earlier.append(&mut scan);
@@ -18137,6 +18172,42 @@ topic <- args[1]
     }
 
     #[test]
+    fn recovery_keeps_the_lone_closer_after_multiline_ifelse() {
+        let code = r#"coords <- function(d) {
+  within(d, {
+    lat <- deg + min / 60
+    lon <- ifelse(
+      west, -abs(lon),
+      abs(lon))
+    )
+  })
+}
+xy <- coords(data)
+plot(xy[["lon"]], xy[["lat"]])
+"#;
+        assert_fault_starts(code, &[(7, 5)]);
+    }
+
+    #[test]
+    fn recovery_keeps_the_lone_closer_after_multiline_filter() {
+        let code = r#"extract <- function(json) {
+  tryCatch({
+    entry <- json[["tags"]]
+    Filter(
+      function(x) nzchar(x),
+      unlist(entry))
+    )
+  }, error = function(e) {
+    warning(e)
+    character()
+  })
+}
+extract(model)
+"#;
+        assert_fault_starts(code, &[(7, 5)]);
+    }
+
+    #[test]
     fn recovery_allows_later_arguments_after_a_nested_callback() {
         let code = r#"tryCatch({
   local({
@@ -18228,6 +18299,38 @@ grid::grid.draw(draw_legend(ids, cols)[[1]]]
         }
         let code = format!("ok <- 1\nz <- * 2\nw <- * 3\n{BROKEN_R6}");
         assert_fault_starts(&code, &[(2, 6), (3, 6), (7, 28)]);
+    }
+
+    #[test]
+    fn recovery_skips_a_clean_multiline_assignment_between_operator_faults() {
+        let code = format!("x <- * 1\na <- b +\n c\ny <- * 3\n{BROKEN_R6}");
+        assert_fault_starts(&code, &[(1, 6), (4, 6), (8, 28)]);
+    }
+
+    #[test]
+    fn recovery_keeps_distinct_operator_faults_on_the_first_row() {
+        let code = format!("x <- * 1; y <- * 3\n{BROKEN_R6}");
+        assert_fault_starts(&code, &[(1, 6), (1, 16), (5, 28)]);
+    }
+
+    #[test]
+    fn recovery_keeps_distinct_operator_faults_in_the_first_call() {
+        let code = format!("x <- list(* 1, * 2)\n{BROKEN_R6}");
+        assert_fault_starts(&code, &[(1, 11), (1, 16), (5, 28)]);
+    }
+
+    #[test]
+    fn recovery_keeps_operator_faults_without_blaming_a_later_separator() {
+        let code = r#"f <- function(x) {
+  x <- * 1
+  a <- b +
+   c
+  y <- * 3
+  x <- df[keep,
+  a <- "🌿"; b <- paste0(a, " # ")
+}
+"#;
+        assert_fault_starts(code, &[(2, 8), (5, 8), (6, 10)]);
     }
 
     #[test]
