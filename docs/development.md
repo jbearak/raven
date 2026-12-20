@@ -1392,6 +1392,24 @@ Package names are queried through R in batches of about 8,000 bytes of code. A n
 
 Raven advertises full-document semantic tokens for R documents and currently emits the standard LSP `function` token type for function-definition names and call heads. The token legend order is part of the LSP contract: keep `SemanticTokenType::FUNCTION` at index 0 unless all encoded token-type indexes are updated together.
 
+### Oversized files in `raven check`
+
+The workspace scan parses files above the full index's 512 KiB limit. The
+index keeps only their metadata and scope artifacts. Before admission,
+`raven check` keeps one extra tree for the largest successfully parsed R
+file over the limit. It drops a non-target before diagnostics. Neither
+index tier changes capacity or admission order.
+
+The target still goes through the ordinary disk read and open. Reuse requires
+the same URI, identical decoded text and both original `Arc`s in the artifact
+tier. The disk open derives metadata again from the tree, since a working
+directory inherited during the scan can differ from the one seen on open.
+Only equal finalized metadata permits reusing the scope artifacts. The open
+updates the graph and resolves contextual providers as usual, and closing the
+target releases the tree. `check_parses_once_across_the_full_index_limit`
+counts parses just below, at and above the limit. `budget_check_oversized_scan`
+times the same script on either side of it.
+
 ### On-demand indexing
 
 On-demand indexing pulls in files that are not currently open in the editor so their

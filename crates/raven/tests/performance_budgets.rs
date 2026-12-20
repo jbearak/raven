@@ -2168,6 +2168,33 @@ fn check_one_file(name: &str, code: &str) -> (Duration, String) {
     (elapsed, String::from_utf8(output.stdout).unwrap())
 }
 
+/// One more byte of comment used to trigger two more parses in the disk
+/// fallback. Use the same workload at the full-index limit as the clock.
+#[test]
+fn budget_check_oversized_scan() {
+    let limit = raven::workspace_index::WorkspaceIndexConfig::default().max_file_size_bytes;
+    let row = "x <- 1234567890  # hello world\n";
+    let mut code = row.repeat((limit - 32) / row.len()) + "y <- missing_value\n#";
+    code.push_str(&" ".repeat(limit - code.len()));
+    let mut times = [Vec::new(), Vec::new()];
+    for _ in 0..3 {
+        let (before, report) = check_one_file("wide.R", &code);
+        let (after, oversized) = check_one_file("wide.R", &format!("{code} "));
+        assert!(report.contains("missing_value is not defined"), "{report}");
+        assert_eq!(oversized, report);
+        times[0].push(before);
+        times[1].push(after);
+    }
+    for samples in &mut times {
+        samples.sort();
+    }
+    assert_within_budget(
+        "check_oversized_scan",
+        times[1][1],
+        times[0][1].mul_f64(1.4).as_millis() as u64,
+    );
+}
+
 /// 100,000 comment lines. Classifying each comment for `# raven: ignore`
 /// looked its line up with `lines().nth(row)`, and the `#' @export` check for
 /// box modules scanned back over every earlier comment, so `raven check` took
