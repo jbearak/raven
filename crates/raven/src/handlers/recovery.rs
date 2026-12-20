@@ -13,10 +13,17 @@ pub(super) fn reparse_tails(
     root: tree_sitter::Node,
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
+    recovered_rows: std::ops::Range<u32>,
     mut targets: Option<(&mut Vec<Diagnostic>, bool)>,
 ) {
     const LIMIT: usize = 32;
-    let mut faults: Vec<_> = diagnostics.iter().map(|d| d.range.start).collect();
+    // Extra reports from the leading statements of one ERROR share
+    // its first suffix. Retrying each would exhaust the byte budget.
+    let mut faults: Vec<_> = diagnostics
+        .iter()
+        .map(|d| d.range.start)
+        .filter(|p| !recovered_rows.contains(&p.line))
+        .collect();
     faults.sort_unstable();
     faults.dedup_by_key(|p| p.line);
     if faults.is_empty() || faults.len() > LIMIT {
@@ -82,7 +89,7 @@ pub(super) fn reparse_tails(
         }) {
             confirm_block_mismatch(root, text, &tokens, diagnostics, &mut parses, &mut targets)
         } else {
-            confirm_condition(text, &tokens, &mut parses, &mut targets)
+            confirm_condition(root, text, &tokens, &mut parses, &mut targets)
         };
         if let Some(reports) = repaired {
             *diagnostics = reports;
@@ -295,7 +302,7 @@ fn inner_mismatch(
         && let Some(previous) = outer.prev_named_sibling()
         && previous.kind() == "string"
     {
-        if error_outside_block(root, text, tokens, outer.start_byte()) {
+        if error_outside_statement(root, text, tokens, outer.start_byte()) {
             return None;
         }
         let at = previous.end_byte();
@@ -405,10 +412,16 @@ fn first_conflict(
     None
 }
 
-/// Clean-parse trials cannot fix a separate error outside the outermost
-/// block. Recovery can wrap that error and the block in one ERROR, so
-/// use lexical braces for the bounds and look inside the wrapper.
-fn error_outside_block(root: tree_sitter::Node, text: &str, tokens: &[usize], at: usize) -> bool {
+/// A clean-parse trial cannot fix an independent ERROR. The original
+/// tree can wrap both faults together, so bound the statement lexically.
+/// Ignore the stray closer at `at` but include any arguments and closers
+/// after a callback body. Those can be stranded by the same fault.
+fn error_outside_statement(
+    root: tree_sitter::Node,
+    text: &str,
+    tokens: &[usize],
+    at: usize,
+) -> bool {
     fn outside(node: tree_sitter::Node, start: usize, end: usize) -> bool {
         // A missing token at EOF can be the block's own stranded closer.
         if node.is_error() && (node.end_byte() <= start || node.start_byte() >= end) {
@@ -422,49 +435,20 @@ fn error_outside_block(root: tree_sitter::Node, text: &str, tokens: &[usize], at
     }
     let mut depth = 0usize;
     let mut start = 0;
-    for &i in tokens {
+    for (index, &i) in tokens.iter().enumerate() {
         match text.as_bytes()[i] {
-            b'{' => {
-                if depth == 0 {
-                    start = i;
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' if i != at => depth = depth.saturating_sub(1),
+            b'\n' if depth == 0 && !continued(text, tokens, index) => {
+                if i > at {
+                    return outside(root, start, i + 1);
                 }
-                depth += 1;
-            }
-            b'}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 && i >= at {
-                    let end = text[i..].find('\n').map_or(text.len(), |len| i + len + 1);
-                    return start <= at
-                        && outside(root, utf16::line_start_at_byte(text, start), end);
-                }
+                start = i + 1;
             }
             _ => {}
         }
     }
-    false
-}
-
-/// A line ending in a bare function name followed by an indented
-/// callback can be a call missing its opening parenthesis. The repaired
-/// argument list must extend through the apparently stray closer.
-fn multiline_call_opener(root: tree_sitter::Node, text: &str, close: usize) -> Option<usize> {
-    let args = root.named_descendant_for_byte_range(close - 1, close)?;
-    let call = args.parent()?;
-    if call.kind() != "call" || call.end_byte() != close {
-        return None;
-    }
-    let line = call.start_byte() - call.start_position().column;
-    let before = text[..line]
-        .strip_suffix('\n')?
-        .trim_end_matches([' ', '\t', '\r']);
-    let at = before.len();
-    let name = root.named_descendant_for_byte_range(at.checked_sub(1)?, at)?;
-    let previous = &before[utf16::line_start_at_byte(text, at)..];
-    (name.kind() == "identifier"
-        && name.end_byte() == at
-        && text[line..call.start_byte()].trim().is_empty()
-        && call.start_position().column > previous.len() - previous.trim_start().len())
-    .then_some(at)
+    outside(root, start, text.len())
 }
 
 fn condition_opener(prefix: &str, close: usize, allow_if: bool) -> Option<usize> {
@@ -487,6 +471,7 @@ fn condition_opener(prefix: &str, close: usize, allow_if: bool) -> Option<usize>
 /// A missing condition opener may strand only closers, even at program
 /// scope. Without a block diagnostic require a clean single insertion.
 fn confirm_condition(
+    root: tree_sitter::Node,
     text: &str,
     tokens: &[usize],
     parses: &mut usize,
@@ -498,6 +483,9 @@ fn confirm_condition(
     }
     let prefix = &text[utf16::line_start_at_byte(text, close)..close];
     let at = condition_opener(prefix, close, false)?;
+    if error_outside_statement(root, text, tokens, close) {
+        return None;
+    }
     *parses = parses.checked_sub(1)?;
     let mut fixed = text.to_owned();
     fixed.insert(at, '(');
@@ -547,6 +535,27 @@ fn swallowed_body(root: tree_sitter::Node, open: usize, close: usize) -> Option<
     (param.kind() == "parameter").then_some((params.start_byte(), param.end_byte()))
 }
 
+/// A missing opener can merge two names (`stop(sprintf(` becomes
+/// `stopsprintf(`). If the closer is already reported, keep the other
+/// evidence of a possible missing opener.
+fn unreported_multiline_closer(
+    root: tree_sitter::Node,
+    text: &str,
+    close: usize,
+    original: &[Diagnostic],
+) -> bool {
+    let pos = report_position(text, close);
+    !original.iter().any(|d| d.range.start == pos)
+        && root
+            .named_descendant_for_byte_range(close - 1, close)
+            .and_then(|args| args.parent())
+            .is_some_and(|call| {
+                call.kind() == "call"
+                    && call.end_byte() == close
+                    && call.start_position().row < call.end_position().row
+            })
+}
+
 /// A stray closer inside a callback or a call left open at its end
 /// can strand all the enclosing delimiters. Check the first conflict
 /// in one parse. A second such call can hide the whole program in an
@@ -576,7 +585,7 @@ fn confirm_block_mismatch(
     // verify must match the exact ranges in the repaired text.
     let mut inserted = Vec::new();
     let mut lists = Vec::new();
-    let mut nested_callback = false;
+    let mut require_clean = false;
     let mut report = match (text.as_bytes()[open], text.as_bytes()[close]) {
         (b'(', b'}') => {
             if let Some((paren, at)) = swallowed_body(original_root, open, close) {
@@ -624,27 +633,23 @@ fn confirm_block_mismatch(
                 *parses = parses.checked_sub(1)?;
                 return missing_inner_brace(text, open, close, targets);
             } else {
-                // A line of closers alone can also end a multiline
-                // argument list with a missing opener several lines up.
-                nested_callback = wrong == b')' && prefix.trim() == "})";
-                if !nested_callback && prefix.trim().chars().all(|c| ")]}".contains(c)) {
-                    return None;
+                // A line of closers alone is ambiguous. For `))`, require
+                // the first parenthesis to end a parsed multiline call.
+                let prefix = prefix.trim();
+                if prefix.chars().all(|c| ")]}".contains(c)) {
+                    let multiline_call = prefix == ")"
+                        && unreported_multiline_closer(original_root, text, close, original);
+                    if wrong != b')'
+                        || (prefix != "})" && !multiline_call)
+                        || error_outside_statement(original_root, text, tokens, close)
+                    {
+                        return None;
+                    }
+                    require_clean = true;
                 }
-                if nested_callback && error_outside_block(original_root, text, tokens, close) {
-                    return None;
-                }
-                if nested_callback
-                    && let Some(at) = multiline_call_opener(original_root, text, close)
-                {
-                    fixed.insert(at, '(');
-                    inserted.push(at);
-                    lists.push(("arguments", at..close + 2));
-                    at
-                } else {
-                    // A space preserves positions and token boundaries.
-                    fixed.replace_range(close..close + 1, " ");
-                    close
-                }
+                // A space preserves positions and token boundaries.
+                fixed.replace_range(close..close + 1, " ");
+                close
             };
             let start = report_position(text, at);
             let end = report_position(text, at + usize::from(at == close));
@@ -664,7 +669,7 @@ fn confirm_block_mismatch(
     let root = tree.root_node();
     let mut reports = super::syntax_in_tree(root, &fixed);
     if root.has_error() || !reports.is_empty() {
-        if nested_callback || lists.len() > 1 || !braces_balance(text, tokens) {
+        if require_clean || lists.len() > 1 || !braces_balance(text, tokens) {
             return None;
         }
         if independent_statement(root, &fixed, open, close, original, &mut reports).is_none() {
@@ -673,7 +678,7 @@ fn confirm_block_mismatch(
                 return None;
             }
             if let Some(at) = early_call_closer(text, tokens, close) {
-                if error_outside_block(original_root, text, tokens, close) {
+                if error_outside_statement(original_root, text, tokens, close) {
                     return None;
                 }
                 *parses = parses.checked_sub(1)?;
@@ -1601,6 +1606,24 @@ fn crosses_lines(node: tree_sitter::Node, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_skips_the_condition_trial_with_an_independent_error() {
+        let text = "f <- function(x) {\n  while x > 1) {\n    x <- x - 1\n  }\n  x\n}\nz <- * 2; z <- * 2;\n";
+        let mut parses = 6;
+        let tree = parser_pool::parse_r(text).unwrap();
+        assert!(
+            confirm_condition(
+                tree.root_node(),
+                text,
+                &parser_pool::recovery_tokens(text),
+                &mut parses,
+                &mut None
+            )
+            .is_none()
+        );
+        assert_eq!(parses, 6);
+    }
 
     #[test]
     fn recovery_skips_the_comma_trial_with_an_independent_error() {

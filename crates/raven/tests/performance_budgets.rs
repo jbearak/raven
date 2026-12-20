@@ -2088,6 +2088,32 @@ fn budget_check_128000_recovered_calls() {
     assert_within_budget("check_128000_recovered_calls", elapsed, 8000);
 }
 
+/// A broken while condition cannot be the only error when a separate
+/// statement has 128,000 operator faults. A needless whole-file trial
+/// used to cost about 20%. Compare with the same recovery for a bare
+/// `if`, which does not qualify for this trial, to account for CPU speed.
+#[test]
+fn budget_check_clustered_errors_after_condition() {
+    let row = "z <- * 2; ".repeat(128_000);
+    let measure = |keyword: &str| {
+        let code = format!(
+            "f <- function(x) {{\n  {keyword} x > 1) {{\n    x <- x - 1\n  }}\n  x\n}}\n{row}\n"
+        );
+        median_of_3(|| {
+            let (_, report) = check_one_file("condition.R", &code);
+            assert_eq!(report.matches("[syntax-error]").count(), 128_003);
+            assert!(report.contains("condition.R:7:6 error:"));
+        })
+    };
+    let baseline = measure("if   ");
+    let elapsed = measure("while");
+    assert_within_budget(
+        "check_clustered_errors_after_condition",
+        elapsed,
+        (baseline.as_millis() as u64 * 112 / 100).min(8000),
+    );
+}
+
 /// Two dense rows of independent faults precede a callback with a stray
 /// closer. Scanning the repaired diagnostics for each original report
 /// meant crossing the whole first row for every fault on the second.

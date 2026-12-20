@@ -13056,9 +13056,9 @@ fn syntax_with_recovery(
     text: &str,
     targets: Option<(&mut Vec<Diagnostic>, bool)>,
 ) -> Vec<Diagnostic> {
-    let mut diagnostics = syntax_in_tree(root, text);
+    let (mut diagnostics, recovered_rows) = tree_diagnostics(root, text);
     if root.has_error() {
-        recovery::reparse_tails(root, text, &mut diagnostics, targets);
+        recovery::reparse_tails(root, text, &mut diagnostics, recovered_rows, targets);
     }
     diagnostics
 }
@@ -13066,19 +13066,28 @@ fn syntax_with_recovery(
 mod recovery;
 
 fn syntax_in_tree(root: Node, text: &str) -> Vec<Diagnostic> {
+    tree_diagnostics(root, text).0
+}
+
+fn tree_diagnostics(root: Node, text: &str) -> (Vec<Diagnostic>, std::ops::Range<u32>) {
     let mut diagnostics = Vec::new();
-    collect_syntax_errors(root, text, &mut diagnostics);
+    let recovered_rows = collect_syntax_errors(root, text, &mut diagnostics);
     collect_else_newline_errors(root, text, &mut diagnostics);
     collect_chained_comparison_errors(root, text, &mut diagnostics);
     juxtaposition::collect_juxtaposed_expression_errors(root, text, &mut diagnostics);
-    diagnostics
+    (diagnostics, recovered_rows)
 }
 
 mod juxtaposition;
 
-fn collect_syntax_errors(node: Node, text: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn collect_syntax_errors(
+    node: Node,
+    text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> std::ops::Range<u32> {
     let mut state = CollectState::new(text);
     collect_syntax_errors_inner(node, None, text, diagnostics, &mut state);
+    state.recovered_rows
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16290,6 +16299,9 @@ struct CollectState<'t, 'n> {
     covered_openers: std::collections::HashSet<usize>,
     /// Check at most one earlier line hidden by the delimiter scan per tree.
     checked_earlier_line: bool,
+    /// Additional leading faults found by the one earlier-line check.
+    /// These rows need no suffix trial of their own.
+    recovered_rows: std::ops::Range<u32>,
     /// Every line lookup and UTF-16 column in the pass goes through this
     /// one cursor: errors are visited in source order, so errors on one
     /// long line cost the distance between them, not the line's length.
@@ -16310,6 +16322,7 @@ impl<'t, 'n> CollectState<'t, 'n> {
         CollectState {
             covered_openers: std::collections::HashSet::new(),
             checked_earlier_line: false,
+            recovered_rows: 0..0,
             cursor: Utf16Cursor::new(text),
             bracket_frames: Vec::new(),
             paired_scope: None,
@@ -16771,7 +16784,15 @@ fn classify_error(
         });
     }
     if !paired && let Some(diag) = detect_mismatched_bracket(node, text, &mut state.cursor) {
-        if diag.range.start.line <= range.start.line {
+        // A missing outer opener can strand a comma after a call
+        // argument. Its line alone cannot establish a separate fault.
+        if diag.range.start.line <= range.start.line
+            || first_nested_error_with_children(node).is_some_and(|n| {
+                node_text(n, text) == ","
+                    && n.prev_named_sibling()
+                        .is_some_and(|prev| prev.kind() == "call")
+            })
+        {
             return ErrorClassification::Whole(diag);
         }
         return with_earlier_faults(node, text, range, state, vec![diag]);
@@ -16829,21 +16850,21 @@ fn with_earlier_faults(
                 range,
             };
             let mut earlier = vec![generic(range)];
-            // A root ERROR can start with several complete assignments
-            // before the unpaired opener. Each owns its own nested ERROR.
+            // Loose enclosing delimiters can precede the first statement.
+            // Stop at the first multiline or unpaired named child.
             for child in node.named_children(&mut node.walk()) {
                 let row = child.start_position().row;
-                if child.kind() != "binary_operator"
-                    || child.end_position().row != row
-                    || !child.has_error()
-                    || !error_brackets_pair_up(child, text)
-                {
+                if child.end_position().row != row || !error_brackets_pair_up(child, text) {
                     break;
                 }
-                if row > range.start.line as usize
+                // Require a fault inside the child. A loose ERROR such
+                // as a comma can belong to a surrounding broken call.
+                if child.has_error()
+                    && row > range.start.line as usize
                     && let Some(error) = first_nested_error_with_children(child)
                 {
                     earlier.push(generic(minimize_error_range(error, &mut state.cursor)));
+                    state.recovered_rows = range.start.line + 1..row as u32 + 1;
                 }
             }
             earlier.append(&mut scan);
@@ -18048,7 +18069,7 @@ f <- function(xs) {
     }
 
     #[test]
-    fn recovery_finds_the_missing_call_opener_before_a_nested_callback() {
+    fn recovery_reports_the_stray_closer_after_an_indented_callback() {
         let code = r#"f <- function(xs) {
   lapply(xs, function(x) { result <- print
       local({
@@ -18057,7 +18078,86 @@ f <- function(xs) {
   })
 }
 "#;
-        assert_fault_starts(code, &[(2, 43)]);
+        assert_fault_starts(code, &[(5, 9)]);
+    }
+
+    #[test]
+    fn recovery_keeps_the_extra_closer_on_the_nested_callback() {
+        let code = r#"run_queue <- function(paths) {
+  lapply(paths, function(path) { key <- path
+    local({
+      task <- jobs[[key]]
+      task(path)
+    }))
+  })
+}
+run_queue(c("in", "out"))
+"#;
+        assert_fault_starts(code, &[(6, 7)]);
+    }
+
+    #[test]
+    fn recovery_keeps_the_extra_closer_after_a_removed_wrapper() {
+        let code = r#"f <- function(xs) {
+  opts <- defaults
+    local({
+      g(x)
+    }))
+}
+"#;
+        assert_fault_starts(code, &[(5, 7)]);
+    }
+
+    #[test]
+    fn recovery_keeps_the_extra_closer_after_a_multiline_call() {
+        let code = r#"draw_legend <- function(labs, palette) {
+  Map(function(label, key) {
+    fill <- palette[[key]]
+    grid::grobTree(
+      grid::rectGrob(gp = grid::gpar(fill = fill)),
+      grid::textGrob(label)
+    ))
+  }, labs, names(labs))
+}
+grid::grid.draw(draw_legend(ids, cols)[[1]])
+"#;
+        assert_fault_starts(code, &[(7, 6)]);
+
+        // Removing the opener between stop and sprintf also leaves
+        // a complete call. Its closing line already has a diagnostic.
+        let code = r#"if (ready) {
+  stopsprintf(
+    "expected %d",
+    length(args)
+  ))
+}
+topic <- args[1]
+"#;
+        assert_fault_starts(code, &[(1, 12), (5, 4), (6, 1)]);
+    }
+
+    #[test]
+    fn recovery_allows_later_arguments_after_a_nested_callback() {
+        let code = r#"tryCatch({
+  local({
+    x
+  }))
+},
+  error = stop
+)
+"#;
+        assert_fault_starts(code, &[(4, 5)]);
+    }
+
+    #[test]
+    fn recovery_allows_later_arguments_after_an_early_closer() {
+        let code = r#"withCallingHandlers({
+  data.frame(a = c(1, 2)), b = 3)
+},
+  warning = on_warning
+)
+"#;
+        assert_fault_starts(code, &[(2, 25)]);
     }
 
     #[test]
@@ -18073,16 +18173,28 @@ f <- function(xs) {
     }
 
     #[test]
+    fn recovery_does_not_treat_an_argument_comma_as_an_earlier_fault() {
+        let code = r#"draw_legend <- function(labs, palette) {
+  Map(function(label, key) {
+    fill <- palette[[key]]
+    grid::grobTree
+      grid::rectGrob(gp = grid::gpar(fill = fill)),
+      grid::textGrob(label)
+    )
+  }, labs, names(labs))
+}
+grid::grid.draw(draw_legend(ids, cols)[[1]]]
+"#;
+        assert_fault_starts(code, &[(10, 44)]);
+    }
+
+    #[test]
     fn recovery_keeps_a_broken_condition_before_a_mismatched_call() {
         let code = "x <- list(if (a {1}), 2)\ntotals <- c(10, 20, 30]\n";
         assert_fault_starts(code, &[(1, 15), (2, 23)]);
     }
 
-    #[test]
-    fn recovery_keeps_both_operator_faults_before_a_mismatched_subscript() {
-        let code = r#"z <- * 2
-w <- * 3
-Queue <- R6::R6Class("Queue",
+    const BROKEN_R6: &str = r#"Queue <- R6::R6Class("Queue",
   public = list(
     pop = function() {
       head <- self$items[[1]
@@ -18093,7 +18205,35 @@ Queue <- R6::R6Class("Queue",
   )
 )
 "#;
-        assert_fault_starts(code, &[(1, 6), (2, 6), (6, 28)]);
+
+    #[test]
+    fn recovery_keeps_both_operator_faults_before_a_mismatched_subscript() {
+        let code = format!("z <- * 2\nw <- * 3\n{BROKEN_R6}");
+        assert_fault_starts(&code, &[(1, 6), (2, 6), (6, 28)]);
+    }
+
+    #[test]
+    fn recovery_preserves_the_suffix_after_earlier_operator_faults() {
+        let code = format!("z <- * 2\nw <- * 3\n{BROKEN_R6}g <- function() {{\n  y <- *2\n}}\n");
+        // The parser also strands the R6Class and list openers. The
+        // extra report on line 2 must leave room to recover line 14.
+        assert_fault_starts(&code, &[(1, 6), (2, 6), (3, 21), (4, 16), (6, 28), (14, 8)]);
+    }
+
+    #[test]
+    fn recovery_skips_valid_statements_and_comments_between_operator_faults() {
+        for middle in ["ok <- 1", "# hi"] {
+            let code = format!("z <- * 2\n{middle}\nw <- * 3\n{BROKEN_R6}");
+            assert_fault_starts(&code, &[(1, 6), (3, 6), (7, 28)]);
+        }
+        let code = format!("ok <- 1\nz <- * 2\nw <- * 3\n{BROKEN_R6}");
+        assert_fault_starts(&code, &[(2, 6), (3, 6), (7, 28)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_broken_call_before_a_mismatched_subscript() {
+        let code = format!("z <- * 2\nprint(* 3)\n{BROKEN_R6}");
+        assert_fault_starts(&code, &[(1, 6), (2, 7), (6, 28)]);
     }
 
     #[test]
