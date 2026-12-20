@@ -2447,12 +2447,14 @@ fn earliest_shadow_offsets_may_affect_use(
     scope_chain_any(use_node, relevant)
 }
 
+/// Check the top level first, then the use itself and its enclosing functions.
+/// One root descent per lookup keeps a deep chain of `source(..., local=T)`
+/// calls from paying a separate descent for every level of every use.
 fn scope_chain_any(use_node: Node, relevant: impl Fn(Option<LexicalScope>) -> bool) -> bool {
     if relevant(None) {
         return true;
     }
-    let mut current = Some(use_node);
-    while let Some(node) = current {
+    for node in std::iter::once(use_node).chain(crate::parser_pool::ancestors(use_node)) {
         if node.kind() == "function_definition"
             && relevant(Some(LexicalScope {
                 start_byte: node.start_byte(),
@@ -2461,7 +2463,6 @@ fn scope_chain_any(use_node: Node, relevant: impl Fn(Option<LexicalScope>) -> bo
         {
             return true;
         }
-        current = node.parent();
     }
     false
 }
@@ -4389,6 +4390,55 @@ mod tests {
             .set_language(&tree_sitter_r::LANGUAGE.into())
             .unwrap();
         parser.parse(code, None).unwrap()
+    }
+
+    #[test]
+    fn scope_chain_matches_parent_walk_at_every_node() {
+        // The argument and its function value share a range. Only the
+        // function is in its own scope. The unclosed body ends in a MISSING
+        // token right at the function boundary.
+        let tree = parse_r(
+            "f(function(x) { g <- \\(y) x + y; g(x) }, function(z) z)\nh <- function() { 1",
+        );
+        let mut cursor = tree.walk();
+        let nodes: Vec<_> = (0..tree.root_node().descendant_count())
+            .map(|i| {
+                cursor.goto_descendant(i);
+                cursor.node()
+            })
+            .collect();
+        let functions: Vec<_> = nodes
+            .iter()
+            .copied()
+            .filter(|n| n.kind() == "function_definition")
+            .collect();
+        assert_eq!(functions.len(), 4);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.is_missing() && n.start_byte() == functions[3].end_byte())
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.kind() == "argument" && n.byte_range() == functions[0].byte_range())
+        );
+
+        for function in functions {
+            let scope = LexicalScope {
+                start_byte: function.start_byte(),
+                end_byte: function.end_byte(),
+            };
+            for &node in &nodes {
+                let expected =
+                    std::iter::successors(Some(node), |n| n.parent()).any(|n| n == function);
+                assert_eq!(
+                    scope_chain_any(node, |s| s == Some(scope)),
+                    expected,
+                    "{node:?} against {scope:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -892,6 +892,38 @@ fn check_fanout_file(root: &std::path::Path, file: &str, label: &str, truncated:
     );
 }
 
+/// Each `local=T` has to rule out bindings in unrelated functions. Climbing
+/// with repeated `parent()` calls made this sum cubic in the number of calls.
+fn check_source_shadow_chain(scopes: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("b.R"), "leaf <- 1\n").unwrap();
+    let mut code = String::new();
+    for i in 0..scopes {
+        writeln!(code, "g{i} <- function() {{ T <- FALSE }}").unwrap();
+    }
+    code.push('1');
+    code.push_str(&" + source(\"b.R\",local=T)".repeat(800));
+    // Only the standalone source lends scope. Verify analysis reached it.
+    code.push_str("\nsource(\"b.R\",local=T)\nprint(leaf + missing_probe)\n");
+    std::fs::write(dir.path().join("a.R"), code).unwrap();
+    check_fanout_file(
+        dir.path(),
+        "a.R",
+        &format!("800 chained sources with T bound in {scopes} unrelated functions"),
+        false,
+    );
+}
+
+#[test]
+fn budget_source_shadow_chain_one_scope() {
+    check_source_shadow_chain(1);
+}
+
+#[test]
+fn budget_source_shadow_chain_many_scopes() {
+    check_source_shadow_chain(40);
+}
+
 #[test]
 fn budget_source_fanout_after_cyclic_cutoff() {
     let dir = tempfile::tempdir().unwrap();
