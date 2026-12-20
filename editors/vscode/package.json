@@ -2691,7 +2691,7 @@
     "@glideapps/glide-data-grid": "6.0.3",
     "apache-arrow": "^21.2.0",
     "dompurify": "3.5.1",
-    "js-yaml": "^4.3.2",
+    "js-yaml": "^4.3.3",
     "jsonc-parser": "^3.3.1",
     "markdown-it": "^14.3.3",
     "react": "^18.3.1",
@@ -2717,7 +2717,7 @@
     "@types/js-yaml": "^4.0.9",
     "@types/jsdom": "^28.0.1",
     "@types/mocha": "^10.0.10",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/react": "^18.3.11",
     "@types/react-dom": "^18.3.1",
     "@types/vscode": "^1.91.0",
@@ -2732,7 +2732,7 @@
     "ovsx": "1.5.0",
     "patch-package": "8.0.1",
     "stanc3": "2.39.1",
-    "svelte": "^5.61.0",
+    "svelte": "^5.61.1",
     "svelte-preprocess": "^6.0.6",
     "typescript": "^5.0.0"
   }
