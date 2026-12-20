@@ -2241,14 +2241,17 @@ fn recovery_keeps_a_mismatch_before_a_broken_header() {
 
 #[test]
 fn recovery_does_not_join_independently_reported_delimiters_with_a_comma() {
-    for (body, closer) in [("mean(x\n  print(x))", 11), ("x[1\n  q <- x[2]]", 12)] {
-        let code = format!("f <- function(x {{\n  {body}\n}}\nprint(x)\n");
-        assert!(
-            collect(&code)
-                .iter()
-                .any(|d| d.range.start.line == 2 && d.range.start.character + 1 == closer),
-            "{code}"
-        );
+    for (first, second, closer) in [
+        ("mean(x", "print(x))", 11),
+        ("x[1", "q <- x[2]]", 12),
+        ("x[[1", "y <- z]]", 9),
+    ] {
+        for gap in ["", "\n", "  # comment\n"] {
+            let code = format!("f <- function(x {{\n  {first}\n{gap}  {second}\n}}\nprint(x)\n");
+            let row = if gap.is_empty() { 3 } else { 4 };
+            assert!(collect(&code).iter().any(|d| d.range.start.line + 1 == row
+                && d.range.start.character + 1 == closer), "{code}");
+        }
     }
 }
 
@@ -2256,4 +2259,32 @@ fn recovery_does_not_join_independently_reported_delimiters_with_a_comma() {
 fn recovery_keeps_a_body_error_after_an_incomplete_default() {
     let code = "f <- function(x, y = 1 + ) {\n  x <- 1 y <- 2\n  q <- foo(x y)\n}\nif (x) {\n  mean(x\n}\n";
     assert!(collect(code).iter().any(|d| d.range.start.line == 1));
+}
+
+#[test]
+fn recovery_keeps_a_body_fault_before_a_bad_call() {
+    for (prefix, row, column) in [
+        ("f <- function(x {\n  a b", 2, 4),
+        (
+            "f <- function(cb = function(x] { x }) {\n  print(x)\n  1 + 2 y <- z",
+            3,
+            8,
+        ),
+    ] {
+        let code = format!("{prefix}\n  q <- foo(x y)\n}}\nif (x) {{\n  mean(x\n}}\n");
+        assert!(
+            collect(&code)
+                .iter()
+                .any(|d| d.range.start.line + 1 == row && d.range.start.character + 1 == column),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn recovery_keeps_the_opener_across_trivia_before_the_body() {
+    for gap in ["\n\n", " # note\n  # more\n", "\r\n\r\n"] {
+        let code = format!("f <- function(x{gap}{{\n  x\n}}\n");
+        assert_fault_starts(&code, &[(1, 14)]);
+    }
 }

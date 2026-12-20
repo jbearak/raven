@@ -38,22 +38,23 @@ impl Header {
         text.as_bytes()[self.at] == b']' && self.token == ')'
     }
 
-    fn diagnostic(&self, text: &str, position: impl Fn(usize) -> Position) -> Diagnostic {
+    fn diagnostic(
+        &self,
+        text: &str,
+        tokens: &[usize],
+        position: impl Fn(usize) -> Position,
+    ) -> Diagnostic {
         let at = position(self.at);
         if self.replaces(text) {
             return report(Range::new(at, position(self.at + 1)), MISMATCHED_PAREN);
         }
         let start = position(self.open);
-        let line = &text[utf16::line_start_at_byte(text, self.at)..self.at];
+        let index = tokens.partition_point(|&at| at < self.at);
         let message = match self.token {
             ',' => "Missing comma between parameters",
             '0' => "Missing default expression",
-            // A brace immediately below a single-line parameter list
-            // still has an unambiguous opener. For multiline parameters
-            // mark the body boundary, even if the brace is on its own.
-            _ if at.line > start.line + 1 || (at.line != start.line && !line.trim().is_empty()) => {
-                "Missing )"
-            }
+            // Only the parameters count, not trivia before the body.
+            _ if position(before_token(text, tokens, index).len()).line > start.line => "Missing )",
             _ => {
                 let first = text[utf16::line_start_at_byte(text, self.open)..]
                     .lines()
@@ -215,41 +216,64 @@ pub(super) fn confirm(
             return None;
         }
         confirm_remaining(trial, &source, &mut reports, definition?, original)?;
-        // A trial can join a call or subscript to the next statement,
-        // hiding the independently reported extra closer on that line.
-        let first = reports.first()?;
-        let row = first.range.start.line;
-        if original.iter().any(|d| {
-            d.range.start.line == row
-                && (d.message == "Missing )" || d.message.starts_with("Unclosed `[`"))
-        }) && original.iter().any(|d| {
-            d.range.start.line == row + 1
-                && d.message != first.message
-                && matches!(
-                    d.message.as_str(),
-                    "Missing opening `(`" | "Missing opening `[`"
-                )
-        }) {
-            return None;
-        }
     }
     let mut result: Vec<_> = headers
         .iter()
-        .map(|h| h.diagnostic(text, &position))
+        .map(|h| h.diagnostic(text, tokens, &position))
         .collect();
-    // A placeholder operand cannot explain a separate missing closer.
-    if headers.iter().any(|h| h.token == '0') {
-        let mut missing: BTreeSet<_> = original
-            .iter()
-            .filter(|d| d.message == "Missing )")
-            .map(|d| d.range.start.line)
-            .collect();
-        for d in result.iter().chain(&reports) {
-            missing.remove(&d.range.start.line);
+    for &at in &insertions {
+        let pos = position(at);
+        for d in &mut reports {
+            for p in [&mut d.range.start, &mut d.range.end] {
+                if p.line == pos.line && p.character > pos.character {
+                    p.character -= 1;
+                }
+            }
         }
-        if !missing.is_empty() {
+    }
+    let spans: Vec<_> = headers
+        .iter()
+        .map(|h| position(h.open)..=position(h.close))
+        .collect();
+    if !independent.is_empty() {
+        for d in &reports {
+            independent.remove(&d.range.start);
+        }
+        result.extend(
+            original
+                .iter()
+                .filter(|d| {
+                    independent.contains(&d.range.start)
+                        && !spans.iter().any(|span| span.contains(&d.range.start))
+                })
+                .cloned(),
+        );
+    }
+    result.extend(reports);
+    // Compare the final rows, including reports from clean suffixes, before
+    // committing either diagnostics or assignment targets. Header edits
+    // shift columns but never rows. Bound the comparison like the first pass.
+    let mut missing = super::fault_rows(original)?;
+    let mut same_rows = true;
+    for d in &result {
+        same_rows &= missing.remove(&d.range.start.line).is_some();
+    }
+    same_rows &= missing.is_empty();
+    missing.retain(|row, _| {
+        !spans
+            .iter()
+            .any(|s| (s.start().line..=s.end().line).contains(row))
+    });
+    for (row, line) in source.lines().enumerate() {
+        if missing.is_empty() {
+            break;
+        }
+        if missing.remove(&(row as u32)).is_some() && !cascade(trial, row, line, original) {
             return None;
         }
+    }
+    if !missing.is_empty() {
+        return None;
     }
     if let Some((targets, data)) = targets {
         targets.clear();
@@ -263,49 +287,59 @@ pub(super) fn confirm(
     }
     // Keep an existing header report only when it names the same fault
     // at the confirmed delimiter. A body brace can share the header row.
-    if result.iter().all(|header| {
-        original
-            .iter()
-            .any(|d| d.range.start == header.range.start && d.message == header.message)
-    }) && let Some(mut rows) = super::fault_rows(original)
-        && result
-            .iter()
-            .chain(&reports)
-            .all(|d| rows.remove(&d.range.start.line).is_some())
-        && rows.is_empty()
+    if same_rows
+        && result[..headers.len()].iter().all(|header| {
+            original
+                .iter()
+                .any(|d| d.range.start == header.range.start && d.message == header.message)
+        })
     {
         return None;
     }
-    for &at in &insertions {
-        let pos = position(at);
-        for d in &mut reports {
-            for p in [&mut d.range.start, &mut d.range.end] {
-                if p.line == pos.line && p.character > pos.character {
-                    p.character -= 1;
-                }
-            }
-        }
-    }
-    if !independent.is_empty() {
-        for d in &reports {
-            independent.remove(&d.range.start);
-        }
-        let spans: Vec<_> = headers
-            .iter()
-            .map(|h| position(h.open)..=position(h.close))
-            .collect();
-        result.extend(
-            original
-                .iter()
-                .filter(|d| {
-                    independent.contains(&d.range.start)
-                        && !spans.iter().any(|span| span.contains(&d.range.start))
-                })
-                .cloned(),
-        );
-    }
-    result.extend(reports);
     Some(result)
+}
+
+/// A bad header can strand balanced block delimiters or put a missing
+/// token inside a complete expression. Require the trial grammar to
+/// account for the whole line. A sequence can contain juxtaposed
+/// statements (checked only on a clean tree), and a multiline string
+/// can swallow another broken line.
+fn cascade(root: Node, row: usize, line: &str, original: &[Diagnostic]) -> bool {
+    let code = line.trim();
+    let start = tree_sitter::Point::new(row, line.len() - line.trim_start().len());
+    let end = tree_sitter::Point::new(row, start.column + code.len());
+    let Some(node) = root.named_descendant_for_point_range(start, end) else {
+        return false;
+    };
+    if code.starts_with('}') && code.trim_end_matches(['}', ')']).is_empty() {
+        return true;
+    }
+    if !node.has_error() && !node.is_error() {
+        return match node.kind() {
+            "program" | "braced_expression" => {
+                !root.has_error()
+                    && root
+                        .descendant_for_point_range(start, start)
+                        .is_some_and(|first| first.start_position() == start)
+            }
+            "string" | "string_content" => false,
+            _ => true,
+        };
+    }
+    // The trial can still have a separately confirmed fault inside
+    // a block or argument list. Its boundaries are not body statements.
+    if code.ends_with(['{', '(']) {
+        return original
+            .iter()
+            .filter(|d| d.range.start.line as usize == row)
+            .all(|d| d.message.starts_with("Unclosed `"));
+    }
+    // A named argument can end on the line after a confirmed missing
+    // comma. A positional expression here could be a separate statement.
+    node.kind() == "arguments"
+        && node
+            .named_children(&mut node.walk())
+            .any(|n| n.child_by_field_name("name").is_some() && n.end_position().row == row)
 }
 
 /// The first delimiter that cannot close its lexical partner. A missing
@@ -346,7 +380,7 @@ fn confirm_remaining(
     original: &[Diagnostic],
 ) -> Option<()> {
     let Some((open, close)) = conflict(text) else {
-        return confirm_comma(root, text, reports, original);
+        return confirm_comma(root, text, reports);
     };
     let wrong = text.as_bytes()[close];
     if wrong == b'}' {
@@ -476,12 +510,7 @@ fn confirm_call(
 
 /// The parser may mark the last argument before a missing comma or
 /// the first one after it. Try just one boundary, including across CRLF.
-fn confirm_comma(
-    root: Node,
-    text: &str,
-    reports: &mut [Diagnostic],
-    original: &[Diagnostic],
-) -> Option<()> {
+fn confirm_comma(root: Node, text: &str, reports: &mut [Diagnostic]) -> Option<()> {
     if reports.len() != 1 || super::crosses_lines(root, text) {
         return None;
     }
@@ -502,15 +531,7 @@ fn confirm_comma(
     } else {
         error.end_byte()
     };
-    // A comma could join two statements, hiding a separate
-    // missing call delimiter farther down the file.
     let at = position(text, boundary);
-    if original
-        .iter()
-        .any(|d| d.range.start.line > at.line + 1 && d.message == "Missing )")
-    {
-        return None;
-    }
     let mut fixed = text.to_owned();
     fixed.insert(boundary, ',');
     clean(&fixed)?.then_some(())?;
