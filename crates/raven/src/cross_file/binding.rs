@@ -134,10 +134,6 @@ impl RuntimeFunctionScope {
         Self::Lexical
     }
 
-    pub(crate) fn is_function_scoped_at(self, node: Node) -> bool {
-        self.lexical_scope_at(node).is_some()
-    }
-
     fn lexical_scope_at(self, node: Node) -> Option<LexicalScope> {
         match self {
             Self::Lexical => lexical_scope(node),
@@ -147,9 +143,9 @@ impl RuntimeFunctionScope {
     }
 }
 
-/// Runtime scope carried down the metadata walks. Climb once at the walk
-/// root, which can itself be inside a function. Climbing at every call
-/// makes a sum of calls quadratic in its depth.
+/// Runtime scope carried down the metadata and binding walks. Climb once
+/// at the walk root, which can itself be inside a function. Climbing at
+/// every call makes a sum of calls quadratic in its depth.
 ///
 /// Ordinary descent must pass through every function definition. A capture
 /// jumps straight to its evaluated parts, skipping quoted function syntax
@@ -191,18 +187,19 @@ impl WalkFunctionScope {
     }
 
     pub(crate) fn is_function_scoped_at(self, node: Node) -> bool {
+        self.lexical_scope_at(node).is_some()
+    }
+
+    fn lexical_scope_at(self, node: Node) -> Option<LexicalScope> {
         // The lexical climb includes the node itself. An explicit operand
         // that is a function takes its own scope only for its children.
-        let scope = if self.runtime == RuntimeFunctionScope::Lexical
-            && node.kind() == "function_definition"
-        {
-            Some(LexicalScope::of(node))
-        } else {
-            self.enclosing
+        let scope = match self.runtime {
+            RuntimeFunctionScope::Lexical => self.for_children(node).enclosing,
+            RuntimeFunctionScope::Explicit(_) => self.runtime.lexical_scope_at(node),
         };
         #[cfg(test)]
         assert_eq!(scope, self.runtime.lexical_scope_at(node), "{node:?}");
-        scope.is_some()
+        scope
     }
 }
 
@@ -317,6 +314,9 @@ struct BindingCollection<T> {
     /// threading it through every call site. `visit_bindings` sets it before
     /// each node's own records, which run before any descendant is visited.
     source_ordered_visit: bool,
+    /// Syntactic scope for this node's records, including mutation barriers.
+    /// Like `source_ordered_visit`, this is only read before descending.
+    visit_scope: Option<LexicalScope>,
 }
 
 impl<T> Default for BindingCollection<T> {
@@ -326,7 +326,23 @@ impl<T> Default for BindingCollection<T> {
             immediate_generation: 0,
             bare_read_lines_trusted: false,
             source_ordered_visit: false,
+            visit_scope: None,
         }
+    }
+}
+
+impl<T> BindingCollection<T> {
+    /// Records use the visited node or a parameter, iterator or loop body
+    /// within its scope. A loop body can itself be a function definition.
+    fn lexical_scope_at(&self, node: Node) -> Option<LexicalScope> {
+        let scope = if node.kind() == "function_definition" {
+            Some(LexicalScope::of(node))
+        } else {
+            self.visit_scope
+        };
+        #[cfg(test)]
+        assert_eq!(scope, lexical_scope(node), "{node:?}");
+        scope
     }
 }
 
@@ -383,7 +399,7 @@ pub(crate) fn collect_bindings_with_checkpoints<'tree, T>(
             current_frame_kills_are_definite: true,
             proven_immediate_capture_root: false,
             evaluation_frame: CaptureEvaluationFrame::Caller,
-            runtime_function_scope: RuntimeFunctionScope::Lexical,
+            runtime_function_scope: WalkFunctionScope::starting_at(root),
             known_immediate_context: false,
             eager_assignment_value_root: false,
             source_ordered: false,
@@ -568,7 +584,7 @@ struct BindingVisitState {
     current_frame_kills_are_definite: bool,
     proven_immediate_capture_root: bool,
     evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    runtime_function_scope: WalkFunctionScope,
     /// Cached classification for this node. Child classifications are derived
     /// during descent instead of repeatedly walking ancestors.
     known_immediate_context: bool,
@@ -589,6 +605,10 @@ impl BindingVisitState {
     }
 }
 
+/// Carry both the runtime scope and the syntax used for shadow offsets.
+/// Recomputing either from the root for each assignment or mutation makes
+/// nested assignments quadratic. Record this node's effects before children
+/// overwrite the collection's current scope.
 fn visit_bindings<'tree, T>(
     node: Node<'tree>,
     content: &str,
@@ -598,6 +618,14 @@ fn visit_bindings<'tree, T>(
     visited_effect_nodes: &mut HashSet<Node<'tree>>,
     state: BindingVisitState,
 ) {
+    let child_scope = state.runtime_function_scope.for_children(node);
+    collection.visit_scope = child_scope.enclosing;
+    #[cfg(test)]
+    {
+        assert_eq!(collection.visit_scope, lexical_scope(node), "{node:?}");
+        // Exercise the runtime scope assertion even on nodes with no effects.
+        let _ = state.runtime_function_scope.lexical_scope_at(node);
+    }
     // Conservative capture traversal unions syntax reachable through multiple
     // runtime branches. A mutation node reached by both branches is still one
     // syntactic binding site: count it once while allowing each branch to expose
@@ -632,14 +660,15 @@ fn visit_bindings<'tree, T>(
                 // edge from the reversed timeline.
                 invalidate_persistent_unknown_mutation(collection, node);
             }
-            let captured_runtime_scope = state
+            let captured_scope = state
                 .runtime_function_scope
                 .for_evaluated_capture_part(node);
-            visit_evaluated_capture_parts_for_invalidation(
+            visit_evaluated_capture_parts_with_policy(
                 node,
                 content,
                 capture,
-                &mut |evaluated, relative_frame, _role, evaluated_kills_are_definite| {
+                CaptureTraversalPolicy::ConservativeInvalidation,
+                &mut |evaluated, relative_frame, _role, definite, quoted_scope| {
                     let evaluated_frame = relative_frame.relative_to(state.evaluation_frame);
                     visit_bindings(
                         evaluated,
@@ -651,10 +680,13 @@ fn visit_bindings<'tree, T>(
                         BindingVisitState {
                             current_frame_kills_are_definite: state
                                 .current_frame_kills_are_definite
-                                && evaluated_kills_are_definite,
+                                && definite,
                             proven_immediate_capture_root: capture_is_immediate,
                             evaluation_frame: evaluated_frame,
-                            runtime_function_scope: captured_runtime_scope,
+                            runtime_function_scope: WalkFunctionScope {
+                                enclosing: quoted_scope.or(captured_scope.enclosing),
+                                ..captured_scope
+                            },
                             known_immediate_context: false,
                             eager_assignment_value_root: false,
                             source_ordered: false,
@@ -774,11 +806,7 @@ fn visit_bindings<'tree, T>(
                 } else {
                     state.evaluation_frame
                 },
-                runtime_function_scope: if enters_function_execution {
-                    state.runtime_function_scope.enter_function()
-                } else {
-                    state.runtime_function_scope
-                },
+                runtime_function_scope: child_scope,
                 known_immediate_context,
                 eager_assignment_value_root,
                 source_ordered,
@@ -809,14 +837,14 @@ fn bump_at<'m, T>(
     name: &str,
     node: Node,
 ) -> &'m mut Binding<T> {
-    bump_at_in_scope(collection, name, node, lexical_scope(node))
+    bump_at_in_scope(collection, name, node, collection.lexical_scope_at(node))
 }
 
 fn bump_at_in_runtime_scope<'m, T>(
     collection: &'m mut BindingCollection<T>,
     name: &str,
     node: Node,
-    runtime_function_scope: RuntimeFunctionScope,
+    runtime_function_scope: WalkFunctionScope,
 ) -> &'m mut Binding<T> {
     bump_at_in_scope(
         collection,
@@ -2069,7 +2097,7 @@ fn record_removal<T>(
     call: Node,
     current_frame_kill: bool,
     current_frame_kills_are_definite: bool,
-    runtime_function_scope: RuntimeFunctionScope,
+    runtime_function_scope: WalkFunctionScope,
 ) {
     let scope = runtime_function_scope.lexical_scope_at(call);
     if current_frame_kill && current_frame_kills_are_definite {
@@ -2582,13 +2610,13 @@ fn invalidate_unknown_mutation_in_context<T>(
 }
 
 fn invalidate_persistent_unknown_mutation<T>(collection: &mut BindingCollection<T>, node: Node) {
-    bump_at(collection, UNKNOWN_BINDING_KEY, node);
+    let scope = collection.lexical_scope_at(node);
+    bump_at_in_scope(collection, UNKNOWN_BINDING_KEY, node, scope);
     // Keep helper uncertainty after the all-candidates sentinel is consumed.
     // Lexical alias queries retain this event's syntactic scope; helper trust
     // itself remains deliberately file-wide and persistent.
-    let scope = lexical_scope(node);
     let offset = node.start_byte();
-    let helper = bump_at(collection, UNKNOWN_HELPER_BINDING_KEY, node);
+    let helper = bump_at_in_scope(collection, UNKNOWN_HELPER_BINDING_KEY, node, scope);
     helper.persistent_uncertainty = true;
     helper
         .earliest_persistent_shadow_by_scope
@@ -2606,7 +2634,7 @@ fn mark_unknown_loaded_binding_in_scope<T>(
 }
 
 fn mark_unknown_named_binding<T>(collection: &mut BindingCollection<T>, node: Node) {
-    mark_unknown_named_binding_in_scope(collection, node, lexical_scope(node));
+    mark_unknown_named_binding_in_scope(collection, node, collection.lexical_scope_at(node));
 }
 
 fn mark_unknown_named_binding_in_scope<T>(
@@ -2808,7 +2836,7 @@ pub(crate) fn visit_evaluated_capture_parts<'tree>(
         content,
         kind,
         CaptureTraversalPolicy::PositiveResults,
-        &mut |node, frame, role, _| visit(node, frame, role),
+        &mut |node, frame, role, _, _| visit(node, frame, role),
     );
 }
 
@@ -2909,7 +2937,7 @@ fn capture_order_has_source_inversion<'tree>(
         content,
         kind,
         policy,
-        &mut |root, relative_frame, role, _kills_are_definite| {
+        &mut |root, relative_frame, role, _kills_are_definite, _| {
             let frame = relative_frame.relative_to(parent_frame);
             if frame.is_caller_or_global() {
                 if role != CaptureEvaluationRole::SpliceControl
@@ -3043,16 +3071,26 @@ pub(crate) fn visit_evaluated_capture_parts_for_invalidation<'tree>(
         content,
         kind,
         CaptureTraversalPolicy::ConservativeInvalidation,
-        visit,
+        &mut |node, frame, role, definite, _| visit(node, frame, role, definite),
     );
 }
 
+/// The final callback argument is the innermost quoted function between the
+/// wrapper and the operand. It affects syntactic binding records only. Carry
+/// it while finding operands so a long sum of unquotes shares one descent.
+/// Controls are direct arguments of the wrapper, even when forced mid-walk.
 fn visit_evaluated_capture_parts_with_policy<'tree>(
     call: Node<'tree>,
     content: &str,
     kind: CapturingCallKind,
     policy: CaptureTraversalPolicy,
-    visit: &mut impl FnMut(Node<'tree>, CaptureEvaluationFrame, CaptureEvaluationRole, bool),
+    visit: &mut impl FnMut(
+        Node<'tree>,
+        CaptureEvaluationFrame,
+        CaptureEvaluationRole,
+        bool,
+        Option<LexicalScope>,
+    ),
 ) {
     let Some(arguments) = call.child_by_field_name("arguments") else {
         return;
@@ -3070,6 +3108,7 @@ fn visit_evaluated_capture_parts_with_policy<'tree>(
                             CaptureEvaluationFrame::Caller,
                             CaptureEvaluationRole::OtherControl,
                             false,
+                            None,
                         )
                     });
                 }
@@ -3081,6 +3120,7 @@ fn visit_evaluated_capture_parts_with_policy<'tree>(
                     CaptureEvaluationFrame::Caller,
                     CaptureEvaluationRole::EnvironmentControl,
                     true,
+                    None,
                 );
             }
         }
@@ -3105,6 +3145,7 @@ fn visit_evaluated_capture_parts_with_policy<'tree>(
                             CaptureEvaluationFrame::Caller,
                             CaptureEvaluationRole::OtherControl,
                             false,
+                            None,
                         )
                     });
                 }
@@ -3141,6 +3182,7 @@ fn visit_evaluated_capture_parts_with_policy<'tree>(
                     CaptureEvaluationFrame::Caller,
                     CaptureEvaluationRole::EnvironmentControl,
                     true,
+                    None,
                 );
             }
             if let Some(CallActual::Value(expr)) = matched[0] {
@@ -3160,6 +3202,7 @@ fn visit_evaluated_capture_parts_with_policy<'tree>(
                         dot_dot_mode,
                         policy,
                         operand_frame,
+                        quoted_scope: None,
                         vector_helpers: BquoteVectorHelperTrust {
                             bare_c: bare_c_trusted,
                             bare_list: bare_list_trusted,
@@ -3173,12 +3216,13 @@ fn visit_evaluated_capture_parts_with_policy<'tree>(
             }
         }
         CapturingCallKind::Tidy(kind) => {
-            visit_tidy_capture_parts(arguments, content, kind, &mut |node| {
+            visit_tidy_capture_parts(arguments, content, kind, &mut |node, quoted_scope| {
                 visit(
                     node,
                     CaptureEvaluationFrame::Caller,
                     CaptureEvaluationRole::OtherControl,
                     true,
+                    quoted_scope,
                 )
             });
         }
@@ -3225,6 +3269,7 @@ struct BquoteTraversalContext {
     dot_dot_mode: BquoteDotDotMode,
     policy: CaptureTraversalPolicy,
     operand_frame: CaptureEvaluationFrame,
+    quoted_scope: Option<LexicalScope>,
     vector_helpers: BquoteVectorHelperTrust,
 }
 
@@ -3528,11 +3573,17 @@ fn complete_call_argument_values(arguments: Node) -> Option<Vec<Node>> {
 fn visit_bquote_splices<'tree>(
     node: Node<'tree>,
     content: &str,
-    context: BquoteTraversalContext,
+    mut context: BquoteTraversalContext,
     splice_value: Option<Node<'tree>>,
     inside_call: bool,
     state: &mut BquoteTraversalState,
-    visit: &mut impl FnMut(Node<'tree>, CaptureEvaluationFrame, CaptureEvaluationRole, bool),
+    visit: &mut impl FnMut(
+        Node<'tree>,
+        CaptureEvaluationFrame,
+        CaptureEvaluationRole,
+        bool,
+        Option<LexicalScope>,
+    ),
 ) -> BquoteTraversalOutcome {
     let dot_dot_mode = context.dot_dot_mode;
     if node.kind() == "call"
@@ -3550,6 +3601,7 @@ fn visit_bquote_splices<'tree>(
                 context.operand_frame,
                 CaptureEvaluationRole::Operand,
                 state.current_frame_kills_are_definite,
+                context.quoted_scope,
             );
             return BquoteTraversalOutcome::Complete;
         }
@@ -3576,6 +3628,7 @@ fn visit_bquote_splices<'tree>(
                         context.operand_frame,
                         CaptureEvaluationRole::Operand,
                         state.current_frame_kills_are_definite,
+                        context.quoted_scope,
                     );
                     return BquoteTraversalOutcome::Complete;
                 }
@@ -3592,6 +3645,7 @@ fn visit_bquote_splices<'tree>(
                                 context.operand_frame,
                                 CaptureEvaluationRole::Operand,
                                 false,
+                                context.quoted_scope,
                             );
                         }
                     }
@@ -3620,6 +3674,9 @@ fn visit_bquote_splices<'tree>(
         return visit_bquote_call_elements(&elements, content, context, splice_value, state, visit);
     }
 
+    if node.kind() == "function_definition" {
+        context.quoted_scope = Some(LexicalScope::of(node));
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         let outcome = visit_bquote_splices(
@@ -3652,7 +3709,13 @@ fn visit_bquote_call_elements<'tree>(
     context: BquoteTraversalContext,
     splice_value: Option<Node<'tree>>,
     state: &mut BquoteTraversalState,
-    visit: &mut impl FnMut(Node<'tree>, CaptureEvaluationFrame, CaptureEvaluationRole, bool),
+    visit: &mut impl FnMut(
+        Node<'tree>,
+        CaptureEvaluationFrame,
+        CaptureEvaluationRole,
+        bool,
+        Option<LexicalScope>,
+    ),
 ) -> BquoteTraversalOutcome {
     let BquoteTraversalContext {
         dot_dot_mode,
@@ -3692,6 +3755,7 @@ fn visit_bquote_call_elements<'tree>(
                 context.operand_frame,
                 CaptureEvaluationRole::Operand,
                 state.current_frame_kills_are_definite,
+                context.quoted_scope,
             );
             if matches!(
                 dot_dot_mode,
@@ -3818,7 +3882,13 @@ fn visit_bquote_actuals_as_ordinary_call<'tree>(
     context: BquoteTraversalContext,
     splice_value: Option<Node<'tree>>,
     state: &mut BquoteTraversalState,
-    visit: &mut impl FnMut(Node<'tree>, CaptureEvaluationFrame, CaptureEvaluationRole, bool),
+    visit: &mut impl FnMut(
+        Node<'tree>,
+        CaptureEvaluationFrame,
+        CaptureEvaluationRole,
+        bool,
+        Option<LexicalScope>,
+    ),
 ) {
     let Some(arguments) = call.child_by_field_name("arguments") else {
         return;
@@ -3854,7 +3924,13 @@ fn visit_bquote_actuals_as_ordinary_call<'tree>(
 fn force_bquote_splice<'tree>(
     splice_value: Option<Node<'tree>>,
     state: &mut BquoteTraversalState,
-    visit: &mut impl FnMut(Node<'tree>, CaptureEvaluationFrame, CaptureEvaluationRole, bool),
+    visit: &mut impl FnMut(
+        Node<'tree>,
+        CaptureEvaluationFrame,
+        CaptureEvaluationRole,
+        bool,
+        Option<LexicalScope>,
+    ),
 ) {
     if state.splice_forced {
         return;
@@ -3867,6 +3943,7 @@ fn force_bquote_splice<'tree>(
             CaptureEvaluationFrame::Caller,
             CaptureEvaluationRole::SpliceControl,
             true,
+            None,
         );
     }
 }
@@ -3875,7 +3952,7 @@ fn visit_tidy_capture_parts<'tree>(
     arguments: Node<'tree>,
     content: &str,
     kind: TidyCaptureKind,
-    visit: &mut impl FnMut(Node<'tree>),
+    visit: &mut impl FnMut(Node<'tree>, Option<LexicalScope>),
 ) {
     let singular_formal = match kind {
         TidyCaptureKind::Expr | TidyCaptureKind::Quo => Some("expr"),
@@ -3895,7 +3972,7 @@ fn visit_tidy_capture_parts<'tree>(
             return;
         };
         if let Some(CallActual::Value(captured)) = matched[0] {
-            visit_tidy_splices(captured, content, visit);
+            visit_tidy_splices(captured, content, None, visit);
         }
         return;
     }
@@ -3923,10 +4000,10 @@ fn visit_tidy_capture_parts<'tree>(
     // These helpers force their control formals while setting up dots capture;
     // the expressions in `...` remain captured except for `!!`/`!!!` operands.
     for control in control_values.into_iter().flatten() {
-        visit(control);
+        visit(control, None);
     }
     for value in captured {
-        visit_tidy_splices(value, content, visit);
+        visit_tidy_splices(value, content, None, visit);
     }
 }
 
@@ -3967,15 +4044,19 @@ fn split_tidy_variadic_arguments<'tree>(
 fn visit_tidy_splices<'tree>(
     node: Node<'tree>,
     content: &str,
-    visit: &mut impl FnMut(Node<'tree>),
+    mut quoted_scope: Option<LexicalScope>,
+    visit: &mut impl FnMut(Node<'tree>, Option<LexicalScope>),
 ) {
     if let Some(operand) = tidy_unquote_operand(node, content) {
-        visit(operand);
+        visit(operand, quoted_scope);
         return;
+    }
+    if node.kind() == "function_definition" {
+        quoted_scope = Some(LexicalScope::of(node));
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit_tidy_splices(child, content, visit);
+        visit_tidy_splices(child, content, quoted_scope, visit);
     }
 }
 
@@ -4805,6 +4886,38 @@ mod tests {
             .into_keys()
             .filter(|name| !name.starts_with('\0'))
             .collect()
+    }
+
+    #[test]
+    fn function_valued_for_body_scopes_the_mutation_barrier() {
+        let code = "for (i in 1) function(x) x";
+        let tree = parse_r(code);
+        let bindings = collect_bindings(tree.root_node(), code, |_| Some(()));
+        let body = tree
+            .root_node()
+            .named_child(0)
+            .unwrap()
+            .child_by_field_name("body")
+            .unwrap();
+        assert_eq!(
+            bindings[UNKNOWN_HELPER_BINDING_KEY].shadow_offsets_by_scope
+                [&Some(LexicalScope::of(body))],
+            [body.start_byte()]
+        );
+    }
+
+    #[test]
+    fn unquotes_carry_quoted_function_scope_only_within_the_function() {
+        for code in [
+            "base::bquote(list(function() .(a <- 1), .(b <- 2)))",
+            "rlang::expr(list(function() !!(a <- 1), !!(b <- 2)))",
+            "base::bquote(list(g(function() ..(a <- list(1))), .(b <- 2)), splice = TRUE)",
+            "base::bquote(list(g(function() ..(a <- list(1))), .(b <- 2)), splice = s)",
+        ] {
+            // collect_bindings checks both scopes against the ancestor walk.
+            let names = binding_names(code);
+            assert!(names.contains("a") && names.contains("b"), "{code}");
+        }
     }
 
     #[test]
