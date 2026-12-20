@@ -231,6 +231,23 @@ fn syntax_errors_still_exit_0() {
 }
 
 #[test]
+fn unterminated_strings_at_multibyte_eof_report_syntax_errors() {
+    let (_tmp, ws) = workspace();
+    for source in ["x <- \"a😀", "x <- 'é", "x <- \"界", "r\"(é"] {
+        write(&ws, "broken.R", source.as_bytes());
+        let output = parse_in(&ws, &["broken.R"]);
+        assert_eq!(output.status.code(), Some(0), "{source}: {output:?}");
+        let docs = documents(&output);
+        let errors = docs[0]["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        assert_eq!(errors[0]["code"], "syntax-error");
+        assert_eq!(errors[0]["message"], "Unclosed string literal");
+        let last = docs[0]["statements"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["expression"]["kind"], "unparsed");
+    }
+}
+
+#[test]
 fn usage_errors_exit_1_and_operator_errors_exit_2() {
     let (tmp, ws) = workspace();
     write(&ws, "a.R", b"a <- 1\n");
