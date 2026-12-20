@@ -17847,6 +17847,121 @@ mod syntax_error_range_tests {
     }
 
     #[test]
+    fn recovery_deletes_an_extra_closer_in_a_nested_block() {
+        let code = "make <- function() {\n  function(x, n = 1 {\n    lapply(x, function(v) {\n      print(v))\n    })\n  }\n}\n";
+        assert_fault_starts(code, &[(2, 11), (4, 15)]);
+        assert!(
+            collect(code)
+                .iter()
+                .any(|d| d.message == "Missing opening `(`")
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_a_chained_comparison_after_a_multiline_default() {
+        let code = "f <- function(x,\n  y = list() {\n  1 < x < 3\n}\n";
+        assert_fault_starts(code, &[(1, 14), (3, 9)]);
+    }
+
+    #[test]
+    fn recovery_corrects_a_nested_parameter_closer() {
+        let code = "f <- function(x, g = function(x] { x }) {\n  for (i in x) {\n    if (is.numeric(i)) print(i)\n    else message(\"skip\")\n  }\n  x\n}\n";
+        assert_fault_starts(code, &[(1, 32)]);
+        assert!(collect(code)[0].message.starts_with("Mismatched brackets"));
+    }
+
+    const HEADER_BODY: &str = "{\n  z <- 1\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
+
+    #[test]
+    fn recovery_confirms_two_broken_headers() {
+        let code = format!("f <- function(x, y {HEADER_BODY}\ng <- function(x, w {HEADER_BODY}");
+        assert_fault_starts(&code, &[(1, 14), (9, 14)]);
+    }
+
+    #[test]
+    fn recovery_confirms_a_multiline_header_and_a_second_header() {
+        let code = format!(
+            "f <- function(x,\n              y = 2 {HEADER_BODY}\ng <- function(x, w {HEADER_BODY}"
+        );
+        assert_fault_starts(&code, &[(1, 14), (10, 14)]);
+    }
+
+    #[test]
+    fn recovery_confirms_a_callback_header_and_a_second_header() {
+        let code = format!(
+            "out <- lapply(xs, function(x {{\n  if (x) {{\n    1\n  }}\n}})\ng <- function(x, w {HEADER_BODY}"
+        );
+        assert_fault_starts(&code, &[(1, 27), (6, 14)]);
+    }
+
+    #[test]
+    fn recovery_confirms_an_extra_closer_after_two_headers() {
+        let code = format!(
+            "f <- function(x, y {HEADER_BODY}\ng <- function(x, w {{\n  z <- 1\n  if (is.null(x))) {{\n    return(NULL)\n  }}\n  x\n}}\n"
+        );
+        assert_fault_starts(&code, &[(1, 14), (9, 14), (11, 18)]);
+    }
+
+    #[test]
+    fn recovery_distinguishes_nested_broken_headers() {
+        let code = "f <- function(x,\n  g = function(y { y },\n  z = list() {\n  g(x)\n}\n";
+        assert_fault_starts(code, &[(1, 14), (2, 15)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_report_at_a_multiline_body_boundary() {
+        let code = "f <- function(x,\n  y = list() {\n  if (x) 1\n  else 2\n  a b\n}\n";
+        assert_fault_starts(code, &[(2, 14), (5, 5)]);
+    }
+
+    #[test]
+    fn recovery_confirms_a_missing_call_closer_at_line_end() {
+        let code = r#"setMethod("scale_by", "Circle", function(shape, factor = 1, ... {
+  shape@r <- shape@r * factor
+  validObject(shape)
+  shape
+})
+
+setMethod("show", "Shape", function(object) {
+  cat("<", class(object), "> ", object@name, "\n", sep = "")
+  cat("  area:", format(area(object, digits = 3), "\n")
+  invisible(object)
+})
+"#;
+        assert_fault_starts(code, &[(1, 41), (9, 56)]);
+    }
+
+    #[test]
+    fn recovery_prefers_the_boundary_before_an_argument_followed_by_a_comma() {
+        let code = "f <- function(x, y {\n  z <- foo(\n    mean(x)\n    x\n    , c = 3)\n  z\n}\n";
+        assert_fault_starts(code, &[(1, 14), (3, 12)]);
+    }
+
+    #[test]
+    fn recovery_skips_comments_after_a_default_equals() {
+        let code = format!(
+            "g0 <- function(a = # compute default\n  {{ 1 }}) {{ a }}\ng1 <- function(a = # compute default\n  {{ 1 }}) {{ a }}\nf <- function(x, y {HEADER_BODY}"
+        );
+        assert_fault_starts(&code, &[(5, 14)]);
+    }
+
+    #[test]
+    fn recovery_skips_comments_after_else_in_a_default() {
+        let code = format!(
+            "g0 <- function(a = if (TRUE) {{ 1 }} else # fallback\n  {{ 2 }}) {{ a }}\ng1 <- function(a = if (TRUE) {{ 1 }} else # fallback\n  {{ 2 }}) {{ a }}\nf <- function(x, y {HEADER_BODY}"
+        );
+        assert_fault_starts(&code, &[(5, 14)]);
+    }
+
+    #[test]
+    fn recovery_skips_multiple_braced_operands_in_defaults() {
+        let code = format!(
+            "g <- function(a, b = 1 + {{2}}, c = -{{3}}) {{\n  a\n}}\nh <- function(x, y {HEADER_BODY}"
+        );
+        assert_fault_starts(&code, &[(4, 14)]);
+    }
+
+    #[test]
     fn recovery_maps_a_body_fault_on_the_header_line() {
         let code = "f <- function(x, y { z <- foo(1 2)\n}\n";
         assert_fault_starts(code, &[(1, 14), (1, 31)]);

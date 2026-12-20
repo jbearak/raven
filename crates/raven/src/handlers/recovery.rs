@@ -41,35 +41,28 @@ pub(super) fn reparse_tails(
         diagnostics.push(mismatch);
         return;
     }
-    for (opener, brace) in broken_headers(text, &tokens) {
+    let headers = broken_headers(text, &tokens);
+    // Two individual repairs and one joint repair share this budget
+    // with their confirmation parses, including the line-end fallback.
+    let mut parses = 6;
+    // Either candidate may be a legal block in a default. Only try both
+    // together if neither edit alone explains the recovery.
+    for edits in headers
+        .iter()
+        .map(std::slice::from_ref)
+        .chain((headers.len() == 2).then_some(headers.as_slice()))
+    {
         let Some(mut repaired) =
-            confirm_header(root, text, opener, brace, position(brace), &mut targets)
+            confirm_headers(root, text, edits, position, &mut parses, &mut targets)
         else {
             continue;
         };
-        let start = position(opener);
-        // Preserve the original opener range when the delimiter
-        // scan found it, including its same-line tie breaking.
-        let message = "Unclosed `(`: missing matching `)`";
-        let report = diagnostics
+        let mut reports: Vec<_> = edits
             .iter()
-            .find(|d| d.range.start == start && d.message == message)
-            .cloned()
-            .unwrap_or_else(|| {
-                let line = text[starts[start.line as usize]..]
-                    .lines()
-                    .next()
-                    .unwrap_or("");
-                let end = Position::new(start.line, super::end_of_meaningful_content(line))
-                    .min(position(brace));
-                Diagnostic {
-                    message: message.to_owned(),
-                    ..super::recovery_diagnostic(Range::new(start, end))
-                }
-            });
-        diagnostics.clear();
-        diagnostics.push(report);
-        diagnostics.append(&mut repaired);
+            .map(|header| header.report(text, position, diagnostics))
+            .collect();
+        reports.append(&mut repaired);
+        *diagnostics = reports;
         return;
     }
     // A call missing its closing paren can absorb the following line
@@ -317,17 +310,85 @@ fn function_paren(text: &str, at: usize) -> bool {
     prefix.trim_end().ends_with('\\') || follows_keyword(prefix, "function")
 }
 
+struct Header {
+    opener: usize,
+    /// Insert before a body brace, or replace a wrong parameter closer.
+    at: usize,
+}
+
+impl Header {
+    fn report(
+        &self,
+        text: &str,
+        position: impl Fn(usize) -> Position,
+        diagnostics: &[Diagnostic],
+    ) -> Diagnostic {
+        let at = position(self.at);
+        if text.as_bytes()[self.at] == b']' {
+            return Diagnostic {
+                message: "Mismatched brackets: `(` opened here; close with `)` not `]`.".to_owned(),
+                ..super::recovery_diagnostic(Range::new(at, position(self.at + 1)))
+            };
+        }
+        // Keep the delimiter scan's range, including its same-line tie breaking.
+        let start = position(self.opener);
+        let message = "Unclosed `(`: missing matching `)`";
+        if let Some(report) = diagnostics
+            .iter()
+            .find(|d| d.range.start == start && d.message == message)
+        {
+            return report.clone();
+        }
+        // Keep a report on the last parameter's line if the parser flagged
+        // the brace there. A brace on its own line is outside the header.
+        if at.line != start.line
+            && !text[utf16::line_start_at_byte(text, self.at)..self.at]
+                .trim()
+                .is_empty()
+            && diagnostics.iter().any(|d| d.range.start == at)
+        {
+            return Diagnostic {
+                message: "Missing )".to_owned(),
+                ..super::recovery_diagnostic(Range::new(at, at))
+            };
+        }
+        let line = text[utf16::line_start_at_byte(text, self.opener)..]
+            .lines()
+            .next()
+            .unwrap_or("");
+        let end = Position::new(start.line, super::end_of_meaningful_content(line)).min(at);
+        Diagnostic {
+            message: message.to_owned(),
+            ..super::recovery_diagnostic(Range::new(start, end))
+        }
+    }
+}
+
+/// Skip comments using the scanner's offsets so a hash inside a quoted
+/// default never hides the end of the expression.
+fn before_block<'a>(text: &'a str, tokens: &[usize], brace: usize) -> &'a str {
+    let mut prefix = text[..brace].trim_end();
+    for &at in tokens.iter().rev() {
+        match text.as_bytes()[at] {
+            b'\n' if at >= prefix.len() => {}
+            b'#' if !prefix[at..].contains('\n') => prefix = text[..at].trim_end(),
+            _ => break,
+        }
+    }
+    prefix
+}
+
 /// Look for a body opening directly in a parameter list. Skip blocks
 /// belonging to defaults, including function and conditional bodies.
 /// A call like `list()` can itself finish the final default. Keep a
 /// second candidate in case the first block was part of an expression.
-fn broken_headers(text: &str, tokens: &[usize]) -> Vec<(usize, usize)> {
+fn broken_headers(text: &str, tokens: &[usize]) -> Vec<Header> {
     let bytes = text.as_bytes();
     let mut open = Vec::new();
     let mut candidates = Vec::new();
     let mut body_after = None;
     let mut depth = 0usize;
-    for &at in tokens {
+    for (index, &at) in tokens.iter().enumerate() {
         match bytes[at] {
             b'{' => {
                 depth += 1;
@@ -335,11 +396,15 @@ fn broken_headers(text: &str, tokens: &[usize]) -> Vec<(usize, usize)> {
                     && let Some(&paren) = open.last()
                     && bytes[paren] == b'('
                     && function_paren(text, paren)
-                    && !text[paren..at].trim_end().ends_with('=')
-                    && !follows_keyword(&text[..at], "else")
+                    && let prefix = before_block(text, &tokens[..index], at)
+                    && !ends_with_operator(prefix)
+                    && !follows_keyword(prefix, "else")
                     && !body_after.is_some_and(|end| only_trivia(&text[end..at]))
                 {
-                    candidates.push((paren, at));
+                    // The next broken header can enclose this one when
+                    // the inner function is itself a parameter default.
+                    open.pop();
+                    candidates.push(Header { opener: paren, at });
                 }
                 open.push(at);
             }
@@ -353,10 +418,15 @@ fn broken_headers(text: &str, tokens: &[usize]) -> Vec<(usize, usize)> {
                     depth = next;
                 }
                 body_after = open.pop().and_then(|start| {
-                    (bytes[at] == b')'
-                        && bytes[start] == b'('
-                        && (function_paren(text, start) || follows_keyword(&text[..start], "if")))
-                    .then_some(at + 1)
+                    if bytes[start] != b'(' {
+                        return None;
+                    }
+                    let function = function_paren(text, start);
+                    if function && bytes[at] == b']' && candidates.len() < 2 {
+                        candidates.push(Header { opener: start, at });
+                    }
+                    (bytes[at] == b')' && (function || follows_keyword(&text[..start], "if")))
+                        .then_some(at + 1)
                 });
             }
             _ => {}
@@ -392,45 +462,70 @@ fn fault_rows(root: tree_sitter::Node) -> (usize, usize) {
 /// balanced brackets throughout the body. Check that the insertion closes
 /// this parameter list. An independently verified second edit can
 /// explain even a tie in fault counts, as when two errors balance.
-fn confirm_header(
+fn confirm_headers(
     original: tree_sitter::Node,
     text: &str,
-    opener: usize,
-    brace: usize,
-    inserted: Position,
+    edits: &[Header],
+    position: impl Fn(usize) -> Position,
+    parses: &mut usize,
     targets: &mut Option<(&mut Vec<Diagnostic>, bool)>,
 ) -> Option<Vec<Diagnostic>> {
+    *parses = parses.checked_sub(1)?;
     let mut repaired = text.to_owned();
-    repaired.insert(brace, ')');
+    let mut inserted = Vec::new();
+    for &Header { at, .. } in edits {
+        let byte = at + inserted.len();
+        if text.as_bytes()[at] == b']' {
+            repaired.replace_range(byte..byte + 1, ")");
+        } else {
+            repaired.insert(byte, ')');
+            inserted.push(at);
+        }
+    }
     let tree = parser_pool::parse_r(&repaired).ok()?;
     let root = tree.root_node();
-    let params = root.named_descendant_for_byte_range(opener, brace + 1)?;
-    if params.kind() != "parameters" || params.has_error() {
-        return None;
+    for &Header { opener, at } in edits {
+        let offset = |byte| byte + inserted.partition_point(|&i| i < byte);
+        let range = offset(opener)..offset(at) + 1;
+        let params = root.named_descendant_for_byte_range(range.start, range.end)?;
+        if params.kind() != "parameters" || params.has_error() || params.byte_range() != range {
+            return None;
+        }
     }
     let restore = |reports: &mut [Diagnostic]| {
-        for d in reports {
-            for p in [&mut d.range.start, &mut d.range.end] {
-                if p.line == inserted.line && p.character > inserted.character {
-                    p.character -= 1;
+        // Undo insertions from left to right in original coordinates.
+        for &at in &inserted {
+            let pos = position(at);
+            for d in &mut *reports {
+                for p in [&mut d.range.start, &mut d.range.end] {
+                    if p.line == pos.line && p.character > pos.character {
+                        p.character -= 1;
+                    }
                 }
             }
         }
     };
     let mut reports = super::syntax_in_tree(root, &repaired);
     if let Some(report) = reports.first_mut() {
-        if confirm_second_fault(root, &repaired, report) {
+        // Replacing a parameter closer requires a clean parse.
+        if inserted.len() != edits.len() {
+            return None;
+        }
+        if confirm_remaining_fault(root, &repaired, report, parses) {
             // Even an extra closer can strand the real block closer.
             reports.truncate(1);
         } else {
             // Without independent confirmation, require a localized
             // improvement. A multiline default may itself lack a closer.
+            let [edit] = edits else {
+                return None;
+            };
             let remaining = fault_rows(root);
-            let header = text[opener..brace].trim_end();
+            let header = text[edit.opener..edit.at].trim_end();
             if reports.len() > 1
                 || remaining.0 > 1
                 || remaining >= fault_rows(original)
-                || (header.ends_with(')') && header.contains('\n'))
+                || (root.has_error() && header.ends_with(')') && header.contains('\n'))
                 || crosses_lines(root, &repaired)
             {
                 return None;
@@ -451,7 +546,19 @@ fn confirm_header(
 /// Verify a single additional repair, without starting suffix recovery
 /// recursively. A missing comma may be reported on the next argument,
 /// or at the start of a multiline argument instead of its end.
-fn confirm_second_fault(root: tree_sitter::Node, text: &str, report: &mut Diagnostic) -> bool {
+fn confirm_remaining_fault(
+    root: tree_sitter::Node,
+    text: &str,
+    report: &mut Diagnostic,
+    parses: &mut usize,
+) -> bool {
+    let mut confirms = |fixed: &str| {
+        if *parses == 0 {
+            return false;
+        }
+        *parses -= 1;
+        clean_parse(fixed).is_some()
+    };
     let line_start = text
         .split_inclusive('\n')
         .take(report.range.start.line as usize)
@@ -462,13 +569,16 @@ fn confirm_second_fault(root: tree_sitter::Node, text: &str, report: &mut Diagno
     if let Some(&wrong @ (b')' | b']')) = line.as_bytes().get(at) {
         let mut fixed = text.to_owned();
         let byte = line_start + at;
-        let mismatch = report.message.starts_with("Mismatched brackets");
+        // The scan requires balanced braces. A closer against a block
+        // is extra, whereas a call or subset may need the other closer.
+        let mismatch = report.message.starts_with("Mismatched brackets")
+            && !report.message.starts_with("Mismatched brackets: `{`");
         if mismatch {
             fixed.replace_range(byte..byte + 1, if wrong == b')' { "]" } else { ")" });
         } else {
             fixed.remove(byte);
         }
-        if clean_parse(&fixed).is_none() {
+        if !confirms(&fixed) {
             return false;
         }
         // The parser can include the following body brace in the ERROR.
@@ -488,38 +598,57 @@ fn confirm_second_fault(root: tree_sitter::Node, text: &str, report: &mut Diagno
         };
         let mut fixed = text.to_owned();
         fixed.insert(line_start + offset, close);
-        return clean_parse(&fixed).is_some();
+        return confirms(&fixed);
     }
-    let Some(error) = super::first_nested_error_with_children(root) else {
-        return false;
-    };
-    let line = error.start_byte() - error.start_position().column;
-    let (row, at) = if error.start_position().row != error.end_position().row
-        || text[error.end_byte()..]
-            .trim_start_matches([' ', '\t', '\r'])
-            .starts_with('\n')
+    if let Some((row, byte)) = comma_boundary(root, text) {
+        let mut fixed = text.to_owned();
+        fixed.insert(byte, ',');
+        if confirms(&fixed) {
+            let start = Position::new(
+                row as u32,
+                utf16::utf16_len(&text[utf16::line_start_at_byte(text, byte)..byte]),
+            );
+            report.range = Range::new(start, start);
+            report.message = "Missing comma between arguments".to_owned();
+            return true;
+        }
+    }
+    // A missing call closer can also be reported at line end. Avoid
+    // moving an earlier unclosed call onto a continuation line.
+    if report.message == "R code could not be parsed here"
+        && at == line.trim_end().len()
+        && line.contains('(')
     {
-        (error.end_position().row, error.end_byte())
-    } else if line > 0 && text[line..error.start_byte()].trim().is_empty() {
-        (
+        let mut fixed = text.to_owned();
+        fixed.insert(line_start + at, ')');
+        if confirms(&fixed) {
+            report.range.end = report.range.start;
+            report.message = "Missing )".to_owned();
+            return true;
+        }
+    }
+    false
+}
+
+/// R accepts empty arguments. If a comma already follows the argument,
+/// prefer the boundary before it even when a second comma could parse.
+fn comma_boundary(root: tree_sitter::Node, text: &str) -> Option<(usize, usize)> {
+    let error = super::first_nested_error_with_children(root)?;
+    let line = error.start_byte() - error.start_position().column;
+    let after = &text[error.end_byte()..];
+    let starts_line = line > 0 && text[line..error.start_byte()].trim().is_empty();
+    let ends_line = error.start_position().row != error.end_position().row
+        || after
+            .trim_start_matches([' ', '\t', '\r'])
+            .starts_with('\n');
+    if starts_line && (!ends_line || skip_trivia(after).starts_with(',')) {
+        Some((
             error.start_position().row - 1,
             text[..line - 1].trim_end_matches([' ', '\t', '\r']).len(),
-        )
+        ))
     } else {
-        return false;
-    };
-    let mut fixed = text.to_owned();
-    fixed.insert(at, ',');
-    if clean_parse(&fixed).is_none() {
-        return false;
+        ends_line.then_some((error.end_position().row, error.end_byte()))
     }
-    let start = Position::new(
-        row as u32,
-        utf16::utf16_len(&text[utf16::line_start_at_byte(text, at)..at]),
-    );
-    report.range = Range::new(start, start);
-    report.message = "Missing comma between arguments".to_owned();
-    true
 }
 
 /// Only row zero shares the separator's UTF-16 column offset. Retaining
@@ -536,14 +665,18 @@ fn shift(reports: &mut [Diagnostic], start: Position, prefix: u32) {
 }
 
 /// Text between tokens of one conditional can include whole comment lines.
-fn only_trivia(mut source: &str) -> bool {
+fn only_trivia(source: &str) -> bool {
+    skip_trivia(source).is_empty()
+}
+
+fn skip_trivia(mut source: &str) -> &str {
     loop {
         source = source.trim_start();
         if !source.starts_with('#') {
-            return source.is_empty();
+            return source;
         }
         let Some((_, rest)) = source.split_once('\n') else {
-            return true;
+            return "";
         };
         source = rest;
     }
@@ -561,7 +694,11 @@ fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
         .filter(|&at| text.as_bytes()[at] == b'#')
         .unwrap_or(newline);
     let code = text[line..end].trim_end();
-    code.is_empty() || code.ends_with(|c| "+-*/^:~$@=<>!&|?%".contains(c))
+    code.is_empty() || ends_with_operator(code)
+}
+
+fn ends_with_operator(code: &str) -> bool {
+    code.ends_with(|c| "+-*/^:~$@=<>!&|?%".contains(c))
 }
 
 enum Purpose {
