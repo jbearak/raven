@@ -1823,7 +1823,7 @@ fn budget_library_walk_2000_calls() {
             assert_eq!(calls[0].package, "stats");
         })
     });
-    assert_within_budget("library_walk_2000_calls", elapsed, 25);
+    assert_within_budget("library_walk_2000_calls", elapsed, 8);
 }
 
 /// Enter on the first continuation line of a 2100-step pipeline. Every
