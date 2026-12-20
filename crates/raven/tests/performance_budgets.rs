@@ -1766,6 +1766,23 @@ fn budget_check_1000_nested_lambdas() {
     assert_within_budget("check_1000_nested_lambdas", elapsed, 5000);
 }
 
+/// The package vector triggers binding collection. Climbing to the enclosing
+/// function for each assignment and unknown RHS effect made this chain
+/// quadratic. Check the innermost use so refusing the tree cannot pass.
+#[test]
+fn budget_check_4000_nested_package_bindings() {
+    let code = format!(
+        "libs <- c(\"dplyr\")\nsapply(libs, library, character.only = TRUE)\n{}zz\n",
+        "x <- ".repeat(4000)
+    );
+    let (elapsed, report) = check_one_file("bindings.R", &code);
+    assert!(
+        report.contains("bindings.R:3:20001 warning: zz is not defined"),
+        "{report}"
+    );
+    assert_within_budget("check_4000_nested_package_bindings", elapsed, 1650);
+}
+
 /// `raven check` on 600 nested braced functions, each binding a local, the
 /// same climb as `budget_check_1000_nested_lambdas` in another shape. It took
 /// 23 seconds.

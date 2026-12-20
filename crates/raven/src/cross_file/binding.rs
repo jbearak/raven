@@ -147,9 +147,9 @@ impl RuntimeFunctionScope {
     }
 }
 
-/// Runtime scope carried down the metadata walks. Climb once at the walk
-/// root, which can itself be inside a function. Climbing at every call
-/// makes a sum of calls quadratic in its depth.
+/// Runtime scope carried down the metadata and binding walks. Climb once
+/// at the walk root, which can itself be inside a function. Climbing at
+/// every call makes a sum of calls quadratic in its depth.
 ///
 /// Ordinary descent must pass through every function definition. A capture
 /// jumps straight to its evaluated parts, skipping quoted function syntax
@@ -191,18 +191,38 @@ impl WalkFunctionScope {
     }
 
     pub(crate) fn is_function_scoped_at(self, node: Node) -> bool {
+        self.lexical_scope_at(node).is_some()
+    }
+
+    fn lexical_scope_at(self, node: Node) -> Option<LexicalScope> {
         // The lexical climb includes the node itself. An explicit operand
         // that is a function takes its own scope only for its children.
-        let scope = if self.runtime == RuntimeFunctionScope::Lexical
-            && node.kind() == "function_definition"
-        {
-            Some(LexicalScope::of(node))
-        } else {
-            self.enclosing
+        let scope = match self.runtime {
+            RuntimeFunctionScope::Lexical => self.for_children(node).enclosing,
+            RuntimeFunctionScope::Explicit(_) => self.runtime.lexical_scope_at(node),
         };
         #[cfg(test)]
         assert_eq!(scope, self.runtime.lexical_scope_at(node), "{node:?}");
-        scope.is_some()
+        scope
+    }
+
+    /// Binding records also need the syntactic scope of an evaluated part.
+    /// Follow only the path skipped by the capture jump. Quoted functions
+    /// along it change the syntax scope but leave the explicit runtime intact.
+    fn for_binding_part(self, wrapper: Node, part: Node) -> Self {
+        let mut scope = self.for_evaluated_capture_part(wrapper);
+        let mut current = wrapper;
+        while current.id() != part.id() {
+            let Some(child) = current.child_with_descendant(part) else {
+                scope.enclosing = lexical_scope(part);
+                break;
+            };
+            if child.kind() == "function_definition" {
+                scope.enclosing = Some(LexicalScope::of(child));
+            }
+            current = child;
+        }
+        scope
     }
 }
 
@@ -317,6 +337,9 @@ struct BindingCollection<T> {
     /// threading it through every call site. `visit_bindings` sets it before
     /// each node's own records, which run before any descendant is visited.
     source_ordered_visit: bool,
+    /// Syntactic scope for this node's records, including mutation barriers.
+    /// Like `source_ordered_visit`, this is only read before descending.
+    visit_scope: Option<LexicalScope>,
 }
 
 impl<T> Default for BindingCollection<T> {
@@ -326,7 +349,23 @@ impl<T> Default for BindingCollection<T> {
             immediate_generation: 0,
             bare_read_lines_trusted: false,
             source_ordered_visit: false,
+            visit_scope: None,
         }
+    }
+}
+
+impl<T> BindingCollection<T> {
+    /// Records use the visited node or a parameter, iterator or loop body
+    /// within its scope. A loop body can itself be a function definition.
+    fn lexical_scope_at(&self, node: Node) -> Option<LexicalScope> {
+        let scope = if node.kind() == "function_definition" {
+            Some(LexicalScope::of(node))
+        } else {
+            self.visit_scope
+        };
+        #[cfg(test)]
+        assert_eq!(scope, lexical_scope(node), "{node:?}");
+        scope
     }
 }
 
@@ -383,7 +422,7 @@ pub(crate) fn collect_bindings_with_checkpoints<'tree, T>(
             current_frame_kills_are_definite: true,
             proven_immediate_capture_root: false,
             evaluation_frame: CaptureEvaluationFrame::Caller,
-            runtime_function_scope: RuntimeFunctionScope::Lexical,
+            runtime_function_scope: WalkFunctionScope::starting_at(root),
             known_immediate_context: false,
             eager_assignment_value_root: false,
             source_ordered: false,
@@ -568,7 +607,7 @@ struct BindingVisitState {
     current_frame_kills_are_definite: bool,
     proven_immediate_capture_root: bool,
     evaluation_frame: CaptureEvaluationFrame,
-    runtime_function_scope: RuntimeFunctionScope,
+    runtime_function_scope: WalkFunctionScope,
     /// Cached classification for this node. Child classifications are derived
     /// during descent instead of repeatedly walking ancestors.
     known_immediate_context: bool,
@@ -589,6 +628,10 @@ impl BindingVisitState {
     }
 }
 
+/// Carry both the runtime scope and the syntax used for shadow offsets.
+/// Recomputing either from the root for each assignment or mutation makes
+/// nested assignments quadratic. Record this node's effects before children
+/// overwrite the collection's current scope.
 fn visit_bindings<'tree, T>(
     node: Node<'tree>,
     content: &str,
@@ -598,6 +641,14 @@ fn visit_bindings<'tree, T>(
     visited_effect_nodes: &mut HashSet<Node<'tree>>,
     state: BindingVisitState,
 ) {
+    let child_scope = state.runtime_function_scope.for_children(node);
+    collection.visit_scope = child_scope.enclosing;
+    #[cfg(test)]
+    {
+        assert_eq!(collection.visit_scope, lexical_scope(node), "{node:?}");
+        // Exercise the runtime scope assertion even on nodes with no effects.
+        let _ = state.runtime_function_scope.lexical_scope_at(node);
+    }
     // Conservative capture traversal unions syntax reachable through multiple
     // runtime branches. A mutation node reached by both branches is still one
     // syntactic binding site: count it once while allowing each branch to expose
@@ -632,9 +683,6 @@ fn visit_bindings<'tree, T>(
                 // edge from the reversed timeline.
                 invalidate_persistent_unknown_mutation(collection, node);
             }
-            let captured_runtime_scope = state
-                .runtime_function_scope
-                .for_evaluated_capture_part(node);
             visit_evaluated_capture_parts_for_invalidation(
                 node,
                 content,
@@ -654,7 +702,9 @@ fn visit_bindings<'tree, T>(
                                 && evaluated_kills_are_definite,
                             proven_immediate_capture_root: capture_is_immediate,
                             evaluation_frame: evaluated_frame,
-                            runtime_function_scope: captured_runtime_scope,
+                            runtime_function_scope: state
+                                .runtime_function_scope
+                                .for_binding_part(node, evaluated),
                             known_immediate_context: false,
                             eager_assignment_value_root: false,
                             source_ordered: false,
@@ -774,11 +824,7 @@ fn visit_bindings<'tree, T>(
                 } else {
                     state.evaluation_frame
                 },
-                runtime_function_scope: if enters_function_execution {
-                    state.runtime_function_scope.enter_function()
-                } else {
-                    state.runtime_function_scope
-                },
+                runtime_function_scope: child_scope,
                 known_immediate_context,
                 eager_assignment_value_root,
                 source_ordered,
@@ -809,14 +855,14 @@ fn bump_at<'m, T>(
     name: &str,
     node: Node,
 ) -> &'m mut Binding<T> {
-    bump_at_in_scope(collection, name, node, lexical_scope(node))
+    bump_at_in_scope(collection, name, node, collection.lexical_scope_at(node))
 }
 
 fn bump_at_in_runtime_scope<'m, T>(
     collection: &'m mut BindingCollection<T>,
     name: &str,
     node: Node,
-    runtime_function_scope: RuntimeFunctionScope,
+    runtime_function_scope: WalkFunctionScope,
 ) -> &'m mut Binding<T> {
     bump_at_in_scope(
         collection,
@@ -2069,7 +2115,7 @@ fn record_removal<T>(
     call: Node,
     current_frame_kill: bool,
     current_frame_kills_are_definite: bool,
-    runtime_function_scope: RuntimeFunctionScope,
+    runtime_function_scope: WalkFunctionScope,
 ) {
     let scope = runtime_function_scope.lexical_scope_at(call);
     if current_frame_kill && current_frame_kills_are_definite {
@@ -2582,13 +2628,13 @@ fn invalidate_unknown_mutation_in_context<T>(
 }
 
 fn invalidate_persistent_unknown_mutation<T>(collection: &mut BindingCollection<T>, node: Node) {
-    bump_at(collection, UNKNOWN_BINDING_KEY, node);
+    let scope = collection.lexical_scope_at(node);
+    bump_at_in_scope(collection, UNKNOWN_BINDING_KEY, node, scope);
     // Keep helper uncertainty after the all-candidates sentinel is consumed.
     // Lexical alias queries retain this event's syntactic scope; helper trust
     // itself remains deliberately file-wide and persistent.
-    let scope = lexical_scope(node);
     let offset = node.start_byte();
-    let helper = bump_at(collection, UNKNOWN_HELPER_BINDING_KEY, node);
+    let helper = bump_at_in_scope(collection, UNKNOWN_HELPER_BINDING_KEY, node, scope);
     helper.persistent_uncertainty = true;
     helper
         .earliest_persistent_shadow_by_scope
@@ -2606,7 +2652,7 @@ fn mark_unknown_loaded_binding_in_scope<T>(
 }
 
 fn mark_unknown_named_binding<T>(collection: &mut BindingCollection<T>, node: Node) {
-    mark_unknown_named_binding_in_scope(collection, node, lexical_scope(node));
+    mark_unknown_named_binding_in_scope(collection, node, collection.lexical_scope_at(node));
 }
 
 fn mark_unknown_named_binding_in_scope<T>(
