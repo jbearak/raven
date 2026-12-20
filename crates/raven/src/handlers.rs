@@ -9708,7 +9708,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
     // Collect usages and sort by document order so the ScopeStream cursor
     // advances monotonically. tree-sitter's `walk()` typically yields
     // nodes in document order; the sort is a defensive guarantee.
-    let mut usages: Vec<(String, u32, u32, Node)> = Vec::new();
+    let mut usages = Vec::new();
     let mut utf16 = Utf16Cursor::new(text);
     collect_identifier_usages_utf16(
         node,
@@ -9718,7 +9718,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         &FormalNames::default(),
         &mut usages,
     );
-    usages.sort_by_key(|(_, l, c, _)| (*l, *c));
+    usages.sort_by_key(|(_, l, c, ..)| (*l, *c));
 
     // Pre-compute the names of test-attached packages (testthat under
     // `tests/testthat/`) for this URI so the per-usage loop below can
@@ -9742,9 +9742,9 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         .unwrap();
     let mut first_use = HashMap::new();
     let mut defaults = HashSet::new();
-    for (name, line, col, node) in &usages {
+    for (name, line, col, _, in_default) in &usages {
         first_use.entry(name.as_str()).or_insert((*line, *col));
-        if (*line, *col) < last_source && containing_default_parameter(*node).is_some() {
+        if (*line, *col) < last_source && *in_default {
             defaults.insert(name.as_str());
         }
     }
@@ -9796,7 +9796,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
             lookups.push(((source.line, source.column), name, Lookup::Before(i)));
         }
     }
-    for (i, (name, line, col, _)) in usages.iter().enumerate() {
+    for (i, (name, line, col, ..)) in usages.iter().enumerate() {
         if providers.contains_key(name.as_str()) {
             lookups.push(((*line, *col), name.as_str(), Lookup::Usage(i)));
         }
@@ -9850,7 +9850,7 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         }
     });
 
-    for (idx, (name, usage_line, usage_col, usage_node)) in usages.iter().enumerate() {
+    for (idx, (name, usage_line, usage_col, usage_node, in_default)) in usages.iter().enumerate() {
         if idx & 63 == 0 && (cancel.is_cancelled() || snapshot.scope_truncated()) {
             return;
         }
@@ -9883,9 +9883,9 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         // Ordinary usages are attributed only when absent at their source
         // position. Defaults are different: they are forced later, so the
         // candidate source must own the binding that survives at EOF. Nested
-        // closures inside defaults are excluded by `containing_default_parameter`
+        // closures inside defaults are excluded by `containing_default_parameter_in`
         // and therefore follow the ordinary late-bound function path.
-        let default_expression = containing_default_parameter(*usage_node).is_some();
+        let default_expression = *in_default;
         let default_body_binding =
             default_expression && default_body_binding_precedes_force(*usage_node, text, name);
         let in_scope = visible[idx];
@@ -11867,7 +11867,7 @@ fn is_structural_non_reference_in(identifier: Lineage, text: &str) -> bool {
         )
 }
 
-/// Returns true when `node` is a default-parameter-expression identifier that
+/// Returns true when `identifier` is a default-parameter-expression identifier that
 /// is not a free-variable reference, for either of two reasons — one ancestor
 /// walk answers both. Shared by the undefined-variable and use-before-source
 /// pipelines so the two cannot disagree about default expressions.
@@ -11887,12 +11887,6 @@ fn is_structural_non_reference_in(identifier: Lineage, text: &str) -> bool {
 ///
 /// `formals` holds the formal names of the parameter lists already seen in
 /// this walk; pass the same one for every identifier of one tree.
-fn default_expression_exemption(node: Node, text: &str, formals: &FormalNames) -> bool {
-    default_expression_exemption_in(Lineage::new(&lineage_chain(node)), text, formals)
-}
-
-/// [`default_expression_exemption`] for an identifier whose ancestors are
-/// known.
 fn default_expression_exemption_in(identifier: Lineage, text: &str, formals: &FormalNames) -> bool {
     let node = identifier.node();
     debug_assert_eq!(node.kind(), "identifier");
@@ -11951,7 +11945,7 @@ fn default_value_parameter<'a>(lineage: Lineage<'_, 'a>) -> Option<Node<'a>> {
 
 /// True when the default-expression identifier `node` (inside `parameter`'s
 /// default) names one of the containing function's formals. See
-/// [`default_expression_exemption`] for the semantics.
+/// [`default_expression_exemption_in`] for the semantics.
 fn default_references_sibling_formal(
     identifier: Lineage,
     parameter: Node,
@@ -12339,6 +12333,9 @@ fn parameter_node_name<'a>(node: Node<'a>, text: &'a str) -> Option<&'a str> {
     }
 }
 
+/// Name, line, UTF-16 column, node and default-expression status of a use.
+type IdentifierUsage<'a> = (String, u32, u32, Node<'a>, bool);
+
 /// Collect identifier usages with UTF-16 column positions for the
 /// use-before-source diagnostic pipeline. Skips universal structural
 /// non-references via `is_structural_non_reference`, formal references inside
@@ -12346,6 +12343,9 @@ fn parameter_node_name<'a>(node: Node<'a>, text: &'a str) -> Option<&'a str> {
 /// iterator skip (this pipeline lacks the scope resolution that the
 /// undefined-variable pipeline uses to define the iterator).
 ///
+/// Share one lineage per identifier across all checks. Record default
+/// attribution while the lineage is live so neither provider selection nor
+/// the visibility pass needs another root descent to classify the use.
 /// `utf16` is shared across the walk, so identifiers on one long line cost
 /// the distance between them rather than each one's offset in the line.
 fn collect_identifier_usages_utf16<'a, 't>(
@@ -12354,7 +12354,7 @@ fn collect_identifier_usages_utf16<'a, 't>(
     line_starts: &[usize],
     utf16: &mut Utf16Cursor<'t>,
     formals: &FormalNames,
-    usages: &mut Vec<(String, u32, u32, Node<'a>)>,
+    usages: &mut Vec<IdentifierUsage<'a>>,
 ) {
     // O(1) line text lookup from pre-computed offsets
     let get_line = |row: usize| -> &'t str {
@@ -12374,7 +12374,9 @@ fn collect_identifier_usages_utf16<'a, 't>(
     };
 
     if node.kind() == "identifier" {
-        if is_structural_non_reference(node, text) {
+        let chain = lineage_chain(node);
+        let identifier = Lineage::new(&chain);
+        if is_structural_non_reference_in(identifier, text) {
             return;
         }
 
@@ -12382,7 +12384,7 @@ fn collect_identifier_usages_utf16<'a, 't>(
         // run scope resolution to define the iterator, so skip the
         // declaration site here. (This intentionally diverges from
         // `collect_usages_with_context`, which relies on scope resolution.)
-        let skip_for_iter = node.parent().is_some_and(|parent| {
+        let skip_for_iter = identifier.parent().is_some_and(|parent| {
             parent.kind() == "for_statement"
                 && parent
                     .child_by_field_name("variable")
@@ -12393,7 +12395,7 @@ fn collect_identifier_usages_utf16<'a, 't>(
             return;
         }
 
-        if default_expression_exemption(node, text, formals) {
+        if default_expression_exemption_in(identifier, text, formals) {
             return;
         }
 
@@ -12401,7 +12403,8 @@ fn collect_identifier_usages_utf16<'a, 't>(
         let line = node.start_position().row as u32;
         let line_text = get_line(node.start_position().row);
         let col = utf16.column(line_text, node.start_position().column);
-        usages.push((name, line, col, node));
+        let in_default = containing_default_parameter_in(identifier).is_some();
+        usages.push((name, line, col, node, in_default));
         return;
     }
 
@@ -73394,7 +73397,7 @@ source(\"helpers.R\")
         let line_starts: Vec<usize> = std::iter::once(0)
             .chain(code.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        let mut usages: Vec<(String, u32, u32, tree_sitter::Node)> = Vec::new();
+        let mut usages = Vec::new();
         collect_identifier_usages_utf16(
             tree.root_node(),
             code,
@@ -73404,7 +73407,7 @@ source(\"helpers.R\")
             &mut usages,
         );
 
-        let names: Vec<&str> = usages.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        let names: Vec<&str> = usages.iter().map(|(n, ..)| n.as_str()).collect();
         assert!(
             !names.contains(&"x"),
             "RHS target of `1 -> x` must be skipped (mirrors collect_usages_with_context). \
@@ -73424,8 +73427,46 @@ source(\"helpers.R\")
         );
     }
 
+    /// A closure in a default has its own evaluation frame. Its body is an
+    /// ordinary use, while its own default still gets default attribution.
+    #[test]
+    fn use_before_source_preserves_order_utf16_and_default_attribution() {
+        let code = "f <- function(x, a = x + outer, g = function(y = inner) body + y) {\n\
+                    for (i in items) call(\"🦅\", key = value, i)\n}";
+        let tree = parse_r_code(code);
+        let starts: Vec<_> = std::iter::once(0)
+            .chain(code.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        let mut usages = Vec::new();
+        crate::handlers::collect_identifier_usages_utf16(
+            tree.root_node(),
+            code,
+            &starts,
+            &mut crate::utf16::Utf16Cursor::new(code),
+            &crate::handlers::FormalNames::default(),
+            &mut usages,
+        );
+        let actual: Vec<_> = usages
+            .iter()
+            .map(|(name, line, col, _, in_default)| (name.as_str(), *line, *col, *in_default))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("outer", 0, 25, true),
+                ("inner", 0, 49, true),
+                ("body", 0, 56, false),
+                ("y", 0, 63, false),
+                ("items", 1, 10, false),
+                ("call", 1, 17, false),
+                ("value", 1, 34, false),
+                ("i", 1, 41, false),
+            ]
+        );
+    }
+
     /// Issue #433: both diagnostics pipelines share
-    /// `default_expression_exemption`, so the use-before-source collector also
+    /// `default_expression_exemption_in`, so the use-before-source collector also
     /// exempts the default of a defused formal (here `value`, quoted into the
     /// data mask) while still listing an ordinary default identifier.
     #[test]
@@ -73439,7 +73480,7 @@ source(\"helpers.R\")
         let line_starts: Vec<usize> = std::iter::once(0)
             .chain(code.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        let mut usages: Vec<(String, u32, u32, tree_sitter::Node)> = Vec::new();
+        let mut usages = Vec::new();
         collect_identifier_usages_utf16(
             tree.root_node(),
             code,
@@ -73449,7 +73490,7 @@ source(\"helpers.R\")
             &mut usages,
         );
 
-        let names: Vec<&str> = usages.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        let names: Vec<&str> = usages.iter().map(|(n, ..)| n.as_str()).collect();
         assert!(
             !names.contains(&"value"),
             "default of a defused formal must be exempt. Collected: {names:?}"

@@ -2725,7 +2725,7 @@ fn budget_check_lint_80000_comma_lines() {
 }
 
 // ---------------------------------------------------------------------------
-// Undefined-variable checks per identifier
+// Diagnostic checks per identifier
 // ---------------------------------------------------------------------------
 
 /// CPU time the calling thread has used. Load on the machine delays a thread
@@ -2755,6 +2755,93 @@ fn cpu_time_of<F: FnOnce()>(f: F) -> Duration {
     let start = thread_cpu_time();
     f();
     thread_cpu_time().saturating_sub(start)
+}
+
+fn identifier_nodes(tree: &tree_sitter::Tree) -> Vec<tree_sitter::Node<'_>> {
+    let mut identifiers = Vec::new();
+    let mut cursor = tree.walk();
+    'walk: loop {
+        if cursor.node().kind() == "identifier" {
+            identifiers.push(cursor.node());
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    identifiers
+}
+
+/// Measure the use-before-source pass on a generated function with sums of
+/// input variables. Each use precedes the source, so both collection and
+/// default attribution run. Only the probe needs a provider lookup.
+/// As below, compare against one parent lookup per identifier on the same
+/// input, with the other diagnostics subtracted from each round. On arm64
+/// macOS the median ratio fell from 8.1 to 4.6 with one shared lineage.
+/// The ratio already accounts for machine speed, so CI uses the same limit.
+#[test]
+fn budget_use_before_source_per_identifier() {
+    let inputs = (0..32).map(|i| format!("x{i}")).collect::<Vec<_>>();
+    let mut code = format!("f <- function({}) {{\n", inputs.join(", "));
+    let sum = inputs.join(" + ");
+    for i in 0..500 {
+        writeln!(code, "score{i} <- {sum}").unwrap();
+    }
+    code.push_str("}\nprobe\nsource(\"b.R\")\n");
+    let tree = make_r_parser().parse(&code, None).unwrap();
+    let identifiers = identifier_nodes(&tree);
+    assert_eq!(identifiers.len(), 16_535);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = Url::from_directory_path(dir.path().canonicalize().unwrap()).unwrap();
+    let uri = root.join("a.R").unwrap();
+    let mut state = WorldState::new();
+    state.workspace_scan_complete = true;
+    state.workspace_folders.push(root.clone());
+    state.cross_file_config.undefined_variable_severity = None;
+    for (file, text) in [("a.R", code.as_str()), ("b.R", "probe <- 1\n")] {
+        let url = root.join(file).unwrap();
+        state.open_document(url.clone(), text, None);
+        state.cross_file_graph.update_file(
+            &url,
+            &raven::cross_file::extract_metadata(text),
+            Some(&root),
+            |_| None,
+        );
+    }
+    let measure = |state: &mut WorldState, enabled: bool| {
+        state.cross_file_config.out_of_scope_severity =
+            enabled.then_some(tower_lsp::lsp_types::DiagnosticSeverity::WARNING);
+        cpu_time_of(|| {
+            let found = diagnostics(state, &uri, &DiagCancelToken::never());
+            assert_eq!(
+                found.iter().any(|d| d.message.contains("used before")),
+                enabled,
+                "{found:?}"
+            );
+        })
+    };
+    measure(&mut state, true);
+    let mut ratios = Vec::new();
+    for _ in 0..7 {
+        let with = measure(&mut state, true);
+        let without = measure(&mut state, false);
+        let yardstick = cpu_time_of(|| {
+            for id in &identifiers {
+                std::hint::black_box(id.parent());
+            }
+        });
+        ratios.push(with.saturating_sub(without).as_secs_f64() / yardstick.as_secs_f64());
+    }
+    ratios.sort_by(f64::total_cmp);
+    assert!(
+        ratios[ratios.len() / 2] <= 6.0,
+        "use-before-source cost relative to one parent lookup per identifier (limit 6): {ratios:.2?}"
+    );
 }
 
 /// The undefined-variable pass over 20,000 lines of `x => 1`, an error-heavy
@@ -2788,21 +2875,7 @@ fn budget_undefined_variables_per_identifier() {
             .count()
     };
     let tree = make_r_parser().parse(&code, None).unwrap();
-    let mut identifiers = Vec::new();
-    let mut cursor = tree.walk();
-    'walk: loop {
-        if cursor.node().kind() == "identifier" {
-            identifiers.push(cursor.node());
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                break 'walk;
-            }
-        }
-    }
+    let identifiers = identifier_nodes(&tree);
     assert_eq!(identifiers.len(), lines);
 
     let severity = state.cross_file_config.undefined_variable_severity;
