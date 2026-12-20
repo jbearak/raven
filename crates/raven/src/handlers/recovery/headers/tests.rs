@@ -346,4 +346,17 @@ fn loop_header_trial_properties() {
         }
     }
     assert_eq!((clean, dirty), (96, 224));
+    // Valid loops with braces in the sequence or condition propose nothing.
+    for valid in [
+        "for (i in {1:3}) print(i)\nz <- 1 + * 2\n",
+        "while ({ ok }) { break }\nz <- 1 + * 2\n",
+        "repeat {}\nz <- 1 + * 2\n",
+        "for (i in if (ok) { xs } else { ys }) { next }\nz <- 1 + * 2\n",
+        "for (i in for (j in xs) { print(j) }) { next }\nz <- 1 + * 2\n",
+        "for (i in seq_along(x)) {\n  if (i %in% y) { next }\n}\nz <- 1 + * 2\n",
+    ] {
+        for code in [valid.to_owned(), valid.replace('\n', "\r\n")] {
+            assert_eq!(check(&code), Trial::None, "{code}");
+        }
+    }
 }

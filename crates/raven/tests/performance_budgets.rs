@@ -2764,6 +2764,8 @@ fn budget_check_broken_function_headers() {
 /// parser can refuse long runs of assignments after a missing loop closer,
 /// so grow the tail in bytes as well as statements. A single repair must
 /// expose the invalid target, while the cluster must retain its first pass.
+/// The header scan stops at the cluster's second header, so doubling the
+/// cluster mostly times the reparse; `single`'s tail is what times the scan.
 #[test]
 fn budget_check_broken_loop_headers() {
     let measure = |n: usize| {

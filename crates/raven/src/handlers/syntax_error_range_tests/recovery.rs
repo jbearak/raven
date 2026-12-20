@@ -2354,6 +2354,21 @@ fn recovery_does_not_join_a_number_with_a_later_assignment() {
     assert!(targets.is_empty(), "{targets:?}");
 }
 
+/// `in` before a body brace guards only loop headers. In a function header
+/// it is an ordinary (if invalid) parameter, so the repair still applies.
+#[test]
+fn recovery_keeps_a_target_after_a_function_header_ending_in_in() {
+    for code in [
+        "f <- function(in {\n  TRUE <- 2\n}\n",
+        "f <- function(in {\r\n  TRUE <- 2\r\n}\r\n",
+    ] {
+        let (_, targets) =
+            syntax_and_assignment_diagnostics(parse_r(code).root_node(), code, false, None);
+        assert_eq!(targets.len(), 1, "{code:?}: {targets:?}");
+        assert_eq!(targets[0].range.start, Position::new(1, 2));
+    }
+}
+
 #[test]
 fn recovery_keeps_literal_targets_after_an_unclosed_call() {
     for assignment in ["TRUE <- 1", "\"total\" <- sum(x)", "NULL <- x"] {

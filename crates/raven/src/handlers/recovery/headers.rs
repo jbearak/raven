@@ -102,7 +102,8 @@ fn candidate(root: Node, text: &str, tokens: &[usize]) -> Option<Header> {
                     && kind != HeaderKind::If
                     && let code = before_token(text, tokens, i)
                     && (kind == HeaderKind::Function && code.len() == open + 1
-                        || !needs_operand(code) && !follows_keyword(code, "in"))
+                        || !needs_operand(code)
+                            && (kind != HeaderKind::Loop || !follows_keyword(code, "in")))
                     && body_after != Some(code.len())
                 {
                     record(kind, open, at, ')')?;
