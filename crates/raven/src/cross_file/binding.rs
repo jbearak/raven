@@ -64,6 +64,15 @@ struct LexicalScope {
     end_byte: usize,
 }
 
+impl LexicalScope {
+    fn of(function: Node) -> Self {
+        Self {
+            start_byte: function.start_byte(),
+            end_byte: function.end_byte(),
+        }
+    }
+}
+
 /// Stable identity for the runtime scope executing an evaluated capture part.
 ///
 /// The wrapper anchor is resolved only after `scope.rs` has built the completed
@@ -102,10 +111,18 @@ impl RuntimeFunctionScope {
     /// control or operand. An already-explicit identity comes from an outer
     /// capture and must survive nested caller-relative wrappers.
     pub(crate) fn for_evaluated_capture_part(self, wrapper: Node) -> Self {
+        self.capture_scope(wrapper, lexical_scope)
+    }
+
+    fn capture_scope(
+        self,
+        wrapper: Node,
+        scope: impl FnOnce(Node) -> Option<LexicalScope>,
+    ) -> Self {
         match self {
             Self::Lexical => Self::Explicit(Some(RuntimeFunctionScopeIdentity {
                 anchor_byte: wrapper.start_byte(),
-                lexical_scope: lexical_scope(wrapper),
+                lexical_scope: scope(wrapper),
             })),
             Self::Explicit(_) => self,
         }
@@ -127,6 +144,65 @@ impl RuntimeFunctionScope {
             Self::Explicit(Some(identity)) => identity.lexical_scope,
             Self::Explicit(None) => None,
         }
+    }
+}
+
+/// Runtime scope carried down the metadata walks. Climb once at the walk
+/// root, which can itself be inside a function. Climbing at every call
+/// makes a sum of calls quadratic in its depth.
+///
+/// Ordinary descent must pass through every function definition. A capture
+/// jumps straight to its evaluated parts, skipping quoted function syntax
+/// and retaining the wrapper's scope until a real closure is entered.
+#[derive(Clone, Copy)]
+pub(crate) struct WalkFunctionScope {
+    runtime: RuntimeFunctionScope,
+    enclosing: Option<LexicalScope>,
+}
+
+impl WalkFunctionScope {
+    pub(crate) fn starting_at(root: Node) -> Self {
+        Self {
+            runtime: RuntimeFunctionScope::Lexical,
+            enclosing: lexical_scope(root),
+        }
+    }
+
+    pub(crate) fn runtime(self) -> RuntimeFunctionScope {
+        self.runtime
+    }
+
+    pub(crate) fn for_children(self, node: Node) -> Self {
+        if node.kind() == "function_definition" {
+            Self {
+                runtime: self.runtime.enter_function(),
+                enclosing: Some(LexicalScope::of(node)),
+            }
+        } else {
+            self
+        }
+    }
+
+    pub(crate) fn for_evaluated_capture_part(self, wrapper: Node) -> Self {
+        let runtime = self.runtime.capture_scope(wrapper, |_| self.enclosing);
+        #[cfg(test)]
+        assert_eq!(runtime, self.runtime.for_evaluated_capture_part(wrapper));
+        Self { runtime, ..self }
+    }
+
+    pub(crate) fn is_function_scoped_at(self, node: Node) -> bool {
+        // The lexical climb includes the node itself. An explicit operand
+        // that is a function takes its own scope only for its children.
+        let scope = if self.runtime == RuntimeFunctionScope::Lexical
+            && node.kind() == "function_definition"
+        {
+            Some(LexicalScope::of(node))
+        } else {
+            self.enclosing
+        };
+        #[cfg(test)]
+        assert_eq!(scope, self.runtime.lexical_scope_at(node), "{node:?}");
+        scope.is_some()
     }
 }
 
@@ -2471,10 +2547,7 @@ fn lexical_scope(node: Node) -> Option<LexicalScope> {
     std::iter::once(node)
         .chain(crate::parser_pool::ancestors(node))
         .find(|node| node.kind() == "function_definition")
-        .map(|node| LexicalScope {
-            start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
-        })
+        .map(LexicalScope::of)
 }
 
 fn bare_helper_is_trusted<T>(map: &HashMap<String, Binding<T>>, name: &str) -> bool {

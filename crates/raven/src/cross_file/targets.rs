@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use tree_sitter::Node;
 
-use super::binding::RuntimeFunctionScope;
+use super::binding::WalkFunctionScope;
 use super::source_detect::LibraryCall;
 use super::static_path::LazyStaticBindings;
 use super::types::{
@@ -52,7 +52,7 @@ pub(crate) fn detect_targets_metadata<'tree, 'text>(
         content,
         bindings,
         attaching_calls,
-        RuntimeFunctionScope::Lexical,
+        WalkFunctionScope::starting_at(root),
         DetectionMode::Full,
         &mut output,
     );
@@ -76,10 +76,11 @@ fn visit_node<'tree, 'text>(
     content: &'text str,
     bindings: &mut LazyStaticBindings<'tree, 'text>,
     attaching_calls: &[LibraryCall],
-    runtime_scope: RuntimeFunctionScope,
+    runtime_scope: WalkFunctionScope,
     mode: DetectionMode,
     output: &mut TargetsMetadata,
 ) {
+    let function_scoped = runtime_scope.is_function_scoped_at(node);
     if node.kind() == "identifier" {
         return;
     }
@@ -106,7 +107,7 @@ fn visit_node<'tree, 'text>(
             return;
         }
 
-        if !runtime_scope.is_function_scoped_at(node) {
+        if !function_scoped {
             if mode == DetectionMode::Full
                 && trusted_call(
                     node,
@@ -179,15 +180,11 @@ fn visit_children<'tree, 'text>(
     content: &'text str,
     bindings: &mut LazyStaticBindings<'tree, 'text>,
     attaching_calls: &[LibraryCall],
-    runtime_scope: RuntimeFunctionScope,
+    runtime_scope: WalkFunctionScope,
     mode: DetectionMode,
     output: &mut TargetsMetadata,
 ) {
-    let child_scope = if node.kind() == "function_definition" {
-        runtime_scope.enter_function()
-    } else {
-        runtime_scope
-    };
+    let child_scope = runtime_scope.for_children(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         visit_node(
@@ -207,7 +204,7 @@ fn visit_tar_plan_arguments<'tree, 'text>(
     content: &'text str,
     bindings: &mut LazyStaticBindings<'tree, 'text>,
     attaching_calls: &[LibraryCall],
-    runtime_scope: RuntimeFunctionScope,
+    runtime_scope: WalkFunctionScope,
     output: &mut TargetsMetadata,
 ) {
     let Some(arguments) = call.child_by_field_name("arguments") else {
@@ -562,7 +559,7 @@ fn collect_tar_map_generated<'tree, 'text>(
             content,
             bindings,
             attaching_calls,
-            RuntimeFunctionScope::Lexical,
+            WalkFunctionScope::starting_at(value),
             DetectionMode::Full,
             &mut nested,
         );

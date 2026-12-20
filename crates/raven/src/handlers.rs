@@ -22043,6 +22043,7 @@ impl<'a> NseAnalysis<'a> {
             &mut reference_class_method_functions,
             &bracket_nse,
             false,
+            root.parent().is_some_and(|p| p.kind() == "program"),
         );
         // Keep each variable's transition list ordered by position so the
         // as-of-position lookup can scan from the end.
@@ -22520,6 +22521,10 @@ fn collect_namespace_qualifiers(root: Node, text: &str) -> HashSet<String> {
 /// runtime where the latest top-level assignment is the one in effect; the
 /// definition map and the alias map clear each other on rebinding so they stay
 /// disjoint and the surviving entry reflects the last assignment's kind.
+///
+/// Only a direct child of the program binds unconditionally. Carry that
+/// fact separately from `in_function` so assignments inside top-level
+/// blocks stay conditional without a root descent per assignment.
 #[allow(clippy::too_many_arguments)] // collector pattern: accumulates into multiple pre-existing sets
 fn collect_nse_facts<'t>(
     node: Node<'t>,
@@ -22537,7 +22542,13 @@ fn collect_nse_facts<'t>(
     reference_class_method_functions: &mut HashMap<String, HashSet<String>>,
     bracket_nse: &BracketNsePackages,
     in_function: bool,
+    parent_is_program: bool,
 ) {
+    #[cfg(test)]
+    assert_eq!(
+        parent_is_program,
+        node.parent().is_some_and(|p| p.kind() == "program")
+    );
     // F1: a statement-level by-reference converter (`setDT`/`setDF`/`setattr`,
     // or a declared converter) flips its first argument's class from this call
     // onward. Recorded only at top level (like the constructor bindings below)
@@ -22588,7 +22599,7 @@ fn collect_nse_facts<'t>(
                     .entry(callee_name.to_string())
                     .or_default();
                 site.end = node.end_byte();
-                site.unconditional = node.parent().is_some_and(|p| p.kind() == "program");
+                site.unconditional = parent_is_program;
                 match binding {
                     LocalCalleeBinding::Definition(def) => {
                         // Record this definition's formal order for the
@@ -22637,6 +22648,7 @@ fn collect_nse_facts<'t>(
     }
 
     let child_in_function = in_function || node.kind() == "function_definition";
+    let is_program = node.kind() == "program";
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_nse_facts(
@@ -22655,6 +22667,7 @@ fn collect_nse_facts<'t>(
             reference_class_method_functions,
             bracket_nse,
             child_in_function,
+            is_program,
         );
     }
 }
