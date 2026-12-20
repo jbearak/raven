@@ -17665,6 +17665,7 @@ mod syntax_error_range_tests {
     fn recovery_keeps_continued_consequences_with_else() {
         for consequence in [
             "sum(1 2) +\n    z",
+            "sum(1 2) +\n    # continued\n\n    z",
             "sum(1 2) |> # pipe\n    z()\n  # fallback",
         ] {
             assert_fault_starts(
@@ -17731,6 +17732,123 @@ mod syntax_error_range_tests {
             collect(code)[0].message,
             "Unclosed `(`: missing matching `)`"
         );
+    }
+
+    #[test]
+    fn recovery_respects_lexical_braces_around_else() {
+        let code = "go4 <- function(x, y = 3, ...  {\n  if (length(x) > y) {\n    x <- x[1]\n  }\n  else x <- 2\n  z <- c(1 2)\n  x\n}\n";
+        assert_fault_starts(code, &[(1, 16), (6, 10)]);
+        // An extra header closer leaves the ERROR inside the assignment
+        // instead of making the whole statement an ERROR.
+        let extra = "f <- function(x)) {\n  if (x) {\n    1\n  }\n  else 2\n  z <- c(1 2)\n}\n";
+        for source in [code, extra] {
+            let tree = parse_r(source);
+            let mut reports = Vec::new();
+            super::collect_else_newline_errors(tree.root_node(), source, &mut reports);
+            assert!(reports.is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn recovery_reports_an_extra_bracket_under_a_broken_header() {
+        let code = "f <- function(x, y = NULL {\n  m <- x[1]]\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
+        assert_fault_starts(code, &[(1, 14), (2, 12)]);
+    }
+
+    #[test]
+    fn recovery_reports_a_missing_comma_under_a_broken_header() {
+        let code =
+            "f <- function(x, y {\n  z <- 1\n  if (is.null(x)) {\n    m <- foo(1 2)\n  }\n  x\n}\n";
+        assert_fault_starts(code, &[(1, 14), (4, 14)]);
+    }
+
+    #[test]
+    fn recovery_confirms_a_missing_separator_on_the_previous_line() {
+        let code = "f <- function(x, y {\n  z <- foo(\"😀\"\n           y = y)\n}\n";
+        for eol in ["\n", "\r\n"] {
+            assert_fault_starts(&code.replace('\n', eol), &[(1, 14), (2, 16)]);
+        }
+    }
+
+    #[test]
+    fn recovery_confirms_a_second_missing_closer() {
+        assert_fault_starts(
+            "f <- function(x, y {\n  z <- c(1, 2\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n",
+            &[(1, 14), (2, 9)],
+        );
+        assert_fault_starts(
+            "h <- function(x, y {\n  z <- 1\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\nk <- function(q) {\n  r <- mean(q[1:3)\n}\n",
+            &[(1, 14), (9, 14)],
+        );
+    }
+
+    #[test]
+    fn recovery_maps_a_body_fault_on_the_header_line() {
+        let code = "f <- function(x, y { z <- foo(1 2)\n}\n";
+        assert_fault_starts(code, &[(1, 14), (1, 31)]);
+    }
+
+    #[test]
+    fn recovery_finds_an_open_call_before_an_unrelated_else() {
+        let code = "f <- function(x) {\n  d <- d |>\n    filter(z > 1 |>\n    arrange(z)\n  if (y) 3\n  else 4\n}\n";
+        assert_fault_starts(code, &[(3, 11)]);
+    }
+
+    #[test]
+    fn recovery_retains_an_unclosed_call_around_a_wrapped_tail() {
+        let code = "local({\n  f(y\n    print(a)\n    x)\n  if (x) 1\n  else 2\n}\n";
+        assert_fault_starts(code, &[(4, 6), (7, 1)]);
+    }
+
+    #[test]
+    fn recovery_prefers_the_inner_mismatch_in_a_reactive() {
+        let code = r#"server <- function(input, output, session) {
+  selected <- reactive({
+    req(input$group)
+    dat <- records(]
+    if (input$recent) dat |>
+      filter(year >= input$start) |>
+      arrange(desc(year))
+    else if (input$sample) slice_head(dat, n = 20)
+    else dat
+  })
+  output$view <- renderPlot({
+    dat <- selected()
+    p <- if (nrow(dat)) ggplot(dat, aes(day, value)) + # trend
+      geom_point(alpha = 0.5) +
+      geom_smooth(method = "lm")
+    else ggplot()
+    print(p)
+  })
+  observeEvent(input$reset, {
+    updateSelectInput(session, "group", selected = "all")
+  })
+}
+"#;
+        assert_fault_starts(code, &[(4, 20)]);
+        assert!(collect(code)[0].message.starts_with("Mismatched brackets"));
+    }
+
+    #[test]
+    fn recovery_skips_a_function_default_before_a_broken_header() {
+        let code = r#"g <- function(a, FUN = function(v) { v + 1 }) {
+  FUN(a)
+}
+h <- function(x, y {
+  z <- 1
+  if (is.null(x)) {
+    return(NULL)
+  }
+  x
+}
+"#;
+        assert_fault_starts(code, &[(4, 14)]);
+    }
+
+    #[test]
+    fn recovery_tries_the_separator_after_a_continuation() {
+        let code = "f <- function(df) {\n  p <- ggplot(df aes(x)) +\n    geom_point()\n  if (a) p\n  else NULL\n  q <- (1 + )\n}\n";
+        assert_fault_starts(code, &[(2, 15), (6, 5)]);
     }
 
     #[test]
@@ -22178,7 +22296,31 @@ mod semantic_warning_pipeline_tests {
 /// searching the parent's children: called for every `else`, they made a file
 /// of `if (x) 1` / `else 2` lines quadratic in its length.
 fn collect_else_newline_errors(node: Node, text: &str, diagnostics: &mut Vec<Diagnostic>) {
-    collect_else_newline_errors_in(node, &mut Utf16Cursor::new(text), diagnostics);
+    // Recovery can promote an entire function body to program scope. Read
+    // real braces in source order, ignoring comments and quoted contents.
+    let mut tokens = None;
+    let mut depth = 0usize;
+    let mut at_top_level = |byte| {
+        let tokens = tokens.get_or_insert_with(|| {
+            crate::parser_pool::recovery_tokens(text)
+                .into_iter()
+                .peekable()
+        });
+        while let Some(at) = tokens.next_if(|&at| at < byte) {
+            match text.as_bytes()[at] {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        depth == 0
+    };
+    collect_else_newline_errors_in(
+        node,
+        &mut Utf16Cursor::new(text),
+        diagnostics,
+        &mut at_top_level,
+    );
 }
 
 /// [`collect_else_newline_errors`] with one cursor for the whole pass, so
@@ -22187,6 +22329,7 @@ fn collect_else_newline_errors_in(
     node: Node,
     utf16: &mut Utf16Cursor<'_>,
     diagnostics: &mut Vec<Diagnostic>,
+    at_top_level: &mut impl FnMut(usize) -> bool,
 ) {
     let text = utf16.text();
     let mut cursor = node.walk();
@@ -22197,11 +22340,17 @@ fn collect_else_newline_errors_in(
             && node_text(child, text) == "else"
             && !child.is_error()
         {
-            let at_top_level =
-                node.kind() == "program" && !children.get(index + 1).is_some_and(Node::has_error);
-            check_else(child, at_top_level, &children[..index], utf16, diagnostics);
+            let clean = !children.get(index + 1).is_some_and(Node::has_error);
+            check_else(
+                child,
+                at_top_level(child.start_byte()),
+                clean,
+                &children[..index],
+                utf16,
+                diagnostics,
+            );
         }
-        collect_else_newline_errors_in(child, utf16, diagnostics);
+        collect_else_newline_errors_in(child, utf16, diagnostics, at_top_level);
     }
 }
 
@@ -22210,6 +22359,7 @@ fn collect_else_newline_errors_in(
 fn check_else(
     node: Node,
     at_top_level: bool,
+    clean_alternative: bool,
     before: &[Node],
     utf16: &mut Utf16Cursor<'_>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -22222,12 +22372,18 @@ fn check_else(
         .rposition(|sibling| sibling.is_named() && sibling.kind() != "comment");
     if let Some(prev) = prev {
         let sibling = before[prev];
-        // Recovery may strand the consequence's closing brace inside an
-        // ERROR. That broken subtree cannot establish an orphaned else.
-        // A clean alternative on a new line at program scope cannot
-        // bind across the newline, even if a stray brace precedes it.
-        if sibling.is_error()
-            && (!at_top_level || sibling.end_position().row == node.start_position().row)
+        // A direct ERROR can swallow the consequence's closing brace.
+        // Only a clean top-level alternative on a new line is then
+        // certainly orphaned. An error *inside* a statement can instead
+        // swallow the enclosing block's opener. In that case suppress
+        // only a clean newline alternative still inside lexical braces.
+        let newline = sibling.end_position().row < node.start_position().row;
+        let stranded = if sibling.is_error() {
+            !(at_top_level && clean_alternative && newline)
+        } else {
+            sibling.has_error() && !at_top_level && clean_alternative && newline
+        };
+        if stranded
             && node_text(sibling, text).trim_end().ends_with('}')
             && !has_separator_between(&before[prev..], node, text)
         {

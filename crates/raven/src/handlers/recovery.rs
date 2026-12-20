@@ -36,37 +36,47 @@ pub(super) fn reparse_tails(
         let row = starts.partition_point(|&at| at <= byte) - 1;
         Position::new(row as u32, utf16::utf16_len(&text[starts[row]..byte]))
     };
-    if let Some((opener, brace)) = broken_header(text, &tokens) {
-        budget -= text.len();
-        if confirm_header(text, brace, position(brace), &mut targets) {
-            let start = position(opener);
-            // Preserve the original opener range when the delimiter
-            // scan found it, including its same-line tie breaking.
-            let message = "Unclosed `(`: missing matching `)`";
-            let report = diagnostics
-                .iter()
-                .find(|d| d.range.start == start && d.message == message)
-                .cloned()
-                .unwrap_or_else(|| {
-                    let line = text[starts[start.line as usize]..]
-                        .lines()
-                        .next()
-                        .unwrap_or("");
-                    let end = Position::new(start.line, super::end_of_meaningful_content(line))
-                        .min(position(brace));
-                    Diagnostic {
-                        message: message.to_owned(),
-                        ..super::recovery_diagnostic(Range::new(start, end))
-                    }
-                });
-            diagnostics.clear();
-            diagnostics.push(report);
-            return;
-        }
+    if let Some(mismatch) = inner_mismatch(root, text, &mut targets) {
+        diagnostics.clear();
+        diagnostics.push(mismatch);
+        return;
+    }
+    if let Some((opener, brace)) = broken_header(text, &tokens)
+        && let Some(mut repaired) =
+            confirm_header(root, text, opener, brace, position(brace), &mut targets)
+    {
+        let start = position(opener);
+        // Preserve the original opener range when the delimiter
+        // scan found it, including its same-line tie breaking.
+        let message = "Unclosed `(`: missing matching `)`";
+        let report = diagnostics
+            .iter()
+            .find(|d| d.range.start == start && d.message == message)
+            .cloned()
+            .unwrap_or_else(|| {
+                let line = text[starts[start.line as usize]..]
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                let end = Position::new(start.line, super::end_of_meaningful_content(line))
+                    .min(position(brace));
+                Diagnostic {
+                    message: message.to_owned(),
+                    ..super::recovery_diagnostic(Range::new(start, end))
+                }
+            });
+        diagnostics.clear();
+        diagnostics.push(report);
+        diagnostics.append(&mut repaired);
+        return;
     }
     // A call missing its closing paren can absorb the following line
     // before the first ERROR. Confirm the fault independently before
     // moving the boundary back to the unclosed call.
+    let missing_call = super::find_first_missing_descendant(root).and_then(|token| {
+        let args = token.parent()?;
+        (token.kind() == ")" && args.kind() == "arguments").then_some((token, args))
+    });
     if let Some(first) = faults.first()
         && first.line > 0
         && let Some(&next) = starts.get(first.line as usize)
@@ -74,7 +84,7 @@ pub(super) fn reparse_tails(
         && let Some(&opener) = tokens
             .iter()
             .find(|&&at| at >= previous && at < next && text.as_bytes()[at] == b'(')
-        && let Some(cut) = tail(text, &tokens, opener)
+        && let Some(cut) = tail(text, &tokens, opener, Purpose::ConfirmOpener)
         && cut.missing_paren
         && cut.bytes.start == next
         && let Ok(tree) = parser_pool::parse_r(&text[previous..next])
@@ -83,6 +93,15 @@ pub(super) fn reparse_tails(
         let mut prefix = super::syntax_in_tree(tree.root_node(), &text[previous..next]);
         shift(&mut prefix, Position::new(first.line - 1, 0), 0);
         if let Some(d) = prefix.first() {
+            // The parser can insert the missing call closer at the end of
+            // the continued argument. Move just that report, without
+            // reparsing a suffix that could split an if from its else.
+            if let Some((token, args)) = missing_call
+                && position(token.start_byte()) == *first
+                && position(args.start_byte()) == d.range.start
+            {
+                diagnostics.retain(|report| report.range.start != *first);
+            }
             faults.insert(0, d.range.start);
             diagnostics.extend(prefix);
         }
@@ -90,15 +109,12 @@ pub(super) fn reparse_tails(
     // A MISSING closer in a later statement inside the same ERROR
     // is invisible to the delimiter scan. Require an unclosed call both
     // in the original text and in an independent parse of its line.
-    if let Some(missing) = super::find_first_missing_descendant(root)
-        && missing.kind() == ")"
-        && let Some(args) = missing.parent()
-        && args.kind() == "arguments"
+    if let Some((missing, args)) = missing_call
         && args.start_position().row == missing.start_position().row
         && let row = args.start_position().row
         && faults[0].line < row as u32
         && !faults.iter().any(|p| p.line == row as u32)
-        && let Some(cut) = tail(text, &tokens, args.start_byte())
+        && let Some(cut) = tail(text, &tokens, args.start_byte(), Purpose::ConfirmOpener)
         && cut.missing_paren
         && let line = &text[starts[row]..cut.bytes.start]
         && let Ok(tree) = parser_pool::parse_r(line)
@@ -132,7 +148,7 @@ pub(super) fn reparse_tails(
         if !nested && byte < covered {
             continue;
         }
-        let Some(cut) = tail(text, &tokens, byte) else {
+        let Some(cut) = tail(text, &tokens, byte, Purpose::ReplaceSuffix) else {
             continue;
         };
         let slice = cut.bytes;
@@ -202,7 +218,10 @@ pub(super) fn reparse_tails(
             end
         };
         diagnostics.retain(|d| {
-            d.range.start <= fault || d.range.start < replace || d.range.start >= limit
+            d.range.start <= fault
+                || d.range.start < replace
+                || d.range.start >= limit
+                || (cut.outer_unclosed && d.range.start == end)
         });
         let mut reports = super::syntax_in_tree(tree.root_node(), source);
         if wrap {
@@ -240,29 +259,90 @@ pub(super) fn reparse_tails(
     }
 }
 
+/// An inner wrong closer can make the parser borrow the enclosing
+/// call's closing parenthesis. Replace the outer reports only when fixing
+/// that single token accounts for the entire recovery.
+fn inner_mismatch(
+    root: tree_sitter::Node,
+    text: &str,
+    targets: &mut Option<(&mut Vec<Diagnostic>, bool)>,
+) -> Option<Diagnostic> {
+    let outer = super::first_nested_error_with_children(root)?;
+    let error = super::first_nested_error_with_children(outer)?;
+    let wrong = &text[error.byte_range()];
+    if !matches!(wrong, "]" | ")") {
+        return None;
+    }
+    let args = error.parent()?;
+    if args.kind() != "arguments" {
+        return None;
+    }
+    let close = match (text.as_bytes()[args.start_byte()], wrong) {
+        (b'(', "]") => ")",
+        (b'[', ")") => "]",
+        _ => return None,
+    };
+    let mismatch =
+        super::detect_mismatched_bracket(args, text, &mut utf16::Utf16Cursor::new(text))?;
+    let mut fixed = text.to_owned();
+    fixed.replace_range(error.byte_range(), close);
+    let tree = clean_parse(&fixed)?;
+    if let Some((targets, data_file)) = targets {
+        targets.clear();
+        super::collect_invalid_assignment_targets(tree.root_node(), &fixed, *data_file, targets);
+    }
+    Some(Diagnostic {
+        message: mismatch.message,
+        ..super::recovery_diagnostic(mismatch.range)
+    })
+}
+
+fn clean_parse(text: &str) -> Option<tree_sitter::Tree> {
+    let tree = parser_pool::parse_r(text).ok()?;
+    let root = tree.root_node();
+    (!root.has_error() && super::syntax_in_tree(root, text).is_empty()).then_some(tree)
+}
+
+fn function_paren(text: &str, at: usize) -> bool {
+    text[..at]
+        .trim_end()
+        .strip_suffix("function")
+        .is_some_and(|s| !s.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.')))
+}
+
 /// Look for a body opening directly in a function's parameter list.
 /// A braced default value also starts here, but follows an equals sign.
 /// Only one candidate is tried, even in files with many functions.
 fn broken_header(text: &str, tokens: &[usize]) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut open = Vec::new();
+    let mut parameters_end = None;
     for &at in tokens {
         match bytes[at] {
             b'{' if let Some(&paren) = open.last()
                 && bytes[paren] == b'('
-                && text[..paren]
-                    .trim_end()
-                    .strip_suffix("function")
-                    .is_some_and(|s| {
-                        !s.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.'))
-                    })
-                && !text[paren..at].trim_end().ends_with('=') =>
+                && function_paren(text, paren)
+                && !text[paren..at].trim_end().ends_with('=')
+                // A function used as a default has its own body here.
+                && !parameters_end.is_some_and(|end| only_trivia(&text[end..at])) =>
             {
-                return Some((paren, at));
+                // If a block itself is broken, inserting a parenthesis
+                // can move its fault to a later, balanced block.
+                let mut depth = 0usize;
+                for &i in tokens {
+                    match bytes[i] {
+                        b'{' => depth += 1,
+                        b'}' => depth = depth.checked_sub(1)?,
+                        _ => {}
+                    }
+                }
+                return (depth == 0).then_some((paren, at));
             }
             b'(' | b'[' | b'{' => open.push(at),
             b')' | b']' | b'}' => {
-                open.pop()?;
+                let start = open.pop()?;
+                parameters_end =
+                    (bytes[at] == b')' && function_paren(text, start)).then_some(at + 1);
             }
             _ => {}
         }
@@ -270,35 +350,134 @@ fn broken_header(text: &str, tokens: &[usize]) -> Option<(usize, usize)> {
     None
 }
 
+/// Count the rows where the grammar recovered, including errors hidden
+/// inside a larger ERROR. Break ties by error count when a body fault
+/// shares the header line.
+fn fault_rows(root: tree_sitter::Node) -> (usize, usize) {
+    fn visit(node: tree_sitter::Node, last: &mut Option<usize>, count: &mut (usize, usize)) {
+        if node.is_error() || node.is_missing() {
+            let row = node.start_position().row;
+            count.0 += usize::from(last.replace(row) != Some(row));
+            count.1 += 1;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor).filter(|n| n.has_error()) {
+            visit(child, last, count);
+        }
+    }
+    let mut count = (0, 0);
+    visit(root, &mut None, &mut count);
+    count
+}
+
 /// A broken header can borrow the body's first call closer and strand
-/// balanced brackets throughout the body. Require one insertion to repair
-/// the entire file before replacing any of its reports.
+/// balanced brackets throughout the body. Check that the insertion closes
+/// this parameter list and reduces recovery, even with a second fault.
 fn confirm_header(
+    original: tree_sitter::Node,
     text: &str,
+    opener: usize,
     brace: usize,
     inserted: Position,
     targets: &mut Option<(&mut Vec<Diagnostic>, bool)>,
-) -> bool {
+) -> Option<Vec<Diagnostic>> {
     let mut repaired = text.to_owned();
     repaired.insert(brace, ')');
-    let Ok(tree) = parser_pool::parse_r(&repaired) else {
-        return false;
-    };
+    let tree = parser_pool::parse_r(&repaired).ok()?;
     let root = tree.root_node();
-    if root.has_error() || !super::syntax_in_tree(root, &repaired).is_empty() {
-        return false;
+    let params = root.named_descendant_for_byte_range(opener, brace + 1)?;
+    if params.kind() != "parameters" || params.has_error() {
+        return None;
     }
-    if let Some((targets, data_file)) = targets {
-        targets.clear();
-        super::collect_invalid_assignment_targets(root, &repaired, *data_file, targets);
-        for d in targets.iter_mut() {
+    // A missing closer in a multiline default can masquerade as a
+    // broken header. Require a clean repair in that ambiguous case.
+    let remaining = fault_rows(root);
+    if root.has_error()
+        && (remaining >= fault_rows(original)
+            || (text[opener..brace].trim_end().ends_with(')')
+                && text[opener..brace].trim_end().contains('\n')))
+    {
+        return None;
+    }
+    let restore = |reports: &mut [Diagnostic]| {
+        for d in reports {
             for p in [&mut d.range.start, &mut d.range.end] {
                 if p.line == inserted.line && p.character > inserted.character {
                     p.character -= 1;
                 }
             }
         }
+    };
+    let mut reports = super::syntax_in_tree(root, &repaired);
+    match reports.as_mut_slice() {
+        [] if !root.has_error() => {}
+        [report] => {
+            // A wide ERROR can still hide multiple faults. Require an
+            // independent confirmation before replacing those reports.
+            if !confirm_second_fault(root, &repaired, report)
+                && (remaining.0 > 1 || crosses_lines(root, &repaired))
+            {
+                return None;
+            }
+        }
+        _ => return None,
     }
+    restore(&mut reports);
+    if let Some((targets, data_file)) = targets {
+        targets.clear();
+        super::collect_invalid_assignment_targets(root, &repaired, *data_file, targets);
+        restore(targets);
+    }
+    Some(reports)
+}
+
+/// Verify a single additional repair, without starting suffix recovery
+/// recursively. A missing comma may be reported on the next argument,
+/// or at the start of a multiline argument instead of its end.
+fn confirm_second_fault(root: tree_sitter::Node, text: &str, report: &mut Diagnostic) -> bool {
+    if report.message.starts_with("Unclosed") {
+        let line_start = text
+            .split_inclusive('\n')
+            .take(report.range.start.line as usize)
+            .map(str::len)
+            .sum::<usize>();
+        let line = text[line_start..].split('\n').next().unwrap_or("");
+        let end = line.trim_end();
+        let at = utf16::utf16_column_to_byte_offset(line, report.range.start.character);
+        let (offset, close) = match line.as_bytes().get(at) {
+            Some(b'(') => (end.len(), ')'),
+            Some(b'[') => (end.strip_suffix(')').unwrap_or(end).len(), ']'),
+            _ => return false,
+        };
+        let mut fixed = text.to_owned();
+        fixed.insert(line_start + offset, close);
+        return clean_parse(&fixed).is_some();
+    }
+    let Some(error) = super::first_nested_error_with_children(root) else {
+        return false;
+    };
+    let line = error.start_byte() - error.start_position().column;
+    let (row, at) = if error.start_position().row != error.end_position().row {
+        (error.end_position().row, error.end_byte())
+    } else if line > 0 && text[line..error.start_byte()].trim().is_empty() {
+        (
+            error.start_position().row - 1,
+            text[..line - 1].trim_end_matches([' ', '\t', '\r']).len(),
+        )
+    } else {
+        return false;
+    };
+    let mut fixed = text.to_owned();
+    fixed.insert(at, ',');
+    if clean_parse(&fixed).is_none() {
+        return false;
+    }
+    let start = Position::new(
+        row as u32,
+        utf16::utf16_len(&text[utf16::line_start_at_byte(text, at)..at]),
+    );
+    report.range = Range::new(start, start);
+    report.message = "Missing comma between arguments".to_owned();
     true
 }
 
@@ -329,9 +508,30 @@ fn only_trivia(mut source: &str) -> bool {
     }
 }
 
+/// A newline after a binary operator continues a consequence. Skipping
+/// blank and comment lines keeps the next candidate past the continuation.
+/// The scanner emits no tokens between a real comment and its newline.
+fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
+    let newline = tokens[index];
+    let line = utf16::line_start_at_byte(text, newline);
+    let end = tokens[..index]
+        .last()
+        .copied()
+        .filter(|&at| text.as_bytes()[at] == b'#')
+        .unwrap_or(newline);
+    let code = text[line..end].trim_end();
+    code.is_empty() || code.ends_with(|c| "+-*/^:~$@=<>!&|?%".contains(c))
+}
+
+enum Purpose {
+    ConfirmOpener,
+    ReplaceSuffix,
+}
+
 struct Cut {
     bytes: std::ops::Range<usize>,
     missing_paren: bool,
+    outer_unclosed: bool,
     in_block: bool,
     /// First line-initial else that needs an enclosing block in this slice.
     alternative: Option<usize>,
@@ -341,7 +541,7 @@ struct Cut {
 /// Find the enclosing block's end lexically, since an ERROR can swallow
 /// its closing brace. Scan backwards to allow a missing opener's partner
 /// on the faulty line without cutting before a later matching closer.
-fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
+fn tail(text: &str, tokens: &[usize], fault: usize, purpose: Purpose) -> Option<Cut> {
     let bytes = text.as_bytes();
     let from = tokens.partition_point(|&at| at < fault);
     let mut depth = 0;
@@ -361,11 +561,21 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
     let mut needed = Vec::new();
     let mut cut = None;
     let mut alternative = None;
-    for &at in tokens[from..until].iter().rev() {
+    for index in (from..until).rev() {
+        let at = tokens[index];
         match bytes[at] {
             // An else inside another block already has its real braces.
             b'e' if needed.is_empty() => alternative = Some(at),
-            b'\n' | b';' if needed.is_empty() => cut = Some((at + 1, alternative)),
+            b'\n' | b';' if needed.is_empty() => {
+                if matches!(purpose, Purpose::ReplaceSuffix)
+                    && alternative.is_some()
+                    && bytes[at] == b'\n'
+                    && continued(text, tokens, index)
+                {
+                    continue;
+                }
+                cut = Some((at + 1, alternative));
+            }
             b')' => needed.push(b'('),
             b']' => needed.push(b'['),
             b'}' => needed.push(b'{'),
@@ -377,22 +587,6 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
     // This includes resuming at a closing brace in the parent scope.
     if alternative.is_some_and(|at| only_trivia(&text[start..at])) {
         return None;
-    }
-    if alternative.is_some() && bytes[start - 1] == b'\n' {
-        // A newline after a binary operator continues the consequence.
-        // Ignore only a real comment, never a hash inside a string.
-        let line = utf16::line_start_at_byte(text, start - 1);
-        let end = tokens[tokens.partition_point(|&at| at < line)..]
-            .iter()
-            .copied()
-            .find(|&at| matches!(bytes[at], b'#' | b'\n'))
-            .unwrap_or(start - 1);
-        if text[line..end]
-            .trim_end()
-            .ends_with(|c| "+-*/^:~$@=<>!&|?%".contains(c))
-        {
-            return None;
-        }
     }
     // A balanced suffix is insufficient for a semicolon inside an
     // unclosed call. Verify the prefix reaches a statement-list scope.
@@ -465,7 +659,24 @@ fn tail(text: &str, tokens: &[usize], fault: usize) -> Option<Cut> {
     } else if end != text.len() {
         return None;
     }
+    // A wrapper supplies only the block. Its closing brace can still
+    // carry a report for a missing parenthesis outside that block.
+    let outer_unclosed = alternative.is_some()
+        && matches!(open.as_slice(), [.., paren, _] if bytes[*paren] == b'(' && !function_paren(text, *paren))
+        && {
+            let mut depth = 0usize;
+            !tokens.iter().skip(until + 1).any(|&at| {
+                match bytes[at] {
+                    b'(' => depth += 1,
+                    b')' if depth == 0 => return true,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                false
+            })
+        };
     Some(Cut {
+        outer_unclosed,
         bytes: start..end,
         missing_paren,
         in_block: !open.is_empty(),
