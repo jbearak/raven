@@ -2173,3 +2173,12 @@ fn recovery_resumes_after_a_faulty_block() {
         &[(2, 10), (4, 8)],
     );
 }
+
+#[test]
+fn recovery_reads_a_raw_string_after_a_leading_bom() {
+    // The parser skips a leading BOM, so the raw string right after it must
+    // hide its quote from the recovery scan, as it does without one.
+    let code = "r\"(a\"\n)\"\nf(1 2)\na b\n";
+    assert_fault_starts(code, &[(3, 3), (4, 3)]);
+    assert_fault_starts(&format!("\u{feff}{code}"), &[(3, 3), (4, 3)]);
+}

@@ -673,7 +673,11 @@ fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
 /// bracket consumes one stack entry, just as in the parser's scanner.
 /// Also mark the opening `%` of an operator containing a backslash. R
 /// accepts that operator but the grammar treats its contents as code.
-pub(crate) fn recovery_tokens(text: &str) -> Vec<usize> {
+pub(crate) fn recovery_tokens(full: &str) -> Vec<usize> {
+    // The parser skips a leading BOM, so a raw string right after it must
+    // still be read as one. Offsets stay relative to `full`.
+    let text = crate::utf16::strip_leading_bom_for_scan(full);
+    let bom = full.len() - text.len();
     let mut tokens = Vec::new();
     let mut indented = true;
     scan_code(text, Lexing::Recovery, |at, byte| {
@@ -688,7 +692,7 @@ pub(crate) fn recovery_tokens(text: &str) -> Vec<usize> {
                 && text[at..].starts_with("else")
                 && !text.as_bytes().get(at + 4).is_some_and(|&b| word_byte(b)))
         {
-            tokens.push(at);
+            tokens.push(bom + at);
         }
         if !byte.is_ascii_whitespace() || byte == b'\n' {
             indented = byte == b'\n';
