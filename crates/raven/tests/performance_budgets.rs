@@ -2169,7 +2169,8 @@ fn check_one_file(name: &str, code: &str) -> (Duration, String) {
 }
 
 /// One more byte of comment used to trigger two more parses in the disk
-/// fallback. Use the same workload at the full-index limit as the clock.
+/// fallback. Use the same workload at the full-index limit as the clock: the
+/// ratio is checked without the CI relaxation.
 #[test]
 fn budget_check_oversized_scan() {
     let limit = raven::workspace_index::WorkspaceIndexConfig::default().max_file_size_bytes;
@@ -2188,10 +2189,13 @@ fn budget_check_oversized_scan() {
     for samples in &mut times {
         samples.sort();
     }
-    assert_within_budget(
-        "check_oversized_scan",
-        times[1][1],
-        times[0][1].mul_f64(1.4).as_millis() as u64,
+    // Both medians come from the same machine, so compare them directly; the
+    // CI relaxation would let the 1.6x disk-fallback regression through.
+    let (at_limit, oversized) = (times[0][1], times[1][1]);
+    assert!(
+        oversized <= at_limit.mul_f64(1.4),
+        "check_oversized_scan: one byte over the limit took {oversized:.1?}, \
+         more than 1.4x the {at_limit:.1?} at the limit",
     );
 }
 
