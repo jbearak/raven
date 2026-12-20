@@ -233,14 +233,18 @@ pub(super) fn reparse_tails(
             remaining -= 1;
             budget -= prefix.len();
             if let Ok(tree) = parser_pool::parse_r(prefix) {
-                let before = diagnostics.len();
+                // Like a clean suffix, the prefix reports what it would report
+                // alone: a fault earlier on its first row is not evidence
+                // against the statement after the cut.
+                let mut found = Vec::new();
                 super::juxtaposition::collect_juxtaposed_expression_errors(
                     tree.root_node(),
                     prefix,
-                    start.line,
-                    diagnostics,
+                    0,
+                    &mut found,
                 );
-                shift(&mut diagnostics[before..], start, 0);
+                shift(&mut found, start, 0);
+                diagnostics.extend(found);
             }
         }
         if clean_end > slice.start

@@ -2168,8 +2168,16 @@ fn recovery_skips_semicolons_inside_backslash_infix_operators() {
 }
 
 #[test]
-fn recovery_skips_juxtaposition_on_a_parser_fault_row() {
-    assert_fault_starts("f(1 2); a b\nf(3 4)", &[(1, 3), (2, 3)]);
+fn recovery_reports_a_pair_after_a_cut_whatever_follows() {
+    // The statement after `;` reports what it would alone, whether the rest
+    // of the file parses or has another fault.
+    for rest in ["", "\nk <- 1", "\nc d", "\nf(3 4)"] {
+        let mut expected = vec![(1, 3), (1, 11)];
+        if rest == "\nc d" || rest == "\nf(3 4)" {
+            expected.push((2, 3));
+        }
+        assert_fault_starts(&format!("f(1 2); a b{rest}"), &expected);
+    }
 }
 
 #[test]
