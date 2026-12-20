@@ -2728,6 +2728,38 @@ fn budget_check_suppressed_assignment_targets() {
     );
 }
 
+/// A cluster on one line stays under the distinct-row limit. Every
+/// header has a long suffix, but only a bounded number may reach the
+/// parser. Also exercise successful confirmation with the same long tail.
+#[test]
+fn budget_check_broken_function_headers() {
+    let measure = |n: usize| {
+        let header =
+            "f <- function(x, y {\n  z <- 1\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
+        let tail = "q <- 1\n".repeat(20 * n);
+        let cluster = "g <- function(a { a }; ".repeat(n);
+        let single = format!("{header}{tail}");
+        let many = format!("{header}{cluster}\n{tail}");
+        median_of_3(|| {
+            for (source, expected) in [(&single, 1), (&many, 2 * n + 3)] {
+                let (status, report, _) =
+                    check_with_deadline("broken_headers", "headers.R", source);
+                assert_eq!(status.code(), Some(1));
+                assert!(report.contains("headers.R:1:14 error: Unclosed `(`"));
+                assert_eq!(report.matches("[syntax-error]").count(), expected);
+            }
+        })
+    };
+    // Each missing paren counts toward the 1,024-level nesting limit.
+    let small = measure(500);
+    let large = measure(1_000);
+    assert!(
+        large < small * 3 + Duration::from_millis(150),
+        "{small:?} -> {large:?}"
+    );
+    assert_within_budget("check_broken_function_headers", large, 5_000);
+}
+
 /// A clean block tail exposes an adjacent pair. The following cluster
 /// of errors has many overlapping suffixes, each with a long valid tail.
 /// Doubling both must not quadruple the cost of rechecking statements.

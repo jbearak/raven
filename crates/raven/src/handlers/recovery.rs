@@ -1,11 +1,31 @@
-//! An ERROR can swallow independent statements. Use the grammar on a
-//! balanced suffix, keeping the original tree for all other analysis.
+//! An ERROR can swallow independent statements. Try a single function
+//! header repair first, then fall back to checking balanced suffixes.
+//! All other analysis keeps the original tree.
 
 use crate::{parser_pool, utf16};
 use tower_lsp::lsp_types::{Diagnostic, Position, Range};
 use tree_sitter::Node;
 
+mod headers;
+
 const LIMIT: usize = 32;
+
+pub(super) fn recover(
+    root: Node,
+    text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    mut targets: Option<(&mut Vec<super::AssignmentTarget>, bool)>,
+) {
+    let Some(faults) = fault_rows(diagnostics) else {
+        return;
+    };
+    let tokens = parser_pool::recovery_tokens(text);
+    if let Some(reports) = headers::confirm(root, text, &tokens, &mut targets) {
+        *diagnostics = reports;
+        return;
+    }
+    reparse_tails(root, text, &tokens, faults, diagnostics, targets);
+}
 
 /// Try at most 32 cuts on files with at most 32 distinct fault rows.
 /// Charge overlapping suffixes against twice the input length, even on a
@@ -13,16 +33,14 @@ const LIMIT: usize = 32;
 /// A second fault can schedule another cut, never another recovery pass.
 /// At most three single-line checks are independent of that budget: a
 /// preceding call, a later MISSING token and a split at a semicolon.
-pub(super) fn reparse_tails(
+fn reparse_tails(
     root: Node,
     text: &str,
+    tokens: &[usize],
+    mut faults: std::collections::BTreeMap<u32, Position>,
     diagnostics: &mut Vec<Diagnostic>,
     mut targets: Option<(&mut Vec<super::AssignmentTarget>, bool)>,
 ) {
-    let Some(mut faults) = fault_rows(diagnostics) else {
-        return;
-    };
-    let tokens = parser_pool::recovery_tokens(text);
     let starts: Vec<_> = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
@@ -37,7 +55,7 @@ pub(super) fn reparse_tails(
     };
 
     let mut paired = None;
-    match block_faults(root, text, &tokens, diagnostics, position) {
+    match block_faults(root, text, tokens, diagnostics, position) {
         Some(BlockFaults::Paired { range, close }) => {
             // The apparent unclosed brace stays until its own suffix
             // succeeds, possibly on a retry after a full conditional.
@@ -60,7 +78,7 @@ pub(super) fn reparse_tails(
     check_call_lines(
         root,
         text,
-        &tokens,
+        tokens,
         &starts,
         diagnostics,
         &mut faults,
@@ -87,7 +105,7 @@ pub(super) fn reparse_tails(
         if !nested && byte < covered {
             continue;
         }
-        let Some(cut) = tail(text, &tokens, byte, Purpose::Statements) else {
+        let Some(cut) = tail(text, tokens, byte, Purpose::Statements) else {
             continue;
         };
         let slice = cut.bytes;
@@ -497,6 +515,26 @@ fn only_trivia(mut source: &str) -> bool {
     }
 }
 
+/// Skip whitespace and whole comments without interpreting hashes in strings.
+fn before_token<'a>(text: &'a str, tokens: &[usize], index: usize) -> &'a str {
+    let mut prefix = text[..tokens[index]].trim_end();
+    for &at in tokens[..index].iter().rev() {
+        match text.as_bytes()[at] {
+            b'\n' if at >= prefix.len() => {}
+            b'#' if !prefix[at..].contains('\n') => prefix = text[..at].trim_end(),
+            _ => break,
+        }
+    }
+    prefix
+}
+
+fn needs_operand(code: &str) -> bool {
+    code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
+        || expects_header_paren(code)
+        || follows_keyword(code, "else")
+        || follows_keyword(code, "repeat")
+}
+
 /// Match a line-final `)` back to its opener, which can precede the fault.
 /// Only balanced suffix boundaries are checked, so the walks over successive
 /// headers don't overlap. Scanner tokens distinguish comments from quoted `#`.
@@ -506,16 +544,7 @@ fn ends_header(text: &str, tokens: &[usize]) -> bool {
         match text.as_bytes()[at] {
             b')' => depth += 1,
             b'(' if depth == 1 => {
-                let mut prefix = &text[..at];
-                for &before in tokens[..index].iter().rev() {
-                    match text.as_bytes()[before] {
-                        b'\n' if prefix[before..].trim().is_empty() => {}
-                        b'#' => {}
-                        _ => break,
-                    }
-                    prefix = &text[..before];
-                }
-                return expects_header_paren(prefix);
+                return expects_header_paren(before_token(text, tokens, index));
             }
             b'(' => depth -= 1,
             _ => {}
@@ -538,10 +567,7 @@ fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
         .unwrap_or(newline);
     let code = text[line..end].trim_end();
     code.is_empty()
-        || code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
-        || expects_header_paren(code)
-        || follows_keyword(code, "else")
-        || follows_keyword(code, "repeat")
+        || needs_operand(code)
         || (code.ends_with(')') && ends_header(text, &tokens[..index]))
 }
 

@@ -2,8 +2,8 @@
 //! Run individual pending cases with `cargo test -p raven --lib NAME -- --ignored`.
 
 use super::parse_r;
-use crate::handlers::r_syntax_diagnostics;
-use tower_lsp::lsp_types::Diagnostic;
+use crate::handlers::{r_syntax_diagnostics, syntax_and_assignment_diagnostics};
+use tower_lsp::lsp_types::{Diagnostic, Position};
 
 fn collect(code: &str) -> Vec<Diagnostic> {
     r_syntax_diagnostics(parse_r(code).root_node(), code)
@@ -251,7 +251,6 @@ fn recovery_keeps_a_later_missing_call_closer() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_does_not_blame_a_balanced_body_for_a_broken_header() {
     let code =
         "f <- function(x, y {\n  z <- 1\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
@@ -279,14 +278,14 @@ fn recovery_respects_lexical_braces_around_else() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_reports_an_extra_bracket_under_a_broken_header() {
     let code = "f <- function(x, y = NULL {\n  m <- x[1]]\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
     assert_fault_starts(code, &[(1, 14), (2, 12)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_reports_a_missing_comma_under_a_broken_header() {
     let code =
         "f <- function(x, y {\n  z <- 1\n  if (is.null(x)) {\n    m <- foo(1 2)\n  }\n  x\n}\n";
@@ -294,7 +293,7 @@ fn recovery_reports_a_missing_comma_under_a_broken_header() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_a_missing_separator_on_the_previous_line() {
     let code = "f <- function(x, y {\n  z <- foo(\"😀\"\n           y = y)\n}\n";
     for eol in ["\n", "\r\n"] {
@@ -303,7 +302,7 @@ fn recovery_confirms_a_missing_separator_on_the_previous_line() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_a_second_missing_closer() {
     assert_fault_starts(
         "f <- function(x, y {\n  z <- c(1, 2\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n",
@@ -316,14 +315,14 @@ fn recovery_confirms_a_second_missing_closer() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_keeps_a_missing_comma_after_a_multiline_default() {
     let code = "f <- function(x,\n  y = list() {\n  z <- foo(x\n           y = 2)\n  z\n}\n";
     assert_fault_rows(code, &[2, 3]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_a_mismatched_closer_before_else() {
     let code = "f <- function(x, y {\n  z <- x[1)\n  if (z) 1\n  else 2\n}\n";
     assert_fault_starts(code, &[(1, 14), (2, 11)]);
@@ -335,7 +334,7 @@ fn recovery_confirms_a_mismatched_closer_before_else() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_an_extra_closer_before_a_loop_body() {
     let code = "f <- function(x, n = 10 {\n  for (i in 1:n)) {\n    x <- x + i\n  }\n  x\n}\n";
     assert_fault_starts(code, &[(1, 14), (2, 17)]);
@@ -347,7 +346,7 @@ fn recovery_confirms_an_extra_closer_before_a_loop_body() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_an_extra_closer_without_fewer_fault_rows() {
     // Before and after inserting the header closer, the parser
     // recovers twice on one line. Only the line changes.
@@ -355,35 +354,32 @@ fn recovery_confirms_an_extra_closer_without_fewer_fault_rows() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_recognizes_a_broken_lambda_header() {
     let code = "f <- \\(x, y {\n  z <- x[1)\n  if (z) 1\n  else 2\n}\n";
     assert_fault_starts(code, &[(1, 7), (2, 11)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_skips_a_lambda_default_before_a_broken_header() {
     let code = "g <- function(a, FUN = \\(v) { v + 1 }) {\n  FUN(a)\n}\nf <- function(x, y {\n  z <- 1\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
     assert_fault_starts(code, &[(4, 14)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_skips_a_conditional_default_before_a_broken_header() {
     let code = "g <- function(a, b = if (a) {1} else {2}) {\n  a + b\n}\nh <- function(x, y {\n  z <- 1\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
     assert_fault_starts(code, &[(4, 14)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_tries_another_header_after_a_braced_operand() {
     let code = "g <- function(a, b = 1 + {2}) {\n  a + b\n}\nh <- function(x, y {\n  z <- 1\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
     assert_fault_starts(code, &[(4, 14)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_deletes_an_extra_closer_in_a_nested_block() {
     let code = "make <- function() {\n  function(x, n = 1 {\n    lapply(x, function(v) {\n      print(v))\n    })\n  }\n}\n";
     assert_fault_starts(code, &[(2, 11), (4, 15)]);
@@ -395,14 +391,12 @@ fn recovery_deletes_an_extra_closer_in_a_nested_block() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_keeps_a_chained_comparison_after_a_multiline_default() {
     let code = "f <- function(x,\n  y = list() {\n  1 < x < 3\n}\n";
     assert_fault_starts(code, &[(2, 14), (3, 9)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_corrects_a_nested_parameter_closer() {
     let code = "f <- function(x, g = function(x] { x }) {\n  for (i in x) {\n    if (is.numeric(i)) print(i)\n    else message(\"skip\")\n  }\n  x\n}\n";
     assert_fault_starts(code, &[(1, 32)]);
@@ -412,14 +406,14 @@ fn recovery_corrects_a_nested_parameter_closer() {
 const HEADER_BODY: &str = "{\n  z <- 1\n  if (is.null(x)) {\n    return(NULL)\n  }\n  x\n}\n";
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_two_broken_headers() {
     let code = format!("f <- function(x, y {HEADER_BODY}\ng <- function(x, w {HEADER_BODY}");
     assert_fault_starts(&code, &[(1, 14), (9, 14)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_a_multiline_header_and_a_second_header() {
     let code = format!(
         "f <- function(x,\n              y = 2 {HEADER_BODY}\ng <- function(x, w {HEADER_BODY}"
@@ -428,7 +422,7 @@ fn recovery_confirms_a_multiline_header_and_a_second_header() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_a_callback_header_and_a_second_header() {
     let code = format!(
         "out <- lapply(xs, function(x {{\n  if (x) {{\n    1\n  }}\n}})\ng <- function(x, w {HEADER_BODY}"
@@ -437,7 +431,7 @@ fn recovery_confirms_a_callback_header_and_a_second_header() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_an_extra_closer_after_two_headers() {
     let code = format!(
         "f <- function(x, y {HEADER_BODY}\ng <- function(x, w {{\n  z <- 1\n  if (is.null(x))) {{\n    return(NULL)\n  }}\n  x\n}}\n"
@@ -446,14 +440,13 @@ fn recovery_confirms_an_extra_closer_after_two_headers() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_distinguishes_nested_broken_headers() {
     let code = "f <- function(x,\n  g = function(y { y },\n  z = list() {\n  g(x)\n}\n";
     assert_fault_rows(code, &[2, 3]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_keeps_a_report_at_a_multiline_body_boundary() {
     let code = "f <- function(x,\n  y = list() {\n  if (x) 1\n  else 2\n  a b\n}\n";
     assert_fault_starts(code, &[(2, 14), (5, 5)]);
@@ -463,7 +456,7 @@ fn recovery_keeps_a_report_at_a_multiline_body_boundary() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_a_missing_call_closer_at_line_end() {
     let code = r#"setMethod("scale_by", "Circle", function(shape, factor = 1, ... {
   shape@r <- shape@r * factor
@@ -481,7 +474,7 @@ setMethod("show", "Shape", function(object) {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_prefers_the_boundary_before_an_argument_followed_by_a_comma() {
     let code = "f <- function(x, y {\n  z <- foo(\n    mean(x)\n    x\n    , c = 3)\n  z\n}\n";
     assert_fault_starts(code, &[(1, 14), (3, 12)]);
@@ -940,7 +933,6 @@ fn recovery_keeps_r_syntax_errors_when_closing_a_for_header() {
 }
 
 #[test]
-#[ignore = "Backport PR 13 – loop headers"]
 fn recovery_skips_loop_bodies_in_for_sequences_before_a_broken_function() {
     for sequence in [
         "while (FALSE) { print(0) }",
@@ -1214,7 +1206,7 @@ pages <- lapply(1:5, function(p) {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_preserves_a_comma_fault_between_a_header_and_a_call() {
     let code = r#"log_event <- function(level, ... {
   cat(msg, "\n", file = stderr())
@@ -1274,35 +1266,35 @@ combined <- reduce(tables, function(acc, t) {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_confirms_a_body_fault_after_a_wrong_parameter_closer() {
     let code = "f <- function(x] {\n  print(round(x, 2)))\n}\n";
     assert_fault_starts(code, &[(1, 16), (2, 21)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_skips_the_body_after_a_wrong_nested_parameter_closer() {
     let code = "f <- function(x, fun = function(y] { y }) {\n  lapply(x, function(z {\n    fun(z)\n  })\n}\n";
     assert_fault_starts(code, &[(1, 34), (2, 21)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_marks_the_last_parameter_when_a_nested_error_hides_both_endpoints() {
     let code = "f <- function(\n    g = function(x] { x },\n    z = 2 {\n  g(z)\n}\n";
     assert_fault_starts(code, &[(2, 19), (3, 11)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_skips_blank_lines_before_a_missing_comma() {
     let code = "f <- function(x {\n  list(\n    mean(x)\n\n    x\n    , na.rm = TRUE)\n}\n";
     assert_fault_starts(code, &[(1, 14), (3, 12)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_finds_an_extra_closer_inside_a_map_callback() {
     let code = r#"summarise <- function(batches, prob = 0.95) {
   out <- purrr::map(batches, \(batch) {
@@ -1321,35 +1313,35 @@ fn recovery_finds_an_extra_closer_inside_a_map_callback() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_ignores_a_balanced_call_on_a_continuation() {
     let code = "f <- function(x,\n  y = list() {\n  args <- c(list(file = x, sep = y,\n            names(x))\n  output <- do.call(f, args)\n  output\n}\n";
     assert_fault_starts(code, &[(2, 14), (3, 12)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_ignores_a_quoted_paren_on_a_continuation() {
     let code = "f <- function(x,\n  y = list() {\n  args <- c(list(file = x, sep = y,\n            \"a(b\")\n  output <- do.call(f, args)\n  output\n}\n";
     assert_fault_starts(code, &[(2, 14), (3, 12)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_keeps_later_if_errors_after_a_callback() {
     let code = "out <- lapply(xs, function(v {\n  y <- foo(v)\n  if (v) {\n    1\n  }\n  v\n})\nif isTRUE(z)) {\n  1\n}\n";
     assert_fault_starts(code, &[(1, 27), (8, 1), (8, 13)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_keeps_later_if_errors_after_a_function() {
     let code = "f <- function(v {\n  y <- foo(v)\n  if (v) {\n    1\n  }\n  v\n}\nif isTRUE(z)) {\n  1\n}\n";
     assert_fault_starts(code, &[(1, 14), (8, 1), (8, 13)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_keeps_if_errors_inside_a_later_function() {
     let code = "clean <- function(df, cols {\n  for (col in cols) {\n    df[[col]] <- trimws(df[[col]])\n  }\n  df\n}\n\nsummarise <- function(df) {\n  if nrow(df) == 0) {\n    return(NULL)\n  }\n  colMeans(df)\n}\n";
     assert_fault_starts(code, &[(1, 18), (9, 3), (9, 19)]);
@@ -1363,21 +1355,20 @@ fn recovery_keeps_a_later_for_error_after_a_function() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_keeps_a_missing_comma_in_the_first_of_two_functions() {
     let code = "f <- function(x, y {\n  z <- c(x y)\n  z\n}\n\ng <- function(a, b {\n  a + b\n}\n";
     assert_fault_starts(code, &[(1, 14), (2, 10), (6, 14)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_keeps_a_missing_comma_in_the_second_of_two_functions() {
     let code = "f <- function(x, y {\n  z <- x + y\n  z\n}\n\ng <- function(a, b {\n  out <- c(a b)\n  out\n}\n";
     assert_fault_starts(code, &[(1, 14), (6, 14), (7, 12)]);
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_skips_comments_after_a_default_equals() {
     let code = format!(
         "g0 <- function(a = # compute default\n  {{ 1 }}) {{ a }}\ng1 <- function(a = # compute default\n  {{ 1 }}) {{ a }}\nf <- function(x, y {HEADER_BODY}"
@@ -1386,7 +1377,6 @@ fn recovery_skips_comments_after_a_default_equals() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_skips_comments_after_else_in_a_default() {
     let code = format!(
         "g0 <- function(a = if (TRUE) {{ 1 }} else # fallback\n  {{ 2 }}) {{ a }}\ng1 <- function(a = if (TRUE) {{ 1 }} else # fallback\n  {{ 2 }}) {{ a }}\nf <- function(x, y {HEADER_BODY}"
@@ -1395,7 +1385,6 @@ fn recovery_skips_comments_after_else_in_a_default() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_skips_multiple_braced_operands_in_defaults() {
     let code = format!(
         "g <- function(a, b = 1 + {{2}}, c = -{{3}}) {{\n  a\n}}\nh <- function(x, y {HEADER_BODY}"
@@ -1404,7 +1393,7 @@ fn recovery_skips_multiple_braced_operands_in_defaults() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
 fn recovery_maps_a_body_fault_on_the_header_line() {
     let code = "f <- function(x, y { z <- foo(1 2)\n}\n";
     assert_fault_starts(code, &[(1, 14), (1, 31)]);
@@ -1452,7 +1441,6 @@ fn recovery_prefers_the_inner_mismatch_in_a_reactive() {
 }
 
 #[test]
-#[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_skips_a_function_default_before_a_broken_header() {
     let code = r#"g <- function(a, FUN = function(v) { v + 1 }) {
   FUN(a)
@@ -2210,4 +2198,188 @@ fn recovery_reads_a_raw_string_after_a_leading_bom() {
     let code = "r\"(a\"\n)\"\nf(1 2)\na b\n";
     assert_fault_starts(code, &[(3, 3), (4, 3)]);
     assert_fault_starts(&format!("\u{feff}{code}"), &[(3, 3), (4, 3)]);
+}
+
+#[test]
+fn recovery_confirms_a_missing_default_operand() {
+    for header in ["function(x, y = )", "\\(x, y = 1 + )"] {
+        assert_fault_rows(&format!("f <- {header} {{\n  x\n}}\n"), &[1]);
+    }
+}
+
+#[test]
+fn recovery_confirms_a_missing_formal_separator() {
+    assert_fault_starts("f <- function(x\n  y = 2) { x + y }\n", &[(1, 16)]);
+}
+
+#[test]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
+fn recovery_keeps_independent_faults_between_a_header_and_an_unclosed_call() {
+    for (statement, column) in [("x <- 1 y <- 2", 10), ("z <- 0x", 8)] {
+        let code = format!(
+            "f <- function(x {{\n  q <- foo(x y)\n  {statement}\n}}\nif (x) {{\n  mean(x\n}}\n"
+        );
+        assert_fault_starts(&code, &[(1, 14), (2, 12), (3, column), (6, 7)]);
+    }
+}
+
+#[test]
+fn recovery_reports_the_missing_parameter_closer_in_a_one_line_function() {
+    let code = "f <- function(x { print(x) }";
+    assert_fault_starts(code, &[(1, 14)]);
+    assert_eq!(
+        collect(code)[0].message,
+        "Unclosed `(`: missing matching `)`"
+    );
+}
+
+#[test]
+fn recovery_reports_the_wrong_parameter_closer_in_a_one_line_function() {
+    let code = "f <- function(x] { x }";
+    assert_fault_starts(code, &[(1, 16)]);
+    assert_eq!(
+        collect(code)[0].message,
+        "Mismatched brackets: `(` opened here; close with `)` not `]`."
+    );
+}
+
+#[test]
+fn recovery_marks_a_body_brace_on_its_own_line() {
+    let code = "f <- function(x,\n  y = 1\n{\n  z <- 1\n  print(z)\n  x\n}\n";
+    for eol in ["\n", "\r\n"] {
+        let source = code.replace('\n', eol);
+        assert_fault_starts(&source, &[(3, 1)]);
+        assert_eq!(collect(&source)[0].message, "Missing )");
+    }
+}
+
+#[test]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
+fn recovery_confirms_a_missing_default_and_a_body_comma() {
+    let code = "f <- function(x, y = 1 + ) {\n  print(x)\n  q <- foo(x y)\n}\n";
+    assert_fault_starts(code, &[(1, 26), (3, 12)]);
+    assert_eq!(collect(code)[0].message, "Missing default expression");
+}
+
+#[test]
+#[ignore = "Backport PR 12b – paired headers and later faults"]
+fn recovery_keeps_a_mismatch_before_a_broken_header() {
+    let code = "a <- foo(x]\nf <- function(x {\n  print(x)\n}\n";
+    assert_fault_starts(code, &[(1, 11), (2, 14)]);
+    assert!(
+        collect(code)
+            .iter()
+            .any(|d| d.message == "Mismatched brackets: `(` opened here; close with `)` not `]`.")
+    );
+}
+
+#[test]
+fn recovery_does_not_join_independently_reported_delimiters_with_a_comma() {
+    for (first, second, closer) in [
+        ("mean(x", "print(x))", 11),
+        ("x[1", "q <- x[2]]", 12),
+        ("x[[1", "y <- z]]", 9),
+    ] {
+        for gap in ["", "\n", "  # comment\n"] {
+            let code = format!("f <- function(x {{\n  {first}\n{gap}  {second}\n}}\nprint(x)\n");
+            let row = if gap.is_empty() { 3 } else { 4 };
+            assert!(collect(&code).iter().any(|d| d.range.start.line + 1 == row
+                && d.range.start.character + 1 == closer), "{code}");
+        }
+    }
+}
+
+#[test]
+fn recovery_keeps_a_body_error_after_an_incomplete_default() {
+    let code = "f <- function(x, y = 1 + ) {\n  x <- 1 y <- 2\n  q <- foo(x y)\n}\nif (x) {\n  mean(x\n}\n";
+    assert!(collect(code).iter().any(|d| d.range.start.line == 1));
+}
+
+#[test]
+fn recovery_keeps_a_body_fault_before_a_bad_call() {
+    for (prefix, row, column) in [
+        ("f <- function(x {\n  a b", 2, 4),
+        (
+            "f <- function(cb = function(x] { x }) {\n  print(x)\n  1 + 2 y <- z",
+            3,
+            8,
+        ),
+    ] {
+        let code = format!("{prefix}\n  q <- foo(x y)\n}}\nif (x) {{\n  mean(x\n}}\n");
+        assert!(
+            collect(&code)
+                .iter()
+                .any(|d| d.range.start.line + 1 == row && d.range.start.character + 1 == column),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn recovery_keeps_the_opener_across_trivia_before_the_body() {
+    for gap in ["\n\n", " # note\n  # more\n", "\r\n\r\n"] {
+        let code = format!("f <- function(x{gap}{{\n  x\n}}\n");
+        assert_fault_starts(&code, &[(1, 14)]);
+    }
+}
+
+#[test]
+fn recovery_keeps_a_nested_body_fault_with_later_parse_errors() {
+    let code =
+        "f <- function(x {\n  list({ a() b() }, x)\n  q <- foo(x y)\n}\nif (x) {\n  mean(x\n}\n";
+    assert!(
+        collect(code)
+            .iter()
+            .any(|d| d.range.start == Position::new(1, 14))
+    );
+}
+
+#[test]
+fn recovery_keeps_both_body_faults_on_one_line() {
+    let code = "f <- function(x {\n  a b; q <- foo(x y)\n}\nif (x) {\n  mean(x\n}\n";
+    let reports = collect(code);
+    for column in [3, 16] {
+        assert!(
+            reports
+                .iter()
+                .any(|d| d.range.start == Position::new(1, column)),
+            "{reports:?}"
+        );
+    }
+}
+
+#[test]
+fn recovery_does_not_join_a_number_with_a_later_assignment() {
+    let code = "f <- function(x {\n  mean(1\n  L <- 2\n}\n";
+    let (_, targets) =
+        syntax_and_assignment_diagnostics(parse_r(code).root_node(), code, false, None);
+    assert!(targets.is_empty(), "{targets:?}");
+}
+
+#[test]
+fn recovery_keeps_literal_targets_after_an_unclosed_call() {
+    for assignment in ["TRUE <- 1", "\"total\" <- sum(x)", "NULL <- x"] {
+        let code = format!("f <- function(x {{\n  mean(x\n  {assignment}\n}}\ny <- 1\n");
+        let (_, targets) =
+            syntax_and_assignment_diagnostics(parse_r(&code).root_node(), &code, false, None);
+        let (_, expected) = syntax_and_assignment_diagnostics(
+            parse_r(assignment).root_node(),
+            assignment,
+            false,
+            None,
+        );
+        assert_eq!(targets.len(), 1, "{code}");
+        assert_eq!(targets[0].range.start, Position::new(2, 2));
+        assert_eq!(targets[0].message, expected[0].message);
+    }
+}
+
+#[test]
+fn recovery_drops_spurious_delimiters_in_a_callback() {
+    assert_fault_starts("lapply(xs, function(x { print(1) })", &[(1, 20)]);
+}
+
+#[test]
+fn recovery_drops_a_spurious_unclosed_body_brace() {
+    assert_fault_starts("f <- function(x {\n  a()\n}\n", &[(1, 14)]);
 }
