@@ -1780,7 +1780,25 @@ fn budget_check_4000_nested_package_bindings() {
         report.contains("bindings.R:3:20001 warning: zz is not defined"),
         "{report}"
     );
-    assert_within_budget("check_4000_nested_package_bindings", elapsed, 1650);
+    assert_within_budget("check_4000_nested_package_bindings", elapsed, 1000);
+}
+
+/// Restarting the descent from `bquote` for each evaluated operand makes
+/// this sum quadratic. The deepest operand must bind `y` and the trailing
+/// use of `zz` must still be diagnosed.
+#[test]
+fn budget_check_7000_bquote_operands() {
+    let code = format!(
+        "libs <- c(\"dplyr\")\nsapply(libs, library, character.only = TRUE)\nbase::bquote(.(y <- 1){})\ny + zz\n",
+        " + .(x)".repeat(6999)
+    );
+    let (elapsed, report) = check_one_file("captures.R", &code);
+    assert!(!report.contains("y is not defined"), "{report}");
+    assert!(
+        report.contains("captures.R:4:5 warning: zz is not defined"),
+        "{report}"
+    );
+    assert_within_budget("check_7000_bquote_operands", elapsed, 1100);
 }
 
 /// `raven check` on 600 nested braced functions, each binding a local, the
