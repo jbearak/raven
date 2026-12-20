@@ -4915,6 +4915,8 @@ mod tests {
         for code in [
             "base::bquote(list(function() .(a <- 1), .(b <- 2)))",
             "rlang::expr(list(function() !!(a <- 1), !!(b <- 2)))",
+            "base::bquote(list(g(function() ..(a <- list(1))), .(b <- 2)), splice = TRUE)",
+            "base::bquote(list(g(function() ..(a <- list(1))), .(b <- 2)), splice = s)",
         ] {
             // collect_bindings checks both scopes against the ancestor walk.
             let names = binding_names(code);
