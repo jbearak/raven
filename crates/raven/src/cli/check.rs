@@ -525,6 +525,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
         shipped_db_load,
         scan,
         package_data: _,
+        oversized,
     } = match prepare_workspace(WorkspaceSetup {
         trust,
         command: "raven check",
@@ -587,7 +588,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
     state.alias_declarations = std::sync::Arc::new(read_alias_declarations(&state, &targets));
 
     let (all_diags, reported_loaded_packages, collect_operator_error) =
-        collect_target_diagnostics(&mut state, &targets).await;
+        collect_target_diagnostics(&mut state, &targets, oversized).await;
     operator_error |= collect_operator_error;
 
     // Issue #483 (WI2b): report standalone-scope cache effectiveness at trace
@@ -717,7 +718,7 @@ fn build_indexed_state(
     config_path: Option<&Path>,
     explicit_config_base: &Path,
 ) -> Result<crate::state::WorldState, i32> {
-    let (state, _, notes) = build_indexed_state_reporting(&WorkspaceSetup {
+    let IndexedWorkspace { state, notes, .. } = build_indexed_state_reporting(&WorkspaceSetup {
         trust: WorkspaceTrust::Trusted,
         command: "raven check",
         root,
@@ -782,6 +783,9 @@ pub(crate) struct WorkspaceSetup<'a> {
 
 /// The workspace after [`prepare_workspace`].
 pub(crate) struct PreparedWorkspace {
+    /// One scan result too large for the full index. The report pass
+    /// verifies the current disk contents before reusing it.
+    oversized: Option<(Url, crate::workspace_index::IndexEntry)>,
     pub(crate) state: crate::state::WorldState,
     /// One-line notes for stderr, already prefixed with the command name: a
     /// model switch that failed closed, and a degraded R environment.
@@ -825,7 +829,12 @@ pub(crate) struct PackageData {
 /// `Err(EXIT_OPERATOR_ERROR)`; config warnings print as before. Every other
 /// note is returned, not printed.
 pub(crate) async fn prepare_workspace(setup: WorkspaceSetup<'_>) -> Result<PreparedWorkspace, i32> {
-    let (mut state, scan, mut startup_notes) = build_indexed_state_reporting(&setup)?;
+    let IndexedWorkspace {
+        mut state,
+        scan,
+        notes: mut startup_notes,
+        oversized,
+    } = build_indexed_state_reporting(&setup)?;
 
     // Auto-detect R for installed-package / base-symbol awareness. Any failure
     // (R absent, init error, no library paths) degrades gracefully with a
@@ -844,6 +853,7 @@ pub(crate) async fn prepare_workspace(setup: WorkspaceSetup<'_>) -> Result<Prepa
     state.resolve_system_file_in_workspace_cli_compat(None);
 
     Ok(PreparedWorkspace {
+        oversized,
         state,
         startup_notes,
         db_load_notes,
@@ -853,18 +863,15 @@ pub(crate) async fn prepare_workspace(setup: WorkspaceSetup<'_>) -> Result<Prepa
     })
 }
 
-/// The config, scan, and package-mode half of [`prepare_workspace`]. Returns
-/// the state, the scan report, and the prefixed startup notes so far.
-fn build_indexed_state_reporting(
-    setup: &WorkspaceSetup<'_>,
-) -> Result<
-    (
-        crate::state::WorldState,
-        crate::state::WorkspaceScanReport,
-        Vec<String>,
-    ),
-    i32,
-> {
+/// The config, scan and package-mode inputs to [`prepare_workspace`].
+struct IndexedWorkspace {
+    state: crate::state::WorldState,
+    scan: crate::state::WorkspaceScanReport,
+    notes: Vec<String>,
+    oversized: Option<(Url, crate::workspace_index::IndexEntry)>,
+}
+
+fn build_indexed_state_reporting(setup: &WorkspaceSetup<'_>) -> Result<IndexedWorkspace, i32> {
     let root = setup.root;
     let workspace_url = setup.workspace_url;
     let mut refused_configs = Vec::new();
@@ -977,6 +984,15 @@ fn build_indexed_state_reporting(
             Some((uri.clone(), path, kind, entry.contents.clone()))
         })
         .collect();
+    // A file above the index size limit otherwise gets parsed again for
+    // the disk fallback. Keep at most one large tree alive across admission,
+    // regardless of workspace size, without changing index residency.
+    let limit = state.workspace_index.config().max_file_size_bytes as u64;
+    let oversized = entries
+        .iter()
+        .filter(|(_, e)| limit > 0 && e.snapshot.size > limit && e.tree.is_some())
+        .max_by_key(|(_, e)| e.snapshot.size)
+        .map(|(uri, entry)| (uri.clone(), entry.clone()));
     state.apply_workspace_index(entries);
     let evicted_package_inputs = scanned_package_files
         .into_iter()
@@ -1018,7 +1034,12 @@ fn build_indexed_state_reporting(
         &workspace_exclusions,
     );
 
-    Ok((state, scan, notes))
+    Ok(IndexedWorkspace {
+        state,
+        scan,
+        notes,
+        oversized,
+    })
 }
 
 /// Discover and load the project config at or above `search_start` (the search
@@ -2111,6 +2132,7 @@ async fn compute_file_diagnostics(
 async fn collect_target_diagnostics(
     state: &mut crate::state::WorldState,
     targets: &[PathBuf],
+    oversized: Option<(Url, crate::workspace_index::IndexEntry)>,
 ) -> (
     Vec<(PathBuf, Diagnostic)>,
     std::collections::BTreeSet<String>,
@@ -2131,11 +2153,33 @@ async fn collect_target_diagnostics(
     let mut operator_error = false;
     let mut contextual_provider_plans = std::collections::HashMap::new();
     let mut active_conditional_packages = std::collections::HashMap::new();
+    // Use the indexed path for the retained tree only if the disk fallback
+    // would read the same text and its scan record is still authoritative.
+    let oversized = oversized.filter(|(uri, entry)| {
+        state
+            .workspace_index
+            .get_artifact_entry(uri)
+            .is_some_and(|a| {
+                std::sync::Arc::ptr_eq(&a.artifacts, &entry.artifacts)
+                    && std::sync::Arc::ptr_eq(&a.metadata, &entry.metadata)
+            })
+            && uri.to_file_path().is_ok_and(|path| {
+                targets.contains(&path)
+                    && crate::state::read_source(&path)
+                        .is_ok_and(|text| entry.contents == text.as_str())
+            })
+    });
+    let retained = |uri: &Url| {
+        oversized
+            .as_ref()
+            .filter(|(key, _)| key == uri)
+            .map(|(_, entry)| entry)
+    };
     for path in targets {
         let Ok(uri) = Url::from_file_path(path) else {
             continue;
         };
-        if state.workspace_index.contains(&uri) {
+        if state.workspace_index.contains(&uri) || retained(&uri).is_some() {
             let plan = prepare_cli_contextual_providers(state, &uri);
             contextual_provider_plans.insert(uri.clone(), plan);
             active_conditional_packages.insert(
@@ -2154,7 +2198,10 @@ async fn collect_target_diagnostics(
             let uri = Url::from_file_path(path).ok()?;
             // Reuse the already-parsed `Document` from the scan (tree included),
             // exactly as the sequential path did — no disk re-read / re-parse.
-            let entry = state.workspace_index.get(&uri)?;
+            let entry = state
+                .workspace_index
+                .get(&uri)
+                .or_else(|| retained(&uri).cloned())?;
             let doc = crate::state::document_from_workspace_entry(
                 &uri,
                 &entry,
@@ -2216,7 +2263,8 @@ async fn collect_target_diagnostics(
             .iter()
             .filter_map(|path| Url::from_file_path(path).ok())
             .filter(|uri| {
-                !state.workspace_index.contains(uri)
+                retained(uri).is_none()
+                    && !state.workspace_index.contains(uri)
                     && !state
                         .cross_file_config
                         .model_language_switched_off(crate::file_type::file_type_from_uri(uri))
@@ -2236,7 +2284,7 @@ async fn collect_target_diagnostics(
             operator_error = true;
             continue;
         };
-        if state.workspace_index.contains(&uri) {
+        if state.workspace_index.contains(&uri) || retained(&uri).is_some() {
             continue; // already handled in the parallel phase
         }
         // Apply the per-language gate BEFORE touching the file. A default-off
@@ -4329,7 +4377,8 @@ infixContinuationStyle = "indented"
     fn collect_diagnostics_parallel_blocking(args: &CheckArgs) -> Vec<(PathBuf, Diagnostic)> {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (mut state, targets) = setup_check_state_and_targets(args).await;
-            let (all, _packages, _oe) = collect_target_diagnostics(&mut state, &targets).await;
+            let (all, _packages, _oe) =
+                collect_target_diagnostics(&mut state, &targets, None).await;
             all
         })
     }

@@ -668,6 +668,23 @@ struct BracketScan {
 /// [`bracket_depth`]'s pass, or with [`Lexing::NoRawStrings`], the same
 /// pass reading no raw strings.
 fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
+    scan_code(text, lexing, |_, _| {})
+}
+
+/// Offsets of statement separators and bracket tokens outside quoted text,
+/// comments and infix operators. Each `[[` or `]]` token is one level.
+/// The independent parser diagnoses mismatched widths such as `x[[1]`.
+pub(crate) fn recovery_tokens(text: &str) -> Vec<usize> {
+    let mut tokens = Vec::new();
+    scan_code(text, Lexing::RawStrings, |at, byte| {
+        if b"()[]{};\n".contains(&byte) {
+            tokens.push(at);
+        }
+    });
+    tokens
+}
+
+fn scan_code(text: &str, lexing: Lexing, mut visit: impl FnMut(usize, u8)) -> BracketScan {
     const PAREN: u8 = b'(';
     const BRACE: u8 = b'{';
     const BRACKET: u8 = b'[';
@@ -682,6 +699,7 @@ fn bracket_scan(text: &str, lexing: Lexing) -> BracketScan {
     let mut i = 0;
     while i < bytes.len() {
         let byte = bytes[i];
+        visit(i, byte);
         let word = word_byte(byte);
         match byte {
             b'(' | b'{' => open.push(byte),

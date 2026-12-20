@@ -2088,6 +2088,20 @@ fn budget_check_128000_recovered_calls() {
     assert_within_budget("check_128000_recovered_calls", elapsed, 8000);
 }
 
+/// Recovery can fold the two statements on either side of each separator
+/// into one number with an imaginary suffix. Checking this line took 8 s.
+#[test]
+fn budget_check_80000_recovered_separators() {
+    let code = format!(
+        "x <- list(if (a {{1}}), 2)\n{}\n",
+        "n <- 10; i; ".repeat(80_000)
+    );
+    let (elapsed, report) = check_one_file("separators.R", &code);
+    assert!(report.contains("separators.R:1:15 error:"), "{report}");
+    assert_eq!(report.matches("[syntax-error]").count(), 1);
+    assert_within_budget("check_80000_recovered_separators", elapsed, 4200);
+}
+
 /// `x <- list(if (a {1}), 2)` on 30,000 lines. tree-sitter 0.27 recovers it
 /// as one root `ERROR` with a child per token. The walks that find
 /// `library()` and targets calls asked, at every call, which function

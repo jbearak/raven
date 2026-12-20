@@ -13031,10 +13031,21 @@ pub(crate) fn nesting_diagnostic(error: crate::parser_pool::NestingError) -> Dia
 
 /// The syntax errors Raven reports for an R file: the parser's recovery
 /// errors, an `else` R can't attach, chained comparisons, and expressions with
-/// no separator between them, in that order.
+/// no separator between them. After a fault, [`recovery`] can replace a
+/// scope's remaining reports with those of an independent parse.
 /// `raven check` and `raven parse`'s `errors` list both come from here, so
 /// their codes and messages agree.
 pub(crate) fn r_syntax_diagnostics(root: Node, text: &str) -> Vec<Diagnostic> {
+    let mut diagnostics = syntax_in_tree(root, text);
+    if root.has_error() {
+        recovery::reparse_tails(text, &mut diagnostics);
+    }
+    diagnostics
+}
+
+mod recovery;
+
+fn syntax_in_tree(root: Node, text: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     collect_syntax_errors(root, text, &mut diagnostics);
     collect_else_newline_errors(root, text, &mut diagnostics);
@@ -15671,30 +15682,11 @@ fn collect_syntax_errors_inner<'n>(
         // bracket report would name one the text closes.
         let pairs_up = error_brackets_pair_up(node, text);
         let in_paired_scope = !pairs_up && state.in_paired_scope(text);
-        if (pairs_up || in_paired_scope) && state.in_recovered_arguments() {
-            // In `z <- 1` before the next statement, even the complete
-            // number alone can be an ERROR with no token of its own.
-            if at_statement_end(node, text) && recovered_number(&text[node.byte_range()]) {
-                return;
-            }
-            if recovered_semicolon(
-                node,
-                state.bracket_frames.iter().rev().map(|frame| frame.node),
-                None,
-                text,
-                state.last_unrecovered,
-                false,
-            ) {
-                state.separator_row = Some(node.end_position().row);
-                return;
-            }
-        }
-        state.last_unrecovered = Some(node.start_byte());
         if in_paired_scope {
             state.enter_recovery_region(node);
-            // Paired brackets are usually left over from the earlier
-            // fault. A subset without a value is a separate error.
-            if error_is_brackets_only(node, text) && !bare_subset(node, parent, text) {
+            // In such a scope, an ERROR of brackets alone was left over by
+            // recovery from a fault elsewhere.
+            if error_is_brackets_only(node, text) {
                 let range = minimize_error_range(node, &mut state.cursor);
                 state.suppress(range);
                 state.leave_recovery_region(error_bracket_net(node, text), diagnostics);
@@ -15715,7 +15707,7 @@ fn collect_syntax_errors_inner<'n>(
             }
             ErrorClassification::Multi(diags) if diags.is_empty() && pairs_up => {
                 diagnostics.extend(
-                    paired_error_report_ranges(node, text, &mut state.cursor, false)
+                    paired_error_report_ranges(node, text, &mut state.cursor)
                         .into_iter()
                         .map(recovery_diagnostic),
                 );
@@ -15738,19 +15730,6 @@ fn collect_syntax_errors_inner<'n>(
                         ..Default::default()
                     });
                 }
-                // An unclosed outer block (e.g. a closing brace inside
-                // a comment) doesn't rule out a separate error in a call
-                // after a recovered separator.
-                if !pairs_up
-                    && text[node.byte_range()].contains(';')
-                    && let Some(last) = diagnostics.last().map(|d| d.range.start.line)
-                {
-                    for range in paired_error_report_ranges(node, text, &mut state.cursor, true) {
-                        if range.start.line > last {
-                            diagnostics.push(recovery_diagnostic(range));
-                        }
-                    }
-                }
             }
         }
         if in_paired_scope {
@@ -15764,7 +15743,6 @@ fn collect_syntax_errors_inner<'n>(
     }
 
     if node.is_missing() {
-        state.last_unrecovered = Some(node.start_byte());
         // Bracket-kind MISSING routes through the opener-anchoring helper
         // unless the opener is already covered by a mismatched-bracket
         // diagnostic emitted earlier in this traversal.
@@ -15784,25 +15762,10 @@ fn collect_syntax_errors_inner<'n>(
                 node.start_byte(),
                 &mut state.cursor,
             );
-            let range = Range {
+            state.suppress(Range {
                 start: Position::new(row, col),
                 end: Position::new(row, col.saturating_add(1)),
-            };
-            // A missing closer in a later function header is a fault of
-            // its own. At the end of the recovered argument list it can
-            // also split adjacent values in `f(); d$x <- a b`.
-            if state.paired_scope.is_some_and(|i| {
-                let frame = &state.bracket_frames[i];
-                frame.recovered_arguments()
-                    && (parent.is_some_and(|p| p.kind() == "parameters")
-                        || (parent == Some(frame.node)
-                            && state.separator_row == Some(node.start_position().row)
-                            && starts_recovered_value(&text[node.end_byte()..])))
-            }) {
-                diagnostics.push(recovery_diagnostic(range));
-            } else {
-                state.suppress(range);
-            }
+            });
             // The text lacks this closer, which stands for one opener.
             let width = node.kind().len() as i64;
             state.leave_recovery_region(width, diagnostics);
@@ -15870,15 +15833,24 @@ fn collect_syntax_errors_inner<'n>(
         });
     }
 
-    // A recovered separator can leave the next assignment in the broken
-    // call's arguments, with a keyword parsed as an ordinary name.
-    if (state.separator_row == Some(node.start_position().row)
-        && invalid_recovered_name(node, text))
-        || (matches!(node.kind(), "comma" | ")")
-            && state
-                .bracket_frames
-                .last()
-                .is_some_and(|frame| frame.misplaced_punctuation(node, parent, text)))
+    // No balanced suffix exists if an extra closer on a later line
+    // closes the call whose real closer the condition already took.
+    if node.kind() == ")"
+        && !node.is_missing()
+        && let Some(frame) = state.bracket_frames.last()
+        && parent == Some(frame.node)
+        && frame.node.kind() == "arguments"
+        && frame.node.start_position().row < node.start_position().row
+        && frame.pairs_up == Some(false)
+        && text[node.end_byte()..]
+            .trim_start_matches([' ', '\t'])
+            .starts_with(';')
+        && frame.node.child(1).is_some_and(|arg| {
+            arg.has_error()
+                && arg
+                    .child(0)
+                    .is_some_and(|expr| expr.kind() == "if_statement")
+        })
     {
         diagnostics.push(recovery_diagnostic(node_lsp_range(node, &mut state.cursor)));
     }
@@ -15952,10 +15924,9 @@ impl RecoveryRegion {
 /// and commas and leaves brackets unpaired. A nested ERROR that pairs its
 /// brackets is often left by recovery from a fault above: the parser still
 /// reads the lines below inside an open `(`, where a newline doesn't end a
-/// statement, so `NULL\n  b <- 2` holds an ERROR around `b`, one that starts
-/// or ends a statement. It is a fault inside a bracketed construct the tree parsed
-/// whole and opened after the last fault, such as a later function's body,
-/// or, where no region is open, inside a statement, as the `+` of `x + * 2`.
+/// statement, so `NULL\n  b <- 2` holds an ERROR around `b`. It is a fault
+/// only inside a bracketed construct the tree parsed whole and opened after
+/// the last fault, such as a later function's body.
 ///
 /// The walk counts the brackets the tree left unpaired: the ERROR's own
 /// bracket tokens, each nested ERROR's ([`error_bracket_net`]), and the
@@ -15966,21 +15937,8 @@ impl RecoveryRegion {
 /// supplies. A closer of a construct opened before the last region's first
 /// fault belongs to that fault, unless inside such a later construct. The
 /// walk visits each node once.
-///
-/// When an unpaired outer ERROR already has delimiter diagnostics,
-/// `separators_only` keeps just independent errors in later calls after
-/// a recovered separator. Its other regions can be artifacts of recovery.
-fn paired_error_report_ranges(
-    error: Node,
-    text: &str,
-    utf16: &mut Utf16Cursor<'_>,
-    separators_only: bool,
-) -> Vec<Range> {
-    let mut ranges = if separators_only {
-        Vec::new()
-    } else {
-        vec![minimize_error_range(error, utf16)]
-    };
+fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'_>) -> Vec<Range> {
+    let mut ranges = vec![minimize_error_range(error, utf16)];
     let mut count: i64 = 0;
     // The count before the open region's first fault, and that fault.
     let mut region: Option<(i64, Node)> = None;
@@ -16003,48 +15961,8 @@ fn paired_error_report_ranges(
             .last()
             .is_some_and(|first| opened < first.start_byte())
     };
-    // Remember the preceding sibling as we walk. Asking for it at every
-    // separator would rescan a wide ERROR from its first child each time.
-    let mut previous: Option<Node> = None;
-    let mut separator_row = None;
-    let mut last_unrecovered = None;
-    let mut unfinished = None;
     loop {
         let node = cursor.node();
-        let after_separator = separator_row.is_some_and(|row| row == node.start_position().row);
-        if parents.is_empty() && (after_separator || unfinished.is_some()) {
-            // A comment or a stranded closer supplies no operand or body.
-            // A later expression clears the pending report.
-            if node.kind() != "comment"
-                && !(node.is_error() && error_tokens_are_only(node, text, b")}] \t\r\n"))
-            {
-                unfinished = (after_separator && needs_recovered_operand(node)).then_some(node);
-            }
-        }
-        // A loose comma after the recovered condition separates
-        // statements. Inside a later call, adjacent names are arguments
-        // missing a comma, even in a later position in `f(x, y z)`.
-        let loose = parents.is_empty()
-            && previous.is_some_and(|prev| {
-                if prev.end_position().row != node.start_position().row {
-                    return false;
-                }
-                if node.kind() == "comma" {
-                    return prev.kind() == "argument"
-                        && prev.has_error()
-                        && prev.start_position().row < node.start_position().row
-                        && prev
-                            .child(0)
-                            .is_some_and(|expr| expr.kind() == "if_statement");
-                }
-                after_separator
-                    && recovered_identifier(node)
-                    && (recovered_identifier(prev)
-                        || matches!(prev.kind(), "binary_operator" | "argument" | "if_statement"))
-            });
-        if loose || (after_separator && invalid_recovered_name(node, text)) {
-            firsts.push(node);
-        }
         let mut descend = false;
         let (net, fault) = if node.is_error() {
             // The `},` of `tryCatch({ ... }, error = ...)`, stranded, is no
@@ -16056,57 +15974,8 @@ fn paired_error_report_ranges(
             let after_last_fault = bracketed
                 .last()
                 .is_some_and(|&opened| !before_last_fault(&firsts, opened));
-            // One that pairs its own brackets is a fault there. Elsewhere
-            // recovery from a fault above leaves such ERRORs, reading the
-            // lines below as though inside an open `(`, where a newline
-            // doesn't end a statement. They touch a newline or semicolon.
-            // Where no region is open, one inside a statement is a fault.
-            let raw = &text[node.byte_range()];
-            let separator = raw.starts_with(';') || raw.ends_with(';');
-            let recovered = separator || raw.contains(';') && at_statement_end(node, text);
-            let in_block = openers
-                .last()
-                .is_some_and(|&at| text.as_bytes().get(at) == Some(&b'{'));
-            // A later call parsed whole owns its argument separators.
-            let in_later_call =
-                after_last_fault && parents.last().is_some_and(|p| p.0.kind() == "arguments");
-            let inside_statement = !separator && !at_statement_boundary(node, text);
-            let punctuation = error_tokens_are_only(node, text, b"(){}[], \t\r\n");
-            let accepted = recovered
-                && !in_later_call
-                && recovered_semicolon(
-                    node,
-                    parents.iter().rev().map(|p| p.0).chain([error]),
-                    previous,
-                    text,
-                    last_unrecovered,
-                    in_block,
-                );
-            if accepted {
-                separator_row = Some(node.end_position().row);
-            } else {
-                last_unrecovered = Some(node.start_byte());
-                // An open region can outlive the statement that caused it.
-                // Keep a missing operand at the separator or a typo inside
-                // the next statement even while that region is open.
-                let typo = after_separator
-                    && inside_statement
-                    && (!punctuation || bare_subset(node, parents.last().map(|p| p.0), text));
-                if separator || typo {
-                    firsts.push(node);
-                    if separators_only
-                        && typo
-                        && in_later_call
-                        && ranges
-                            .last()
-                            .is_none_or(|r| r.start.line < node.start_position().row as u32)
-                    {
-                        ranges.push(minimize_error_range(node, utf16));
-                    }
-                }
-            }
-            let own_fault = net != 0 || after_last_fault || (region.is_none() && inside_statement);
-            let mut fault = own_fault && !punctuation && !accepted;
+            let own_fault = net != 0 || after_last_fault;
+            let mut fault = own_fault && !error_tokens_are_only(node, text, b"(){}[], \t\r\n");
             if net > 0 {
                 openers.extend(std::iter::repeat_n(node.start_byte(), net as usize));
             }
@@ -16124,7 +15993,6 @@ fn paired_error_report_ranges(
             }
             (net, fault)
         } else if node.is_missing() {
-            last_unrecovered = Some(node.start_byte());
             if matches!(node.kind(), ")" | "}" | "]" | "]]") {
                 // The closer of a construct opened before the last region's
                 // first fault, as the `list(` of `x <- list(if (a {1}), 2)`
@@ -16184,39 +16052,10 @@ fn paired_error_report_ranges(
                 bracketed.push(node.start_byte());
             }
             parents.push((node, is_bracketed));
-            previous = None;
             continue;
         }
         loop {
-            let sibling = cursor.node();
-            let has_next = cursor.goto_next_sibling();
-            // Recovery can skip the arguments in `f(1, 2 3)` or the final
-            // number of `z <- 1 2`. Check the gap after the whole expression
-            // as we leave it, even when there is no following sibling.
-            if parents.is_empty()
-                && separator_row == Some(sibling.end_position().row)
-                && matches!(
-                    sibling.kind(),
-                    "(" | "[" | "[[" | "comma" | "argument" | "binary_operator" | "if_statement"
-                )
-            {
-                let end = if has_next {
-                    cursor.node().start_byte()
-                } else {
-                    error.end_byte()
-                };
-                if !text[sibling.end_byte()..end].trim().is_empty() {
-                    // In `f(1 z)` the next identifier follows a skipped
-                    // value. It cannot complete the previous expression.
-                    if has_next && recovered_identifier(cursor.node()) {
-                        firsts.push(cursor.node());
-                    } else {
-                        unfinished = Some(sibling);
-                    }
-                }
-            }
-            if has_next {
-                previous = Some(sibling);
+            if cursor.goto_next_sibling() {
                 break;
             }
             let popped = parents.pop();
@@ -16224,9 +16063,6 @@ fn paired_error_report_ranges(
                 bracketed.pop();
             }
             if popped.is_none() || !cursor.goto_parent() {
-                if separators_only {
-                    return ranges;
-                }
                 firsts.extend(region.map(|(_, first)| first));
                 // The ERROR's minimized range is its first fault's, which
                 // can be one no region starts at.
@@ -16239,336 +16075,16 @@ fn paired_error_report_ranges(
                         ranges.push(range);
                     }
                 }
-                if let Some(last) = unfinished {
-                    let start = node_lsp_range(last, utf16).end;
-                    if ranges.last().is_none_or(|r| r.start.line < start.line) {
-                        ranges.push(Range::new(
-                            start,
-                            Position::new(start.line, start.character + 1),
-                        ));
-                    }
-                }
                 return ranges;
             }
         }
     }
 }
 
-/// For an ERROR without a recovered semicolon, a newline on either side
-/// bounds a statement.
-/// A trailing comment runs to the end of the line, whether it follows the
-/// ERROR or is part of it.
-fn at_statement_boundary(node: Node, text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let blank = |b: &&u8| matches!(**b, b' ' | b'\t');
-    let before = bytes[..node.start_byte()].iter().rev().find(|b| !blank(b));
-    matches!(before, None | Some(b'\n')) || at_statement_end(node, text)
-}
-
-fn at_statement_end(node: Node, text: &str) -> bool {
-    let after = text[node.end_byte()..].trim_start_matches([' ', '\t']);
-    after.is_empty() || after.starts_with(['\n', '\r', '#'])
-}
-
-/// An opening bracket after assignment has no object to subset.
-/// A standalone `[` can also follow a recovered name, as in `f(); L[1]`.
-fn bare_subset(node: Node, parent: Option<Node>, text: &str) -> bool {
-    &text[node.byte_range()] == "["
-        && parent.is_some_and(|p| p.kind() == "binary_operator")
-        && text[..node.start_byte()].trim_end().ends_with("<-")
-}
-
-/// A second value with no operator or statement separator before it.
-fn starts_recovered_value(text: &str) -> bool {
-    text.trim_start_matches([' ', '\t'])
-        .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '`' | '"' | '\''))
-}
-
-/// Recovery can lex a standalone name as a numeric suffix, even in
-/// `f(); i <- 1`, where the preceding value isn't a number.
-fn recovered_identifier(node: Node) -> bool {
-    matches!(node.kind(), "identifier" | "i" | "L")
-}
-
-/// Recovery can leave the final operator or control header directly in
-/// the enclosing ERROR, with no MISSING token for its operand or body.
-/// A loose `)` ends a header such as `if (x)`. Complete calls and
-/// parenthesized expressions have their own nodes.
-fn needs_recovered_operand(node: Node) -> bool {
-    matches!(node.kind(), "parameters" | "special" | "repeat" | "else")
-        || (!node.is_named()
-            && !recovered_identifier(node)
-            && !matches!(node.kind(), "(" | "{" | "[" | "[[" | "}" | "]" | "]]"))
-}
-
-/// R constants and control flow have their own node kinds in value
-/// position. As identifiers (e.g. `df$if`), they need backticks, which
-/// remain part of the token text.
-fn invalid_recovered_name(node: Node, text: &str) -> bool {
-    match node.kind() {
-        "identifier" => is_reserved_word(&text[node.byte_range()]),
-        // These operators allow an absent rhs in the grammar. There is
-        // no ERROR or MISSING to report for `x$a <- y$` after a separator.
-        "extract_operator" | "namespace_operator" => {
-            node.child_by_field_name("rhs").is_none()
-                && !text[node.end_byte()..]
-                    .trim_start_matches([' ', '\t'])
-                    .starts_with("else")
-        }
-        // In `df$else`, recovery can instead attach `else` to the broken
-        // `if` above, leaving the member or namespace operator without a name.
-        "else" => {
-            let before = text[..node.start_byte()].trim_end();
-            before.ends_with(['$', '@']) || before.ends_with("::")
-        }
-        _ => false,
-    }
-}
-
-/// Match a whole R number when recovery left no node for it. Decimal and
-/// hex significands need at least one digit, including with an exponent.
-fn recovered_number(raw: &str) -> bool {
-    static NUMBER: OnceLock<Regex> = OnceLock::new();
-    NUMBER
-        .get_or_init(|| {
-            Regex::new(concat!(
-                r"^(?:([0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
-                r"|0[xX]([[:xdigit:]]+\.?[[:xdigit:]]*|\.[[:xdigit:]]+)(?:[pP][+-]?[0-9]+)?)[Li]?$"
-            ))
-            .unwrap()
-        })
-        .is_match(raw)
-}
-
-/// Recovery under an open `(` can put either side of a statement separator
-/// in an ERROR. Only accept a complete value before the separator. A bare
-/// `;` after an operator, `function;`, and `* 2;` are faults themselves.
-///
-/// Both walks visit the lhs before the separator. In a chain such as
-/// `f(); y <- g(); z <- h()` the second lhs contains the first separator.
-/// Its `has_error()` is true, but all its errors were accepted separators
-/// if the last unrecovered one predates it. Never rescan that subtree.
-fn recovered_semicolon<'n>(
-    node: Node<'n>,
-    mut parents: impl Iterator<Item = Node<'n>>,
-    previous: Option<Node>,
-    text: &str,
-    last_unrecovered: Option<usize>,
-    in_block: bool,
-) -> bool {
-    // Recovery can even parse a keyword as an identifier, both as the
-    // lhs before `; r` and at the end of an assignment in `1; y <- else;`.
-    let complete_value = |expr: Node| {
-        let end = expr.end_byte();
-        (expr.is_named() || recovered_identifier(expr))
-            && !matches!(expr.kind(), "comment" | "comma")
-            && expr
-                .descendant_for_byte_range(end.saturating_sub(1), end)
-                .is_some_and(|last| !invalid_recovered_name(last, text))
-    };
-    let raw = &text[node.byte_range()];
-    if let Some(rest) = raw.strip_prefix(';') {
-        let Some(parent) = parents.next() else {
-            return false;
-        };
-        // R permits empty statements in a block, including at line start.
-        let rest = if in_block {
-            rest.trim_start_matches([';', ' ', '\t'])
-        } else {
-            rest
-        };
-        if in_block
-            && rest.is_empty()
-            && text[..node.start_byte()]
-                .trim_end_matches([' ', '\t'])
-                .ends_with('\n')
-        {
-            return true;
-        }
-        // In `10; i` and `10; L` the grammar can even make the whole
-        // sequence a single number. Its significand has no token.
-        if matches!(parent.kind(), "complex" | "integer") {
-            return rest.is_empty()
-                && recovered_number(text[parent.start_byte()..node.start_byte()].trim());
-        }
-        // A final `;` (sometimes with the enclosing block's closers) can
-        // follow the entire recovered if statement, or just a loose `<-`.
-        if parent.is_error()
-            && (rest.trim() == "{" || rest.trim().bytes().all(|b| b"})]".contains(&b)))
-        {
-            return previous.is_some_and(|prev| {
-                prev.is_named()
-                    && !prev.is_error()
-                    && !matches!(prev.kind(), "comment" | "comma" | "parameters")
-                    && prev.end_position().row == node.start_position().row
-                    && text[prev.end_byte()..node.start_byte()].trim().is_empty()
-            });
-        }
-        // In `f(); y <- 2` the parser can make `f()` the lhs of `<-` with
-        // an ERROR holding `; y` between them. Require exactly that gap,
-        // with no operator between the lhs and the semicolon.
-        let lhs = match parent.kind() {
-            "binary_operator" => parent.child_by_field_name("lhs"),
-            "extract_operator" => {
-                // In `f(); x$a$b` both members need names. Stop before the
-                // next recovered separator, which has its own check.
-                let chain = parents.take_while(|p| {
-                    p.kind() == "extract_operator"
-                        && p.child(1).is_some_and(|op| matches!(op.kind(), "$" | "@"))
-                });
-                for extract in std::iter::once(parent).chain(chain) {
-                    let Some(rhs) = extract.child_by_field_name("rhs") else {
-                        return false;
-                    };
-                    // Recovery can leave a second value (`x$a b`) outside
-                    // the enclosing call with no ERROR of its own.
-                    let next = text[rhs.end_byte()..].trim_start_matches([' ', '\t']);
-                    if !(recovered_identifier(rhs) || rhs.kind() == "string")
-                        || next.starts_with("::")
-                        || rhs.has_error()
-                        || !complete_value(rhs)
-                        || starts_recovered_value(next)
-                    {
-                        return false;
-                    }
-                }
-                parent.child_by_field_name("lhs")
-            }
-            // Recovery can leave both the lhs and the operator loose
-            // directly in the outer ERROR.
-            "ERROR" => previous,
-            _ => return false,
-        };
-        // A binary operator can instead start a unary expression
-        // (`5; -x`), or recovery can skip a number before `->`.
-        let next = rest.trim_start();
-        let starts_value = match node.child_count() {
-            1 if parent.kind() == "binary_operator" => {
-                recovered_number(next)
-                    || (next.is_empty()
-                        && parent.child_by_field_name("operator").is_some_and(|op| {
-                            matches!(op.kind(), "+" | "-" | "~")
-                                && op.start_byte() >= node.end_byte()
-                        }))
-            }
-            2 => node.child(1).is_some_and(|name| {
-                recovered_identifier(name)
-                    && !name.has_error()
-                    && complete_value(name)
-                    // The opener in `f(); (y <- 2)` can share the
-                    // separator's token. The enclosing scope pairs it.
-                    && next.strip_prefix('(').unwrap_or(next).trim_start() == &text[name.byte_range()]
-            }),
-            _ => false,
-        };
-        return starts_value
-            && lhs.is_some_and(|lhs| {
-                last_unrecovered.is_none_or(|at| at < lhs.start_byte())
-                    && text
-                        .get(lhs.end_byte()..node.start_byte())
-                        .is_some_and(|gap| gap.trim().is_empty())
-                    && complete_value(lhs)
-            });
-    }
-    if !raw.ends_with(';') && !raw.ends_with('(') && !at_statement_end(node, text) {
-        return false;
-    }
-
-    // In `1; r <- 2\ns <- 3;` the first number can have no node. Everything
-    // else must be accounted for by complete expressions and single separators.
-    let mut end = node.start_byte();
-    let mut value = false;
-    let mut separated = false;
-    for child in node.children(&mut node.walk()) {
-        let gap = &text[end..child.start_byte()];
-        if !gap.trim().is_empty() {
-            if end != node.start_byte() || !recovered_number(gap.trim()) {
-                return false;
-            }
-            value = true;
-        }
-        let token = &text[child.byte_range()];
-        if child.is_error()
-            && (token == ";"
-                || token.strip_prefix(';').is_some_and(|s| s.trim() == "{")
-                || (child.end_byte() == node.end_byte()
-                    && token.strip_prefix(';').is_some_and(|s| s.trim() == "("))
-                || (in_block && error_tokens_are_only(child, text, b"; \t")))
-        {
-            if !value {
-                return false;
-            }
-            value = false;
-            separated = true;
-        } else if child.is_error() && token == "{" && gap.contains('\n') {
-            value = false;
-        } else {
-            if (child.has_error() && !only_recovered_separators(child, text))
-                || !complete_value(child)
-                || (value && !gap.contains('\n'))
-            {
-                return false;
-            }
-            value = true;
-        }
-        end = child.end_byte();
-    }
-    separated && end == node.end_byte() && (!value || at_statement_end(node, text))
-}
-
-/// A statement inside a combined ERROR can itself contain a recovered
-/// `; name`. Check just its error-bearing branches, stopping at each ERROR.
-fn only_recovered_separators(root: Node, text: &str) -> bool {
-    let mut cursor = root.walk();
-    let mut parents = Vec::new();
-    loop {
-        let child = cursor.node();
-        if child.is_missing() {
-            return false;
-        }
-        if child.is_error() {
-            // For a trailing separator, require clean values directly
-            // inside it. This bounds the check to one level of nesting.
-            let raw = &text[child.byte_range()];
-            let trailing = raw.ends_with(';')
-                && child
-                    .children(&mut child.walk())
-                    .all(|c| !c.has_error() || &text[c.byte_range()] == ";");
-            if !(raw.starts_with(';') || trailing)
-                || !recovered_semicolon(
-                    child,
-                    parents.iter().rev().copied(),
-                    None,
-                    text,
-                    None,
-                    false,
-                )
-            {
-                return false;
-            }
-        } else if child.has_error() && cursor.goto_first_child() {
-            parents.push(child);
-            continue;
-        }
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return true;
-            }
-            parents.pop();
-        }
-    }
-}
-
-/// Where to report `fault`, a MISSING token, reserved name or nested ERROR in `error`.
+/// Where to report `fault`, a MISSING token or a nested ERROR in `error`.
 fn fault_range(fault: Node, error: Node, utf16: &mut Utf16Cursor<'_>) -> Range {
     if fault.is_error() {
         return minimize_error_range(fault, utf16);
-    }
-    if !fault.is_missing() {
-        return node_lsp_range(fault, utf16);
     }
     let (row, col) = anchor_missing_position(
         fault.start_position().row,
@@ -16765,12 +16281,6 @@ struct CollectState<'t, 'n> {
     paired_scope: Option<usize>,
     /// Where the last [`RecoveryRegion`] opened, in any scope, began.
     last_region_start: Option<usize>,
-    /// Only check names on the line of a recovered separator. Recovery
-    /// can also turn a valid `} else {` much later into an identifier.
-    separator_row: Option<usize>,
-    /// Start of the last ERROR or MISSING other than a recovered separator.
-    /// See [`recovered_semicolon`] for the check on a previously visited lhs.
-    last_unrecovered: Option<usize>,
 }
 
 impl<'t, 'n> CollectState<'t, 'n> {
@@ -16781,8 +16291,6 @@ impl<'t, 'n> CollectState<'t, 'n> {
             bracket_frames: Vec::new(),
             paired_scope: None,
             last_region_start: None,
-            separator_row: None,
-            last_unrecovered: None,
         }
     }
 
@@ -16812,25 +16320,6 @@ impl<'t, 'n> CollectState<'t, 'n> {
             }
         }
         false
-    }
-
-    /// A broken condition can take the enclosing call's closing `)` and
-    /// continue into the next statement. Only ignore its separator when
-    /// the nearest bracketed construct is that call's argument list, with
-    /// an extra closer already reported. A later call can have a genuine
-    /// error of its own, as in `f(1); g(2;3)`.
-    fn in_recovered_arguments(&self) -> bool {
-        self.bracket_frames
-            .iter()
-            .rev()
-            .take(64)
-            .find(|frame| {
-                matches!(
-                    frame.node.kind(),
-                    "arguments" | "parameters" | "braced_expression" | "parenthesized_expression"
-                )
-            })
-            .is_some_and(BracketFrame::recovered_arguments)
     }
 
     /// Start visiting an error in the paired scope
@@ -16960,43 +16449,6 @@ struct BracketFrame<'n> {
 }
 
 impl<'n> BracketFrame<'n> {
-    /// Test the actual parent because error-free calls have no frame.
-    /// A comma in a later call or subset belongs to that construct.
-    fn misplaced_punctuation(&self, node: Node, parent: Option<Node>, text: &str) -> bool {
-        if parent != Some(self.node)
-            || self.node.kind() != "arguments"
-            || node.is_missing()
-            || self.node.start_position().row >= node.start_position().row
-        {
-            return false;
-        }
-        match node.kind() {
-            // Also covers `x <- 1, y <- 2` with no preceding separator.
-            "comma" => self.recovered_arguments(),
-            // A real extra closer in `q <- f(x)); y <- 2` can end the
-            // call whose own closer the broken condition already took.
-            ")" => {
-                self.pairs_up == Some(false)
-                    && text[node.end_byte()..]
-                        .trim_start_matches([' ', '\t'])
-                        .starts_with(';')
-                    && self.node.child(1).is_some_and(|arg| {
-                        arg.has_error()
-                            && arg
-                                .child(0)
-                                .is_some_and(|expr| expr.kind() == "if_statement")
-                    })
-            }
-            _ => false,
-        }
-    }
-
-    fn recovered_arguments(&self) -> bool {
-        self.node.kind() == "arguments"
-            && self.unclosed < 0
-            && self.region.as_ref().is_some_and(|region| region.reported)
-    }
-
     fn of(node: Node<'n>, text: &str) -> Self {
         let mut frame = BracketFrame {
             tokens: Vec::new(),
@@ -17328,7 +16780,7 @@ fn classify_error(
 /// mismatched though the text closes every bracket. A token this cannot read
 /// (an ERROR leaf of brackets mixed with other text) counts as unbalanced, so
 /// the scan still runs. Separators are safe to skip here. Recovery can put
-/// `;\n})` in a single leaf, and [`recovered_semicolon`] checks the separator.
+/// `;\n})` in a single leaf, with the final separator before the closers.
 fn error_brackets_pair_up(error: Node, text: &str) -> bool {
     let mut open: Vec<u8> = Vec::new();
     let mut cursor = error.walk();
@@ -17962,10 +17414,7 @@ mod syntax_error_range_tests {
     }
 
     fn collect(code: &str) -> Vec<Diagnostic> {
-        let tree = parse_r(code);
-        let mut diagnostics = Vec::new();
-        collect_syntax_errors(tree.root_node(), code, &mut diagnostics);
-        diagnostics
+        super::r_syntax_diagnostics(parse_r(code).root_node(), code)
     }
 
     /// A condition missing its `)`, as in `if (a {1})`, on one line of a
@@ -18130,11 +17579,88 @@ mod syntax_error_range_tests {
         }
     }
 
-    /// Below a broken condition, recovery can wrap either side of a
-    /// semicolon in an ERROR. Check the exact starts (one-based), including
-    /// faults that recovery puts in the same ERROR as the separator. A
-    /// combined ERROR can start before the fault (at the `1` in `1;;` and
-    /// `1; y <- in;`), so the positions pin the report, not the bad token.
+    #[test]
+    fn diagnostics_after_a_fault_match_the_standalone_tail() {
+        for fault in [
+            "x <- list(if (a {1}), 2)",
+            "x <- f(1",
+            "x <- f(a = 1 b = 2)",
+            "x <- 1 + * 2",
+        ] {
+            for first in [
+                "L <- list()",
+                "i <- integer(3)",
+                "library(dplyr)",
+                "n <- 10",
+                "print(x)",
+                "x <- f()",
+            ] {
+                for second in [
+                    "L[[1]] <- x",
+                    "i[1] <- 1L",
+                    "?filter",
+                    "??ggplot",
+                    "(1:n)^2",
+                    "1L:10L",
+                    "{ x <- 2; x }",
+                    "x <- 1 + * 2",
+                    "f(x y)",
+                    "x <-",
+                    "x <- 1 2",
+                    "x <- 1 < y < 2",
+                    "x <- \"😀\"; f(a b)",
+                ] {
+                    for eol in ["\n", "\r\n"] {
+                        let tail = format!("{first}; {second}{eol}");
+                        let code = format!("{fault}{eol}{tail}");
+                        let mut actual = collect(&code);
+                        assert!(actual.iter().any(|d| d.range.start.line == 0), "{code}");
+                        actual.retain(|d| d.range.start.line > 0);
+                        for d in &mut actual {
+                            d.range.start.line -= 1;
+                            d.range.end.line -= 1;
+                        }
+                        assert_eq!(actual, collect(&tail), "{code}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn separator_after_an_astral_string_shifts_both_endpoints() {
+        let prefix = "x <- list(if (a {\"😀;\"}), 2);";
+        let tail = " y <- f(1 2)\r\n";
+        let mut expected = collect(tail);
+        assert_eq!(expected.len(), 1);
+        expected[0].range.start.character += crate::utf16::utf16_len(prefix);
+        expected[0].range.end.character += crate::utf16::utf16_len(prefix);
+        let actual = collect(&format!("{prefix}{tail}"));
+        assert_eq!(actual[1..], expected);
+    }
+
+    #[test]
+    fn missing_commas_before_a_separator_survive_an_earlier_fault() {
+        let fault = "x <- list(if (a {1}), 2)";
+        for tail in [
+            "on.exit(close(con) add = TRUE);",
+            "x <- list(a = 1 b = 2); x",
+            "df <- data.frame(x = 1 y = 2); df",
+            "p <- ggplot(df, aes(x = a y = b)); p",
+            "s <- switch(type, a = 1 b = 2); s",
+        ] {
+            let code = format!("{fault}\n{tail}\n");
+            assert!(
+                collect(&code).iter().any(|d| d.range.start.line == 1),
+                "{code}"
+            );
+        }
+        assert_eq!(collect(&format!("{fault}; y <- 1")).len(), 1);
+    }
+
+    /// Exact one-based starts. After the condition, the parser gets each
+    /// tail on its own. This includes parser gaps such as an empty member
+    /// name at the end of an extraction.
     #[test]
     fn semicolon_separated_statements_after_a_broken_condition() {
         let starts = |code: &str| {
@@ -18154,16 +17680,17 @@ mod syntax_error_range_tests {
                 "z <- 1\nif (a) print(x) else print(y); x[is.na(x)] <- 0; print(x)",
                 &[(1, 15)],
             ),
+            ("??ggplot", &[(1, 15)]),
             ("f(); i$L <- 2", &[(1, 15)]),
             ("k <- g(); L[1]", &[(1, 15)]),
             ("q <- f(); y <- df[i, j]", &[(1, 15)]),
             ("x <- 1; y <- [1]", &[(1, 15), (2, 14)]),
             ("z <- 1\nx <- 1; y <- [1]", &[(1, 15), (3, 14)]),
-            ("x <- 1; y <- \"unterminated", &[(1, 15), (2, 14)]),
-            ("f <- function(x, y = 2 z) x; f(1)", &[(1, 15), (2, 23)]),
+            ("x <- 1; y <- \"unterminated", &[(1, 15), (2, 27)]),
+            ("f <- function(x, y = 2 z) x; f(1)", &[(1, 15), (2, 22)]),
             ("q <- f(x)); y <- 2", &[(1, 20), (2, 10)]),
-            ("x <- f(); y <- g(); z <- 1 2", &[(1, 15), (2, 27)]),
-            ("library(dplyr); d$x <- a b", &[(1, 15), (2, 25)]),
+            ("x <- f(); y <- g(); z <- 1 2", &[(1, 15), (2, 28)]),
+            ("library(dplyr); d$x <- a b", &[(1, 15), (2, 26)]),
             ("n <- 10; i <- 0", &[(1, 15)]),
             ("f(); i", &[(1, 15)]),
             ("f(); i <- i + 1", &[(1, 15)]),
@@ -18206,7 +17733,7 @@ mod syntax_error_range_tests {
             ("x <- 1, y <- 2", &[(1, 15), (2, 7)]),
             ("x <- 1; y <- 2,", &[(1, 15), (2, 15)]),
             ("x <- 1; y <- f(),", &[(1, 15), (2, 17)]),
-            ("q <- f(); x$a::b", &[(1, 15), (2, 9)]),
+            ("q <- f(); x$a::b", &[(1, 15), (2, 14)]),
             ("d <- read.csv(p); d$x <- NULL", &[(1, 15)]),
             ("print(x); x$y <- 1", &[(1, 15)]),
             ("fit <- lm(y ~ x); fit$coefficients", &[(1, 15)]),
@@ -18227,14 +17754,14 @@ mod syntax_error_range_tests {
             ("q <- f(); y <- x <<- 3", &[(1, 15)]),
             ("q <- a + b; r <- f(); s <- g()", &[(1, 15)]),
             ("q <- a + b; y <- a +", &[(1, 15), (2, 21)]),
-            ("q <- f(); y <- a$", &[(1, 15), (2, 16)]),
+            ("q <- f(); y <- a$", &[(1, 15)]),
             ("q <- f(); y <- a b", &[(1, 15), (2, 18)]),
-            ("q <- a + b; y <- pkg::", &[(1, 15), (2, 18)]),
+            ("q <- a + b; y <- pkg::", &[(1, 15)]),
             ("q <- a + b; y <- function(x)", &[(1, 15), (2, 29)]),
             ("q <- a + b; y <- if (x)", &[(1, 15), (2, 24)]),
             ("q <- a + b; y <- if (x) 1 else", &[(1, 15), (2, 31)]),
             ("q <- a + b; y <- repeat", &[(1, 15), (2, 24)]),
-            ("q <- a + b; y <- (a + )", &[(1, 15), (2, 22)]),
+            ("q <- a + b; y <- (a + )", &[(1, 15), (2, 15)]),
             ("r <- 2; q <- a +", &[(1, 15), (2, 17)]),
             ("r <- 2; q <- ", &[(1, 15), (2, 13)]),
             ("q <- a + b; r <- 2", &[(1, 15)]),
@@ -18247,20 +17774,20 @@ mod syntax_error_range_tests {
             ("1 -> q; r <- 2", &[(1, 15)]),
             ("q <- 0x10; r <- 2", &[(1, 15)]),
             ("q <- 0x1.fp-3; r <- 2", &[(1, 15)]),
-            ("q <- 1; y <- ;", &[(1, 15), (2, 14)]),
-            ("q <- ;", &[(1, 15), (2, 6)]),
-            ("q <- 1 +;", &[(1, 15), (2, 9)]),
-            ("q <- 1; y <- x +; # hi", &[(1, 15), (2, 17)]),
-            ("q <- -;", &[(1, 15), (2, 7)]),
-            ("q <- !;", &[(1, 15), (2, 7)]),
-            ("q <- a |> ;", &[(1, 15), (2, 11)]),
+            ("q <- 1; y <- ;", &[(1, 15), (2, 11)]),
+            ("q <- ;", &[(1, 15), (2, 3)]),
+            ("q <- 1 +;", &[(1, 15), (2, 8)]),
+            ("q <- 1; y <- x +; # hi", &[(1, 15), (2, 16)]),
+            ("q <- -;", &[(1, 15), (2, 3)]),
+            ("q <- !;", &[(1, 15), (2, 3)]),
+            ("q <- a |> ;", &[(1, 15), (2, 8)]),
             ("q <- f(); y <- df$if", &[(1, 15), (2, 19)]),
             ("q <- f(); y <- x@for", &[(1, 15), (2, 18)]),
             ("q <- f(); y <- pkg::if", &[(1, 15), (2, 21)]),
             ("q <- f(); y <- else", &[(1, 15), (2, 16)]),
-            ("q <- f(); y <- df$TRUE", &[(1, 15), (2, 19)]),
+            ("q <- f(); y <- df$TRUE", &[(1, 15)]),
             ("q <- f(); y <- pkg::if()", &[(1, 15), (2, 21)]),
-            ("q <- f(); y <- x@break", &[(1, 15), (2, 18)]),
+            ("q <- f(); y <- x@break", &[(1, 15)]),
             ("q <- f(); y <- df$else", &[(1, 15), (2, 19)]),
             ("q <- a + b; r <- df$`else`", &[(1, 15)]),
             ("q <- 1; r <- 2", &[(1, 15)]),
@@ -18274,9 +17801,9 @@ mod syntax_error_range_tests {
             ("y <- x * ; q <- 1", &[(1, 15), (2, 10)]),
             ("q <- 1; y <- x * * 2; r <- 2", &[(1, 15), (2, 18)]),
             ("q <- 1; y <- function; r <- 2", &[(1, 15), (2, 14)]),
-            ("q <- 1;; r <- 2", &[(1, 15), (2, 6)]),
-            ("y <- else; r <- 2", &[(1, 15), (2, 10)]),
-            ("q <- 1; y <- in; r <- 2", &[(1, 15), (2, 6)]),
+            ("q <- 1;; r <- 2", &[(1, 15)]),
+            ("y <- else; r <- 2", &[(1, 15), (2, 6)]),
+            ("q <- 1; y <- in; r <- 2", &[(1, 15)]),
             ("q <- f(); r <- 2", &[(1, 15)]),
             ("q <- \"a\"; r <- 2", &[(1, 15)]),
             ("q <- TRUE; r <- 2", &[(1, 15)]),
@@ -18298,14 +17825,16 @@ mod syntax_error_range_tests {
             let code = format!("{condition}{eol}{tail}{eol}");
             assert_eq!(starts(&code), expected, "{code}");
         }
-        for tail in [
-            "x$", "x@", "x$1", "x$$a", "x$a$", "x$(a)", "x$a b", "x$ + 1",
-        ] {
+        for tail in ["x$", "x@", "x$1", "x$$a", "x$a$", "x$(a)", "x$ + 1"] {
             let code = format!("{condition}\nq <- f(); {tail}\n");
-            assert_eq!(starts(&code), [(1, 15), (2, 9)], "{code}");
+            assert_eq!(starts(&code), [(1, 15)], "{code}");
         }
+        assert_eq!(
+            starts(&format!("{condition}\nq <- f(); x$a b\n")),
+            [(1, 15), (2, 15)]
+        );
         let crlf = format!("{condition}\r\nq <- 1 +; # c\r\n");
-        assert_eq!(starts(&crlf), [(1, 15), (2, 9)], "{crlf}");
+        assert_eq!(starts(&crlf), [(1, 15), (2, 8)], "{crlf}");
         for (head, end) in [
             ("f <- function() {", "}"),
             ("local({", "})"),
@@ -18320,7 +17849,7 @@ mod syntax_error_range_tests {
             let code = format!("{head}\n  {condition}\n  q <- f(); g(2;3)\n{end}\n");
             assert_eq!(starts(&code), [(2, 17), (3, 15)], "{code}");
             let code = format!("{head}\n  {condition}\n  q <- 1; y <- ;\n{end}\n");
-            assert_eq!(starts(&code), [(2, 17), (3, 16)], "{code}");
+            assert_eq!(starts(&code), [(2, 17), (3, 13)], "{code}");
         }
         let commented = format!(
             "f <- function() {{\n  {condition}\n  d <- read.csv(p); d$x <- mean(x y) # missing comma }}\n"
@@ -18331,21 +17860,21 @@ mod syntax_error_range_tests {
             "{commented}"
         );
         for (tail, column) in [
-            ("x <- f(); d$x <- c(a 2)", 23),
-            ("x <- f(); d$x <- c(1 z)", 24),
-            ("d <- read.csv(p); d$x <- mean(x y)", 35),
-            ("d <- read.csv(p); d$x <- sum(x, y z)", 37),
-            ("d <- read.csv(p); d$x <- x[, i j]", 34),
+            ("x <- f(); d$x <- c(a 2)", 22),
+            ("x <- f(); d$x <- c(1 z)", 22),
+            ("d <- read.csv(p); d$x <- mean(x y)", 33),
+            ("d <- read.csv(p); d$x <- sum(x, y z)", 35),
+            ("d <- read.csv(p); d$x <- x[, i j]", 32),
             ("x <- f(); x$a, y", 16),
             ("x <- 1, y <- 2", 9),
             ("q <- f(); d$x <- 1, d$y <- 2", 21),
             ("x <- 1; y <- 2,", 17),
             ("x <- 1; y <- f(),", 19),
-            ("d <- read.csv(p); d$x <- c(1, 2 3)", 32),
-            ("d <- read.csv(p); d$x <- df[i j]", 33),
+            ("d <- read.csv(p); d$x <- c(1, 2 3)", 33),
+            ("d <- read.csv(p); d$x <- df[i j]", 31),
             ("library(dplyr); d$x <- a b", 28),
-            ("x <- f(); y <- g(); z <- 1 2", 29),
-            ("q <- f(); d$x$y <- 1 2", 23),
+            ("x <- f(); y <- g(); z <- 1 2", 30),
+            ("q <- f(); d$x$y <- 1 2", 24),
         ] {
             let code = format!("f <- function() {{\n  {condition}\n  {tail}\n}}\n");
             assert_eq!(starts(&code), [(2, 17), (3, column)], "{code}");
