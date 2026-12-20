@@ -209,7 +209,8 @@ pub(crate) struct StringForm {
     pub(crate) raw: bool,
     /// Everything before the content: `"`, or `r"---(` for a raw string.
     pub(crate) open: String,
-    /// Everything after it: `"`, or `)---"`.
+    /// Everything after it: `"`, or `)---"`. Empty when the closing
+    /// delimiter is missing.
     pub(crate) close: String,
 }
 
@@ -255,11 +256,20 @@ fn string_into(text: &str, warnings: &mut Vec<LiteralError>) -> (StringForm, Dec
     let rest = chars.as_str();
     let open = &text[..text.len() - rest.len()];
     // Tree-sitter can recover a string with a MISSING closing quote. The
-    // parser reports it; keep the whole content when checking escapes.
-    let content = rest.strip_suffix(&close).unwrap_or_else(|| {
-        close.clear();
-        rest
-    });
+    // parser reports it; keep the whole content when checking escapes. In
+    // an ordinary string a final quote after an odd number of backslashes
+    // is escaped, so it is content, not the closer.
+    let content = match rest.strip_suffix(&close) {
+        Some(content)
+            if raw || content.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0 =>
+        {
+            content
+        }
+        _ => {
+            close.clear();
+            rest
+        }
+    };
     let decoded = if raw {
         Decoded::Text(normalize_line_endings(content))
     } else {
@@ -733,6 +743,23 @@ mod tests {
             let (form, value) = string(token);
             assert_eq!(value, Decoded::Text(content.into()), "{token}");
             assert!(form.close.is_empty(), "{token}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_final_quote_does_not_close_the_string() {
+        // An odd run of backslashes escapes the final quote; an even run
+        // escapes itself and leaves the quote to close the string.
+        for (token, closed) in [
+            ("\"a\\\"", false),
+            ("'a\\'", false),
+            ("\"a\\\\\\\"", false),
+            ("\"a\\\\\"", true),
+            ("'a\\\\'", true),
+        ] {
+            let (form, value) = string(token);
+            assert_eq!(form.close.is_empty(), !closed, "{token}");
+            assert!(matches!(value, Decoded::Text(_)), "{token}: {value:?}");
         }
     }
 

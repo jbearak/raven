@@ -233,7 +233,14 @@ fn syntax_errors_still_exit_0() {
 #[test]
 fn unterminated_strings_at_multibyte_eof_report_syntax_errors() {
     let (_tmp, ws) = workspace();
-    for source in ["x <- \"a😀", "x <- 'é", "x <- \"界", "r\"(é"] {
+    for source in [
+        "x <- \"a😀",
+        "x <- 'é",
+        "x <- \"界",
+        "r\"(é",
+        "x <- \"a\\\"",
+        "x <- 'a\\'",
+    ] {
         write(&ws, "broken.R", source.as_bytes());
         let output = parse_in(&ws, &["broken.R"]);
         assert_eq!(output.status.code(), Some(0), "{source}: {output:?}");
