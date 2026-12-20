@@ -17941,16 +17941,194 @@ setMethod("show", "Shape", function(object) {
     }
 
     #[test]
-    fn recovery_drops_closed_enclosing_delimiters_around_a_handler() {
-        let code = r#"tables <- lapply(files, function(f) {
+    fn recovery_omits_a_paired_brace_after_a_broken_condition() {
+        let code = r#"f <- function(x,
+    fun = list() {
+  print(x)
+}
+y <- 2
+if ok) {
+  print(x)
+}
+"#;
+        assert_fault_starts(code, &[(2, 18), (6, 1)]);
+    }
+
+    const BROKEN_HANDLER: &str = r#"tables <- lapply(files, function(f) {
   tryCatch(read.csv(f), error = function(e) {
     message("skipping ", f, ": ", conditionMessage(e)
     NULL
   })
 })
-sizes <- vapply(tables, nrow, integer(1))
 "#;
-        assert_fault_starts(code, &[(3, 12)]);
+
+    #[test]
+    fn recovery_closes_the_handler_call_before_its_comment() {
+        let handler = BROKEN_HANDLER.replace("conditionMessage(e)", "conditionMessage(e) # log");
+        let code = format!("{handler}sizes <- vapply(tables, nrow, integer(1))\nprint(sizes)\n");
+        assert_fault_starts(&code, &[(3, 12)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_later_operator_fault_after_a_broken_handler() {
+        let code = format!("{BROKEN_HANDLER}z <- * 2\n");
+        assert_fault_starts(&code, &[(3, 12), (7, 6)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_later_condition_fault_after_a_broken_handler() {
+        let code = format!("{BROKEN_HANDLER}if x > 1) {{\n  print(x)\n}}\n");
+        assert_fault_starts(&code, &[(3, 12), (7, 1), (7, 9)]);
+    }
+
+    const EXTRA_CLOSER: &str =
+        "f <- function(xs) {\n  lapply(xs, function(x) {\n    print(x))\n  })\n}\n";
+
+    #[test]
+    fn recovery_finds_an_extra_closer_in_a_callback() {
+        assert_fault_starts(EXTRA_CLOSER, &[(3, 13)]);
+        assert_eq!(collect(EXTRA_CLOSER)[0].message, "Missing opening `(`");
+    }
+
+    #[test]
+    fn recovery_finds_a_stray_square_bracket_in_a_callback() {
+        let code = EXTRA_CLOSER.replace("print(x))", "print(x)]");
+        assert_fault_starts(&code, &[(3, 13)]);
+        assert_eq!(collect(&code)[0].message, "Missing opening `[`");
+    }
+
+    #[test]
+    fn recovery_keeps_an_operator_fault_after_a_stray_closer() {
+        assert_fault_starts(&format!("{EXTRA_CLOSER}z <- * 2\n"), &[(3, 13), (6, 6)]);
+    }
+
+    #[test]
+    fn recovery_finds_an_extra_closer_in_a_calling_handler() {
+        let code = r#"with_logging <- function(expr) {
+  withCallingHandlers(
+    expr,
+    message = function(m) {
+      invokeRestart("muffleMessage"))
+    }
+  )
+}
+"#;
+        assert_fault_starts(code, &[(5, 37)]);
+    }
+
+    #[test]
+    fn recovery_finds_a_missing_condition_opener_inside_a_callback() {
+        let code = r#"server <- function(input, output, session) {
+  observe({
+    x <- input$a
+    if isTRUE(x)) {
+      print(x)
+    }
+  })
+}
+"#;
+        assert_fault_starts(code, &[(4, 8)]);
+    }
+
+    #[test]
+    fn recovery_closes_a_call_after_its_callback_body() {
+        let code = r#"previewServer <- function(id, tbl) {
+  moduleServer(id, function(input, output, session) {
+    selected <- reactive({
+      req(input$key)
+      subset(tbl(), key == input$key)
+    })
+    observeEvent(input$refresh, {
+      tryCatch({
+        updateSelectInput(session, "key", choices = names(tbl()))
+      }, error = function(e) {
+        showNotification(conditionMessage(e), type = "error")
+        invisible(NULL)
+      })
+    })
+    output$table <- renderTable({
+      head(selected(), n = input$count)
+    })
+    return(selected)
+  }
+}
+previewServer("left", rows)
+"#;
+        assert_fault_starts(code, &[(2, 15)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_unclosed_condition_block_inside_a_call() {
+        let code = r#"filterServer <- function(id, data) {
+  moduleServer(id, function(input, output, session) {
+    reactive({
+      d <- data()
+      if (isTRUE(input$log)) {
+        d$x <- log1p(d$x)
+
+      d
+    })
+  })
+}
+"#;
+        assert_fault_starts(code, &[(5, 30)]);
+    }
+
+    #[test]
+    fn recovery_confirms_two_calls_in_separate_callbacks() {
+        let code = r#"with_retry <- function(f, times = 3, wait = 0.5) {
+  function(...) {
+    for (i in seq_len(times)) {
+      Sys.sleep(wait * 2^(i - 1)
+    }
+    stop("all retries failed: ", conditionMessage(last))
+  }
+}
+pages <- lapply(1:5, function(p) {
+  tryCatch(safe(url), error = function(e) {
+    warning("page ", p, " skipped: ", conditionMessage(e)
+    NULL
+  })
+})
+"#;
+        assert_fault_starts(code, &[(4, 16), (11, 12)]);
+    }
+
+    #[test]
+    fn recovery_preserves_a_comma_fault_between_a_header_and_a_call() {
+        let code = r#"log_event <- function(level, ... {
+  cat(msg, "\n", file = stderr())
+}
+with_logging <- function(expr) {
+      log_event("INFO" conditionMessage(m))
+}
+load_all <- function(dir) {
+  names(tables <- basename(paths)
+  Filter(Negate(is.null), tables)
+}
+"#;
+        assert_fault_starts(code, &[(1, 22), (5, 17), (8, 8)]);
+    }
+
+    #[test]
+    fn recovery_finds_a_broken_unbraced_handler_after_earlier_errors() {
+        let code = r#"f <- function(level ...) {
+  print(1 2)
+}
+summarise_tables <- function(tables) {
+  out <- vapply(tables, function(t) {
+    tryCatch(sum(t$value, na.rm = TRUE), error = function(e NA_real_)
+  }, numeric(1))
+  data.frame(file = names(out), total = unname(out))
+}
+"#;
+        assert_fault_starts(code, &[(1, 15), (2, 9), (6, 58)]);
+    }
+
+    #[test]
+    fn recovery_drops_closed_enclosing_delimiters_around_a_handler() {
+        let code = format!("{BROKEN_HANDLER}sizes <- vapply(tables, nrow, integer(1))\n");
+        assert_fault_starts(&code, &[(3, 12)]);
     }
 
     #[test]
@@ -18029,19 +18207,19 @@ combined <- reduce(tables, function(acc, t) {
     #[test]
     fn recovery_keeps_later_if_errors_after_a_callback() {
         let code = "out <- lapply(xs, function(v {\n  y <- foo(v)\n  if (v) {\n    1\n  }\n  v\n})\nif isTRUE(z)) {\n  1\n}\n";
-        assert_fault_starts(code, &[(1, 27), (8, 1), (8, 13), (10, 1)]);
+        assert_fault_starts(code, &[(1, 27), (8, 1), (8, 13)]);
     }
 
     #[test]
     fn recovery_keeps_later_if_errors_after_a_function() {
         let code = "f <- function(v {\n  y <- foo(v)\n  if (v) {\n    1\n  }\n  v\n}\nif isTRUE(z)) {\n  1\n}\n";
-        assert_fault_starts(code, &[(1, 14), (8, 1), (8, 13), (10, 1)]);
+        assert_fault_starts(code, &[(1, 14), (8, 1), (8, 13)]);
     }
 
     #[test]
     fn recovery_keeps_if_errors_inside_a_later_function() {
         let code = "clean <- function(df, cols {\n  for (col in cols) {\n    df[[col]] <- trimws(df[[col]])\n  }\n  df\n}\n\nsummarise <- function(df) {\n  if nrow(df) == 0) {\n    return(NULL)\n  }\n  colMeans(df)\n}\n";
-        assert_fault_starts(code, &[(1, 18), (9, 3), (9, 19), (13, 1)]);
+        assert_fault_starts(code, &[(1, 18), (9, 3), (9, 19)]);
     }
 
     #[test]
@@ -21376,9 +21554,10 @@ h <- function(x, y {
     /// These are the diagnostics the syntax-error pass produced before the
     /// delimiter scan and the `else` check were made linear, and before its
     /// columns were counted with a `Utf16Cursor`, so those changes kept every
-    /// message, range, and order. Two entries have changed since. A
+    /// message, range, and order. Three cases have changed since. A
     /// confirmed missing parameter-list closer no longer implicates the
-    /// body's braces. Tree-sitter 0.27 recovers the dense error line repeated three
+    /// body's braces. A stray `)` inside `{ ) }` no longer implicates
+    /// either brace. Tree-sitter 0.27 recovers the dense error line repeated three
     /// times as one root `ERROR`, not a `program` holding a call with a
     /// `MISSING` `)`, so that line reports only its unclosed brackets.
     #[test]
@@ -21426,8 +21605,7 @@ h <- function(x, y {
 "f(a, \"b)\n"
   0:5-0:6 [syntax-error] Unclosed string literal
 "{ ) }\n"
-  0:2-0:3 [syntax-error] Mismatched brackets: `{` opened here; close with `}` not `)`.
-  0:4-0:5 [syntax-error] Missing opening `{`
+  0:2-0:3 [syntax-error] Missing opening `(`
 "( [ ]] \n"
   0:0-0:6 [syntax-error] Unclosed `(`: missing matching `)`
 "f(x, [y\n"
@@ -21538,8 +21716,7 @@ h <- function(x, y {
 "f(a, \"b)\r\n"
   0:5-0:6 [syntax-error] Unclosed string literal
 "{ ) }\r\n"
-  0:2-0:3 [syntax-error] Mismatched brackets: `{` opened here; close with `}` not `)`.
-  0:4-0:5 [syntax-error] Missing opening `{`
+  0:2-0:3 [syntax-error] Missing opening `(`
 "( [ ]] \r\n"
   0:0-0:6 [syntax-error] Unclosed `(`: missing matching `)`
 "f(x, [y\r\n"
