@@ -91,12 +91,13 @@ pub(super) fn reparse_tails(
             continue;
         };
         let slice = cut.bytes;
-        // The outer program can resume after the real block closer.
+        // The outer program can resume after the real block closer, which
+        // may have a comment after it on its line.
         if slice.end > covered
             && slice.end < text.len()
             && text[slice.end + 1..]
                 .trim_start_matches([' ', '\t', '\r'])
-                .starts_with(['\n', ';'])
+                .starts_with(['\n', ';', '#'])
         {
             resume = Some(position(slice.end + 1));
         }

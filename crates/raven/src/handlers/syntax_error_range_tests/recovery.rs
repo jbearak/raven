@@ -2194,10 +2194,13 @@ fn recovery_does_not_amplify_a_backslash_infix_grammar_error() {
 
 #[test]
 fn recovery_resumes_after_a_faulty_block() {
-    assert_fault_starts(
-        "f <- function() {\n  x <- 1 + * 2\n}\ny <- 1 z <- 2\n",
-        &[(2, 10), (4, 8)],
-    );
+    // A comment may follow the closer on its line.
+    for closer in ["}", "} # note", "}  #"] {
+        assert_fault_starts(
+            &format!("f <- function() {{\n  x <- 1 + * 2\n{closer}\ny <- 1 z <- 2\n"),
+            &[(2, 10), (4, 8)],
+        );
+    }
 }
 
 #[test]
