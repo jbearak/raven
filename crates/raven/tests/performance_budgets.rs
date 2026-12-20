@@ -871,6 +871,11 @@ fn budget_parse_one_line_errors() {
 }
 
 #[test]
+fn budget_parse_many_error_lines() {
+    parse_repeated("many_error_lines", "z <- * 2\n", 40_000, 40_000, 2800);
+}
+
+#[test]
 fn budget_source_fanout_selective_cycle() {
     // The import closes a dependency cycle without lending scope. Every
     // level used to resolve both copies of the entire remaining subtree.

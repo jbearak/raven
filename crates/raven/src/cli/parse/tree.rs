@@ -140,6 +140,17 @@ fn own_structure_parses(node: TsNode<'_>, nested: &mut Vec<std::ops::Range<usize
     true
 }
 
+/// The spans that start in this statement are contiguous in (start, end)
+/// order. Include a missing token exactly at the end, but leave any nonempty
+/// span starting there to the next statement. Searching both bounds avoids
+/// scanning the whole file's errors for each statement.
+fn statement_errors(spans: &[(usize, usize)], bytes: std::ops::Range<usize>) -> &[(usize, usize)] {
+    let first = spans.partition_point(|&(start, _)| start < bytes.start);
+    let rest = &spans[first..];
+    let count = rest.partition_point(|&span| span <= (bytes.end, bytes.end));
+    &rest[..count]
+}
+
 impl Builder<'_> {
     /// A statement's expression. `pool` holds the comments inside the
     /// statement; blocks take theirs out, and the rest are its `interior`.
@@ -168,15 +179,7 @@ impl Builder<'_> {
     /// runs on to where recovery picked up again, which can be the end of the
     /// file.
     fn parses(&self, node: TsNode<'_>) -> bool {
-        let inside: Vec<usize> = self
-            .error_spans
-            .iter()
-            .filter(|&&(start, end)| {
-                node.start_byte() <= start
-                    && (start < node.end_byte() || (start == end && start == node.end_byte()))
-            })
-            .map(|&(start, _)| start)
-            .collect();
+        let inside = statement_errors(&self.error_spans, node.byte_range());
         if inside.is_empty() && !node.has_error() {
             return true;
         }
@@ -184,7 +187,7 @@ impl Builder<'_> {
         if !own_structure_parses(node, &mut nested) {
             return false;
         }
-        inside.iter().all(|&at| {
+        inside.iter().all(|&(at, _)| {
             nested
                 .iter()
                 .any(|range: &std::ops::Range<usize>| range.start <= at && at < range.end)
@@ -536,5 +539,29 @@ impl Builder<'_> {
             })
             .collect();
         Field::Entries(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::statement_errors;
+
+    #[test]
+    fn statement_errors_match_full_scan_at_shared_boundaries() {
+        let spans = [(0, 0), (0, 4), (2, 2), (2, 2), (2, 3), (3, 5), (5, 5)];
+        for start in 0..=5 {
+            for end in start..=5 {
+                let expected: Vec<_> = spans
+                    .iter()
+                    .copied()
+                    .filter(|&(a, b)| start <= a && (a < end || (a == b && a == end)))
+                    .collect();
+                assert_eq!(
+                    statement_errors(&spans, start..end),
+                    expected,
+                    "{start}..{end}"
+                );
+            }
+        }
     }
 }
