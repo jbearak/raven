@@ -15660,9 +15660,10 @@ fn collect_syntax_errors_inner<'n>(
         let in_paired_scope = !pairs_up && state.in_paired_scope(text);
         if pairs_up
             && let Some(parent) = state.bracket_frames.last()
-            && recovered_semicolon(node, parent.node, text)
+            && recovered_semicolon(node, parent.node, None, text)
             && state.in_recovered_arguments()
         {
+            state.separator_row = Some(node.end_position().row);
             return;
         }
         if in_paired_scope {
@@ -15828,6 +15829,23 @@ fn collect_syntax_errors_inner<'n>(
         });
     }
 
+    // A recovered separator can leave the next assignment in the broken
+    // call's arguments, with a keyword parsed as an ordinary name.
+    if let Some(row) = state.separator_row
+        && node.start_position().row == row
+        && invalid_recovered_name(node, text)
+    {
+        diagnostics.push(Diagnostic {
+            range: node_lsp_range(node, &mut state.cursor),
+            severity: Some(DiagnosticSeverity::ERROR),
+            message: "R code could not be parsed here".to_string(),
+            code: Some(NumberOrString::String(
+                crate::diagnostic_code::SYNTAX_ERROR.to_string(),
+            )),
+            ..Default::default()
+        });
+    }
+
     // An ERROR below reads its ancestors' brackets from these frames
     // (`CollectState::enclosing_opener`); nodes free of errors hold none.
     let framed = node.has_error();
@@ -15935,6 +15953,10 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
             .last()
             .is_some_and(|first| opened < first.start_byte())
     };
+    // Remember the preceding sibling as we walk. Asking for it at every
+    // separator would rescan a wide ERROR from its first child each time.
+    let mut previous = None;
+    let mut separator_row = None;
     loop {
         let node = cursor.node();
         let mut descend = false;
@@ -15954,9 +15976,20 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
             // doesn't end a statement. They touch a newline or semicolon.
             // Where no region is open, one inside a statement is a fault.
             let parent = parents.last().map_or(error, |&(parent, _)| parent);
+            let raw = &text[node.byte_range()];
+            let separator = raw.starts_with(';') || raw.ends_with(';');
+            // A lone separator can share its leaf with the block's stranded
+            // closers. Their recovery region must not hide a missing operand.
+            if separator {
+                if recovered_semicolon(node, parent, previous, text) {
+                    separator_row = Some(node.end_position().row);
+                } else {
+                    firsts.push(node);
+                }
+            }
             let own_fault = net != 0
                 || after_last_fault
-                || (region.is_none() && !at_statement_boundary(node, parent, text));
+                || (region.is_none() && !separator && !at_statement_boundary(node, text));
             let mut fault = own_fault && !error_tokens_are_only(node, text, b"(){}[], \t\r\n");
             if net > 0 {
                 openers.extend(std::iter::repeat_n(node.start_byte(), net as usize));
@@ -15992,6 +16025,11 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
                 (0, true)
             }
         } else if node.child_count() == 0 {
+            if separator_row == Some(node.start_position().row)
+                && invalid_recovered_name(node, text)
+            {
+                firsts.push(node);
+            }
             // A bracket token directly in `error` is one the tree left
             // unpaired; one deeper is paired by its node.
             let raw = text.get(node.byte_range()).unwrap_or("");
@@ -16034,10 +16072,13 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
                 bracketed.push(node.start_byte());
             }
             parents.push((node, is_bracketed));
+            previous = None;
             continue;
         }
         loop {
+            let sibling = cursor.node();
             if cursor.goto_next_sibling() {
+                previous = Some(sibling);
                 break;
             }
             let popped = parents.pop();
@@ -16063,24 +16104,53 @@ fn paired_error_report_ranges(error: Node, text: &str, utf16: &mut Utf16Cursor<'
     }
 }
 
-/// A newline on either side bounds a statement, as does a separator
-/// that recovery wrapped in the ERROR (see [`recovered_semicolon`]).
+/// For an ERROR without a recovered semicolon, a newline on either side
+/// bounds a statement.
 /// A trailing comment runs to the end of the line, whether it follows the
 /// ERROR or is part of it.
-fn at_statement_boundary(node: Node, parent: Node, text: &str) -> bool {
+fn at_statement_boundary(node: Node, text: &str) -> bool {
     let bytes = text.as_bytes();
     let blank = |b: &&u8| matches!(**b, b' ' | b'\t');
     let before = bytes[..node.start_byte()].iter().rev().find(|b| !blank(b));
     let after = bytes[node.end_byte()..].iter().find(|b| !blank(b));
-    matches!(before, None | Some(b'\n'))
-        || matches!(after, None | Some(b'\n' | b'\r' | b'#'))
-        || recovered_semicolon(node, parent, text)
+    matches!(before, None | Some(b'\n')) || matches!(after, None | Some(b'\n' | b'\r' | b'#'))
+}
+
+/// R constants and control flow have their own node kinds in value
+/// position. As identifiers (e.g. `df$if`), they need backticks, which
+/// remain part of the token text.
+fn invalid_recovered_name(node: Node, text: &str) -> bool {
+    match node.kind() {
+        "identifier" => is_reserved_word(&text[node.byte_range()]),
+        // In `df$else`, recovery can instead attach `else` to the broken
+        // `if` above, leaving the member or namespace operator without a name.
+        "else" => {
+            let before = text[..node.start_byte()].trim_end();
+            before.ends_with(['$', '@']) || before.ends_with("::")
+        }
+        _ => false,
+    }
+}
+
+/// Match a whole R number when recovery left no node for it. Decimal and
+/// hex significands need at least one digit, including with an exponent.
+fn recovered_number(raw: &str) -> bool {
+    static NUMBER: OnceLock<Regex> = OnceLock::new();
+    NUMBER
+        .get_or_init(|| {
+            Regex::new(concat!(
+                r"^(?:([0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+                r"|0[xX]([[:xdigit:]]+\.?[[:xdigit:]]*|\.[[:xdigit:]]+)(?:[pP][+-]?[0-9]+)?)[Li]?$"
+            ))
+            .unwrap()
+        })
+        .is_match(raw)
 }
 
 /// Recovery under an open `(` can put either side of a statement separator
 /// in an ERROR. Only accept a complete value before the separator. A bare
 /// `;` after an operator, `function;`, and `* 2;` are faults themselves.
-fn recovered_semicolon(node: Node, parent: Node, text: &str) -> bool {
+fn recovered_semicolon(node: Node, parent: Node, previous: Option<Node>, text: &str) -> bool {
     // Recovery can even parse a keyword as an identifier, both as the
     // lhs before `; r` and at the end of an assignment in `1; y <- else;`.
     let complete_value = |expr: Node| {
@@ -16090,12 +16160,21 @@ fn recovered_semicolon(node: Node, parent: Node, text: &str) -> bool {
             && !matches!(expr.kind(), "comment" | "comma")
             && expr
                 .descendant_for_byte_range(end.saturating_sub(1), end)
-                .is_some_and(|last| {
-                    last.kind() != "identifier" || !is_reserved_word(&text[last.byte_range()])
-                })
+                .is_some_and(|last| !invalid_recovered_name(last, text))
     };
     let raw = &text[node.byte_range()];
     if let Some(rest) = raw.strip_prefix(';') {
+        // A final `;` (sometimes with the enclosing block's closers) can
+        // follow the entire recovered if statement, or just a loose `<-`.
+        if parent.is_error() && rest.trim().bytes().all(|b| b"})]".contains(&b)) {
+            return previous.is_some_and(|prev| {
+                prev.is_named()
+                    && !prev.is_error()
+                    && !matches!(prev.kind(), "comment" | "comma" | "parameters")
+                    && prev.end_position().row == node.start_position().row
+                    && text[prev.end_byte()..node.start_byte()].trim().is_empty()
+            });
+        }
         // In `f(); y <- 2` the parser can make `f()` the lhs of `<-` with
         // an ERROR holding `; y` between them. Require exactly that gap,
         // with no operator between the lhs and the semicolon.
@@ -16112,7 +16191,7 @@ fn recovered_semicolon(node: Node, parent: Node, text: &str) -> bool {
                     && complete_value(lhs)
             });
     }
-    if !raw.ends_with(';') || parent.kind() == "binary_operator" {
+    if !raw.ends_with(';') {
         return false;
     }
 
@@ -16123,7 +16202,7 @@ fn recovered_semicolon(node: Node, parent: Node, text: &str) -> bool {
     for child in node.children(&mut node.walk()) {
         let gap = &text[end..child.start_byte()];
         if !gap.trim().is_empty() {
-            if end != node.start_byte() || gap.trim().parse::<f64>().is_err() {
+            if end != node.start_byte() || !recovered_number(gap.trim()) {
                 return false;
             }
             value = true;
@@ -16144,10 +16223,13 @@ fn recovered_semicolon(node: Node, parent: Node, text: &str) -> bool {
     !value && end == node.end_byte()
 }
 
-/// Where to report `fault`, a MISSING token or a nested ERROR in `error`.
+/// Where to report `fault`, a MISSING token, reserved name or nested ERROR in `error`.
 fn fault_range(fault: Node, error: Node, utf16: &mut Utf16Cursor<'_>) -> Range {
     if fault.is_error() {
         return minimize_error_range(fault, utf16);
+    }
+    if !fault.is_missing() {
+        return node_lsp_range(fault, utf16);
     }
     let (row, col) = anchor_missing_position(
         fault.start_position().row,
@@ -16164,7 +16246,8 @@ fn fault_range(fault: Node, error: Node, utf16: &mut Utf16Cursor<'_>) -> Range {
 
 /// The text's brackets in `error` opened minus those closed: what the
 /// ERROR leaves for brackets outside it to close. Bracket tokens and ERROR
-/// leaves of brackets alone count, a byte each; MISSING tokens do not.
+/// leaves of brackets and separators count, a byte per bracket. MISSING
+/// tokens do not.
 fn error_bracket_net(error: Node, text: &str) -> i64 {
     let mut net = 0;
     let mut cursor = error.walk();
@@ -16175,7 +16258,7 @@ fn error_bracket_net(error: Node, text: &str) -> i64 {
             let bracket_token =
                 matches!(node.kind(), "(" | ")" | "{" | "}" | "[" | "]" | "[[" | "]]");
             if bracket_token
-                || (node.is_error() && raw.bytes().all(|b| b"(){}[] \t\r\n".contains(&b)))
+                || (node.is_error() && raw.bytes().all(|b| b"(){}[]; \t\r\n".contains(&b)))
             {
                 for byte in raw.bytes() {
                     match byte {
@@ -16348,6 +16431,9 @@ struct CollectState<'t, 'n> {
     paired_scope: Option<usize>,
     /// Where the last [`RecoveryRegion`] opened, in any scope, began.
     last_region_start: Option<usize>,
+    /// Only check names on the line of a recovered separator. Recovery
+    /// can also turn a valid `} else {` much later into an identifier.
+    separator_row: Option<usize>,
 }
 
 impl<'t, 'n> CollectState<'t, 'n> {
@@ -16358,6 +16444,7 @@ impl<'t, 'n> CollectState<'t, 'n> {
             bracket_frames: Vec::new(),
             paired_scope: None,
             last_region_start: None,
+            separator_row: None,
         }
     }
 
@@ -16852,7 +16939,8 @@ fn classify_error(
 /// line, so the scan reported an unclosed `(` and the block's `}` as
 /// mismatched though the text closes every bracket. A token this cannot read
 /// (an ERROR leaf of brackets mixed with other text) counts as unbalanced, so
-/// the scan still runs.
+/// the scan still runs. Separators are safe to skip here. Recovery can put
+/// `;\n})` in a single leaf, and [`recovered_semicolon`] checks the separator.
 fn error_brackets_pair_up(error: Node, text: &str) -> bool {
     let mut open: Vec<u8> = Vec::new();
     let mut cursor = error.walk();
@@ -16873,7 +16961,7 @@ fn error_brackets_pair_up(error: Node, text: &str) -> bool {
                         b')' => b'(',
                         b'}' => b'{',
                         b']' => b'[',
-                        b' ' | b'\t' | b'\n' | b'\r' => continue,
+                        b';' | b' ' | b'\t' | b'\n' | b'\r' => continue,
                         _ => return false,
                     };
                     if open.pop() != Some(opener) {
@@ -17656,7 +17744,9 @@ mod syntax_error_range_tests {
 
     /// Below a broken condition, recovery can wrap either side of a
     /// semicolon in an ERROR. Check the exact starts (one-based), including
-    /// faults that recovery puts in the same ERROR as the separator.
+    /// faults that recovery puts in the same ERROR as the separator. A
+    /// combined ERROR can start before the fault (at the `1` in `1;;` and
+    /// `1; y <- in;`), so the positions pin the report, not the bad token.
     #[test]
     fn semicolon_separated_statements_after_a_broken_condition() {
         let starts = |code: &str| {
@@ -17667,6 +17757,32 @@ mod syntax_error_range_tests {
         };
         let condition = "x <- list(if (a {1}), 2)";
         let cases: &[(&str, &[(u32, u32)])] = &[
+            ("q <- a + b; r <- 2", &[(1, 15)]),
+            ("q <- a + 1; r <- 2", &[(1, 15)]),
+            ("q <- a %in% b; r <- 2", &[(1, 15)]),
+            ("m <- y ~ x; r <- 2", &[(1, 15)]),
+            ("q <- function(x) x + 1; r <- 2", &[(1, 15)]),
+            ("y <- x; q <- f(1)", &[(1, 15)]),
+            ("n <- n + 1; print(n)", &[(1, 15)]),
+            ("1 -> q; r <- 2", &[(1, 15)]),
+            ("q <- 0x10; r <- 2", &[(1, 15)]),
+            ("q <- 0x1.fp-3; r <- 2", &[(1, 15)]),
+            ("q <- 1; y <- ;", &[(1, 15), (2, 14)]),
+            ("q <- ;", &[(1, 15), (2, 6)]),
+            ("q <- 1 +;", &[(1, 15), (2, 9)]),
+            ("q <- 1; y <- x +; # hi", &[(1, 15), (2, 17)]),
+            ("q <- -;", &[(1, 15), (2, 7)]),
+            ("q <- !;", &[(1, 15), (2, 7)]),
+            ("q <- a |> ;", &[(1, 15), (2, 11)]),
+            ("q <- f(); y <- df$if", &[(1, 15), (2, 19)]),
+            ("q <- f(); y <- x@for", &[(1, 15), (2, 18)]),
+            ("q <- f(); y <- pkg::if", &[(1, 15), (2, 21)]),
+            ("q <- f(); y <- else", &[(1, 15), (2, 16)]),
+            ("q <- f(); y <- df$TRUE", &[(1, 15), (2, 19)]),
+            ("q <- f(); y <- pkg::if()", &[(1, 15), (2, 21)]),
+            ("q <- f(); y <- x@break", &[(1, 15), (2, 18)]),
+            ("q <- f(); y <- df$else", &[(1, 15), (2, 19)]),
+            ("q <- a + b; r <- df$`else`", &[(1, 15)]),
             ("q <- 1; r <- 2", &[(1, 15)]),
             ("q <- 1; r <- 2\ns <- 3; t <- 4", &[(1, 15)]),
             ("q <- 1; y <- x + * 2", &[(1, 15), (2, 16)]),
@@ -17700,6 +17816,16 @@ mod syntax_error_range_tests {
         for &(tail, expected) in cases {
             let code = format!("{condition}\n{tail}\n");
             assert_eq!(starts(&code), expected, "{code}");
+        }
+        let crlf = format!("{condition}\r\nq <- 1 +; # c\r\n");
+        assert_eq!(starts(&crlf), [(1, 15), (2, 9)], "{crlf}");
+        for (head, end) in [
+            ("f <- function() {", "}"),
+            ("local({", "})"),
+            ("test_that(\"t\", {", "})"),
+        ] {
+            let code = format!("{head}\n  {condition}\n  q <- 1; y <- ;\n{end}\n");
+            assert_eq!(starts(&code), [(2, 17), (3, 16)], "{code}");
         }
         let body = format!("f <- function() {{\n  {condition}\n  y <- x * ; q <- 1\n}}\n");
         assert_eq!(starts(&body), [(2, 17), (3, 12)], "{body}");
