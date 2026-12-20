@@ -309,3 +309,54 @@ fn header_range_ignores_a_hash_in_a_multiline_string() {
         Range::new(Position::new(1, 18), Position::new(1, 21))
     );
 }
+
+#[test]
+fn loop_header_trial_properties() {
+    let mut clean = 0;
+    let mut dirty = 0;
+    for header in [
+        "for (i in seq_len(nrow(xs))",
+        "for (i in # while\n {1:3} + {2}",
+        "for (i in repeat { break }",
+        "for (i in while (ok) { next }",
+        "for (i in for (j in xs) { print(j) }",
+        "for (i in if (ok) { xs } else { ys }",
+        "while (index < length(xs)",
+        "while # for\n (ok(\"in\", \"😀\")",
+    ] {
+        for gap in [" ", " # repeat\n "] {
+            for body in [
+                "next",
+                "\"😀\"; TRUE <- 1; a b",
+                "if (ok) { break } else { a < b < c }",
+                "q <- foo(x y)",
+                "mean(x\n TRUE <- 1",
+            ] {
+                for later in ["print(i)", "z <- 1 + * 2"] {
+                    let text = format!("{header}{gap}{{ {body} }}\n{later}\n");
+                    for code in [&text, &text.replace('\n', "\r\n")] {
+                        match check(code) {
+                            Trial::Clean => clean += 1,
+                            Trial::Dirty => dirty += 1,
+                            Trial::None => panic!("no loop trial for {code}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((clean, dirty), (96, 224));
+    // Valid loops with braces in the sequence or condition propose nothing.
+    for valid in [
+        "for (i in {1:3}) print(i)\nz <- 1 + * 2\n",
+        "while ({ ok }) { break }\nz <- 1 + * 2\n",
+        "repeat {}\nz <- 1 + * 2\n",
+        "for (i in if (ok) { xs } else { ys }) { next }\nz <- 1 + * 2\n",
+        "for (i in for (j in xs) { print(j) }) { next }\nz <- 1 + * 2\n",
+        "for (i in seq_along(x)) {\n  if (i %in% y) { next }\n}\nz <- 1 + * 2\n",
+    ] {
+        for code in [valid.to_owned(), valid.replace('\n', "\r\n")] {
+            assert_eq!(check(&code), Trial::None, "{code}");
+        }
+    }
+}

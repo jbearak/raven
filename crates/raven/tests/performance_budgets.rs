@@ -2760,6 +2760,42 @@ fn budget_check_broken_function_headers() {
     assert_within_budget("check_broken_function_headers", large, 5_000);
 }
 
+/// Keep many broken headers on one row, below the fault-row gate. The
+/// parser can refuse long runs of assignments after a missing loop closer,
+/// so grow the tail in bytes as well as statements. A single repair must
+/// expose the invalid target, while the cluster must retain its first pass.
+/// The header scan stops at the cluster's second header, so doubling the
+/// cluster mostly times the reparse; `single`'s tail is what times the scan.
+#[test]
+fn budget_check_broken_loop_headers() {
+    let measure = |n: usize| {
+        let header = "for (i in 1:3 { TRUE <- 2 }\n";
+        let tail = format!("q <- 1 # {}\n", "long tail ".repeat(20)).repeat(2 * n);
+        let cluster = "while (ok { break }; ".repeat(n);
+        let single = format!("{header}{tail}");
+        let many = format!("{header}{cluster}\n{tail}");
+        median_of_3(|| {
+            let check = |source: &str, expected| {
+                let (status, report, _) = check_with_deadline("broken_loops", "loops.R", source);
+                assert_eq!(status.code(), Some(1));
+                assert_eq!(report.matches("[syntax-error]").count(), expected);
+                report
+            };
+            let report = check(&single, 1);
+            assert!(report.contains("loops.R:1:5 error: Unclosed `(`"));
+            assert!(report.contains("loops.R:1:17 error:"));
+            check(&many, 2 * n + 1);
+        })
+    };
+    let small = measure(500);
+    let large = measure(1_000);
+    assert!(
+        large < small * 3 + Duration::from_millis(150),
+        "{small:?} -> {large:?}"
+    );
+    assert_within_budget("check_broken_loop_headers", large, 5_000);
+}
+
 /// A clean block tail exposes an adjacent pair. The following cluster
 /// of errors has many overlapping suffixes, each with a long valid tail.
 /// Doubling both must not quadruple the cost of rechecking statements.
