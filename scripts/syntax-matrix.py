@@ -44,6 +44,9 @@ GAPS = ["z <- 1", "# for while repeat", 's <- r"(;})"', "a %;#% b", "L <- 5L; i 
 
 
 def candidates(count):
+    for edit in EDITS:
+        # Both isolated and paired cases must use the same row offsets.
+        assert edit.clean.count("\n") == edit.broken.count("\n"), edit.kind
     for seed in (623713, 920661):
         rng = random.Random(seed)
         for i in range(count):
@@ -108,6 +111,10 @@ def labelled(count):
         # edits that were already legal on their own in this enclosing context.
         if (code in seen or (faults and not labels[code])
                 or any(not labels[single] for *_, single in faults)):
+            continue
+        # A single report must never be able to satisfy both edits.
+        windows = [set(range(a, b + 1)) | {labels[s]} for _, a, b, s in faults]
+        if len(windows) == 2 and not windows[0].isdisjoint(windows[1]):
             continue
         seen.add(code)
         yield dict(source=code, r_row=labels[code] or None,

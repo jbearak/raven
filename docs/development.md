@@ -2909,9 +2909,12 @@ row where R stopped with just that edit. A valid line here means a row outside
 every such set, including every row of a valid control. Count reports and
 distinct rows separately. Losing a hit fails the test, even if another fault
 gains one. Each new report on a valid line also fails, matching existing
-reports by exact range, message and multiplicity. Review changes within
-windows in the test output. A hit alone cannot establish that Raven pointed
-at the right token.
+reports by exact range, message and multiplicity. A hit alone cannot establish
+that Raven pointed at the right token, so any difference from the baseline
+also fails by default, including a column or message change within a window.
+After reviewing the differences, set `RAVEN_SYNTAX_MATRIX_ACCEPT_CHANGES=1`
+for a local run to allow exact differences. Lost hits and new valid-line
+reports still fail. The switch leaves the baseline untouched.
 
 For a larger local sweep, use Python 3.10+ and Rscript (the checked set used
 R 4.6.2). Pass a **reference** binary built from the base revision and score
@@ -2928,6 +2931,9 @@ Omit `--count` to reproduce the CI sample of 80 draws per seed (623713 and
 920661). The generator pairs LF and CRLF, parses clean controls, isolated
 edits and complete files with R's `parse()`, and never evaluates them. It
 excludes duplicates, individually valid edits and combinations that cancel.
+Both forms of an edit must span the same number of lines. For paired edits,
+the two sets of accepted rows (each window plus its isolated R row) must be
+disjoint so that a single report cannot satisfy both faults.
 Compare the result with the checked file before updating it.
 
 The portable recovery cases in `handlers/syntax_error_range_tests/recovery.rs`
@@ -2935,7 +2941,10 @@ and the assignment-target and juxtaposition tests use `#[ignore]` for known
 failures. Search for `Backport PR 11` through `Backport PR 16` to find each
 stage's cases. Run a pending case with
 `cargo test -p raven --lib TEST_NAME -- --ignored`. Remove its ignore when
-the fix lands.
+the fix lands. For portable recovery cases, assert the rows of independent
+faults and reject extra reports. Pin a column when R identifies the token
+or compare with the diagnostic from the same fragment parsed alone. Avoid
+requiring a particular parser version's wording or collateral reports.
 
 ### Async handler completion in backend tests
 

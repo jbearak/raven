@@ -116,7 +116,16 @@ fn syntax_diagnostics_retain_hits_without_new_valid_line_reports() {
             );
         }
         // Count per edit, never net gains against losses in the same file.
-        for fault in &case.faults {
+        for (index, fault) in case.faults.iter().enumerate() {
+            for other in &case.faults[..index] {
+                assert!(
+                    !(fault.first..=fault.last).any(|row| other.contains(row))
+                        && !other.contains(fault.r_row),
+                    "{i}.R overlapping acceptance rows for {} and {}",
+                    fault.kind,
+                    other.kind
+                );
+            }
             faults += 1;
             let hit = |reports: &[Report]| reports.iter().any(|d| fault.contains(d.0));
             match (hit(&case.baseline), hit(&actual)) {
@@ -159,5 +168,15 @@ fn syntax_diagnostics_retain_hits_without_new_valid_line_reports() {
         cases.len()
     );
     assert!(faults > 0 && cases.iter().any(|case| case.r_row.is_none()));
-    assert_eq!((lost, added), (0, 0));
+    assert_eq!(
+        (lost, added),
+        (0, 0),
+        "(lost hits, added valid-line reports)"
+    );
+    if env::var("RAVEN_SYNTAX_MATRIX_ACCEPT_CHANGES").as_deref() != Ok("1") {
+        assert_eq!(
+            changed, 0,
+            "files with changed diagnostics (see differences above)"
+        );
+    }
 }

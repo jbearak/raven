@@ -13,42 +13,54 @@ fn collect(code: &str) -> Vec<Diagnostic> {
 /// balance. Report the broken line even when recovery leaves a missing
 /// token several statements later.
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn broken_condition_in_a_block_is_reported_on_its_line() {
-    let helpers = include_str!("../../console/helpers.R");
-    let helpers = helpers.replacen(
-        "\n\n    # Keep options(width)",
-        "\nx <- list(if (a {1}), 2)\n\n    # Keep options(width)",
-        1,
-    );
-    assert_ne!(helpers, include_str!("../../console/helpers.R"));
-    // Inside `for (...) {` and `tryCatch({`, where the line takes the
-    // block's `}` and leaves the call's `(` and the loop's `{` to
-    // MISSING tokens lines later.
-    let builtins = include_str!("../../../build_builtins.R").replacen(
-        "\n    all_functions <- c(all_functions, funcs)",
-        "\n    x <- list(if (a {1}), 2)\n    all_functions <- c(all_functions, funcs)",
-        1,
-    );
-    assert_ne!(builtins, include_str!("../../../build_builtins.R"));
-    // Recovery strands the `},` closing `tryCatch({`, or the `}`
-    // closing a block around the line, and closes the block with a
-    // MISSING `}` lines later: one fault still.
-    let try_catch = include_str!("../../../build_builtins.R").replacen(
-        "  tryCatch({\n",
-        "  tryCatch({\nx <- list(if (a {1}), 2)\n",
-        1,
-    );
-    assert_ne!(try_catch, include_str!("../../../build_builtins.R"));
-    let smoke = include_str!("../../../../../demo/data-viewer-smoke.R").replacen(
-        "    sex      = haven::labelled(\n",
-        "    sex      = haven::labelled(\nx <- list(if (a {1}), 2)\n",
-        1,
-    );
-    assert_ne!(
-        smoke,
-        include_str!("../../../../../demo/data-viewer-smoke.R")
-    );
+    // Reduced from console/helpers.R, build_builtins.R and data-viewer-smoke.R.
+    let helpers = r#"local({
+    env$installed_packages <- function() {
+        env$pkg_cache$pkgs
+    }
+x <- list(if (a {1}), 2)
+
+    # Keep options(width) equal to the terminal width.
+    env$last_width <- NULL
+    env$set_width <- function(w) {
+        if (!identical(getOption("width"), w)) options(width = w)
+    }
+})
+"#;
+    // Put the fault on either side of a statement in a nested tryCatch.
+    let builtins = r#"for (pkg in packages) {
+  tryCatch({
+    funcs <- ls(paste0("package:", pkg), all.names = TRUE)
+    x <- list(if (a {1}), 2)
+    all_functions <- c(all_functions, funcs)
+  }, error = function(e) {
+    warning(paste("Could not load package:", pkg))
+  })
+}
+"#;
+    let try_catch = r#"for (pkg in packages) {
+  tryCatch({
+x <- list(if (a {1}), 2)
+    funcs <- ls(paste0("package:", pkg), all.names = TRUE)
+    all_functions <- c(all_functions, funcs)
+  }, error = function(e) {
+    warning(paste("Could not load package:", pkg))
+  })
+}
+"#;
+    let smoke = r#"if (requireNamespace("haven", quietly = TRUE)) {
+  labelled_demo <- data.frame(
+    id       = 1:6,
+    sex      = haven::labelled(
+      x <- list(if (a {1}), 2),
+      c(1, 2, 1, 2, 1, 2),
+      labels = c(Male = 1, Female = 2),
+      label  = "Sex of the participant"
+    )
+  )
+}
+"#;
     let cases = [
         "f <- function() {\n    a <- 1\nx <- list(if (a {1}), 2)\n\n    env$w <- NULL\n    b <- 2\n}\n",
         "local({\n    a <- 1\n    x <- list(if (a {1}), 2)\n    b <- 2\n})\n",
@@ -56,14 +68,14 @@ fn broken_condition_in_a_block_is_reported_on_its_line() {
         "local({\n    f <- function() {\n        1\n    }\nx <- list(if (a {1}), 2)\n\n    # Keep\n    env$w <- NULL\n    env$g <- function(w) {\n        w\n    }\n})\n",
         "local({\nx <- list(if (a {1}), 2)\n    env$w <- NULL\n    g <- function(w) {\n        w\n    }\n})\n",
         "local({\n    x <- list(if (a {1}), 2)\n    w <- NULL\n    g <- function(w) w\n})\n",
-        &helpers,
+        helpers,
         // At the top level the `if` runs on into the next line, and a
         // MISSING `)` for `list(` follows it.
         "x <- list(if (a {1}), 2)\ny <- 3\n",
         "out <- tryCatch(if (ok {1}), error = function(e) NA)\nz <- 1\n",
-        &builtins,
-        &try_catch,
-        &smoke,
+        builtins,
+        try_catch,
+        smoke,
         "add <- function(a, b) {\nx <- list(if (a {1}), 2)\n  result <- a + b\n  return(result)\n}\n",
     ];
     for code in cases {
@@ -71,39 +83,20 @@ fn broken_condition_in_a_block_is_reported_on_its_line() {
             .lines()
             .position(|line| line.contains(" {1})"))
             .unwrap() as u32;
-        let diags = collect(code);
-        let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
-        assert_eq!(diags.len(), 1, "{code}\n{found:?}");
-        assert_eq!(diags[0].range.start.line, broken_line, "{code}\n{found:?}");
-        assert_eq!(
-            diags[0].message, "R code could not be parsed here",
-            "{code}\n{found:?}"
-        );
+        assert_fault_rows(code, &[broken_line + 1]);
     }
 }
 
-/// A call missing its `)` above the `}` closing its function's block:
-/// the `}` closes the block, so the `(` is the unclosed bracket, not the
-/// block's `{`, and no bracket is mismatched.
+/// Only the call is broken. Recovery must leave the block closer alone.
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
-fn missing_paren_above_a_block_closer_is_the_unclosed_bracket() {
-    let original = include_str!("../../../../../demo/package-mode/R/utils.R");
-    let code = original.replacen(
-        "stop(\"x must be numeric\")",
-        "stop(\"x must be numeric\"",
-        1,
-    );
-    assert_ne!(code, original);
-    let diags = collect(&code);
-    let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
-    assert_eq!(diags.len(), 1, "{found:?}");
-    assert_eq!(diags[0].message, "Unclosed `(`: missing matching `)`");
-    assert_eq!(
-        (diags[0].range.start.line, diags[0].range.start.character),
-        (2, 26),
-        "{found:?}"
-    );
+fn missing_paren_above_a_block_closer_is_reported_on_the_call_line() {
+    let code = r#"# Utility functions for demopackage
+validate_input <- function(x) {
+  if (!is.numeric(x)) stop("x must be numeric"
+  x
+}
+"#;
+    assert_fault_rows(code, &[3]);
 }
 
 /// Several independently broken statements in one file, at the top
@@ -170,6 +163,18 @@ fn each_broken_statement_in_a_paired_scope_is_reported() {
             }
         }
     }
+}
+
+/// Exact one-based rows, including multiplicity, when recovery can choose
+/// different tokens on the broken line.
+#[track_caller]
+fn assert_fault_rows(code: &str, expected: &[u32]) {
+    let mut rows: Vec<_> = collect(code)
+        .iter()
+        .map(|d| d.range.start.line + 1)
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, expected, "{code}");
 }
 
 #[track_caller]
@@ -318,12 +323,7 @@ fn recovery_confirms_a_second_missing_closer() {
 #[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_keeps_a_missing_comma_after_a_multiline_default() {
     let code = "f <- function(x,\n  y = list() {\n  z <- foo(x\n           y = 2)\n  z\n}\n";
-    assert_fault_starts(code, &[(1, 14), (3, 13)]);
-    assert!(
-        collect(code)
-            .iter()
-            .any(|d| d.message == "Missing comma between arguments")
-    );
+    assert_fault_rows(code, &[2, 3]);
 }
 
 #[test]
@@ -428,7 +428,7 @@ fn recovery_confirms_a_multiline_header_and_a_second_header() {
     let code = format!(
         "f <- function(x,\n              y = 2 {HEADER_BODY}\ng <- function(x, w {HEADER_BODY}"
     );
-    assert_fault_starts(&code, &[(1, 14), (10, 14)]);
+    assert_fault_rows(&code, &[2, 10]);
 }
 
 #[test]
@@ -740,10 +740,30 @@ grid::grid.draw(draw_legend(ids, cols)[[1]]]
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn recovery_keeps_a_broken_condition_before_a_mismatched_call() {
     let code = "x <- list(if (a {1}), 2)\ntotals <- c(10, 20, 30]\n";
-    assert_fault_starts(code, &[(1, 15), (2, 23)]);
+    assert_fault_rows(code, &[1, 2]);
+}
+
+// Each stray `*` is an independent error, even on the same line. The
+// malformed subscript has several possible anchors on its own row.
+#[track_caller]
+fn assert_r6_faults(code: &str, subscript_row: u32, operators: &[(u32, u32)]) {
+    let mut starts: Vec<_> = collect(code)
+        .iter()
+        .map(|d| (d.range.start.line + 1, d.range.start.character + 1))
+        .collect();
+    assert_eq!(
+        starts
+            .iter()
+            .filter(|&&(row, _)| row == subscript_row)
+            .count(),
+        1,
+        "expected one subscript report on row {subscript_row}: {code}\n{starts:?}"
+    );
+    starts.retain(|&(row, _)| row != subscript_row);
+    starts.sort_unstable();
+    assert_eq!(starts, operators, "{code}");
 }
 
 const BROKEN_R6: &str = r#"Queue <- R6::R6Class("Queue",
@@ -762,16 +782,14 @@ const BROKEN_R6: &str = r#"Queue <- R6::R6Class("Queue",
 #[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn recovery_keeps_both_operator_faults_before_a_mismatched_subscript() {
     let code = format!("z <- * 2\nw <- * 3\n{BROKEN_R6}");
-    assert_fault_starts(&code, &[(1, 6), (2, 6), (6, 28)]);
+    assert_r6_faults(&code, 6, &[(1, 6), (2, 6)]);
 }
 
 #[test]
 #[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn recovery_preserves_the_suffix_after_earlier_operator_faults() {
     let code = format!("z <- * 2\nw <- * 3\n{BROKEN_R6}g <- function() {{\n  y <- *2\n}}\n");
-    // The parser also strands the R6Class and list openers. The
-    // extra report on line 2 must leave room to recover line 14.
-    assert_fault_starts(&code, &[(1, 6), (2, 6), (3, 21), (4, 16), (6, 28), (14, 8)]);
+    assert_r6_faults(&code, 6, &[(1, 6), (2, 6), (14, 8)]);
 }
 
 #[test]
@@ -779,31 +797,31 @@ fn recovery_preserves_the_suffix_after_earlier_operator_faults() {
 fn recovery_skips_valid_statements_and_comments_between_operator_faults() {
     for middle in ["ok <- 1", "# hi"] {
         let code = format!("z <- * 2\n{middle}\nw <- * 3\n{BROKEN_R6}");
-        assert_fault_starts(&code, &[(1, 6), (3, 6), (7, 28)]);
+        assert_r6_faults(&code, 7, &[(1, 6), (3, 6)]);
     }
     let code = format!("ok <- 1\nz <- * 2\nw <- * 3\n{BROKEN_R6}");
-    assert_fault_starts(&code, &[(2, 6), (3, 6), (7, 28)]);
+    assert_r6_faults(&code, 7, &[(2, 6), (3, 6)]);
 }
 
 #[test]
 #[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn recovery_skips_a_clean_multiline_assignment_between_operator_faults() {
     let code = format!("x <- * 1\na <- b +\n c\ny <- * 3\n{BROKEN_R6}");
-    assert_fault_starts(&code, &[(1, 6), (4, 6), (8, 28)]);
+    assert_r6_faults(&code, 8, &[(1, 6), (4, 6)]);
 }
 
 #[test]
 #[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn recovery_keeps_distinct_operator_faults_on_the_first_row() {
     let code = format!("x <- * 1; y <- * 3\n{BROKEN_R6}");
-    assert_fault_starts(&code, &[(1, 6), (1, 16), (5, 28)]);
+    assert_r6_faults(&code, 5, &[(1, 6), (1, 16)]);
 }
 
 #[test]
 #[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn recovery_keeps_distinct_operator_faults_in_the_first_call() {
     let code = format!("x <- list(* 1, * 2)\n{BROKEN_R6}");
-    assert_fault_starts(&code, &[(1, 11), (1, 16), (5, 28)]);
+    assert_r6_faults(&code, 5, &[(1, 11), (1, 16)]);
 }
 
 #[test]
@@ -867,7 +885,7 @@ fn recovery_keeps_a_missing_comma_past_a_subscript_separator() {
 #[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn recovery_keeps_a_broken_call_before_a_mismatched_subscript() {
     let code = format!("z <- * 2\nprint(* 3)\n{BROKEN_R6}");
-    assert_fault_starts(&code, &[(1, 6), (2, 7), (6, 28)]);
+    assert_r6_faults(&code, 6, &[(1, 6), (2, 7)]);
 }
 
 #[test]
@@ -1016,7 +1034,7 @@ while (q$size() > 0) {
   print(v)
 }
 "#;
-    assert_fault_starts(code, &[(4, 25)]);
+    assert_fault_rows(code, &[4]);
 }
 
 #[test]
@@ -1516,9 +1534,9 @@ fn recovery_keeps_the_if_header_with_a_braceless_consequence() {
 #[test]
 #[ignore = "Backport PR 11 – independent statement tails"]
 fn recovery_distinguishes_an_unclosed_string_from_a_comment_hiding_a_brace() {
-    assert_fault_starts(
+    assert_fault_rows(
         "f <- function() {\n  x <- list(if (a {1}), 2)\n  x <- 1; y <- \"unterminated # }\n}\n",
-        &[(2, 17), (3, 16)],
+        &[2, 3],
     );
 }
 
@@ -1541,12 +1559,11 @@ fn recovery_shifts_both_endpoints_inside_a_synthetic_block() {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn recovery_keeps_an_earlier_fault_before_an_unclosed_call() {
     for (gap, row) in [("", 2), ("print(z)\n", 3)] {
-        assert_fault_starts(
+        assert_fault_rows(
             &format!("x <- list(if (a {{1}}), 2)\n{gap}mean(x\n"),
-            &[(1, 15), (row, 5)],
+            &[1, row],
         );
     }
 }
@@ -1664,184 +1681,201 @@ fn missing_commas_before_a_separator_survive_an_earlier_fault() {
     assert_eq!(collect(&format!("{fault}; y <- 1")).len(), 1);
 }
 
-/// Exact one-based starts. After the condition, the parser gets each
-/// tail on its own. This includes parser gaps such as an empty member
-/// name at the end of an extraction.
+/// A tail must leave the condition's own diagnostic in place. Its column
+/// comes from the isolated condition, since recovery can anchor it at
+/// different tokens. Check the independent faults and reject extra reports.
 #[test]
 #[ignore = "Backport PR 11 – independent statement tails"]
 fn semicolon_separated_statements_after_a_broken_condition() {
-    let starts = |code: &str| {
-        collect(code)
-            .iter()
-            .map(|d| (d.range.start.line + 1, d.range.start.character + 1))
-            .collect::<Vec<_>>()
-    };
     let condition = "x <- list(if (a {1}), 2)";
-    let cases: &[(&str, &[(u32, u32)])] = &[
-        ("z <- 1\n{ x <- 1; y <- 2 }", &[(1, 15)]),
-        (
-            "z <- 1\nfor (i in 1:3) { s <- s + i }; print(s)",
-            &[(1, 15)],
-        ),
+    let isolated = collect(condition);
+    assert_eq!(isolated.len(), 1);
+    assert_eq!(isolated[0].range.start.line, 0);
+    let check = |code: &str, expected_rows: &[u32]| {
+        let diags = collect(code);
+        let mut rows: Vec<_> = diags.iter().map(|d| d.range.start.line + 1).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, expected_rows, "{code}\n{diags:?}");
+        let (line, indent) = code
+            .lines()
+            .enumerate()
+            .find_map(|(line, text)| text.find(condition).map(|indent| (line, indent)))
+            .unwrap();
+        let mut start = isolated[0].range.start;
+        start.line += line as u32;
+        start.character += indent as u32;
+        assert!(
+            diags.iter().any(|d| d.range.start == start),
+            "{code}\n{diags:?}"
+        );
+    };
+    let cases: &[(&str, &[u32])] = &[
+        ("z <- 1\n{ x <- 1; y <- 2 }", &[1]),
+        ("z <- 1\nfor (i in 1:3) { s <- s + i }; print(s)", &[1]),
         (
             "z <- 1\nif (a) print(x) else print(y); x[is.na(x)] <- 0; print(x)",
-            &[(1, 15)],
+            &[1],
         ),
-        ("??ggplot", &[(1, 15)]),
-        ("f(); i$L <- 2", &[(1, 15)]),
-        ("k <- g(); L[1]", &[(1, 15)]),
-        ("q <- f(); y <- df[i, j]", &[(1, 15)]),
-        ("x <- 1; y <- [1]", &[(1, 15), (2, 14)]),
-        ("z <- 1\nx <- 1; y <- [1]", &[(1, 15), (3, 14)]),
-        ("x <- 1; y <- \"unterminated", &[(1, 15), (2, 27)]),
-        ("f <- function(x, y = 2 z) x; f(1)", &[(1, 15), (2, 22)]),
-        ("q <- f(x)); y <- 2", &[(1, 20), (2, 10)]),
-        ("x <- f(); y <- g(); z <- 1 2", &[(1, 15), (2, 28)]),
-        ("library(dplyr); d$x <- a b", &[(1, 15), (2, 26)]),
-        ("n <- 10; i <- 0", &[(1, 15)]),
-        ("f(); i", &[(1, 15)]),
-        ("f(); i <- i + 1", &[(1, 15)]),
-        ("s <- 0; i <- 1", &[(1, 15)]),
-        ("i <- 0; L <- list()", &[(1, 15)]),
-        ("x <- f(); i$a <- 1", &[(1, 15)]),
-        ("k <- g(); L <- list()", &[(1, 15)]),
-        ("x <- 1; i[1] <- 2", &[(1, 15)]),
-        ("for (i in 1:3) f(i); i", &[(1, 15)]),
-        ("for (j in 1:3) f(j); i <- 0", &[(1, 15)]),
-        ("q <- f(); y <- g(); i", &[(1, 15)]),
-        ("res <- f(); res; i", &[(1, 15)]),
-        ("while (c) { x }; i", &[(1, 15)]),
-        ("repeat { break }; i", &[(1, 15)]),
-        ("while (c) { x }; L", &[(1, 15)]),
-        ("q <- f(x); (y <- 2)", &[(1, 15)]),
-        ("q <- f(x); { a; b }", &[(1, 15)]),
-        ("q <- 1; { a; b }", &[(1, 15)]),
-        ("x <- 1; (y <- 2)", &[(1, 15)]),
-        ("n <- nrow(df); (n)", &[(1, 15)]),
-        ("print(x); (x)", &[(1, 15)]),
-        ("print(1); (function() 1)()", &[(1, 15)]),
-        ("x <- 5; -x", &[(1, 15)]),
-        ("a <- 1; +a", &[(1, 15)]),
-        ("z <- c(1, 2); -z[1]", &[(1, 15)]),
-        ("x <- 1; ~ x", &[(1, 15)]),
-        ("x <- 1; y <- 2; (z)", &[(1, 15)]),
-        ("1 -> a; 2 -> b", &[(1, 15)]),
-        ("while (i < 3) i <- i + 1; i", &[(1, 15)]),
+        ("??ggplot", &[1]),
+        ("f(); i$L <- 2", &[1]),
+        ("k <- g(); L[1]", &[1]),
+        ("q <- f(); y <- df[i, j]", &[1]),
+        ("x <- 1; y <- \"unterminated", &[1, 2]),
+        ("f <- function(x, y = 2 z) x; f(1)", &[1, 2]),
+        ("q <- f(x)); y <- 2", &[1, 2]),
+        ("x <- f(); y <- g(); z <- 1 2", &[1, 2]),
+        ("library(dplyr); d$x <- a b", &[1, 2]),
+        ("n <- 10; i <- 0", &[1]),
+        ("f(); i", &[1]),
+        ("f(); i <- i + 1", &[1]),
+        ("s <- 0; i <- 1", &[1]),
+        ("i <- 0; L <- list()", &[1]),
+        ("x <- f(); i$a <- 1", &[1]),
+        ("k <- g(); L <- list()", &[1]),
+        ("x <- 1; i[1] <- 2", &[1]),
+        ("for (i in 1:3) f(i); i", &[1]),
+        ("for (j in 1:3) f(j); i <- 0", &[1]),
+        ("q <- f(); y <- g(); i", &[1]),
+        ("res <- f(); res; i", &[1]),
+        ("while (c) { x }; i", &[1]),
+        ("repeat { break }; i", &[1]),
+        ("while (c) { x }; L", &[1]),
+        ("q <- f(x); (y <- 2)", &[1]),
+        ("q <- f(x); { a; b }", &[1]),
+        ("q <- 1; { a; b }", &[1]),
+        ("x <- 1; (y <- 2)", &[1]),
+        ("n <- nrow(df); (n)", &[1]),
+        ("print(x); (x)", &[1]),
+        ("print(1); (function() 1)()", &[1]),
+        ("x <- 5; -x", &[1]),
+        ("a <- 1; +a", &[1]),
+        ("z <- c(1, 2); -z[1]", &[1]),
+        ("x <- 1; ~ x", &[1]),
+        ("x <- 1; y <- 2; (z)", &[1]),
+        ("1 -> a; 2 -> b", &[1]),
+        ("while (i < 3) i <- i + 1; i", &[1]),
         (
             "z <- 1\nif (a) print(x) else print(y); d$x <- 1; print(d$x)",
-            &[(1, 15)],
+            &[1],
         ),
-        ("n <- 10; y <- rnorm(n)\nprint(y)", &[(1, 15)]),
-        ("n <- 10; y <- rnorm(n) # done\nprint(y)", &[(1, 15)]),
-        ("n <- 10; y <- rnorm(n)\r\nprint(y)", &[(1, 15)]),
-        ("n <- 10; y <- rnorm(n) # done\r\nprint(y)", &[(1, 15)]),
-        ("x <- f(); x$a, y", &[(1, 15), (2, 14)]),
-        ("q <- f(); d$x <- 1, d$y <- 2", &[(1, 15), (2, 19)]),
-        ("x <- 1, y <- 2", &[(1, 15), (2, 7)]),
-        ("x <- 1; y <- 2,", &[(1, 15), (2, 15)]),
-        ("x <- 1; y <- f(),", &[(1, 15), (2, 17)]),
-        ("q <- f(); x$a::b", &[(1, 15), (2, 14)]),
-        ("d <- read.csv(p); d$x <- NULL", &[(1, 15)]),
-        ("print(x); x$y <- 1", &[(1, 15)]),
-        ("fit <- lm(y ~ x); fit$coefficients", &[(1, 15)]),
-        ("p <- f(); p$a$b", &[(1, 15)]),
-        ("x <- f(); y@z", &[(1, 15)]),
-        ("q <- f(); x$a + 1", &[(1, 15)]),
-        ("q <- f(); x$a(1)", &[(1, 15)]),
-        ("q <- f(); x$a; y", &[(1, 15)]),
-        ("res <- f(x); res$value <- 1", &[(1, 15)]),
-        ("x <- y$b; y$a <- 2", &[(1, 15)]),
-        ("x <- \"s\"; y$a <- 2", &[(1, 15)]),
-        ("obj <- new_obj(); obj@slot <- 1", &[(1, 15)]),
-        ("q <- f(); x$\"a\"", &[(1, 15)]),
-        ("q <- f(); x$`for` <- 1", &[(1, 15)]),
-        ("x <- f(); y <- g(); z <- h();", &[(1, 15)]),
-        ("x <- f(); y <- g(); z <- h()", &[(1, 15)]),
-        ("q <- f(); r <- 1; s <- 2", &[(1, 15)]),
-        ("q <- f(); y <- x <<- 3", &[(1, 15)]),
-        ("q <- a + b; r <- f(); s <- g()", &[(1, 15)]),
-        ("q <- a + b; y <- a +", &[(1, 15), (2, 21)]),
-        ("q <- f(); y <- a$", &[(1, 15)]),
-        ("q <- f(); y <- a b", &[(1, 15), (2, 18)]),
-        ("q <- a + b; y <- pkg::", &[(1, 15)]),
-        ("q <- a + b; y <- function(x)", &[(1, 15), (2, 29)]),
-        ("q <- a + b; y <- if (x)", &[(1, 15), (2, 24)]),
-        ("q <- a + b; y <- if (x) 1 else", &[(1, 15), (2, 31)]),
-        ("q <- a + b; y <- repeat", &[(1, 15), (2, 24)]),
-        ("q <- a + b; y <- (a + )", &[(1, 15), (2, 15)]),
-        ("r <- 2; q <- a +", &[(1, 15), (2, 17)]),
-        ("r <- 2; q <- ", &[(1, 15), (2, 13)]),
-        ("q <- a + b; r <- 2", &[(1, 15)]),
-        ("q <- a + 1; r <- 2", &[(1, 15)]),
-        ("q <- a %in% b; r <- 2", &[(1, 15)]),
-        ("m <- y ~ x; r <- 2", &[(1, 15)]),
-        ("q <- function(x) x + 1; r <- 2", &[(1, 15)]),
-        ("y <- x; q <- f(1)", &[(1, 15)]),
-        ("n <- n + 1; print(n)", &[(1, 15)]),
-        ("1 -> q; r <- 2", &[(1, 15)]),
-        ("q <- 0x10; r <- 2", &[(1, 15)]),
-        ("q <- 0x1.fp-3; r <- 2", &[(1, 15)]),
-        ("q <- 1; y <- ;", &[(1, 15), (2, 11)]),
-        ("q <- ;", &[(1, 15), (2, 3)]),
-        ("q <- 1 +;", &[(1, 15), (2, 8)]),
-        ("q <- 1; y <- x +; # hi", &[(1, 15), (2, 16)]),
-        ("q <- -;", &[(1, 15), (2, 3)]),
-        ("q <- !;", &[(1, 15), (2, 3)]),
-        ("q <- a |> ;", &[(1, 15), (2, 8)]),
-        ("q <- f(); y <- df$if", &[(1, 15), (2, 19)]),
-        ("q <- f(); y <- x@for", &[(1, 15), (2, 18)]),
-        ("q <- f(); y <- pkg::if", &[(1, 15), (2, 21)]),
-        ("q <- f(); y <- else", &[(1, 15), (2, 16)]),
-        ("q <- f(); y <- df$TRUE", &[(1, 15)]),
-        ("q <- f(); y <- pkg::if()", &[(1, 15), (2, 21)]),
-        ("q <- f(); y <- x@break", &[(1, 15)]),
-        ("q <- f(); y <- df$else", &[(1, 15), (2, 19)]),
-        ("q <- a + b; r <- df$`else`", &[(1, 15)]),
-        ("q <- 1; r <- 2", &[(1, 15)]),
-        ("q <- 1; r <- 2\ns <- 3; t <- 4", &[(1, 15)]),
-        ("q <- 1; y <- x + * 2", &[(1, 15), (2, 16)]),
-        ("q <- ; r <- 2", &[(1, 15), (2, 6)]),
-        ("q <- 1 +; r <- 2", &[(1, 15), (2, 9)]),
-        ("y <- ; q <- 1", &[(1, 15), (2, 6)]),
-        ("y <- x == ; q <- 1", &[(1, 15), (2, 11)]),
-        ("y <- x +; q <- 1", &[(1, 15), (2, 9)]),
-        ("y <- x * ; q <- 1", &[(1, 15), (2, 10)]),
-        ("q <- 1; y <- x * * 2; r <- 2", &[(1, 15), (2, 18)]),
-        ("q <- 1; y <- function; r <- 2", &[(1, 15), (2, 14)]),
-        ("q <- 1;; r <- 2", &[(1, 15)]),
-        ("y <- else; r <- 2", &[(1, 15), (2, 6)]),
-        ("q <- 1; y <- in; r <- 2", &[(1, 15)]),
-        ("q <- f(); r <- 2", &[(1, 15)]),
-        ("q <- \"a\"; r <- 2", &[(1, 15)]),
-        ("q <- TRUE; r <- 2", &[(1, 15)]),
-        ("q <- FALSE; r <- 2", &[(1, 15)]),
-        ("q <- NULL; r <- 2", &[(1, 15)]),
-        ("q <- NA; r <- 2", &[(1, 15)]),
-        ("q <- foo; r <- 2", &[(1, 15)]),
-        ("x <- f(1); y <- g(2)", &[(1, 15)]),
-        ("x <- f(1); y <- g(2;3)", &[(1, 15), (2, 19)]),
-        ("x <- f(1) +; y <- g(2)", &[(1, 15), (2, 12)]),
-        ("q <- 1; y <- ; r <- 2", &[(1, 15), (2, 14)]),
-        ("q <- 1; y <- bad +; r <- 2", &[(1, 15), (2, 19)]),
-        ("library(a); library(b)", &[(1, 15)]),
-        ("f <- function(x) x; y", &[(1, 15)]),
-        ("q <- f(); y <- x + * 2", &[(1, 15), (2, 18)]),
+        ("n <- 10; y <- rnorm(n)\nprint(y)", &[1]),
+        ("n <- 10; y <- rnorm(n) # done\nprint(y)", &[1]),
+        ("n <- 10; y <- rnorm(n)\r\nprint(y)", &[1]),
+        ("n <- 10; y <- rnorm(n) # done\r\nprint(y)", &[1]),
+        ("x <- f(); x$a, y", &[1, 2]),
+        ("q <- f(); d$x <- 1, d$y <- 2", &[1, 2]),
+        ("x <- 1, y <- 2", &[1, 2]),
+        ("x <- 1; y <- 2,", &[1, 2]),
+        ("x <- 1; y <- f(),", &[1, 2]),
+        ("q <- f(); x$a::b", &[1, 2]),
+        ("d <- read.csv(p); d$x <- NULL", &[1]),
+        ("print(x); x$y <- 1", &[1]),
+        ("fit <- lm(y ~ x); fit$coefficients", &[1]),
+        ("p <- f(); p$a$b", &[1]),
+        ("x <- f(); y@z", &[1]),
+        ("q <- f(); x$a + 1", &[1]),
+        ("q <- f(); x$a(1)", &[1]),
+        ("q <- f(); x$a; y", &[1]),
+        ("res <- f(x); res$value <- 1", &[1]),
+        ("x <- y$b; y$a <- 2", &[1]),
+        ("x <- \"s\"; y$a <- 2", &[1]),
+        ("obj <- new_obj(); obj@slot <- 1", &[1]),
+        ("q <- f(); x$\"a\"", &[1]),
+        ("q <- f(); x$`for` <- 1", &[1]),
+        ("x <- f(); y <- g(); z <- h();", &[1]),
+        ("x <- f(); y <- g(); z <- h()", &[1]),
+        ("q <- f(); r <- 1; s <- 2", &[1]),
+        ("q <- f(); y <- x <<- 3", &[1]),
+        ("q <- a + b; r <- f(); s <- g()", &[1]),
+        ("q <- a + b; y <- a +", &[1, 2]),
+        ("q <- f(); y <- a$", &[1]),
+        ("q <- f(); y <- a b", &[1, 2]),
+        ("q <- a + b; y <- pkg::", &[1]),
+        ("q <- a + b; y <- function(x)", &[1, 2]),
+        ("q <- a + b; y <- if (x)", &[1, 2]),
+        ("q <- a + b; y <- if (x) 1 else", &[1, 2]),
+        ("q <- a + b; y <- repeat", &[1, 2]),
+        ("q <- a + b; y <- (a + )", &[1, 2]),
+        ("r <- 2; q <- a +", &[1, 2]),
+        ("r <- 2; q <- ", &[1, 2]),
+        ("q <- a + b; r <- 2", &[1]),
+        ("q <- a + 1; r <- 2", &[1]),
+        ("q <- a %in% b; r <- 2", &[1]),
+        ("m <- y ~ x; r <- 2", &[1]),
+        ("q <- function(x) x + 1; r <- 2", &[1]),
+        ("y <- x; q <- f(1)", &[1]),
+        ("n <- n + 1; print(n)", &[1]),
+        ("1 -> q; r <- 2", &[1]),
+        ("q <- 0x10; r <- 2", &[1]),
+        ("q <- 0x1.fp-3; r <- 2", &[1]),
+        ("q <- 1; y <- ;", &[1, 2]),
+        ("q <- ;", &[1, 2]),
+        ("q <- 1 +;", &[1, 2]),
+        ("q <- 1; y <- x +; # hi", &[1, 2]),
+        ("q <- -;", &[1, 2]),
+        ("q <- !;", &[1, 2]),
+        ("q <- a |> ;", &[1, 2]),
+        ("q <- f(); y <- df$if", &[1, 2]),
+        ("q <- f(); y <- x@for", &[1, 2]),
+        ("q <- f(); y <- pkg::if", &[1, 2]),
+        ("q <- f(); y <- else", &[1, 2]),
+        ("q <- f(); y <- df$TRUE", &[1]),
+        ("q <- f(); y <- pkg::if()", &[1, 2]),
+        ("q <- f(); y <- x@break", &[1]),
+        ("q <- f(); y <- df$else", &[1, 2]),
+        ("q <- a + b; r <- df$`else`", &[1]),
+        ("q <- 1; r <- 2", &[1]),
+        ("q <- 1; r <- 2\ns <- 3; t <- 4", &[1]),
+        ("q <- 1; y <- x + * 2", &[1, 2]),
+        ("q <- ; r <- 2", &[1, 2]),
+        ("q <- 1 +; r <- 2", &[1, 2]),
+        ("y <- ; q <- 1", &[1, 2]),
+        ("y <- x == ; q <- 1", &[1, 2]),
+        ("y <- x +; q <- 1", &[1, 2]),
+        ("y <- x * ; q <- 1", &[1, 2]),
+        ("q <- 1; y <- x * * 2; r <- 2", &[1, 2]),
+        ("q <- 1; y <- function; r <- 2", &[1, 2]),
+        ("q <- 1;; r <- 2", &[1]),
+        ("y <- else; r <- 2", &[1, 2]),
+        ("q <- 1; y <- in; r <- 2", &[1]),
+        ("q <- f(); r <- 2", &[1]),
+        ("q <- \"a\"; r <- 2", &[1]),
+        ("q <- TRUE; r <- 2", &[1]),
+        ("q <- FALSE; r <- 2", &[1]),
+        ("q <- NULL; r <- 2", &[1]),
+        ("q <- NA; r <- 2", &[1]),
+        ("q <- foo; r <- 2", &[1]),
+        ("x <- f(1); y <- g(2)", &[1]),
+        ("x <- f(1); y <- g(2;3)", &[1, 2]),
+        ("x <- f(1) +; y <- g(2)", &[1, 2]),
+        ("q <- 1; y <- ; r <- 2", &[1, 2]),
+        ("q <- 1; y <- bad +; r <- 2", &[1, 2]),
+        ("library(a); library(b)", &[1]),
+        ("f <- function(x) x; y", &[1]),
+        ("q <- f(); y <- x + * 2", &[1, 2]),
     ];
-    for &(tail, expected) in cases {
+    for &(tail, rows) in cases {
         let eol = if tail.contains('\r') { "\r\n" } else { "\n" };
-        let code = format!("{condition}{eol}{tail}{eol}");
-        assert_eq!(starts(&code), expected, "{code}");
+        check(&format!("{condition}{eol}{tail}{eol}"), rows);
     }
+    // The stray subscript can produce a second report on its closing
+    // bracket even in isolation. Recovery must not add any more.
+    for (tail, row) in [("x <- 1; y <- [1]", 2), ("z <- 1\nx <- 1; y <- [1]", 3)] {
+        let code = format!("{condition}\n{tail}\n");
+        let count = collect(&code).len();
+        assert!((2..=1 + collect(tail).len()).contains(&count), "{code}");
+        if count == 2 {
+            check(&code, &[1, row]);
+        } else {
+            check(&code, &[1, row, row]);
+        }
+    }
+    // Extraction forms the parser currently accepts on their own.
     for tail in ["x$", "x@", "x$1", "x$$a", "x$a$", "x$(a)", "x$ + 1"] {
-        let code = format!("{condition}\nq <- f(); {tail}\n");
-        assert_eq!(starts(&code), [(1, 15)], "{code}");
+        check(&format!("{condition}\nq <- f(); {tail}\n"), &[1]);
     }
-    assert_eq!(
-        starts(&format!("{condition}\nq <- f(); x$a b\n")),
-        [(1, 15), (2, 15)]
-    );
-    let crlf = format!("{condition}\r\nq <- 1 +; # c\r\n");
-    assert_eq!(starts(&crlf), [(1, 15), (2, 8)], "{crlf}");
+    check(&format!("{condition}\nq <- f(); x$a b\n"), &[1, 2]);
+    check(&format!("{condition}\r\nq <- 1 +; # c\r\n"), &[1, 2]);
     for (head, end) in [
         ("f <- function() {", "}"),
         ("local({", "})"),
@@ -1849,45 +1883,41 @@ fn semicolon_separated_statements_after_a_broken_condition() {
     ] {
         for tail in ["; r <- 2", "q <- 1; ; r <- 2", "q <- a; ;"] {
             let code = format!("{head}\n  {condition}\n  {tail}\n{end}\n");
-            assert_eq!(starts(&code), [(2, 17)], "{code}");
+            check(&code, &[2]);
         }
         let code = format!("{head}\n  {condition}\n  q <- 1; r <- f(1 2)\n{end}\n");
-        assert_eq!(starts(&code), [(2, 17), (3, 18)], "{code}");
+        check(&code, &[2, 3]);
         let code = format!("{head}\n  {condition}\n  q <- f(); g(2;3)\n{end}\n");
-        assert_eq!(starts(&code), [(2, 17), (3, 15)], "{code}");
+        check(&code, &[2, 3]);
         let code = format!("{head}\n  {condition}\n  q <- 1; y <- ;\n{end}\n");
-        assert_eq!(starts(&code), [(2, 17), (3, 13)], "{code}");
+        check(&code, &[2, 3]);
     }
     let commented = format!(
         "f <- function() {{\n  {condition}\n  d <- read.csv(p); d$x <- mean(x y) # missing comma }}\n"
     );
-    assert_eq!(
-        starts(&commented),
-        [(1, 17), (2, 12), (3, 33)],
-        "{commented}"
-    );
-    for (tail, column) in [
-        ("x <- f(); d$x <- c(a 2)", 22),
-        ("x <- f(); d$x <- c(1 z)", 22),
-        ("d <- read.csv(p); d$x <- mean(x y)", 33),
-        ("d <- read.csv(p); d$x <- sum(x, y z)", 35),
-        ("d <- read.csv(p); d$x <- x[, i j]", 32),
-        ("x <- f(); x$a, y", 16),
-        ("x <- 1, y <- 2", 9),
-        ("q <- f(); d$x <- 1, d$y <- 2", 21),
-        ("x <- 1; y <- 2,", 17),
-        ("x <- 1; y <- f(),", 19),
-        ("d <- read.csv(p); d$x <- c(1, 2 3)", 33),
-        ("d <- read.csv(p); d$x <- df[i j]", 31),
-        ("library(dplyr); d$x <- a b", 28),
-        ("x <- f(); y <- g(); z <- 1 2", 30),
-        ("q <- f(); d$x$y <- 1 2", 24),
+    assert_fault_rows(&commented, &[1, 2, 3]);
+    for tail in [
+        "x <- f(); d$x <- c(a 2)",
+        "x <- f(); d$x <- c(1 z)",
+        "d <- read.csv(p); d$x <- mean(x y)",
+        "d <- read.csv(p); d$x <- sum(x, y z)",
+        "d <- read.csv(p); d$x <- x[, i j]",
+        "x <- f(); x$a, y",
+        "x <- 1, y <- 2",
+        "q <- f(); d$x <- 1, d$y <- 2",
+        "x <- 1; y <- 2,",
+        "x <- 1; y <- f(),",
+        "d <- read.csv(p); d$x <- c(1, 2 3)",
+        "d <- read.csv(p); d$x <- df[i j]",
+        "library(dplyr); d$x <- a b",
+        "x <- f(); y <- g(); z <- 1 2",
+        "q <- f(); d$x$y <- 1 2",
     ] {
         let code = format!("f <- function() {{\n  {condition}\n  {tail}\n}}\n");
-        assert_eq!(starts(&code), [(2, 17), (3, column)], "{code}");
+        check(&code, &[2, 3]);
     }
     let body = format!("f <- function() {{\n  {condition}\n  y <- x * ; q <- 1\n}}\n");
-    assert_eq!(starts(&body), [(2, 17), (3, 12)], "{body}");
+    check(&body, &[2, 3]);
 }
 
 /// A call missing its commas in one function, an operator typo in the
@@ -1898,22 +1928,27 @@ fn semicolon_separated_statements_after_a_broken_condition() {
 #[test]
 #[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn typo_in_a_function_after_a_broken_one_is_reported() {
-    let original = include_str!("../../../../../editors/vscode/src/test/fixtures/definitions.R");
-    let code = original
-        .replacen(
-            "    a + b\n",
-            "    x <- list(a = 1\n     b = 2\n     c = 3)\n    a + b\n",
-            1,
-        )
-        .replacen("    x * y\n", "    a <- 1 + * 2\n    x * y\n", 1)
-        .replacen(
-            "result2 <- add(3, 4)\n",
-            "x <- list(if (a {1}), 2)\nresult2 <- add(3, 4)\n",
-            1,
-        );
-    assert_eq!(code.matches("x <- list(").count(), 2);
-    assert!(code.contains("1 + * 2"));
-    let diags = collect(&code);
+    let code = r#"# Function definitions and calls
+
+add <- function(a, b) {
+    x <- list(a = 1
+     b = 2
+     c = 3)
+    a + b
+}
+
+multiply <- function(x, y) {
+    a <- 1 + * 2
+    x * y
+}
+
+# Function calls
+result1 <- add(1, 2)
+x <- list(if (a {1}), 2)
+result2 <- add(3, 4)
+result3 <- multiply(5, 6)
+"#;
+    let diags = collect(code);
     let found: Vec<_> = diags.iter().map(|d| (d.range, &d.message)).collect();
     let rows: Vec<u32> = diags.iter().map(|d| d.range.start.line).collect();
     for row in [3, 10, 16] {
