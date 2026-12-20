@@ -2088,6 +2088,21 @@ fn budget_check_128000_recovered_calls() {
     assert_within_budget("check_128000_recovered_calls", elapsed, 8000);
 }
 
+/// Two dense rows of independent faults precede a callback with a stray
+/// closer. Scanning the repaired diagnostics for each original report
+/// meant crossing the whole first row for every fault on the second.
+#[test]
+fn budget_check_clustered_errors_before_callback() {
+    let row = "z <- * 2; ".repeat(128_000);
+    let code = format!(
+        "{row}\n{row}\nf <- function(xs) {{\n  lapply(xs, function(x) {{\n    print(x))\n  }})\n}}\n"
+    );
+    let (elapsed, report) = check_one_file("clustered.R", &code);
+    assert_eq!(report.matches("[syntax-error]").count(), 256_001);
+    assert!(report.contains("clustered.R:5:13 error: Missing opening `(` [syntax-error]"));
+    assert_within_budget("check_clustered_errors_before_callback", elapsed, 12_000);
+}
+
 /// A syntax fault triggers the recovery lexer. Each inline `else` used to
 /// rescan the same long indentation to see if it started the line.
 #[test]

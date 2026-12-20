@@ -636,6 +636,11 @@ fn visit_node<'tree, 'text>(
     };
     let places = place.children(node, kind, content);
     for child in node.children(&mut node.walk()) {
+        // A leaf cannot be or contain a call. Avoid copying the walk's
+        // scope and guard into a recursive visit for every token.
+        if child.child_count() == 0 {
+            continue;
+        }
         visit_node(
             child,
             content,

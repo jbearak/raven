@@ -17991,6 +17991,117 @@ if ok) {
     }
 
     #[test]
+    fn recovery_finds_an_extra_closer_after_a_nested_callback() {
+        let code = r#"f <- function(xs) {
+  lapply(xs, function(x) {
+    local({
+      print(x)
+    }))
+  })
+}
+"#;
+        assert_fault_starts(code, &[(5, 7)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_mismatch_in_a_later_callback_statement() {
+        let code = r#"f <- function(xs) {
+  lapply(xs, function(x) {
+    print(sum(x)))
+    NULL
+    z <- log(t]
+  })
+}
+"#;
+        assert_fault_starts(code, &[(3, 18), (5, 15)]);
+    }
+
+    #[test]
+    fn recovery_closes_a_double_bracket_in_a_method() {
+        let code = r#"Queue <- R6::R6Class("Queue",
+  public = list(
+    pop = function() {
+      head <- self$items[[1]
+      self$items <- self$items[-1]
+      head
+    },
+    size = function() length(self$items)
+  )
+)
+q <- Queue$new(1, 2, 3)
+while (q$size() > 0) {
+  v <- q$pop()
+  print(v)
+}
+"#;
+        assert_fault_starts(code, &[(4, 25)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_early_call_closer_before_a_comma() {
+        let code = r#"server <- function(input, output, session) {
+  output$stats <- renderTable({
+    data.frame(stat = c("mean", "sd")), value = c(mean(mtcars[[input$var]]), sd(mtcars[[input$var]])))
+  })
+}
+"#;
+        assert_fault_starts(code, &[(3, 38)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_missing_comma_before_a_block() {
+        let code = r#"test_that("parse_dates handles mixed formats" {
+  x <- c("2024-01-02", "02/01/2024", NA)
+  out <- parse_dates(x, formats = c("%Y-%m-%d", "%d/%m/%Y"))
+  expect_equal(out[1], as.Date("2024-01-02"))
+  expect_true(is.na(out[3]))
+})
+"#;
+        assert_fault_starts(code, &[(1, 46)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_missing_opener_after_else_if() {
+        let code = r#"server <- function(input) {
+  observe({
+    if (a) {
+      1
+    } else if isTRUE(b)) {
+      2
+    }
+  })
+}
+"#;
+        assert_fault_starts(code, &[(5, 15)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_missing_while_opener() {
+        let code = r#"srv <- function(input) {
+  observe({
+    while x > 1) {
+      x <- x - 1
+    }
+  })
+}
+"#;
+        assert_fault_starts(code, &[(3, 11)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_unclosed_function_body_in_a_callback() {
+        let code = r#"srv <- function(input) {
+  observe({
+    f <- function(x) {
+      x + 1
+
+  })
+}
+"#;
+        assert_fault_starts(code, &[(3, 22)]);
+    }
+
+    #[test]
     fn recovery_finds_a_stray_square_bracket_in_a_callback() {
         let code = EXTRA_CLOSER.replace("print(x))", "print(x)]");
         assert_fault_starts(&code, &[(3, 13)]);
@@ -22825,7 +22936,7 @@ fn collect_else_newline_errors_in(
             let clean = !children.get(index + 1).is_some_and(Node::has_error);
             check_else(
                 child,
-                at_top_level(child.start_byte()),
+                at_top_level,
                 clean,
                 &children[..index],
                 utf16,
@@ -22840,7 +22951,7 @@ fn collect_else_newline_errors_in(
 /// siblings are `before` in order.
 fn check_else(
     node: Node,
-    at_top_level: bool,
+    at_top_level: &mut impl FnMut(usize) -> bool,
     clean_alternative: bool,
     before: &[Node],
     utf16: &mut Utf16Cursor<'_>,
@@ -22860,6 +22971,9 @@ fn check_else(
         // swallow the enclosing block's opener. In that case suppress
         // only a clean newline alternative still inside lexical braces.
         let newline = sibling.end_position().row < node.start_position().row;
+        // Only parser recovery can strand a brace. An orphan `else` can
+        // be an ordinary identifier in an otherwise error-free tree.
+        let at_top_level = sibling.has_error() && at_top_level(node.start_byte());
         let stranded = if sibling.is_error() {
             !(at_top_level && clean_alternative && newline)
         } else {
@@ -47788,6 +47902,22 @@ y <- totally_undefined_baseline()
     // Tests for else-newline-syntax-error feature
     // Validates: Requirements 2.1, 2.2, 2.3, 2.4
     // ========================================================================
+
+    #[test]
+    fn orphan_else_in_a_clean_tree_needs_no_recovery_scan() {
+        let code = "if (x) 1\nelse 2\n";
+        let tree = parse_r_code(code);
+        assert!(!tree.root_node().has_error());
+        let mut diagnostics = Vec::new();
+        super::collect_else_newline_errors_in(
+            tree.root_node(),
+            &mut super::Utf16Cursor::new(code),
+            &mut diagnostics,
+            &mut |_| panic!("clean tree requested a lexical brace scan"),
+        );
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].range.start, super::Position::new(1, 0));
+    }
 
     /// Test that `if (x) {y}\nelse {z}` emits a diagnostic for orphaned else.
     /// Validates: Requirement 2.1 - else on new line after closing brace should emit diagnostic
