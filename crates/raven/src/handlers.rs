@@ -16729,8 +16729,8 @@ fn extract_from_leaf(raw: &str, base_byte: usize, row: u32, out: &mut Vec<DelimE
 ///    to fall back to a single generic `"R code could not be parsed here"`.
 ///
 /// Returns `ErrorClassification::Whole` when a single classifier matched, or
-/// `ErrorClassification::Multi` for the delimiter scan or a later unclosed
-/// quote with an independent fault before it.
+/// `ErrorClassification::Multi` for the delimiter scan or a later mismatch
+/// or unclosed quote with an independent fault before it.
 ///
 /// `paired` says the brackets pair up in `node` or a scope around it, so none
 /// of the bracket classifiers applies.
@@ -16771,7 +16771,10 @@ fn classify_error(
         });
     }
     if !paired && let Some(diag) = detect_mismatched_bracket(node, text, &mut state.cursor) {
-        return ErrorClassification::Whole(diag);
+        if diag.range.start.line <= range.start.line {
+            return ErrorClassification::Whole(diag);
+        }
+        return with_earlier_faults(node, text, range, state, vec![diag]);
     }
     if !paired && let Some(diag) = detect_mismatched_via_structural_parent(node, text, state) {
         return ErrorClassification::Whole(diag);
@@ -16788,9 +16791,19 @@ fn classify_error(
     if paired {
         return ErrorClassification::Multi(Vec::new());
     }
-    let mut scan = classify_via_delimiter_scan(node, text, state);
-    // A later unmatched delimiter can subsume an earlier, independently
-    // malformed statement. Require the same recovery site in isolation.
+    let scan = classify_via_delimiter_scan(node, text, state);
+    with_earlier_faults(node, text, range, state, scan)
+}
+
+/// A later unmatched delimiter can subsume earlier, independently
+/// malformed statements. Require the same first recovery site in isolation.
+fn with_earlier_faults(
+    node: Node,
+    text: &str,
+    range: Range,
+    state: &mut CollectState<'_, '_>,
+    mut scan: Vec<ClassifiedSyntaxDiagnostic>,
+) -> ErrorClassification {
     if !state.checked_earlier_line
         && !scan.is_empty()
         && scan.iter().all(|d| d.range.start.line > range.start.line)
@@ -16811,13 +16824,30 @@ fn classify_error(
                 .character
                 == range.start.character
         {
-            scan.insert(
-                0,
-                ClassifiedSyntaxDiagnostic {
-                    message: "R code could not be parsed here".to_string(),
-                    range,
-                },
-            );
+            let generic = |range| ClassifiedSyntaxDiagnostic {
+                message: "R code could not be parsed here".to_string(),
+                range,
+            };
+            let mut earlier = vec![generic(range)];
+            // A root ERROR can start with several complete assignments
+            // before the unpaired opener. Each owns its own nested ERROR.
+            for child in node.named_children(&mut node.walk()) {
+                let row = child.start_position().row;
+                if child.kind() != "binary_operator"
+                    || child.end_position().row != row
+                    || !child.has_error()
+                    || !error_brackets_pair_up(child, text)
+                {
+                    break;
+                }
+                if row > range.start.line as usize
+                    && let Some(error) = first_nested_error_with_children(child)
+                {
+                    earlier.push(generic(minimize_error_range(error, &mut state.cursor)));
+                }
+            }
+            earlier.append(&mut scan);
+            return ErrorClassification::Multi(earlier);
         }
     }
     ErrorClassification::Multi(scan)
@@ -18001,6 +18031,109 @@ if ok) {
 }
 "#;
         assert_fault_starts(code, &[(5, 7)]);
+    }
+
+    #[test]
+    fn recovery_keeps_the_callback_fault_after_a_reported_subscript() {
+        let code = r#"g <- function(y) {
+  y[[1][[2]]
+}
+f <- function(xs) {
+  lapply(xs, function(x) {
+    print(x))
+  })
+}
+"#;
+        assert_fault_starts(code, &[(2, 6), (6, 13)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_missing_call_opener_before_a_nested_callback() {
+        let code = r#"f <- function(xs) {
+  lapply(xs, function(x) { result <- print
+      local({
+        verbose()
+      }))
+  })
+}
+"#;
+        assert_fault_starts(code, &[(2, 43)]);
+    }
+
+    #[test]
+    fn recovery_allows_a_space_before_the_extra_callback_closer() {
+        let code = r#"f <- function(xs) {
+  lapply(xs, function(x) {
+    print(sum(x)) )
+    z <- log(t]
+  })
+}
+"#;
+        assert_fault_starts(code, &[(3, 19), (4, 15)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_broken_condition_before_a_mismatched_call() {
+        let code = "x <- list(if (a {1}), 2)\ntotals <- c(10, 20, 30]\n";
+        assert_fault_starts(code, &[(1, 15), (2, 23)]);
+    }
+
+    #[test]
+    fn recovery_keeps_both_operator_faults_before_a_mismatched_subscript() {
+        let code = r#"z <- * 2
+w <- * 3
+Queue <- R6::R6Class("Queue",
+  public = list(
+    pop = function() {
+      head <- self$items[[1]
+      self$items <- self$items[-1]
+      head
+    },
+    size = function() length(self$items)
+  )
+)
+"#;
+        assert_fault_starts(code, &[(1, 6), (2, 6), (6, 28)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_missing_else_if_opener_before_an_alternative() {
+        let code = r#"server <- function(input) {
+  observe({
+    if (a) {
+      1
+    } else if isTRUE(b)) {
+      2
+    } else {
+      3
+    }
+  })
+}
+"#;
+        assert_fault_starts(code, &[(5, 15)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_missing_while_opener_in_a_function() {
+        let code = r#"f <- function(x) {
+  while x > 1) {
+    x <- x - 1
+  }
+  x
+}
+"#;
+        assert_fault_starts(code, &[(2, 9)]);
+    }
+
+    #[test]
+    fn recovery_finds_the_missing_else_if_opener_at_top_level() {
+        let code = r#"if (a) {
+  1
+} else if b > 2) {
+  2
+}
+"#;
+        assert_fault_starts(code, &[(3, 11)]);
     }
 
     #[test]
