@@ -967,6 +967,9 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
 ///   and
 /// - a string literal statically matched to `requireNamespace()`'s `package`
 ///   formal.
+///
+/// Iterate siblings with a cursor to avoid quadratic scans of wide recovery
+/// nodes. Reversing just the new stack entries preserves left-to-right preorder.
 fn collect_referenced_packages(
     tree: &tree_sitter::Tree,
     text: &str,
@@ -994,6 +997,7 @@ fn collect_referenced_packages(
     }
 
     let mut stack = vec![tree.root_node()];
+    let mut cursor = tree.walk();
     while let Some(node) = stack.pop() {
         match node.kind() {
             "namespace_operator" => {
@@ -1018,11 +1022,9 @@ fn collect_referenced_packages(
             }
             _ => {}
         }
-        for i in (0..node.child_count()).rev() {
-            if let Some(c) = node.child(i as u32) {
-                stack.push(c);
-            }
-        }
+        let start = stack.len();
+        stack.extend(node.children(&mut cursor));
+        stack[start..].reverse();
     }
 }
 

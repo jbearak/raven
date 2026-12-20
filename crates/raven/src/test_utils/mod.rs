@@ -1,6 +1,11 @@
 pub mod fixture_workspace;
 pub mod standalone_hub;
 
+/// Time package extraction on a pre-parsed tree independently of other document passes.
+pub fn extract_data_packages(tree: &Option<tree_sitter::Tree>, text: &str) -> Vec<String> {
+    crate::state::extract_data_packages(tree, text)
+}
+
 /// True when the host filesystem distinguishes directory entries by case
 /// (Linux/CI). Used to gate tests whose fixtures can only be constructed on a
 /// case-sensitive filesystem — two entries differing only by case cannot coexist

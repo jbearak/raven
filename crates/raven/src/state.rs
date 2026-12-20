@@ -847,6 +847,10 @@ pub(crate) fn extract_loaded_packages(tree: &Option<Tree>, text: &str) -> Vec<St
 /// warm those packages' `data/` enumeration for alias expansion. Only
 /// string-literal `package =` values are collected (a variable package arg
 /// can't be resolved statically).
+///
+/// Walk siblings with a cursor, including the arguments of each `data()` call.
+/// Indexed child lookups rescan earlier siblings on wide recovery nodes.
+/// Reverse only the children just pushed so the stack visits calls in preorder.
 pub(crate) fn extract_data_packages(tree: &Option<Tree>, text: &str) -> Vec<String> {
     let Some(tree) = tree else {
         return Vec::new();
@@ -854,6 +858,7 @@ pub(crate) fn extract_data_packages(tree: &Option<Tree>, text: &str) -> Vec<Stri
 
     let mut packages = Vec::new();
     let mut stack = vec![tree.root_node()];
+    let mut cursor = tree.walk();
 
     while let Some(node) = stack.pop() {
         if node.kind() == "call"
@@ -867,9 +872,8 @@ pub(crate) fn extract_data_packages(tree: &Option<Tree>, text: &str) -> Vec<Stri
                 _ => false,
             };
             if is_data && let Some(args_node) = node.child_by_field_name("arguments") {
-                for i in 0..args_node.child_count() {
-                    if let Some(child) = args_node.child(i as u32)
-                        && child.kind() == "argument"
+                for child in args_node.children(&mut cursor) {
+                    if child.kind() == "argument"
                         && let Some(name_node) = child.child_by_field_name("name")
                         && &text[name_node.byte_range()] == "package"
                         && let Some(value_node) = child.child_by_field_name("value")
@@ -885,12 +889,9 @@ pub(crate) fn extract_data_packages(tree: &Option<Tree>, text: &str) -> Vec<Stri
             }
         }
 
-        let child_count = node.child_count();
-        for i in (0..child_count).rev() {
-            if let Some(child) = node.child(i as u32) {
-                stack.push(child);
-            }
-        }
+        let start = stack.len();
+        stack.extend(node.children(&mut cursor));
+        stack[start..].reverse();
     }
     packages
 }

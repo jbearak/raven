@@ -2509,6 +2509,26 @@ fn check_with_config_and_deadline(
     )
 }
 
+/// The 800 broken lists form one wide ERROR node on tree-sitter 0.26.
+/// Time only the data-package walk so scope lookups in other passes cannot
+/// mask a return to indexed child access. The prefix checks visit order
+/// across siblings and inside a nested call on the same recovered tree.
+#[test]
+fn budget_data_packages_wide_recovery_node() {
+    let code = String::from(
+        "data(a, package = 'first')\n\
+         list(utils::data(b, package = 'second'), data(c, package = 'third'))\n",
+    ) + &"x <- list(if (a {source(\"b.R\")}), 2)\n".repeat(800);
+    let tree = make_r_parser().parse(&code, None);
+    let root = tree.as_ref().unwrap().root_node();
+    assert!(root.is_error() && root.child_count() > 7_000);
+    let elapsed = median_of_3(|| {
+        let packages = raven::test_utils::extract_data_packages(&tree, &code);
+        assert_eq!(packages, ["first", "second", "third"]);
+    });
+    assert_within_budget("data_packages_wide_recovery_node", elapsed, 30);
+}
+
 /// 1 MB of `)\n`: 500,000 lines, each a stray closer and so a syntax error.
 /// The root has one child per line, so any per-error step that walks the
 /// file or the root's children makes the pass quadratic in the number of
