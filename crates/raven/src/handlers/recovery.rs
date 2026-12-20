@@ -5,6 +5,8 @@ use crate::{parser_pool, utf16};
 use tower_lsp::lsp_types::{Diagnostic, Position, Range};
 use tree_sitter::Node;
 
+mod headers;
+
 const LIMIT: usize = 32;
 
 /// Try at most 32 cuts on files with at most 32 distinct fault rows.
@@ -274,6 +276,11 @@ pub(super) fn reparse_tails(
         }
         diagnostics.extend(reports);
     }
+    if let Some(reports) =
+        headers::confirm(root, text, &tokens, diagnostics, position, &mut targets)
+    {
+        *diagnostics = reports;
+    }
 }
 
 fn check_call_lines(
@@ -497,6 +504,26 @@ fn only_trivia(mut source: &str) -> bool {
     }
 }
 
+/// Skip whitespace and whole comments without interpreting hashes in strings.
+fn before_token<'a>(text: &'a str, tokens: &[usize], index: usize) -> &'a str {
+    let mut prefix = text[..tokens[index]].trim_end();
+    for &at in tokens[..index].iter().rev() {
+        match text.as_bytes()[at] {
+            b'\n' if at >= prefix.len() => {}
+            b'#' if !prefix[at..].contains('\n') => prefix = text[..at].trim_end(),
+            _ => break,
+        }
+    }
+    prefix
+}
+
+fn needs_operand(code: &str) -> bool {
+    code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
+        || expects_header_paren(code)
+        || follows_keyword(code, "else")
+        || follows_keyword(code, "repeat")
+}
+
 /// Match a line-final `)` back to its opener, which can precede the fault.
 /// Only balanced suffix boundaries are checked, so the walks over successive
 /// headers don't overlap. Scanner tokens distinguish comments from quoted `#`.
@@ -506,16 +533,7 @@ fn ends_header(text: &str, tokens: &[usize]) -> bool {
         match text.as_bytes()[at] {
             b')' => depth += 1,
             b'(' if depth == 1 => {
-                let mut prefix = &text[..at];
-                for &before in tokens[..index].iter().rev() {
-                    match text.as_bytes()[before] {
-                        b'\n' if prefix[before..].trim().is_empty() => {}
-                        b'#' => {}
-                        _ => break,
-                    }
-                    prefix = &text[..before];
-                }
-                return expects_header_paren(prefix);
+                return expects_header_paren(before_token(text, tokens, index));
             }
             b'(' => depth -= 1,
             _ => {}
@@ -538,10 +556,7 @@ fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
         .unwrap_or(newline);
     let code = text[line..end].trim_end();
     code.is_empty()
-        || code.ends_with(|c| "+-*/^:~$@=<>!&|?%([{,".contains(c))
-        || expects_header_paren(code)
-        || follows_keyword(code, "else")
-        || follows_keyword(code, "repeat")
+        || needs_operand(code)
         || (code.ends_with(')') && ends_header(text, &tokens[..index]))
 }
 
