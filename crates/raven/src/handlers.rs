@@ -16872,10 +16872,14 @@ fn with_earlier_faults(
                 range,
             };
             let mut earlier = vec![generic(range)];
-            // Loose enclosing delimiters can precede the first statement.
-            // A clean continuation can separate independent faults.
-            // Stop at unpaired brackets or a fault spanning lines.
-            for child in node.named_children(&mut node.walk()) {
+            let mut loose_opener = false;
+            for child in node.children(&mut node.walk()) {
+                // Loose delimiters before the first fault can enclose it.
+                if !child.is_named() {
+                    loose_opener |= child.start_byte() > first.start_byte()
+                        && DelimiterKind::from_opener(child.kind()).is_some();
+                    continue;
+                }
                 let row = child.start_position().row;
                 if (child.has_error() && child.end_position().row != row)
                     || !error_brackets_pair_up(child, text)
@@ -16887,12 +16891,38 @@ fn with_earlier_faults(
                 if !child.has_error() {
                     continue;
                 }
-                for error in nested_errors_with_children(child) {
-                    // An unclosed subscript can make a valid statement
-                    // separator look like a fault inside an argument.
-                    if error.start_byte() > first.start_byte()
-                        && !(child.kind() == "argument" && node_text(error, text).starts_with(';'))
-                    {
+                let mut errors = nested_errors_with_children(child).peekable();
+                if errors.peek().is_none() {
+                    continue;
+                }
+                // An unclosed subscript's own error can be nested inside
+                // a binary operator (e.g. `b;` in `a * b; b * c`). Beyond a
+                // loose opener, confirm each faulty child separately.
+                // The spans are disjoint. Keep the newline as above.
+                let confirmed = if loose_opener {
+                    let end = child.end_byte();
+                    let newline = if text[end..].starts_with("\r\n") {
+                        2
+                    } else {
+                        usize::from(text[end..].starts_with('\n'))
+                    };
+                    let Ok(tree) =
+                        crate::parser_pool::parse_r(&text[child.start_byte()..end + newline])
+                    else {
+                        break;
+                    };
+                    let Some(fault) = first_nested_error_with_children(tree.root_node()) else {
+                        break;
+                    };
+                    Some(child.start_byte() + fault.start_byte())
+                } else {
+                    None
+                };
+                for error in errors {
+                    if confirmed.is_some_and(|at| at != error.start_byte()) {
+                        continue;
+                    }
+                    if error.start_byte() > first.start_byte() {
                         earlier.push(generic(minimize_error_range(error, &mut state.cursor)));
                         state.recovered_rows = range.start.line + 1..row as u32 + 1;
                     }
@@ -18334,6 +18364,32 @@ grid::grid.draw(draw_legend(ids, cols)[[1]]]
     }
 
     #[test]
+    fn recovery_stops_at_a_loose_subscript_before_a_binary_expression() {
+        let code = r#"x <- * 1
+a <- b +
+ c
+x <- df[keep,
+a <- b; c <- d
+a * b; b * c
+g <- function(y) {
+ z <- x[[1]
+}
+"#;
+        assert_fault_starts(code, &[(1, 6), (4, 8), (8, 11)]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_missing_comma_past_a_subscript_separator() {
+        let code = r#"f <- function(x) {
+  x <- * 1
+  x <- df[keep,
+  ans <- 2; y <- sd(x na.rm = TRUE)
+}
+"#;
+        assert_fault_starts(code, &[(2, 8), (3, 10), (4, 21)]);
+    }
+
+    #[test]
     fn recovery_keeps_a_broken_call_before_a_mismatched_subscript() {
         let code = format!("z <- * 2\nprint(* 3)\n{BROKEN_R6}");
         assert_fault_starts(&code, &[(1, 6), (2, 7), (6, 28)]);
@@ -18354,6 +18410,28 @@ grid::grid.draw(draw_legend(ids, cols)[[1]]]
 }
 "#;
         assert_fault_starts(code, &[(5, 15)]);
+    }
+
+    #[test]
+    fn recovery_confirms_a_missing_for_header_closer_before_a_nested_loop() {
+        let code = r#"seed <- 1; n <- 20
+links <- vector("list", n)
+cost <- rep(
+  Inf, n)
+cost[seed] <- 0
+for (i in seq_len(n) {
+  src <- graph[[i]]
+  for (j in src$to) {
+    if (cost[j] > cost[i] + src$dist[j]) {
+      links[[j]] <- i
+      cost[j] <- cost[i] +
+        src$dist[j]
+    }
+  }
+}
+print(cost)
+"#;
+        assert_fault_starts(code, &[(6, 5)]);
     }
 
     #[test]

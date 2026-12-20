@@ -980,8 +980,8 @@ fn before_block<'a>(text: &'a str, tokens: &[usize], brace: usize) -> &'a str {
     prefix
 }
 
-/// Look for a body opening directly in a parameter list. Skip blocks
-/// belonging to defaults, including function and conditional bodies.
+/// Look for a body opening directly in a parameter list or `for` header.
+/// Skip blocks in defaults and a braced loop sequence after `in`.
 /// A call like `list()` can itself finish the final default. Keep a
 /// second candidate in case the first block was part of an expression.
 fn broken_headers(text: &str, tokens: &[usize]) -> Vec<Header> {
@@ -995,10 +995,11 @@ fn broken_headers(text: &str, tokens: &[usize]) -> Vec<Header> {
                 if candidates.len() < 2
                     && let Some(&paren) = open.last()
                     && bytes[paren] == b'('
-                    && function_paren(text, paren)
+                    && (function_paren(text, paren) || follows_keyword(&text[..paren], "for"))
                     && let prefix = before_block(text, &tokens[..index], at)
                     && !ends_with_operator(prefix)
                     && !follows_keyword(prefix, "else")
+                    && !follows_keyword(prefix, "in")
                     && !body_after.is_some_and(|end| only_trivia(&text[end..at]))
                 {
                     // The next broken header can enclose this one when
@@ -1084,6 +1085,17 @@ fn confirm_headers(
     for &Header { opener, at } in edits {
         let offset = |byte| byte + inserted.partition_point(|&i| i < byte);
         let range = offset(opener)..offset(at) + 1;
+        // A for header has no parameters node. Only accept a single
+        // insertion that closes this loop and clears every error.
+        if follows_keyword(&text[..opener], "for") {
+            let stmt = root.named_descendant_for_byte_range(range.start, range.end)?;
+            return (edits.len() == 1
+                && !root.has_error()
+                && stmt.kind() == "for_statement"
+                && stmt.child_by_field_name("open")?.start_byte() == opener
+                && stmt.child_by_field_name("close")?.start_byte() == at)
+                .then(Vec::new);
+        }
         let params = repaired_list(&tree, "parameters", range)?;
         if original_faults.is_some() {
             definition = params.parent();
