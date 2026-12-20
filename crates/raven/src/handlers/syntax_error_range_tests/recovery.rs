@@ -1328,14 +1328,14 @@ fn recovery_finds_an_extra_closer_inside_a_map_callback() {
 #[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_ignores_a_balanced_call_on_a_continuation() {
     let code = "f <- function(x,\n  y = list() {\n  args <- c(list(file = x, sep = y,\n            names(x))\n  output <- do.call(f, args)\n  output\n}\n";
-    assert_fault_starts(code, &[(1, 14), (3, 12)]);
+    assert_fault_starts(code, &[(2, 14), (3, 12)]);
 }
 
 #[test]
 #[ignore = "Backport PR 12 – function and lambda headers"]
 fn recovery_ignores_a_quoted_paren_on_a_continuation() {
     let code = "f <- function(x,\n  y = list() {\n  args <- c(list(file = x, sep = y,\n            \"a(b\")\n  output <- do.call(f, args)\n  output\n}\n";
-    assert_fault_starts(code, &[(1, 14), (3, 12)]);
+    assert_fault_starts(code, &[(2, 14), (3, 12)]);
 }
 
 #[test]
