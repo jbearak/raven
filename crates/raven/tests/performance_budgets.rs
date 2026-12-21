@@ -2729,8 +2729,8 @@ fn budget_referenced_packages_wide_recovery_node() {
     };
     let clean = measure(&clean_tree, &clean);
     let wide = measure(&wide_tree, &wide);
-    // The wide walk measured 0.66x the clean walk with a cursor and 42x
-    // with indexed children. Leave room for scheduling noise on CI.
+    // On an Apple Silicon laptop the wide walk took about 0.66x the clean
+    // walk with a cursor and about 42x with indexed children. Leave room for scheduling noise on CI.
     assert!(
         wide <= clean * 3,
         "referenced packages: wide recovery node took {wide:?}, more than 3x the clean walk ({clean:?})",

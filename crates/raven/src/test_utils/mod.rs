@@ -6,7 +6,8 @@ pub fn extract_data_packages(tree: &Option<tree_sitter::Tree>, text: &str) -> Ve
     crate::state::extract_data_packages(tree, text)
 }
 
-/// Time the CLI package walk independently of workspace indexing and parsing.
+/// Run the CLI's whole per-file package collection on a pre-parsed tree, so
+/// timings exclude workspace indexing and parsing.
 pub fn collect_referenced_packages(
     tree: &tree_sitter::Tree,
     text: &str,
