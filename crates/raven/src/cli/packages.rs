@@ -970,7 +970,7 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
 ///
 /// Iterate siblings with a cursor to avoid quadratic scans of wide recovery
 /// nodes. Reversing just the new stack entries preserves left-to-right preorder.
-fn collect_referenced_packages(
+pub(crate) fn collect_referenced_packages(
     tree: &tree_sitter::Tree,
     text: &str,
     out: &mut std::collections::BTreeSet<String>,

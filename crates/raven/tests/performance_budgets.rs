@@ -2706,6 +2706,37 @@ fn budget_data_packages_wide_recovery_node() {
     assert_within_budget("data_packages_wide_recovery_node", elapsed, 30);
 }
 
+/// Moving one closing parenthesis per line turns 800 lists into a single
+/// wide ERROR node. Compare the CLI walk on both trees without CI relaxation.
+#[test]
+fn budget_referenced_packages_wide_recovery_node() {
+    let prefix = "pkgA::f\nlibrary(pkgB)\nrequireNamespace(\"pkgC\")\n";
+    let clean = prefix.to_owned() + &"x <- list(if (a) {source(\"b.R\")}, 2)\n".repeat(800);
+    let wide = prefix.to_owned() + &"x <- list(if (a {source(\"b.R\")}), 2)\n".repeat(800);
+    let mut parser = make_r_parser();
+    let clean_tree = parser.parse(&clean, None).unwrap();
+    let wide_tree = parser.parse(&wide, None).unwrap();
+    assert!(!clean_tree.root_node().has_error());
+    let root = wide_tree.root_node();
+    assert!(root.is_error() && root.child_count() > 7_000);
+
+    let expected = std::collections::BTreeSet::from(["pkgA", "pkgB", "pkgC"].map(String::from));
+    let measure = |tree: &tree_sitter::Tree, code: &str| {
+        median_of_3(|| {
+            let packages = raven::test_utils::collect_referenced_packages(tree, code);
+            assert_eq!(packages, expected);
+        })
+    };
+    let clean = measure(&clean_tree, &clean);
+    let wide = measure(&wide_tree, &wide);
+    // On an Apple Silicon laptop the wide walk took about 0.66x the clean
+    // walk with a cursor and about 42x with indexed children. Leave room for scheduling noise on CI.
+    assert!(
+        wide <= clean * 3,
+        "referenced packages: wide recovery node took {wide:?}, more than 3x the clean walk ({clean:?})",
+    );
+}
+
 /// Each ignored target on a long non-ASCII line used to rescan the line
 /// twice for each endpoint, both in the original tree and after recovery.
 #[test]
