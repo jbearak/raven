@@ -889,8 +889,8 @@ fn untrusted_check_refuses_sources_linked_outside_the_workspace() {
         "{restricted}"
     );
 
-    let (trusted, _) = run_in(&ws, &args[1..]);
-    assert_eq!(trusted.trim(), "[]");
+    let (default_run, _) = run_in(&ws, &args[1..]);
+    assert_eq!(default_run.trim(), "[]");
 
     // Even case correction must not reveal whether the outside file exists.
     fs::write(ws.join("case.R"), "source(\"LINKED/helper.R\")\n").unwrap();
@@ -915,10 +915,10 @@ fn untrusted_graph_skips_outside_links_in_box_tar_source_and_shiny() {
     let args = ["--untrusted", "graph", "--no-config"];
     let (restricted, _) = run_in(&ws, &args);
     assert!(!restricted.contains("-> "), "{restricted}");
-    let (trusted, _) = run_in(&ws, &args[1..]);
-    assert!(trusted.contains("(shiny,"), "{trusted}");
-    assert!(trusted.contains("-> linked/helper.R"), "{trusted}");
-    assert!(trusted.contains("-> R/from_out.R"), "{trusted}");
+    let (default_run, _) = run_in(&ws, &args[1..]);
+    assert!(default_run.contains("(shiny,"), "{default_run}");
+    assert!(default_run.contains("-> linked/helper.R"), "{default_run}");
+    assert!(default_run.contains("-> R/from_out.R"), "{default_run}");
 }
 
 /// Trusted runs keep following `..` out of the workspace (a monorepo's
