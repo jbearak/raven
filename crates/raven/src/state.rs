@@ -1011,6 +1011,8 @@ pub struct WorldState {
     pub signature_cache: Arc<SignatureCache>,
     pub cross_file_file_cache: CrossFileFileCache,
     pub diagnostics_gate: CrossFileDiagnosticsGate,
+    /// One window warning across direct and debounced publishes in this session.
+    pub(crate) source_batch_warning_sent: AtomicBool,
     /// Counted publication barrier for multi-commit analysis transitions.
     pub(crate) diagnostics_coherence: Arc<DiagnosticsCoherenceGate>,
     /// Serializes each final diagnostic eligibility check + client publish
@@ -7673,6 +7675,7 @@ impl WorldState {
             diagnostics_gate: CrossFileDiagnosticsGate::new(),
             diagnostics_coherence: Arc::new(DiagnosticsCoherenceGate::default()),
             diagnostics_publish_lock: Arc::new(tokio::sync::Mutex::new(())),
+            source_batch_warning_sent: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             diagnostics_test_pause:
                 crate::cross_file::revalidation::DiagnosticsPublishPause::default(),

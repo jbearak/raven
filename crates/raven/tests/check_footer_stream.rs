@@ -9,7 +9,8 @@
 //! (`json`/`sarif`) stdout is reserved for the parsed document, so the note
 //! stays on stderr.
 //!
-//! Two footer paths are driven, both without an R subprocess:
+//! The fixtures cover:
+//! - failed source batches and NSE suggestions, both text-only;
 //! - the traversal-budget note (issue #473): a `maxTransitiveDependentsVisited = 1`
 //!   budget over a short `source()` chain truncates the neighborhood walk;
 //! - the package-DB load note: a corrupt `.raven/packages.json` makes the
@@ -138,6 +139,148 @@ fn json_format_keeps_traversal_note_on_stderr() {
 }
 
 const LOAD_NOTE: &str = ".raven/packages.json is unreadable";
+
+#[test]
+fn dropped_source_batch_adds_only_a_text_footer() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    let scripts = temp.path().join("shared");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&scripts).unwrap();
+    for i in 0..1001 {
+        std::fs::write(scripts.join(format!("{i}.R")), "helper <- function() 1\n").unwrap();
+    }
+    std::fs::write(
+        workspace.join("a.R"),
+        "# setup\ntargets::tar_source(\"../shared\")\nhelper()\n",
+    )
+    .unwrap();
+
+    let text = run_check(&workspace, &[]);
+    assert_eq!(text.status.code(), Some(1));
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    let (_, footer) = stdout.split_once("helper is not defined").expect(&stdout);
+    assert!(footer.contains("tar_source() at a.R:2"), "{stdout}");
+    assert!(footer.contains("member cap exceeded"), "{stdout}");
+    assert!(footer.contains("helpers weren't loaded"), "{stdout}");
+    assert!(
+        footer.contains("\"not defined\" warnings for them may be false"),
+        "{stdout}"
+    );
+    assert!(footer.contains("Split the scripts"), "{stdout}");
+
+    let json = run_check(&workspace, &["--format", "json"]);
+    assert_eq!(json.status, text.status);
+    let findings: Vec<serde_json::Value> = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(
+        findings[0]["diagnostic"]["message"],
+        "helper is not defined"
+    );
+    assert!(!String::from_utf8_lossy(&json.stderr).contains("helpers weren't loaded"));
+}
+
+/// A provider outside the scan (here under the skipped `renv/`) is loaded
+/// while the target is checked, so its own failed batch must still reach the
+/// footer.
+#[test]
+fn dropped_batch_in_a_provider_outside_the_scan_reaches_the_footer() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("renv")).unwrap();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    for i in 0..1001 {
+        std::fs::write(
+            root.join(format!("scripts/{i}.R")),
+            "helper <- function() 1\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("renv/driver.R"),
+        "targets::tar_source(\"scripts\")\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("a.R"),
+        "targets::tar_source(\"renv/driver.R\")\nhelper()\n",
+    )
+    .unwrap();
+
+    let text = run_check(root, &["a.R"]);
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    let (_, footer) = stdout.split_once("helper is not defined").expect(&stdout);
+    assert_eq!(
+        footer.matches("tar_source() at renv/driver.R:1").count(),
+        1,
+        "{stdout}"
+    );
+    assert!(footer.contains("member cap exceeded"), "{stdout}");
+}
+
+/// Only files that fed a checked target's diagnostics get notes: a sourced
+/// non-target file does, an unrelated file doesn't.
+#[test]
+fn dropped_batch_notes_follow_the_checked_targets() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("scripts/bad.R")).unwrap();
+    std::fs::write(root.join("scripts/ok.R"), "helper <- function() 1\n").unwrap();
+    std::fs::write(
+        root.join("b.R"),
+        "for (f in list.files(\"scripts\", pattern = \"[.]R$\", full.names = TRUE)) source(f)\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("a.R"), "source(\"b.R\")\nhelper()\n").unwrap();
+    std::fs::write(root.join("d.R"), "x <- 1\n").unwrap();
+    let check_only = |target: &str| {
+        Command::new(raven_binary())
+            .args([
+                "check",
+                "--workspace",
+                root.to_str().unwrap(),
+                "--no-color",
+                target,
+            ])
+            .env("RUST_LOG", "error")
+            .output()
+            .expect("run raven check")
+    };
+
+    let sourced = check_only("a.R");
+    let stdout = String::from_utf8(sourced.stdout).unwrap();
+    assert_eq!(sourced.status.code(), Some(1), "{stdout}");
+    assert_eq!(
+        stdout.matches("list.files() at b.R:1").count(),
+        1,
+        "{stdout}"
+    );
+
+    let unrelated = check_only("d.R");
+    let stdout = String::from_utf8(unrelated.stdout).unwrap();
+    assert_eq!(unrelated.status.code(), Some(0), "{stdout}");
+    assert!(!stdout.contains("Raven skipped"), "{stdout}");
+}
+
+#[test]
+fn dropped_list_files_batch_in_a_chunk_warns_without_changing_success() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("scripts/bad.R")).unwrap();
+    std::fs::write(root.join("a.R"), "x <- 1\n").unwrap();
+    std::fs::write(
+        root.join("report.Rmd"),
+        "```{r}\nfor (f in list.files(\"scripts\", pattern = \"[.]R$\", full.names = TRUE)) source(f)\n```\n",
+    ).unwrap();
+    let text = run_check(root, &["report.Rmd"]);
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert_eq!(text.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("list.files() at report.Rmd:2"), "{stdout}");
+    assert!(
+        stdout.contains("matching .R entry is a directory"),
+        "{stdout}"
+    );
+}
 
 /// A workspace whose committed Tier-2 package DB (`.raven/packages.json`) is
 /// corrupt, so `maybe_init_r` emits a package-DB load note. No R subprocess and

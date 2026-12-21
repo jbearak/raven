@@ -29,6 +29,42 @@ use crate::cli::shared::{
 use crate::handlers::MissingFileChecks;
 use crate::workspace_trust::WorkspaceTrust;
 
+type BatchFailures = Vec<(Url, Vec<crate::cross_file::SourceBatchFailure>)>;
+
+/// Source batches that failed closed, for the `raven check` text footer.
+///
+/// Collected from the diagnostic snapshots `raven check` actually computed,
+/// the target's own metadata and every file in its snapshot, like the
+/// editor's warning. A file's batches can expand differently per working
+/// directory (issue #886), so each snapshot adds its own failures, and a
+/// failure is kept once.
+#[derive(Debug, Default)]
+struct FailedBatches(std::collections::BTreeMap<Url, Vec<crate::cross_file::SourceBatchFailure>>);
+
+impl FailedBatches {
+    fn add(&mut self, failures: BatchFailures) {
+        for (uri, failures) in failures {
+            let recorded = self.0.entry(uri).or_default();
+            for failure in failures {
+                if !recorded.contains(&failure) {
+                    recorded.push(failure);
+                }
+            }
+        }
+    }
+
+    /// Each file's notes, sorted by source position.
+    fn into_notes(
+        self,
+    ) -> std::collections::BTreeMap<Url, Vec<crate::cross_file::SourceBatchFailure>> {
+        let mut notes = self.0;
+        for failures in notes.values_mut() {
+            failures.sort_by_key(|failure| (failure.line, failure.column));
+        }
+        notes
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct CheckArgs {
     /// Files / directories to report on. Empty means every supported R or
@@ -646,8 +682,9 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
     prefetch_reported_packages(&state, &targets).await;
     state.alias_declarations = std::sync::Arc::new(read_alias_declarations(&state, &targets));
 
+    let mut failed_batches = FailedBatches::default();
     let (all_diags, reported_loaded_packages, collect_operator_error) =
-        collect_target_diagnostics(&mut state, &targets, oversized).await;
+        collect_target_diagnostics(&mut state, &targets, oversized, &mut failed_batches).await;
     operator_error |= collect_operator_error;
 
     // Issue #483 (WI2b): report standalone-scope cache effectiveness at trace
@@ -709,6 +746,17 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
     }
     if let Some(note) = format_traversal_budget_note(&state) {
         footer.push(note);
+    }
+    if args.format == OutputFormat::Text {
+        let quotable = super::graph::Quotable::new(trust, &root, &state.workspace_exclusions);
+        for (uri, failures) in failed_batches.into_notes() {
+            if quotable.admits(&uri) {
+                let file = super::graph::display_path(&uri, &root);
+                for failure in failures {
+                    footer.push(escape_controls(&failure.note(&file)).into_owned());
+                }
+            }
+        }
     }
     // The deduplicated NSE-discoverability footer is `text`-only. The hint is
     // never inline on a finding (json/sarif/editor all show the bare
@@ -2113,7 +2161,7 @@ fn compute_file_diagnostics_sync(
     uri: &Url,
     open_documents: &impl crate::content_provider::OpenDocumentsView,
     contextual_providers: &CliContextualProviderPlan,
-) -> Option<(Vec<Diagnostic>, MissingFileChecks)> {
+) -> Option<(Vec<Diagnostic>, MissingFileChecks, BatchFailures)> {
     // Gate before building the snapshot, not after. `diagnostics_from_snapshot`
     // applies the same per-language check and returns empty, but only once the
     // text has been cloned and the whole cross-file snapshot assembled — so a
@@ -2140,19 +2188,31 @@ fn compute_file_diagnostics_sync(
     );
     let cancel = crate::handlers::DiagCancelToken::never();
     let sync_diags = crate::handlers::diagnostics_from_snapshot(&snapshot, uri, &cancel)?;
-    Some((sync_diags, snapshot.missing_file_checks()))
+    let failures = std::iter::once((uri, &snapshot.directive_meta))
+        .chain(
+            snapshot
+                .metadata_map
+                .iter()
+                .map(|(uri, metadata)| (uri, metadata.as_ref())),
+        )
+        .filter(|(_, metadata)| !metadata.source_batch_failures.is_empty())
+        .map(|(uri, metadata)| (uri.clone(), metadata.source_batch_failures.clone()))
+        .collect();
+    Some((sync_diags, snapshot.missing_file_checks(), failures))
 }
 
 async fn compute_file_diagnostics(
     state: &mut crate::state::WorldState,
     uri: &Url,
+    failed_batches: &mut FailedBatches,
 ) -> Vec<Diagnostic> {
     let contextual_providers = prepare_cli_contextual_providers(state, uri);
-    let Some((sync_diags, missing_file_checks)) =
+    let Some((sync_diags, missing_file_checks, failures)) =
         compute_file_diagnostics_sync(state, uri, &state.documents, &contextual_providers)
     else {
         return Vec::new();
     };
+    failed_batches.add(failures);
     missing_file_checks.apply(uri, sync_diags).await
 }
 
@@ -2194,6 +2254,7 @@ async fn collect_target_diagnostics(
     state: &mut crate::state::WorldState,
     targets: &[PathBuf],
     oversized: Option<OversizedScan>,
+    failed_batches: &mut FailedBatches,
 ) -> (
     Vec<(PathBuf, Diagnostic)>,
     std::collections::BTreeSet<String>,
@@ -2207,6 +2268,7 @@ async fn collect_target_diagnostics(
         sync_diags: Vec<Diagnostic>,
         missing_file_checks: MissingFileChecks,
         loaded_packages: Vec<String>,
+        failures: BatchFailures,
     }
 
     let mut all_diags: Vec<(PathBuf, Diagnostic)> = Vec::new();
@@ -2263,7 +2325,7 @@ async fn collect_target_diagnostics(
             );
             let empty_plan = CliContextualProviderPlan::default();
             let contextual_providers = contextual_provider_plans.get(&uri).unwrap_or(&empty_plan);
-            let (sync_diags, missing_file_checks) =
+            let (sync_diags, missing_file_checks, failures) =
                 compute_file_diagnostics_sync(state, &uri, &open_documents, contextual_providers)?;
             Some(SyncResult {
                 path: path.clone(),
@@ -2271,6 +2333,7 @@ async fn collect_target_diagnostics(
                 sync_diags,
                 missing_file_checks,
                 loaded_packages,
+                failures,
             })
         })
         .collect();
@@ -2280,6 +2343,7 @@ async fn collect_target_diagnostics(
     // whole `all_diags` set is sorted below.
     for r in sync_results {
         reported_loaded_packages.extend(r.loaded_packages);
+        failed_batches.add(r.failures);
         let diags = r.missing_file_checks.apply(&r.uri, r.sync_diags).await;
         for d in diags {
             all_diags.push((r.path.clone(), d));
@@ -2377,7 +2441,7 @@ async fn collect_target_diagnostics(
             .unwrap_or_default();
         loaded_packages.extend(active_conditional_packages_for_uri(state, &uri));
         reported_loaded_packages.extend(loaded_packages);
-        let diags = compute_file_diagnostics(state, &uri).await;
+        let diags = compute_file_diagnostics(state, &uri, failed_batches).await;
         state.close_document(&uri);
         for d in diags {
             all_diags.push((path.clone(), d));
@@ -2608,7 +2672,13 @@ mod tests {
                     targets.insert(0, target.clone());
                 }
                 PARSE_COUNT.set(0);
-                let result = collect_target_diagnostics(&mut state, &targets, oversized).await;
+                let result = collect_target_diagnostics(
+                    &mut state,
+                    &targets,
+                    oversized,
+                    &mut Default::default(),
+                )
+                .await;
                 counts.push(PARSE_COUNT.get());
                 assert!(!result.2);
                 let messages: Vec<_> = result.0.iter().map(|(_, d)| d.message.as_str()).collect();
@@ -4252,7 +4322,8 @@ infixContinuationStyle = "indented"
                     // parent_content map).
                     super::open_disk_fallback_target(&mut state, &uri, path, &text, None);
                 }
-                let diags = compute_file_diagnostics(&mut state, &uri).await;
+                let diags =
+                    compute_file_diagnostics(&mut state, &uri, &mut FailedBatches::default()).await;
                 state.close_document(&uri);
                 for d in diags {
                     all.push((path.clone(), d));
@@ -4578,7 +4649,8 @@ infixContinuationStyle = "indented"
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (mut state, targets) = setup_check_state_and_targets(args).await;
             let (all, _packages, _oe) =
-                collect_target_diagnostics(&mut state, &targets, None).await;
+                collect_target_diagnostics(&mut state, &targets, None, &mut Default::default())
+                    .await;
             all
         })
     }
