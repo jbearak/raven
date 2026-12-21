@@ -3964,3 +3964,39 @@ fn budget_check_missing_operands() {
     );
     assert_within_budget("check_missing_operands", large, 5_000);
 }
+
+/// A missing call closer and a later operand share a single trial tree.
+/// Double both a cluster of operand faults and a long, valid tail.
+#[test]
+fn budget_check_broken_handlers() {
+    let measure = |n: usize| {
+        let handler = "tryCatch(f(), error = function(e) {\n  message(\"log\", f, \":\", conditionMessage(e)\n  NULL\n})\n";
+        let tail = format!("q <- 1 # {}\n", "long tail ".repeat(20)).repeat(2 * n);
+        let single = format!("{handler}z <- * 2\n{tail}");
+        let cluster = format!("{handler}{}\n{tail}", "z <- * 2; ".repeat(n));
+        let branch = format!("f <- function(x) {{ if (x) {{\n  f(x))\n}} else 2 }}\n{tail}");
+        let many = branch.replace("  f(x))", &format!("  {}f(x))", "f(x); ".repeat(n)));
+        median_of_3(|| {
+            for (source, expected) in [(&single, 2), (&cluster, 1), (&branch, 1), (&many, 3)] {
+                let (status, report, _) =
+                    check_with_deadline("broken_handlers", "handler.R", source);
+                assert_eq!(status.code(), Some(1));
+                assert_eq!(report.matches("[syntax-error]").count(), expected);
+                if source == &branch {
+                    assert!(report.contains("handler.R:2:7 error: Missing opening"));
+                }
+                if source == &single {
+                    assert!(report.contains("handler.R:2:10 error: Unclosed"));
+                    assert!(report.contains("handler.R:5:6 error: Missing operand"));
+                }
+            }
+        })
+    };
+    let small = measure(500);
+    let large = measure(1_000);
+    assert!(
+        large < small * 3 + Duration::from_millis(150),
+        "{small:?} -> {large:?}"
+    );
+    assert_within_budget("check_broken_handlers", large, 5_000);
+}

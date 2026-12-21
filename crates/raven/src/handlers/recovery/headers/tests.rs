@@ -32,6 +32,10 @@ fn check(text: &str) -> Trial {
         let mut clean = repairs.into_iter().filter_map(|repair| {
             let mut fixed = text.to_owned();
             let (offset, width, token) = repair.edit(text);
+            let later = repair.later_operand().map(|site| {
+                fixed.insert(site, '0');
+                (site, position(text, site))
+            });
             fixed.replace_range(offset..offset + width, token);
             let repaired = parser_pool::parse_r(&fixed).unwrap();
             let trial = repaired.root_node();
@@ -43,7 +47,10 @@ fn check(text: &str) -> Trial {
             let mut expected = handlers::r_syntax_diagnostics(trial, &fixed);
             let at = position(text, offset);
             if !matches!(&repair, Repair::Header(h) if h.kind != HeaderKind::If)
-                && expected.iter().any(|d| d.range.start.line == at.line)
+                && expected.iter().any(|d| {
+                    d.range.start.line == at.line
+                        || later.is_some_and(|(_, p)| d.range.start.line == p.line)
+                })
             {
                 if repair.verify(trial).is_some() {
                     excluded.push(repair.identity());
@@ -74,6 +81,22 @@ fn check(text: &str) -> Trial {
                         }
                     }
                 }
+            }
+            if let Some((site, pos)) = later {
+                for d in &mut expected {
+                    for p in [&mut d.range.start, &mut d.range.end] {
+                        if p.line == pos.line && p.character > pos.character {
+                            p.character -= 1;
+                        }
+                    }
+                }
+                for t in &mut expected_targets {
+                    if t.bytes.start > site {
+                        t.bytes.start -= 1;
+                        t.bytes.end -= 1;
+                    }
+                }
+                expected.push(report(Range::new(pos, pos), "Missing operand"));
             }
             expected.insert(0, repair.diagnostic(text, &tokens));
             Some((expected, expected_targets, repair.identity()))
@@ -664,7 +687,7 @@ fn operator_interiors_do_not_consume_trials() {
         "**", "%op%",
     ] {
         let code = format!("(a{op}b");
-        let repairs = insertions(&code, 0, code.len(), DelimiterKind::Paren, false).unwrap();
+        let repairs = insertions(&code, 0, code.len(), DelimiterKind::Paren, false, None).unwrap();
         let positions: Vec<_> = repairs.iter().map(|r| r.edit(&code).0).collect();
         assert_eq!(positions, [1, 2, 2 + op.len(), code.len()], "{op}");
     }
@@ -724,4 +747,84 @@ fn operand_confirmation_falls_back_with_an_independent_parse_error() {
     ] {
         assert_eq!(check(source), expected, "{source}");
     }
+}
+
+#[test]
+fn handler_trial_properties() {
+    let mut clean = 0;
+    let mut dirty = 0;
+    for eol in ["\n", "\r\n"] {
+        for comment in ["", " # )"] {
+            let source = format!(
+                "tryCatch(f(), error = function(e) {{\n  message(\"😀\", f, \":\", conditionMessage(e){comment}\n  NULL\n}})\n"
+            );
+            for (tail, expected) in [
+                ("TRUE <- x; a b", Trial::Clean),
+                ("z <- * 2; TRUE <- 1\na b", Trial::Clean),
+                ("z <- * 2\nf(1 2)", Trial::Dirty),
+                ("z <- * 2; a b", Trial::Dirty),
+            ] {
+                let text = format!("{source}{tail}\n").replace('\n', eol);
+                let result = check(&text);
+                assert_eq!(result, expected, "{text}");
+                if result == Trial::Clean {
+                    clean += 1
+                } else {
+                    dirty += 1
+                }
+            }
+            // The same handler confirms above. An otherwise silent pair
+            // vetoes it, and two later gaps preclude a trial altogether.
+            for tail in ["y <- 2x", "z <- * 2\nw <- * 2"] {
+                let text = format!("{source}{tail}").replace('\n', eol);
+                let tree = parser_pool::parse_r(&text).unwrap();
+                let tokens = parser_pool::recovery_tokens(&text);
+                assert!(confirm(tree.root_node(), &text, &tokens, &mut None).is_none());
+            }
+            let count = |extra: &str| {
+                let text = source
+                    .replace(", f,", &format!(", f{extra},"))
+                    .replace('\n', eol);
+                let tree = parser_pool::parse_r(&text).unwrap();
+                candidates(
+                    tree.root_node(),
+                    &text,
+                    &parser_pool::recovery_tokens(&text),
+                )
+                .map(|v| v.len())
+            };
+            assert_eq!(count(" + x"), Some(MAX_TRIALS));
+            assert_eq!(count(" + x + y"), None);
+        }
+    }
+    assert_eq!((clean, dirty), (8, 8));
+
+    // Skip only block-level commas. A comma in g(, i) remains a
+    // possible boundary and can name g as a competing opener.
+    let handler = "tryCatch(x, error = function(e) {\n  f(g(, i) + k\n  NULL\n})";
+    let tree = parser_pool::parse_r(handler).unwrap();
+    let tokens = parser_pool::recovery_tokens(handler);
+    let choices = candidates(tree.root_node(), handler, &tokens).unwrap();
+    assert!(
+        choices
+            .iter()
+            .any(|r| r.edit(handler).0 == handler.find(", i").unwrap())
+    );
+}
+
+#[test]
+fn stranded_else_trial_properties() {
+    let mut clean = 0;
+    let mut dirty = 0;
+    for gap in [" ", "\n", " # comment\r\n"] {
+        for tail in ["a b", "TRUE <- x", "z <- * 2", "f(1 2)"] {
+            let text = format!("{{ if (x) {{\n f(x))\n}}{gap}else y }}\n{tail}\n");
+            match check(&text) {
+                Trial::Clean => clean += 1,
+                Trial::Dirty => dirty += 1,
+                outcome => panic!("{outcome:?} for {text}"),
+            }
+        }
+    }
+    assert_eq!((clean, dirty), (6, 6));
 }

@@ -479,6 +479,8 @@ The same check can locate an extra or missing bracket in a callback, or a missin
 
 In `x <- (1 + )`, Raven can point to the missing operand just before `)` instead of reporting two bracket errors. The same check can reveal another problem in a different part of the file. For example, an extra `*` in `if (a + * b)` can hide two expressions written side by side in the body. Raven reports both when filling the gap lets the whole file parse and the edited line has no other syntax error.
 
+An extra `)` at the end of an `if` block can make a valid `else` look out of place. Raven checks whether removing the extra parenthesis attaches that `else` to the same `if`. In a `tryCatch` handler, an unclosed call can hide a later error such as `z <- * 2`. Raven can point to both the opening `(` and the missing operand before `*` when correcting both makes the file parse.
+
 An R syntax error can make later statements look like part of the same call. When Raven can identify a separate statement after a newline or `;`, it checks the rest of that block or file again. This can reveal a second error, such as `x <- 1 y <- 2`, or clear a misleading assignment warning. If the boundary is unclear, fix the first error and check again.
 
 <details markdown="1">

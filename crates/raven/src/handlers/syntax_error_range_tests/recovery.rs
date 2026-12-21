@@ -262,7 +262,7 @@ fn recovery_does_not_blame_a_balanced_body_for_a_broken_header() {
 }
 
 #[test]
-#[ignore = "Backport PR 16 – handler and else context"]
+#[ignore = "Backport PR 16b – independent header and argument faults"]
 fn recovery_respects_lexical_braces_around_else() {
     let code = "go4 <- function(x, y = 3, ...  {\n  if (length(x) > y) {\n    x <- x[1]\n  }\n  else x <- 2\n  z <- c(1 2)\n  x\n}\n";
     assert_fault_starts(code, &[(1, 16), (6, 10)]);
@@ -503,7 +503,6 @@ const BROKEN_HANDLER: &str = r#"tables <- lapply(files, function(f) {
 "#;
 
 #[test]
-#[ignore = "Backport PR 16 – handler and else context"]
 fn recovery_closes_the_handler_call_before_its_comment() {
     let handler = BROKEN_HANDLER.replace("conditionMessage(e)", "conditionMessage(e) # log");
     let code = format!("{handler}sizes <- vapply(tables, nrow, integer(1))\nprint(sizes)\n");
@@ -511,14 +510,13 @@ fn recovery_closes_the_handler_call_before_its_comment() {
 }
 
 #[test]
-#[ignore = "Backport PR 16 – handler and else context"]
 fn recovery_keeps_a_later_operator_fault_after_a_broken_handler() {
     let code = format!("{BROKEN_HANDLER}z <- * 2\n");
     assert_fault_starts(&code, &[(3, 12), (7, 6)]);
 }
 
 #[test]
-#[ignore = "Backport PR 16 – handler and else context"]
+#[ignore = "Backport PR 16b – independent condition and handler faults"]
 fn recovery_keeps_a_later_condition_fault_after_a_broken_handler() {
     let code = format!("{BROKEN_HANDLER}if x > 1) {{\n  print(x)\n}}\n");
     assert_fault_starts(&code, &[(3, 12), (7, 1), (7, 9)]);
@@ -1252,7 +1250,7 @@ load_all <- function(dir) {
 }
 
 #[test]
-#[ignore = "Backport PR 16 – handler and else context"]
+#[ignore = "Backport PR 16b – multiple earlier faults and an unbraced handler"]
 fn recovery_finds_a_broken_unbraced_handler_after_earlier_errors() {
     let code = r#"f <- function(level ...) {
   print(1 2)
@@ -1268,14 +1266,12 @@ summarise_tables <- function(tables) {
 }
 
 #[test]
-#[ignore = "Backport PR 16 – handler and else context"]
 fn recovery_drops_closed_enclosing_delimiters_around_a_handler() {
     let code = format!("{BROKEN_HANDLER}sizes <- vapply(tables, nrow, integer(1))\n");
     assert_fault_starts(&code, &[(3, 12)]);
 }
 
 #[test]
-#[ignore = "Backport PR 16 – handler and else context"]
 fn recovery_finds_the_hidden_call_fault_before_later_callbacks() {
     let code = r#"tables <- map(files, \(f) {
   tryCatch(read_one(f), error = function(e) {
@@ -1551,7 +1547,7 @@ fn recovery_distinguishes_an_unclosed_string_from_a_comment_hiding_a_brace() {
 }
 
 #[test]
-#[ignore = "Backport PR 16 – handler and else context"]
+#[ignore = "Backport PR 16b – the clean condition repair leaves no outer brace error"]
 fn recovery_does_not_report_else_after_a_stranded_block_closer() {
     assert_fault_starts(
         "f <- function(x) {\n  if (x) {\n    if (!x\n      y <- 2\n    y\n  }\n  else NULL\n}\n",
@@ -2499,5 +2495,33 @@ fn operand_confirmation_preserves_an_earlier_no_gap_fault() {
                 syntax_and_assignment_diagnostics(parse_r(&code).root_node(), &code, false, None);
             assert_eq!(reports, collect(&code));
         }
+    }
+}
+
+#[test]
+fn handler_repair_preserves_multiline_calls_and_orphan_else() {
+    for eol in ["\n", "\r\n"] {
+        let code =
+            BROKEN_HANDLER.replace("read.csv(f)", "read.csv(\n    f,\n    header = TRUE\n  )");
+        let fixed = code.replace("conditionMessage(e)", "conditionMessage(e))");
+        assert_fault_starts(&fixed.replace('\n', eol), &[]);
+        let source = format!("{code}if (ok) 1\nelse 2\nz <- * 2\n");
+        assert_fault_starts(&source.replace('\n', eol), &[(6, 12), (11, 1), (12, 6)]);
+    }
+}
+
+#[test]
+fn extra_call_closer_before_else_keeps_real_orphans() {
+    // Reduced from r24/1017. A clean orphan already has a parser-clean
+    // tree and bypasses recovery's token scan.
+    let orphan = "if (ok) 1\nelse 2\n";
+    assert!(!parse_r(orphan).root_node().has_error());
+    assert_fault_starts(orphan, &[(2, 1)]);
+    for gap in [" ", "\n  ", " # }\r\n  "] {
+        let source = format!(
+            "f <- function(x) {{\n  if (x) {{\n    warning(\"{{\"))\n  }}{gap}else 1\n}}\n{orphan}"
+        );
+        let last = source.lines().count() as u32;
+        assert_fault_starts(&source, &[(3, 17), (last, 1)]);
     }
 }
