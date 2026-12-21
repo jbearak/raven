@@ -2434,3 +2434,36 @@ fn recovery_ignores_loop_keywords_in_comments_before_a_call() {
         assert_fault_starts(&code, &[(2, 8)]);
     }
 }
+
+#[test]
+fn an_excluded_call_boundary_can_name_the_same_if_opener() {
+    for condition in ["!is.null(x)", "nchar(x) > 0", "f(x) == g(y)"] {
+        for eol in ["\n", "\r\n"] {
+            let code = format!("if ({condition} {{{eol}  y{eol}}}{eol}");
+            assert_fault_starts(&code, &[(1, 4)]);
+        }
+    }
+}
+
+#[test]
+fn missing_double_closer_after_a_nested_subscript() {
+    for (code, start) in [
+        ("f(x[[a[1] + 2)", (1, 4)),
+        ("observe({ y <- x[[ids[i] })", (1, 17)),
+        ("observe({\n  y <- x[[ids[i]\n})", (2, 9)),
+        ("f(x[[a[1]\n  , 2)", (1, 4)),
+    ] {
+        for eol in ["\n", "\r\n"] {
+            assert_fault_starts(&code.replace('\n', eol), &[start]);
+        }
+    }
+}
+
+#[test]
+fn unclosed_if_range_ends_before_trailing_trivia() {
+    for eol in ["\n", "\r\n"] {
+        let code = format!("observe({{{eol} if (ok # why{eol} {{ y }}{eol}}})");
+        assert_fault_starts(&code, &[(2, 5)]);
+        assert_eq!(collect(&code)[0].range.end, Position::new(1, 7));
+    }
+}

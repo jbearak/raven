@@ -533,8 +533,12 @@ fn skip_trivia(mut source: &str) -> &str {
 
 /// Skip whitespace and whole comments without interpreting hashes in strings.
 fn before_token<'a>(text: &'a str, tokens: &[usize], index: usize) -> &'a str {
-    let mut prefix = text[..tokens[index]].trim_end();
-    for &at in tokens[..index].iter().rev() {
+    trim_trivia(&text[..tokens[index]], &tokens[..index])
+}
+
+fn trim_trivia<'a>(text: &'a str, tokens: &[usize]) -> &'a str {
+    let mut prefix = text.trim_end();
+    for &at in tokens.iter().rev() {
         match text.as_bytes()[at] {
             b'\n' if at >= prefix.len() => {}
             b'#' if !prefix[at..].contains('\n') => prefix = text[..at].trim_end(),

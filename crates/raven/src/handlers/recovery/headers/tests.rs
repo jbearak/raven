@@ -46,7 +46,7 @@ fn check(text: &str) -> Trial {
                 && expected.iter().any(|d| d.range.start.line == at.line)
             {
                 if repair.verify(trial).is_some() {
-                    excluded.push(repair.diagnostic(text, &tokens));
+                    excluded.push(repair.identity());
                 }
                 return None;
             }
@@ -76,11 +76,11 @@ fn check(text: &str) -> Trial {
                 }
             }
             expected.insert(0, repair.diagnostic(text, &tokens));
-            Some((expected, expected_targets))
+            Some((expected, expected_targets, repair.identity()))
         });
         if let Some(first) = clean.next() {
-            if clean.all(|result| result == first) && excluded.iter().all(|d| *d == first.0[0]) {
-                (expected, expected_targets) = first;
+            if clean.all(|result| result == first) && excluded.iter().all(|key| *key == first.2) {
+                (expected, expected_targets, _) = first;
                 kind = Trial::Clean;
             } else {
                 kind = Trial::Ambiguous;
@@ -115,7 +115,7 @@ fn check(text: &str) -> Trial {
 #[test]
 fn header_trial_properties() {
     // A stride coprime to both grid sizes samples every axis.
-    assert_eq!(sweep(37), (24, 360));
+    assert_eq!(sweep(37), (24, 361));
     // Include actual assignment targets on both paths and a same-line
     // insertion before a non-BMP character and a juxtaposition report.
     assert_eq!(
@@ -131,7 +131,7 @@ fn header_trial_properties() {
 #[test]
 #[ignore = "Full header trial sweep, 21,696 inputs"]
 fn all_header_trial_properties() {
-    assert_eq!(sweep(1), (768, 13_376));
+    assert_eq!(sweep(1), (768, 13_440));
 }
 
 fn sweep(stride: usize) -> (usize, usize) {
@@ -421,7 +421,7 @@ fn closer_trial_properties() {
             }
         }
     }
-    assert_eq!((clean, dirty, skipped), (74, 26, 20));
+    assert_eq!((clean, dirty, skipped), (80, 28, 12));
 
     // Exercise the edit line as well as later lines. Both byte and UTF-16
     // endpoints must map through a two-byte insertion or deletion.
@@ -521,7 +521,7 @@ fn closer_positions_from_deletions() {
             }
         }
     }
-    assert_eq!((cases, accepted), (1120, 288));
+    assert_eq!((cases, accepted), (1120, 296));
 }
 
 fn deletion_positions(base: &str) -> Vec<(usize, usize)> {
@@ -615,13 +615,6 @@ fn agreeing_closer_positions_confirm() {
 }
 
 #[test]
-fn nested_subscript_across_a_double_bracket_can_take_the_closer() {
-    for eol in ["\n", "\r\n"] {
-        assert_declined(&format!("f(a[{eol}  b[[x[i + z]]] + k)"));
-    }
-}
-
-#[test]
 fn empty_arguments_can_take_the_closer_before_a_comma() {
     for eol in ["\n", "\r\n"] {
         assert_declined(&format!("f(a[{eol}  b[, i] + k)"));
@@ -640,10 +633,37 @@ fn an_edit_row_error_cannot_hide_a_different_opener() {
 }
 
 #[test]
-fn removing_one_bracket_also_counts_double_bracket_runs() {
-    // Each run has one distinct single-byte removal, even when the
-    // scanner consumes both brackets as one token.
-    let source = |n| format!("observe({{ {}x] }})", "a[[1]]; ".repeat(n));
+fn adjacent_single_brackets_still_allow_single_bracket_repairs() {
+    // Two scanner entries, even though the closing bytes are adjacent.
+    let source = |n| format!("observe({{ {}x] }})", "a[b[1]]; ".repeat(n));
     assert_eq!(check(&source(MAX_TRIALS - 1)), Trial::Clean);
     assert_eq!(check(&source(MAX_TRIALS)), Trial::None);
+}
+
+#[test]
+fn single_bracket_repairs_cannot_cross_double_brackets() {
+    for code in [
+        "f(a[\n  b[[x[i + z]]] + k)",
+        "f(a[\n b[[x[i + z] ]]+ k)",
+        "f(a[\n b[[i]])",
+        "f(a[b[[1]] + k)",
+        "observe({ a[[1]]; x] })",
+    ] {
+        for eol in ["\n", "\r\n"] {
+            assert_eq!(check(&code.replace('\n', eol)), Trial::None, "{code}");
+        }
+    }
+}
+
+#[test]
+fn operator_interiors_do_not_consume_trials() {
+    for op in [
+        "<-", "<<-", "->", "->>", ":=", "==", "!=", "<=", ">=", "&&", "||", "|>", "::", ":::",
+        "**", "%op%",
+    ] {
+        let code = format!("(a{op}b");
+        let repairs = insertions(&code, 0, code.len(), DelimiterKind::Paren, false).unwrap();
+        let positions: Vec<_> = repairs.iter().map(|r| r.edit(&code).0).collect();
+        assert_eq!(positions, [1, 2, 2 + op.len(), code.len()], "{op}");
+    }
 }

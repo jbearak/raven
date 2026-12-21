@@ -52,14 +52,14 @@ impl Header {
                 // The scanner knows whether a hash on this line is inside
                 // a string that started on an earlier line.
                 let index = tokens.partition_point(|&at| at < self.at);
-                let end = position(before_token(text, tokens, index).len());
+                let end = position(super::trim_trivia(&text[..self.at], &tokens[..index]).len());
                 if end.line > start.line {
                     return report(Range::new(at, at), "Missing )");
                 }
                 // The unclosed loop diagnostic includes the unexpected
                 // brace when it is on the opener's line.
                 let end = match (at.line == start.line, self.kind) {
-                    (false, _) => end,
+                    (false, _) | (_, HeaderKind::If) => end,
                     (true, HeaderKind::Loop) => position(self.at + 1),
                     (true, _) => at,
                 };
@@ -99,6 +99,20 @@ enum Repair {
 }
 
 impl Repair {
+    /// Candidates for one fault share the delimiter kind. An excluded
+    /// trial can identify its opener even when its condition ends early.
+    /// For an absent opener, identify the edit by its own location.
+    fn identity(&self) -> (std::mem::Discriminant<Self>, usize) {
+        let open = match *self {
+            Self::Header(ref h) => h.open,
+            Self::Missing { open, .. }
+            | Self::HalfBracket { open, .. }
+            | Self::ArgumentComma { open, .. } => open,
+            Self::Condition { at, .. } | Self::Extra { at, .. } => at,
+        };
+        (std::mem::discriminant(self), open)
+    }
+
     // Original byte offset, removed ASCII bytes and replacement.
     fn edit(&self, text: &str) -> (usize, usize, &'static str) {
         match *self {
@@ -252,7 +266,7 @@ fn insertions(
         }
         let at = open + offset;
         if let Some(&owner) = stack.last()
-            && !text[at..].starts_with(kind.closer_str())
+            && byte != kind.closer_str().as_bytes()[0]
         {
             choices.push(repair(owner, at));
         }
@@ -278,6 +292,10 @@ struct Conflict {
 }
 
 impl Conflict {
+    /// A single bracket edit cannot cross a double bracket token. R can
+    /// split `]]` into `] ]` or accept `b[][i]` after insertion inside
+    /// `b[[i]`. Tree-sitter treats the pairs as units and can miss such
+    /// competing repairs. The opener and fault themselves are excluded.
     fn repairs(self, text: &str, tokens: &[usize], braces: isize) -> Option<Vec<Repair>> {
         use DelimiterKind::*;
         let bytes = text.as_bytes();
@@ -311,7 +329,7 @@ impl Conflict {
                 })
             }))
         };
-        match (bytes[open], close) {
+        let repairs = match (bytes[open], close) {
             (b'{', b')' | b']') => {
                 if braces == 1 && close == b')' && parent == Some(b'(') {
                     // Only infer a missing block closer in a callback
@@ -352,12 +370,26 @@ impl Conflict {
                     if !self.inside_call || skip_trivia(&text[at + 1..]).starts_with(']') {
                         return None;
                     }
-                    return insertions(text, open, at, Bracket, false);
+                    insertions(text, open, at, Bracket, false)
+                } else {
+                    insertions(text, open, at, kind, false)
                 }
-                insertions(text, open, at, kind, false)
             }
             _ => None,
+        }?;
+        if matches!(
+            repairs.first()?,
+            Repair::Missing { kind: Bracket, .. }
+                | Repair::Extra { kind: Bracket, .. }
+                | Repair::HalfBracket { .. }
+        ) && region.windows(2).any(|pair| {
+            let start = pair[0];
+            // Adjacent single closers have separate scanner entries.
+            pair[1] > start + 1 && matches!(&bytes[start..start + 2], b"[[" | b"]]")
+        }) {
+            return None;
         }
+        Some(repairs)
     }
 }
 
@@ -506,7 +538,7 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
 /// can still contain juxtaposed expressions on the edit row. Reports on
 /// other rows survive if every eligible trial agrees on their original
 /// positions. Even a trial excluded by its edit row must identify the
-/// same repair if the predicted delimiters can be verified.
+/// same opener and repair kind if its delimiters can be verified.
 /// A refused parse or an unverifiable clean edit leaves agreement unknown.
 pub(super) fn confirm(
     root: Node,
@@ -516,7 +548,7 @@ pub(super) fn confirm(
 ) -> Option<Vec<Diagnostic>> {
     let data = targets.as_ref().is_some_and(|(_, data)| *data);
     let mut clean = None;
-    let mut diagnostic = None;
+    let mut identity = None;
     for repair in candidates(root, text, tokens)? {
         let edit @ (offset, removed, insert) = repair.edit(text);
         let mut source = text.to_owned();
@@ -537,28 +569,27 @@ pub(super) fn confirm(
             continue;
         }
         verified?;
-        let report = repair.diagnostic(text, tokens);
-        if diagnostic
-            .as_ref()
-            .is_some_and(|previous| *previous != report)
+        let key = repair.identity();
+        if identity
+            .replace(key)
+            .is_some_and(|previous| previous != key)
         {
             return None;
         }
-        diagnostic = Some(report);
         if excluded {
             continue;
         }
         let mut trial_targets = Vec::new();
         handlers::collect_invalid_assignment_targets(trial, &source, data, &mut trial_targets);
         remap(edit, at, trial, &mut reports, &mut trial_targets)?;
+        reports.insert(0, repair.diagnostic(text, tokens));
         let result = (reports, trial_targets);
         if clean.as_ref().is_some_and(|previous| *previous != result) {
             return None;
         }
         clean = Some(result);
     }
-    let (mut reports, trial_targets) = clean?;
-    reports.insert(0, diagnostic?);
+    let (reports, trial_targets) = clean?;
     if let Some((targets, _)) = targets {
         **targets = trial_targets;
     }
