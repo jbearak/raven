@@ -821,6 +821,46 @@ fn handler_trial_properties() {
 }
 
 #[test]
+fn declined_handler_matches_disabled_handler() {
+    let output = |text: &str| {
+        let tree = parser_pool::parse_r(text).unwrap();
+        let root = tree.root_node();
+        assert!(root.has_error());
+        let mut targets = Vec::new();
+        handlers::collect_invalid_assignment_targets(root, text, false, &mut targets);
+        let reports = handlers::syntax_with_recovery(root, text, Some((&mut targets, false)));
+        (serde_json::to_string(&reports).unwrap(), targets)
+    };
+    for eol in ["\n", "\r\n"] {
+        for header in ["function(e)", "\\(e)"] {
+            for call in [
+                "message(x",
+                "message(a, b",
+                "message(sprintf(fmt, x)",
+                "message(a + b + c + d + e + f + g",
+            ] {
+                // A silent pair vetoes a clean trial. An independent parse
+                // error leaves trials dirty, and two gaps prevent a trial.
+                for tail in [
+                    "a b\nx <- 2x",
+                    "z <- * 2\nx <- 2x",
+                    "f(1 2)",
+                    "z <- * 2\nw <- * 2",
+                ] {
+                    let text = format!(
+                        "tryCatch(x, error = {header} {{\n  {call}\n  NULL\n}})\n{tail}\nTRUE <- 1\n"
+                    ).replace('\n', eol);
+                    // An equal-width callee disables only the handler search
+                    // while preserving every byte and UTF-16 offset.
+                    let ordinary = text.replacen("tryCatch", "tryOther", 1);
+                    assert_eq!(output(&text), output(&ordinary), "{text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn stranded_else_trial_properties() {
     let mut clean = 0;
     let mut dirty = 0;

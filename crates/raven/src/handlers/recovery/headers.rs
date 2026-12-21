@@ -334,8 +334,8 @@ fn condition(text: &str, close: usize) -> Option<Repair> {
     )
 }
 
-/// Bound the total whole-file work, including unsuccessful alternatives.
-/// Never choose a winner from a truncated set.
+/// Bound each complete set of alternatives. Only a declined handler can
+/// have a second set (ordinary closers). Never choose from a truncated set.
 const MAX_TRIALS: usize = 12;
 
 fn bounded(repairs: impl Iterator<Item = Repair>) -> Option<Vec<Repair>> {
@@ -530,13 +530,8 @@ impl Conflict {
                             {
                                 Some(site)
                             }
-                            // A final call without a qualifying later gap
-                            // needs only ordinary closer recovery.
-                            _ if !text[open..at].trim_end().contains('\n') => {
-                                return insertions(text, open, at, kind, false, None);
-                            }
-                            [] => None,
-                            _ => return None,
+                            [] if text[open..at].trim_end().contains('\n') => None,
+                            _ => return insertions(text, open, at, kind, false, None),
                         };
                         handler = Some(Handler {
                             arguments,
@@ -760,6 +755,33 @@ fn operand_sites(text: &str) -> Vec<usize> {
     choices
 }
 
+/// Handler trials take priority but never displace ordinary recovery on
+/// failure. The final insertion names the original conflict, even when
+/// earlier boundaries belong to nested calls. Rebuild the ordinary set
+/// from that conflict so its commas, edits and trial limit are unchanged.
+/// If even the smaller handler set exceeds the limit, both sets decline.
+pub(super) fn confirm(
+    root: Node,
+    text: &str,
+    tokens: &[usize],
+    targets: &mut Option<(&mut Vec<handlers::AssignmentTarget>, bool)>,
+) -> Option<Vec<Diagnostic>> {
+    let repairs = candidates(root, text, tokens)?;
+    confirm_trials(&repairs, text, tokens, targets).or_else(|| {
+        let Repair::Missing {
+            handler: Some(_),
+            open,
+            at,
+            kind,
+        } = *repairs.last()?
+        else {
+            return None;
+        };
+        let ordinary = insertions(text, open, at, kind, false, None)?;
+        confirm_trials(&ordinary, text, tokens, targets)
+    })
+}
+
 /// Require one observable result across all clean repairs. A handler with
 /// one later assignment gap tests both insertions in the same parse at
 /// each boundary. The gap is fixed before counting candidates, so it
@@ -770,8 +792,8 @@ fn operand_sites(text: &str) -> Vec<usize> {
 /// positions. Even a trial excluded by its edit row must identify the
 /// same opener and repair kind if its delimiters can be verified.
 /// A refused parse or an unverifiable clean edit leaves agreement unknown.
-pub(super) fn confirm(
-    root: Node,
+fn confirm_trials(
+    repairs: &[Repair],
     text: &str,
     tokens: &[usize],
     targets: &mut Option<(&mut Vec<handlers::AssignmentTarget>, bool)>,
@@ -779,7 +801,7 @@ pub(super) fn confirm(
     let data = targets.as_ref().is_some_and(|(_, data)| *data);
     let mut clean = None;
     let mut identity = None;
-    for repair in candidates(root, text, tokens)? {
+    for repair in repairs {
         let edit @ (offset, removed, insert) = repair.edit(text);
         let mut source = text.to_owned();
         let operand = repair.later_operand();
@@ -812,7 +834,7 @@ pub(super) fn confirm(
         // A verified edit can identify a different opener even when
         // juxtaposition or another report on its row rules it out.
         let later = operand.map(|site| (site, position(text, site)));
-        let excluded = !matches!(&repair, Repair::Header(h) if h.kind != HeaderKind::If)
+        let excluded = !matches!(repair, Repair::Header(h) if h.kind != HeaderKind::If)
             && reports.iter().any(|d| {
                 d.range.start.line == at.line
                     || later.is_some_and(|(_, p)| d.range.start.line == p.line)

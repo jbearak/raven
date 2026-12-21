@@ -531,6 +531,14 @@ fn try_catch_if_blocks_keep_ordinary_closer_recovery() {
 }
 
 #[test]
+fn declined_handler_keeps_ordinary_closer_recovery() {
+    let code = "tryCatch(x, error = function(e) {\n  message(x\n  NULL\n})\na b\nx <- 2x\n";
+    for eol in ["\n", "\r\n"] {
+        assert_fault_starts(&code.replace('\n', eol), &[(2, 10), (5, 3)]);
+    }
+}
+
+#[test]
 fn try_catch_last_handler_statement_keeps_a_later_operand_fault() {
     for header in ["function(e)", "\\(e)"] {
         for eol in ["\n", "\r\n"] {
