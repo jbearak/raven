@@ -415,7 +415,7 @@ Raven requires all of these:
 
 In a testthat `helper*.R` or `setup*.R` file, the batch's definitions reach the test files too, as described in [Package development](r-package-dev.md#helper-and-setup-files-teststestthathelperr-setupr). That works in a project that isn't a package. A `.Rprofile` that sources a directory this way contributes the batch to [its startup prelude](rprofile.md).
 
-Project-excluded files don't take part. If a matching entry is a directory, a directory entry or matching file can't be read, or there are more than 256 matches, Raven drops the whole batch rather than model a partial run. The reason goes to the log at debug level, and the editor shows no hint, because filesystem failures can be temporary. Missing and empty directories stay watched, so creating a file there later updates the analysis.
+Project-excluded files don't take part. If a matching entry is a directory, a directory entry or matching file can't be read, or there are more than 256 matches, Raven drops the whole batch. The `raven check` text footer explains why, and the editor warns once per session. A batch in a startup file such as `.Rprofile` appears only in the debug log. A batch in a testthat helper or setup file is noted only when that file is checked or open too, as with `raven check tests`, because test files see it through the test preamble rather than a `source()` call. Check that each match is a readable script and narrow the directory if needed. Missing and empty directories stay watched, so creating a file there later updates the analysis.
 
 </details>
 
@@ -747,9 +747,9 @@ This applies only to targets execution. It doesn't reach an ordinary `source()` 
 
 Raven expands static `targets::tar_source()` calls and adds their `.R`/`.r` scripts to the same dependency and scope model as `source()`. Raven skips the entire batch if a call selects more than 1,000 distinct script paths before project exclusions.
 
-All `tar_source()` calls in one file share a search limit of 10,000 directory entries. Starting directories, hidden entries, non-R files and repeated visits through symlinks count. Raven estimates the cost of directories it reads but skips by counting file name comparisons while sorting them. If a call exceeds the search limit, Raven skips that whole batch and all later `tar_source()` calls in the file.
+All `tar_source()` calls in one file share two search limits. Raven counts ordinary non-R files, including hidden data files, against a limit of 100,000. Starting directories, other directories, symlinks, R scripts and read errors count against a separate limit of 10,000. Repeated visits count each time. For directories Raven reads but skips, it also counts file name comparisons during sorting against the smaller limit. If a call exceeds either search limit, Raven skips that whole batch and all later `tar_source()` calls in the file.
 
-In `raven check` and the editor, you may see undefined-variable warnings for helpers from a skipped batch. Run `raven graph` to see which limit Raven reached. Point `tar_source()` directly at the directory containing your scripts so Raven can skip unrelated files.
+A skipped batch can cause false undefined-variable warnings for its helpers. The `raven check` text footer names the file, line and reason for skipped batches in the checked files and the files they source. The editor shows one warning per session, the first time a skipped `tar_source()` or `list.files()` batch affects a file whose diagnostics it updates. Batches skipped while reading startup files such as `.Rprofile` appear only in the debug log. Run `raven graph` to see all skipped batches in the graph scan. Point `tar_source()` directly at the directory containing your scripts so Raven can skip unrelated files.
 
 The scripts run as one ordered batch. Each one sees `_targets.R` as it was before the call, plus the definitions, removals, and package attachments from earlier scripts. A later script replaces an earlier binding of the same name, and no script sees a later one.
 

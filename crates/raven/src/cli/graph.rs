@@ -774,14 +774,14 @@ fn position_sort_key(position: Option<Position>) -> (u8, u32, u32) {
 /// workspace is not, see [`crate::workspace_trust`]), but its
 /// `source()` calls, directives, and working directory are its text, so a
 /// restricted report leaves out the rows they make. Trusted: every file.
-struct Quotable<'a> {
+pub(super) struct Quotable<'a> {
     containment: Option<crate::workspace_walk::LinkContainment>,
     exclusions: &'a crate::config_file::CompiledWorkspaceExclusions,
     seen: RefCell<HashMap<Url, bool>>,
 }
 
 impl<'a> Quotable<'a> {
-    fn new(
+    pub(super) fn new(
         trust: WorkspaceTrust,
         root: &Path,
         exclusions: &'a crate::config_file::CompiledWorkspaceExclusions,
@@ -796,7 +796,7 @@ impl<'a> Quotable<'a> {
         }
     }
 
-    fn admits(&self, uri: &Url) -> bool {
+    pub(super) fn admits(&self, uri: &Url) -> bool {
         let Some(containment) = &self.containment else {
             return true;
         };

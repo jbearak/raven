@@ -30,9 +30,10 @@ use super::types::{
 const MAX_LIST_FILES_SOURCE_MEMBERS: usize = 256;
 // Recursive targets projects can have hundreds of helpers across subdirectories.
 const MAX_TAR_SOURCE_MEMBERS: usize = 1_000;
-// Leave ample room for projects with a few hundred helpers and adjacent data,
-// while bounding cross-linked directory searches even when no script is found.
+// Bound cross-linked directory searches even when no script is found.
 const MAX_TAR_SOURCE_ENTRIES: usize = 10_000;
+// Plain non-R files need only a name check, even in a large data directory.
+const MAX_TAR_SOURCE_PLAIN_FILES: usize = 100_000;
 
 /// Detached result of expanding all requests in one metadata record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -50,15 +51,14 @@ pub struct TarSourceExpansion {
     pub application_working_directory: Option<PathBuf>,
     /// Exact selected Shiny entry used to bootstrap direct support-file opens.
     pub selected_shiny_entry: Option<PathBuf>,
-    /// Source batches that failed closed and so contributed no
-    /// members. Reported by `raven graph`; the editor only logs them.
+    /// Source batches that failed closed and so contributed no members.
     pub batch_failures: Vec<SourceBatchFailure>,
 }
 
 /// One source batch that failed closed and contributed no members.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceBatchFailure {
-    /// Function name for debug logs and graph warnings.
+    /// Function name for debug logs and warnings.
     pub call: &'static str,
     /// 0-based line of the source call.
     pub line: u32,
@@ -68,6 +68,29 @@ pub struct SourceBatchFailure {
     pub argument: String,
     /// Why the batch failed, for people.
     pub reason: String,
+}
+
+impl SourceBatchFailure {
+    /// Shared by the check footer and the editor. Each caller escapes the
+    /// repository-controlled path and reason for its own output channel.
+    pub(crate) fn note(&self, file: &str) -> String {
+        let call = self.call;
+        let line = self.line + 1;
+        let reason = &self.reason;
+        let advice = match call {
+            "list.files()" => {
+                "Point list.files() at a directory with at most 256 matches and make sure each match is a readable script."
+            }
+            _ if reason.starts_with("member cap exceeded") => {
+                "Split the scripts across several tar_source() calls of at most 1,000 scripts each."
+            }
+            _ => "Point tar_source() directly at the directory containing your scripts.",
+        };
+        format!(
+            "Raven skipped {call} at {file}:{line} ({reason}). Its helpers weren't loaded, \
+             so \"not defined\" warnings for them may be false. {advice}"
+        )
+    }
 }
 
 /// What [`finalize_source_batches_reporting_failures`] installed beyond the
@@ -452,21 +475,21 @@ pub fn expand_tar_source_requests_with_exclusions(
     workspace_root: Option<&Url>,
     exclusions: &CompiledWorkspaceExclusions,
 ) -> TarSourceExpansion {
-    expand_with_search_limit(
+    expand_with_search_budget(
         metadata,
         uri,
         workspace_root,
         exclusions,
-        MAX_TAR_SOURCE_ENTRIES,
+        SearchBudget::new(MAX_TAR_SOURCE_ENTRIES, MAX_TAR_SOURCE_PLAIN_FILES),
     )
 }
 
-fn expand_with_search_limit(
+fn expand_with_search_budget(
     metadata: &CrossFileMetadata,
     uri: &Url,
     workspace_root: Option<&Url>,
     exclusions: &CompiledWorkspaceExclusions,
-    entry_limit: usize,
+    mut budget: SearchBudget,
 ) -> TarSourceExpansion {
     let _listings = DirListingScope::enter();
     let shiny = super::shiny::discover_shiny_application(uri, exclusions, workspace_root);
@@ -487,7 +510,6 @@ fn expand_with_search_limit(
         selected_shiny_entry: shiny.selected_entry,
         ..TarSourceExpansion::default()
     };
-    let mut budget = SearchBudget::new(entry_limit);
     for request in &metadata.tar_source_requests {
         let expansion = expand_request(
             request,
@@ -898,24 +920,36 @@ pub(crate) fn tar_source_lexical_watch_paths(
 /// Shared by all tar_source calls in one expansion. Preserve the first overrun
 /// so later calls report the same cause without starting another search.
 struct SearchBudget {
-    limit: usize,
-    remaining: usize,
+    entry_limit: usize,
+    entries_left: usize,
+    plain_file_limit: usize,
+    plain_files_left: usize,
     failure: Option<SourceBatchError>,
 }
 
 impl SearchBudget {
-    fn new(limit: usize) -> Self {
+    fn new(entry_limit: usize, plain_file_limit: usize) -> Self {
         Self {
-            limit,
-            remaining: limit,
+            entry_limit,
+            entries_left: entry_limit,
+            plain_file_limit,
+            plain_files_left: plain_file_limit,
             failure: None,
         }
     }
 }
 
+// WalkDir follows links, so file_type alone would discount file symlinks.
+fn is_plain_non_r_file(entry: &walkdir::DirEntry) -> bool {
+    entry.file_type().is_file()
+        && !entry.path_is_symlink()
+        && !crate::cli::shared::is_r_file(entry.path())
+}
+
 /// Count distinct R paths across the whole call, before project exclusions.
-/// All calls in the file share one search budget, including pruned entries
-/// and walk errors. Publish files only after every input fits both limits.
+/// All calls in the file share both search limits. Only ordinary non-R files
+/// use the larger allowance. Pruned directories, links, errors and R scripts
+/// still spend the original budget, even on repeat visits.
 fn expand_request(
     request: &TarSourceRequest,
     context: &PathContext,
@@ -962,19 +996,30 @@ fn expand_request(
                         && boundary.as_ref().is_none_or(|boundary| {
                             !entry.path_is_symlink() || boundary.contains(entry.path())
                         }))
+                    // Keep hidden data files distinguishable from pruned directories.
+                    || is_plain_non_r_file(entry)
             }) else {
                 continue;
             };
             for (cost, entry) in entries {
-                let Some(left) = budget.remaining.checked_sub(cost) else {
+                let plain = matches!(&entry, Some(Ok(entry)) if is_plain_non_r_file(entry));
+                let (remaining, limit) = if plain {
+                    (&mut budget.plain_files_left, budget.plain_file_limit)
+                } else {
+                    (&mut budget.entries_left, budget.entry_limit)
+                };
+                let Some(left) = remaining.checked_sub(cost) else {
                     budget.failure = Some(SourceBatchError::SearchBudgetExceeded {
                         directory: path.clone(),
-                        limit: budget.limit,
+                        limit,
                     });
                     expansion.failure = budget.failure.clone();
                     break 'inputs;
                 };
-                budget.remaining = left;
+                *remaining = left;
+                if plain {
+                    continue;
+                }
                 let Some(entry) = entry else { continue };
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -1308,11 +1353,7 @@ fn candidate_watch_paths(raw: &str, context: &PathContext) -> Vec<PathBuf> {
 }
 
 fn push_r_file(files: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
-    let is_r = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| matches!(extension, "R" | "r"));
-    if is_r && seen.insert(path.clone()) {
+    if crate::cli::shared::is_r_file(&path) && seen.insert(path.clone()) {
         files.push(path);
     }
 }
@@ -1606,7 +1647,7 @@ mod tests {
                 &context,
                 &CompiledWorkspaceExclusions::default(),
                 limit,
-                &mut SearchBudget::new(MAX_TAR_SOURCE_ENTRIES),
+                &mut SearchBudget::new(MAX_TAR_SOURCE_ENTRIES, MAX_TAR_SOURCE_PLAIN_FILES),
             )
         };
         assert_eq!(expand(6).files.len(), 6);
@@ -1625,8 +1666,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         touch(&root.join("first/setup.R"), "");
-        touch(&root.join("second/.hidden"), "");
-        touch(&root.join("second/notes.txt"), "");
+        touch(&root.join("second/.hidden.R"), "");
+        fs::create_dir(root.join("second/.data")).unwrap();
         let metadata =
             crate::cross_file::extract_metadata(r#"targets::tar_source(c("first", "second"))"#);
         let context = PathContext::from_metadata(
@@ -1641,10 +1682,10 @@ mod tests {
                 &context,
                 &CompiledWorkspaceExclusions::default(),
                 MAX_TAR_SOURCE_MEMBERS,
-                &mut SearchBudget::new(entry_limit),
+                &mut SearchBudget::new(entry_limit, MAX_TAR_SOURCE_PLAIN_FILES),
             )
         };
-        // Two starting directories, one script, one hidden file and one text file.
+        // Two starting directories, one script, one hidden script and a pruned directory.
         assert_eq!(expand(5).files, [root.join("first/setup.R")]);
         let expansion = expand(4);
         assert!(expansion.files.is_empty(), "even setup.R must be dropped");
@@ -1655,6 +1696,55 @@ mod tests {
                 limit: 4,
             })
         );
+    }
+
+    #[test]
+    fn tar_source_many_non_r_files_leave_the_directory_budget_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join("R/helper.R"), "");
+        let data = root.join("R/data");
+        fs::create_dir(&data).unwrap();
+        for i in 0..=MAX_TAR_SOURCE_ENTRIES {
+            fs::write(data.join(format!("{i}.rds")), "").unwrap();
+        }
+        let metadata = finalize(root, &root.join("_targets.R"), "targets::tar_source()");
+        assert!(metadata.source_batch_failures.is_empty());
+        assert_eq!(metadata.sources.len(), 1);
+        assert_eq!(
+            Path::new(&metadata.sources[0].path),
+            root.join("R/helper.R")
+        );
+    }
+
+    #[test]
+    fn tar_source_plain_file_ceiling_drops_whole_and_later_batches() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        touch(&root.join("R/helper.R"), "");
+        touch(&root.join("R/data.txt"), "");
+        touch(&root.join("R/.hidden"), "");
+        let metadata = crate::cross_file::extract_metadata(
+            "targets::tar_source()\ntargets::tar_source(c(\"R/helper.R\", \"R\"))\ntargets::tar_source(\"R/helper.R\")",
+        );
+        let expand = |limit| {
+            expand_with_search_budget(
+                &metadata,
+                &Url::from_file_path(root.join("_targets.R")).unwrap(),
+                Some(&Url::from_directory_path(root).unwrap()),
+                &CompiledWorkspaceExclusions::default(),
+                SearchBudget::new(MAX_TAR_SOURCE_ENTRIES, limit),
+            )
+        };
+        assert_eq!(expand(4).sources.len(), 3);
+        let expansion = expand(3);
+        assert_eq!(expansion.sources.len(), 1);
+        assert_eq!(expansion.sources[0].line, 0);
+        assert_eq!(expansion.batch_failures.len(), 2);
+        for failure in expansion.batch_failures {
+            assert!(failure.reason.contains("search budget exceeded"));
+            assert!(failure.reason.contains("limit 3"));
+        }
     }
 
     #[test]
@@ -1672,12 +1762,12 @@ mod tests {
         code.push_str(r#"targets::tar_source("setup.R")"#);
         let metadata = crate::cross_file::extract_metadata(&code);
         // Each walk yields the root, two directories, two links and two loops.
-        let expansion = expand_with_search_limit(
+        let expansion = expand_with_search_budget(
             &metadata,
             &Url::from_file_path(root.join("_targets.R")).unwrap(),
             Some(&Url::from_directory_path(root).unwrap()),
             &CompiledWorkspaceExclusions::default(),
-            7 * 2 + 1,
+            SearchBudget::new(7 * 2 + 1, MAX_TAR_SOURCE_PLAIN_FILES),
         );
         assert_eq!(expansion.sources.len(), 2);
         assert_eq!(expansion.batch_failures.len(), 11);
@@ -1700,12 +1790,12 @@ mod tests {
         }
         let metadata = crate::cross_file::extract_metadata(r#"targets::tar_source("R")"#);
         // Only 22 results reach the caller, but each hidden link reads 20 more entries.
-        let expansion = expand_with_search_limit(
+        let expansion = expand_with_search_budget(
             &metadata,
             &Url::from_file_path(root.join("_targets.R")).unwrap(),
             Some(&Url::from_directory_path(root).unwrap()),
             &CompiledWorkspaceExclusions::default(),
-            200,
+            SearchBudget::new(200, MAX_TAR_SOURCE_PLAIN_FILES),
         );
         assert!(expansion.sources.is_empty());
         assert_eq!(expansion.batch_failures.len(), 1);

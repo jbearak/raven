@@ -135,6 +135,13 @@ mod tests {
     fn ravens_own_messages_pass_through_unchanged() {
         let own = [
             crate::cross_file::scope::cyclic_scope_budget_note(),
+            crate::cross_file::SourceBatchFailure {
+                call: "tar_source()",
+                line: 1,
+                column: 0,
+                argument: "files [\"R\"]".to_string(),
+                reason: "member cap exceeded for \"R\" (limit 1000)".to_string(),
+            }.note("_targets.R"),
             "Unrecognized diagnostics.stan value 'On'; expected \"on\" or \"off\". Defaulting to 'off'.".to_string(),
             "Raven: this workspace's R dependency graph exceeded the cross-file analysis budget (visited the maximum of 5000 files), so some cross-file diagnostics may be incomplete. Increase `raven.crossFile.maxTransitiveDependentsVisited` (current: 5000) to analyze more files.".to_string(),
         ];

@@ -17265,6 +17265,47 @@ async fn check_and_warn_traversal_truncation(
     }
 }
 
+/// Prefer the file being diagnosed. A closed provider in the same snapshot
+/// can also lose helpers that the open file uses.
+fn failed_source_batch<'a>(
+    uri: &'a Url,
+    snapshot: Option<&'a handlers::DiagnosticsSnapshot>,
+) -> Option<(&'a Url, &'a crate::cross_file::SourceBatchFailure)> {
+    let snapshot = snapshot?;
+    std::iter::once((uri, &snapshot.directive_meta))
+        .chain(
+            snapshot
+                .metadata_map
+                .iter()
+                .map(|(uri, meta)| (uri, meta.as_ref())),
+        )
+        .find_map(|(uri, meta)| Some((uri, meta.source_batch_failures.first()?)))
+}
+
+/// Only a published snapshot can claim the session's warning. Detached
+/// expansions and superseded edits may have transient failures.
+async fn warn_source_batch_once(
+    state: &Arc<RwLock<WorldState>>,
+    client: &Client,
+    failure: Option<(&Url, &crate::cross_file::SourceBatchFailure)>,
+) {
+    let Some((uri, failure)) = failure else {
+        return;
+    };
+    let sent = state
+        .read()
+        .await
+        .source_batch_warning_sent
+        .swap(true, Ordering::Relaxed);
+    if !sent {
+        let file = uri
+            .to_file_path()
+            .map_or_else(|_| uri.to_string(), |path| path.display().to_string());
+        crate::client_message::show_message(client, MessageType::WARNING, failure.note(&file))
+            .await;
+    }
+}
+
 /// Test-only pause point for the diagnostics publish pipelines: parks the
 /// calling worker post-compute, pre-commit when a test armed a pause for
 /// `uri` (see `DiagnosticsPublishPause`). Sits BEFORE the publish-lock
@@ -17702,6 +17743,14 @@ async fn run_debounced_diagnostics(
             #[cfg(not(test))]
             tokio::spawn(respawn);
         }
+        drop(state);
+        drop(_publish_guard);
+        warn_source_batch_once(
+            &state_arc,
+            &client,
+            failed_source_batch(&affected_uri, snapshot.as_ref()),
+        )
+        .await;
     } else if let Some(deferred_generation) = coherence_deferred {
         log::trace!(
             "Deferring diagnostics for {} across an incoherent analysis transition",
@@ -25412,14 +25461,11 @@ pub(crate) async fn publish_diagnostics_inner(
     // explicit empty `Vec` so the client clears any prior diagnostics for the
     // URI, and a master-switch-off reload doesn't keep publishing missing-file
     // diagnostics.
-    let diagnostics = match snapshot {
+    let diagnostics = match snapshot.as_ref() {
         Some(snap) => {
-            let sync_diagnostics = handlers::diagnostics_from_snapshot(
-                &snap,
-                uri,
-                &handlers::DiagCancelToken::never(),
-            )
-            .unwrap_or_default();
+            let sync_diagnostics =
+                handlers::diagnostics_from_snapshot(snap, uri, &handlers::DiagCancelToken::never())
+                    .unwrap_or_default();
             snap.missing_file_checks()
                 .apply(uri, sync_diagnostics)
                 .await
@@ -25505,6 +25551,13 @@ pub(crate) async fn publish_diagnostics_inner(
     client
         .publish_diagnostics(uri.clone(), diagnostics, None)
         .await;
+    drop(_publish_guard);
+    warn_source_batch_once(
+        state_arc,
+        client,
+        failed_source_batch(uri, snapshot.as_ref()),
+    )
+    .await;
 }
 
 pub async fn start_lsp(startup_trust: WorkspaceTrust) -> anyhow::Result<()> {
