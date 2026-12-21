@@ -391,20 +391,37 @@ impl SourceBoundary {
 /// existing component (links included) before a later `..` applies to it, as
 /// the OS does. A `..` after a missing plain name pops it, which is where it
 /// will lead once that directory exists. `None` when a `..` follows a link
-/// that doesn't resolve, since no lexical answer is sure to match.
+/// that doesn't resolve, since no lexical answer is sure to match. A rooted
+/// target keeps its drive or UNC prefix (Windows), or the link's own when it
+/// has none; a drive-relative target such as `D:x` is refused, since it
+/// depends on a per-drive working directory.
 fn resolve_link_target(
     parent: &std::path::Path,
     target: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    use std::path::Component;
+    use std::path::{Component, PathBuf};
 
     let mut current = parent
         .canonicalize()
         .unwrap_or_else(|_| parent.to_path_buf());
-    for component in target.components() {
+    let mut components = target.components().peekable();
+    if let Some(Component::Prefix(prefix)) = components.peek().copied() {
+        if !target.has_root() {
+            return None;
+        }
+        current = PathBuf::from(prefix.as_os_str());
+        components.next();
+    }
+    for component in components {
         match component {
-            Component::Prefix(_) | Component::RootDir => {
-                current = std::path::PathBuf::from(component.as_os_str());
+            Component::Prefix(_) => return None,
+            Component::RootDir => {
+                let mut rooted = match current.components().next() {
+                    Some(Component::Prefix(prefix)) => PathBuf::from(prefix.as_os_str()),
+                    _ => PathBuf::new(),
+                };
+                rooted.push(component.as_os_str());
+                current = rooted;
             }
             Component::CurDir => {}
             Component::ParentDir => {
@@ -655,6 +672,35 @@ mod tests {
         assert!(boundary.contains(&opened.join("real/local.R")));
         assert!(boundary.contains(&opened.join("linked/helper.R")));
         assert!(!boundary.contains(&ws.join("real/local.R")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_target_absolute_path_replaces_the_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_link_target(parent.path(), std::path::Path::new("/raven-missing/x.R")),
+            Some(std::path::PathBuf::from("/raven-missing/x.R"))
+        );
+    }
+
+    /// A rooted Windows target keeps its drive, or the link's drive when it
+    /// names none, and a drive-relative target is refused.
+    #[cfg(windows)]
+    #[test]
+    fn link_target_keeps_drive_prefix() {
+        use std::path::{Path, PathBuf};
+
+        let parent = Path::new(r"Q:\raven-missing\ws");
+        assert_eq!(
+            resolve_link_target(parent, Path::new(r"R:\ws\later.R")),
+            Some(PathBuf::from(r"R:\ws\later.R"))
+        );
+        assert_eq!(
+            resolve_link_target(parent, Path::new(r"\ws\later.R")),
+            Some(PathBuf::from(r"Q:\ws\later.R"))
+        );
+        assert_eq!(resolve_link_target(parent, Path::new(r"R:later.R")), None);
     }
 
     /// A registration replaces its own folders: a folder it no longer lists
