@@ -1,5 +1,5 @@
-//! An ERROR can swallow independent statements. Try one header or
-//! delimiter repair first, then fall back to checking balanced suffixes.
+//! An ERROR can swallow independent statements. Try one header,
+//! delimiter or operand repair, then check balanced suffixes on failure.
 //! All other analysis keeps the original tree.
 
 use crate::{parser_pool, utf16};

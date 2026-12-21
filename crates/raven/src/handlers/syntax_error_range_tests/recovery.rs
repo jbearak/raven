@@ -104,7 +104,7 @@ validate_input <- function(x) {
 /// pair up, the syntax pass drops bracket reports there, and dropped one
 /// report for all of the faults: each statement must still get one.
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn each_broken_statement_in_a_paired_scope_is_reported() {
     // A call missing its commas, so recovery strands its `)`.
     let commas = "x <- list(a = 1\n b = 2\n c = 3)\n";
@@ -234,7 +234,7 @@ fn recovery_keeps_a_fault_at_the_end_of_a_wrapped_block() {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn recovery_preserves_the_earlier_lines_terminator() {
     let code = "f <- function(x) {\n  x <- 1 + * 2\n  m <- mean(x\n  return(m)\n}";
     for eol in ["\n", "\r\n"] {
@@ -801,7 +801,7 @@ fn recovery_keeps_both_operator_faults_before_a_mismatched_subscript() {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn recovery_preserves_the_suffix_after_earlier_operator_faults() {
     let code = format!("z <- * 2\nw <- * 3\n{BROKEN_R6}g <- function() {{\n  y <- *2\n}}\n");
     assert_r6_faults(&code, 6, &[(1, 6), (2, 6), (14, 8)]);
@@ -840,7 +840,7 @@ fn recovery_keeps_distinct_operator_faults_in_the_first_call() {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn recovery_keeps_operator_faults_without_blaming_a_later_separator() {
     let code = r#"f <- function(x) {
   x <- * 1
@@ -855,7 +855,7 @@ fn recovery_keeps_operator_faults_without_blaming_a_later_separator() {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn recovery_skips_a_clean_binary_expression_after_a_loose_subscript() {
     let code = r#"x <- * 1
 a <- b +
@@ -871,7 +871,7 @@ g <- function(y) {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn recovery_keeps_a_missing_comma_after_a_clean_isolated_child() {
     let code = r#"f <- function() {
 x <- * 1
@@ -885,7 +885,7 @@ m <- v[[1]
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn recovery_keeps_a_missing_comma_past_a_subscript_separator() {
     let code = r#"f <- function(x) {
   x <- * 1
@@ -1602,7 +1602,6 @@ fn recovery_does_not_close_a_previous_subset_with_an_extraction_closer() {
 }
 
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
 fn recovery_anchors_an_invalid_closer_before_a_valid_call() {
     assert_fault_starts("x <- (1 + )\nprint(z)\nprint(y)\n", &[(1, 11)]);
 }
@@ -1954,7 +1953,7 @@ fn semicolon_separated_statements_after_a_broken_condition() {
 /// brackets, like the ERRORs recovery leaves below a fault, but is in a
 /// block opened after the first fault, so it is reported.
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn typo_in_a_function_after_a_broken_one_is_reported() {
     let code = r#"# Function definitions and calls
 
@@ -1988,7 +1987,7 @@ result3 <- multiply(5, 6)
 /// Recovery closes the first function with a MISSING brace after the
 /// second function. Its operator typo must not hide the missing commas.
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn typo_in_the_next_function_does_not_hide_missing_commas() {
     for (code, expected) in [
         (
@@ -2010,7 +2009,7 @@ fn typo_in_the_next_function_does_not_hide_missing_commas() {
 /// Report each fault beside a broken condition on its own line. The
 /// recovered tree can group several faults under one error node.
 #[test]
-#[ignore = "Backport PR 15 – earlier faults and bracket classification"]
+#[ignore = "Backport PR 15b – independent parser faults need multiple edits and a wider scan for statement-level operators"]
 fn faults_beside_a_broken_condition_are_reported_on_their_own_lines() {
     let cases: [(&str, &[u32]); 4] = [
         // An operator typo below the condition at the top level.
@@ -2465,5 +2464,40 @@ fn unclosed_if_range_ends_before_trailing_trivia() {
         let code = format!("observe({{{eol} if (ok # why{eol} {{ y }}{eol}}})");
         assert_fault_starts(&code, &[(2, 5)]);
         assert_eq!(collect(&code)[0].range.end, Position::new(1, 7));
+    }
+}
+
+#[test]
+fn operand_faults_and_independent_expressions_survive_together() {
+    for eol in ["\n", "\r\n"] {
+        for (source, expected) in [
+            ("list({x <- 1 + ; x},\n {a b})", [(1, 16), (2, 5)]),
+            ("if (a + * b) {\n  x y\n}", [(1, 9), (2, 5)]),
+            ("list(x <- * 1,\n  { a b })", [(1, 11), (2, 7)]),
+            ("list((1 + ),\n  { a b })", [(1, 11), (2, 7)]),
+            ("f <- function() {\n  a b\n  x <- * 1\n}", [(2, 5), (3, 8)]),
+        ] {
+            assert_fault_starts(&source.replace('\n', eol), &expected);
+        }
+    }
+}
+
+#[test]
+fn operand_confirmation_preserves_an_earlier_no_gap_fault() {
+    for eol in ["\n", "\r\n"] {
+        for (earlier, expected) in [
+            ("2x + 1", [(2, 9), (3, 5)]),
+            ("a[1]x", [(2, 12), (3, 5)]),
+            ("a[1]1", [(2, 12), (3, 5)]),
+            // The collector reports malformed hex, so confirmation is safe.
+            ("0x", [(2, 8), (3, 13)]),
+        ] {
+            let code = format!("f <- function(x) {{\n  y <- {earlier}\n  z <- (x + )\n}}")
+                .replace('\n', eol);
+            assert_fault_starts(&code, &expected);
+            let (reports, _) =
+                syntax_and_assignment_diagnostics(parse_r(&code).root_node(), &code, false, None);
+            assert_eq!(reports, collect(&code));
+        }
     }
 }

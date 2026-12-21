@@ -115,7 +115,9 @@ fn check(text: &str) -> Trial {
 #[test]
 fn header_trial_properties() {
     // A stride coprime to both grid sizes samples every axis.
-    assert_eq!(sweep(37), (24, 361));
+    // The operand scan also tries x <- * 1 between malformed
+    // parameters and a missing argument comma. All such trials are dirty.
+    assert_eq!(sweep(37), (24, 361 + 1));
     // Include actual assignment targets on both paths and a same-line
     // insertion before a non-BMP character and a juxtaposition report.
     assert_eq!(
@@ -131,7 +133,7 @@ fn header_trial_properties() {
 #[test]
 #[ignore = "Full header trial sweep, 21,696 inputs"]
 fn all_header_trial_properties() {
-    assert_eq!(sweep(1), (768, 13_440));
+    assert_eq!(sweep(1), (768, 13_440 + 36));
 }
 
 fn sweep(stride: usize) -> (usize, usize) {
@@ -665,5 +667,61 @@ fn operator_interiors_do_not_consume_trials() {
         let repairs = insertions(&code, 0, code.len(), DelimiterKind::Paren, false).unwrap();
         let positions: Vec<_> = repairs.iter().map(|r| r.edit(&code).0).collect();
         assert_eq!(positions, [1, 2, 2 + op.len(), code.len()], "{op}");
+    }
+}
+
+#[test]
+fn operand_trial_properties() {
+    let mut clean = 0;
+    let mut dirty = 0;
+    for eol in ["\n", "\r\n"] {
+        for fault in ["x <- * 1", "a + * b", "a * / b", "(a + )"] {
+            for (later, expected) in [
+                ("x y", Trial::Clean),
+                ("x <- 1 y <- 2", Trial::Clean),
+                ("z <- 1 + * 2", Trial::Dirty),
+                ("f(x y)", Trial::Dirty),
+                ("x[1 2]", Trial::Dirty),
+            ] {
+                let code =
+                    format!("list({fault},\n  function() {{\n    {later}\n    TRUE <- 1\n  }})\n")
+                        .replace('\n', eol);
+                let tree = parser_pool::parse_r(&code).unwrap();
+                let tokens = parser_pool::recovery_tokens(&code);
+                let repairs = candidates(tree.root_node(), &code, &tokens);
+                assert!(
+                    matches!(repairs.as_deref(), Some([Repair::Operand { .. }])),
+                    "{code}"
+                );
+                let trial = check(&code);
+                assert_eq!(trial, expected, "{code}");
+                match trial {
+                    Trial::Clean => clean += 1,
+                    Trial::Dirty => dirty += 1,
+                    other => panic!("{other:?}: {code}"),
+                }
+            }
+        }
+    }
+    assert_eq!((clean, dirty), (16, 24));
+}
+
+#[test]
+fn operand_trials_decline_multiple_sites_before_parsing() {
+    for n in [2, 12, 13] {
+        let text = "x <- * 1; ".repeat(n);
+        assert_eq!(check(&text), Trial::None, "{n} sites");
+    }
+}
+
+#[test]
+fn operand_confirmation_falls_back_with_an_independent_parse_error() {
+    for (source, expected) in [
+        ("list(x <- * 1,\n  { a b })\n", Trial::Clean),
+        ("list(x <- * 1,\n  { f(x y) })\n", Trial::Dirty),
+        ("list(x <- * 1,\n  { z <- * 2 })\n", Trial::None),
+        ("list(x <- * 1, { a b })\n", Trial::Dirty),
+    ] {
+        assert_eq!(check(source), expected, "{source}");
     }
 }
