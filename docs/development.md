@@ -129,9 +129,9 @@ The gate flags a regression only if both conditions hold in all three pairs.
 The candidate's mean runtime must exceed the base's by more than 10%, and the
 candidate's lower 95% confidence bound for the mean must exceed the base's upper
 bound. Each revision reuses one binary per suite, so code layout changes can
-repeatedly slow down unchanged code. The threshold reduces these false alarms
-but misses real slowdowns of 10% or less in any one pair, even when the median
-exceeds 10%. Reports show each paired change and the median. The paired runs
+repeatedly slow down unchanged code. The threshold reduces these false alarms,
+but it misses a real slowdown whenever any one pair measures 10% or less, even
+when the median exceeds 10%. Reports show each paired change and the median. The paired runs
 do not establish a combined confidence level.
 
 Missing/invalid measurements and benchmark-set drift between repeats fail the

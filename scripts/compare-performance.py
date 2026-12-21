@@ -189,7 +189,7 @@ def report(comparison, metadata):
         changes = ", ".join(f"{(ratio - 1) * 100:+.1f}%" for ratio in row["ratios"])
         status = "FAIL" if row["regression"] else "pass"
         if not row["regression"] and row["change_percent"] > comparison["threshold_percent"]:
-            status = "noisy; inspect artifact"
+            status = "inconsistent; inspect artifact"
         lines.append(f"| `{row['name']}` | {row['base_ns'] / 1000:.2f} | "
                      f"{row['candidate_ns'] / 1000:.2f} | {changes} | {row['change_percent']:+.1f}% | {status} |")
     for category in ("added", "removed"):
