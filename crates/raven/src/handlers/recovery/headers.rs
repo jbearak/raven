@@ -1,5 +1,6 @@
-//! Verify one suspected header, delimiter or operand fault against the
-//! grammar before replacing reports from surrounding code.
+//! Verify proposed repairs against a clean whole-file parse. A handler
+//! closer can share a trial with one later operand. Never use reports or
+//! targets from different trial trees, or start recovery on a trial.
 
 use super::{HeaderKind, before_token, follows_keyword, header_kind, needs_operand, skip_trivia};
 use crate::{
@@ -70,6 +71,50 @@ impl Header {
     }
 }
 
+/// A call inside a braced tryCatch handler. All offsets precede either
+/// insertion. The optional operand is strictly after the handler.
+#[derive(Clone, Copy)]
+struct Handler {
+    arguments: usize,
+    body: usize,
+    close: usize,
+    operand: Option<usize>,
+}
+
+/// A closing parenthesis before a block can also belong to an `if`
+/// inside the handler or to the protected expression itself. Only a
+/// function supplied directly as a named handler gets special trials.
+fn handler_body(text: &str, tokens: &[usize], body: usize) -> bool {
+    let index = tokens.partition_point(|&at| at < body);
+    if !before_token(text, tokens, index).ends_with(')') {
+        return false;
+    }
+    let Some(prefix) = super::before_parens(text, &tokens[..index]) else {
+        return false;
+    };
+    let Some(binding) = prefix
+        .strip_suffix("function")
+        .or_else(|| prefix.strip_suffix('\\'))
+    else {
+        return false;
+    };
+    let code_before = |end| {
+        super::trim_trivia(
+            &text[..end],
+            &tokens[..tokens.partition_point(|&at| at < end)],
+        )
+    };
+    let Some(name) = code_before(binding.len()).strip_suffix('=') else {
+        return false;
+    };
+    let tag = code_before(name.len()).trim_end_matches(['`', '"', '\'']);
+    !name.ends_with(['=', '!', '<', '>'])
+        && !follows_keyword(tag, "expr")
+        && !follows_keyword(tag, "finally")
+}
+
+const HANDLER_CLOSER: &str = ") ";
+
 enum Repair {
     Operand {
         at: usize,
@@ -80,6 +125,7 @@ enum Repair {
         close: usize,
     },
     Missing {
+        handler: Option<Handler>,
         kind: DelimiterKind,
         open: usize,
         at: usize,
@@ -92,6 +138,7 @@ enum Repair {
         at: usize,
     },
     Extra {
+        consequence: Option<(usize, usize)>,
         kind: DelimiterKind,
         at: usize,
     },
@@ -102,6 +149,15 @@ enum Repair {
 }
 
 impl Repair {
+    fn later_operand(&self) -> Option<usize> {
+        match self {
+            Self::Missing {
+                handler: Some(h), ..
+            } => h.operand,
+            _ => None,
+        }
+    }
+
     /// Candidates for one fault share the delimiter kind. An excluded
     /// trial can identify its opener even when its condition ends early.
     /// For an absent opener, identify the edit by its own location.
@@ -122,9 +178,17 @@ impl Repair {
             Self::Header(ref h) => (h.at, usize::from(h.replaces(text)), h.token),
             Self::Condition { at, .. } => (at, 0, "("),
             Self::Operand { at } => (at, 0, "0"),
+            // Separate the closer from the next token. Otherwise inserting
+            // before NULL creates a silent gapless pair instead of an
+            // edit-row juxtaposition that disqualifies this boundary.
+            Self::Missing {
+                handler: Some(_),
+                at,
+                ..
+            } => (at, 0, HANDLER_CLOSER),
             Self::Missing { kind, at, .. } => (at, 0, kind.closer_str()),
             Self::HalfBracket { at, .. } => (at, 1, "]]"),
-            Self::Extra { kind, at } => (at, kind.closer_str().len(), ""),
+            Self::Extra { kind, at, .. } => (at, kind.closer_str().len(), ""),
             Self::ArgumentComma { at, .. } => (at, 0, ","),
         }
     }
@@ -159,6 +223,11 @@ impl Repair {
     /// Require the predicted delimiters on the same grammar node. A clean
     /// parse alone can attach the inserted token to a different expression.
     fn verify(&self, trial: Node) -> Option<()> {
+        let binary_operand = |at| {
+            let operand = trial.named_descendant_for_byte_range(at, at + 1)?;
+            (operand.byte_range() == (at..at + 1) && operand.parent()?.kind() == "binary_operator")
+                .then_some(())
+        };
         let pair = |open, end, kinds: &[&str]| {
             let node = trial.named_descendant_for_byte_range(open, end)?;
             (kinds.contains(&node.kind())
@@ -182,7 +251,34 @@ impl Repair {
             Self::Condition { at, close } => {
                 pair(at, close + 2, &["if_statement", "while_statement"])
             }
-            Self::Missing { kind, open, at } => {
+            Self::Missing {
+                handler,
+                kind,
+                open,
+                at,
+            } => {
+                if let Some(h) = handler {
+                    let end = h.close + 1 + HANDLER_CLOSER.len();
+                    pair(h.body, end, &["braced_expression"])?;
+                    let body = trial.named_descendant_for_byte_range(h.body, end)?;
+                    let mut parents = parser_pool::ancestors(body);
+                    if parents.next()?.kind() != "function_definition"
+                        || parents.next()?.kind() != "argument"
+                    {
+                        return None;
+                    }
+                    let arguments = parents.next()?;
+                    if arguments.kind() != "arguments" || arguments.start_byte() != h.arguments {
+                        return None;
+                    }
+                    if let Some(at) = h.operand {
+                        let site = at + HANDLER_CLOSER.len();
+                        if site < arguments.end_byte() {
+                            return None;
+                        }
+                        binary_operand(site)?;
+                    }
+                }
                 let name = if kind == DelimiterKind::Brace {
                     "braced_expression"
                 } else {
@@ -195,11 +291,20 @@ impl Repair {
                 (node.kind() == "arguments" && node.start_byte() == open).then_some(())
             }
             Self::HalfBracket { open, at } => pair(open, at + 2, &["arguments"]),
-            Self::Operand { at } => {
-                let operand = trial.named_descendant_for_byte_range(at, at + 1)?;
-                (operand.byte_range() == (at..at + 1)
-                    && operand.parent()?.kind() == "binary_operator")
-                    .then_some(())
+            Self::Operand { at } => binary_operand(at),
+            Self::Extra {
+                consequence: Some((open, keyword)),
+                ..
+            } => {
+                // Deleting one byte before the brace shifts the else token.
+                let start = keyword - 1;
+                let branch = trial.named_descendant_for_byte_range(open, start + 4)?;
+                (branch.kind() == "if_statement"
+                    && branch.child_by_field_name("consequence")?.start_byte() == open
+                    && branch
+                        .children(&mut branch.walk())
+                        .any(|child| child.kind() == "else" && child.start_byte() == start))
+                .then_some(())
             }
             Self::Extra { .. } => Some(()),
         }
@@ -229,8 +334,8 @@ fn condition(text: &str, close: usize) -> Option<Repair> {
     )
 }
 
-/// Bound the total whole-file work, including unsuccessful alternatives.
-/// Never choose a winner from a truncated set.
+/// Bound each complete set of alternatives. Only a declined handler can
+/// have a second set (ordinary closers). Never choose from a truncated set.
 const MAX_TRIALS: usize = 12;
 
 fn bounded(repairs: impl Iterator<Item = Repair>) -> Option<Vec<Repair>> {
@@ -249,6 +354,7 @@ fn insertions(
     end: usize,
     kind: DelimiterKind,
     is_condition: bool,
+    handler: Option<Handler>,
 ) -> Option<Vec<Repair>> {
     let repair = |owner, at| {
         if is_condition && owner == open {
@@ -263,6 +369,7 @@ fn insertions(
             Repair::HalfBracket { open, at }
         } else {
             Repair::Missing {
+                handler,
                 kind,
                 open: owner,
                 at,
@@ -278,6 +385,9 @@ fn insertions(
         let at = open + offset;
         if let Some(&owner) = stack.last()
             && byte != kind.closer_str().as_bytes()[0]
+            // Closing the outer call here would leave a comma directly
+            // in the block. A nested call can hand it to the outer call.
+            && !(handler.is_some() && owner == open && byte == b',')
         {
             choices.push(repair(owner, at));
         }
@@ -299,6 +409,7 @@ struct Conflict {
     index: usize,
     open: Option<usize>,
     parent: Option<usize>,
+    grandparent: Option<usize>,
     inside_call: bool,
 }
 
@@ -321,7 +432,7 @@ impl Conflict {
         let parent = self.parent.map(|p| bytes[p]);
         let first = tokens.partition_point(|&p| p <= open);
         let region = &tokens[first..=self.index];
-        let extra = |kind: DelimiterKind| {
+        let extra = |kind: DelimiterKind, consequence| {
             // Removing the same width anywhere in a run gives identical
             // text. Visit its first scanner token and report the last
             // copy, even when the scanner grouped two brackets as one.
@@ -335,6 +446,7 @@ impl Conflict {
                     .take_while(|&&byte| byte == close)
                     .count();
                 Some(Repair::Extra {
+                    consequence,
                     kind,
                     at: start + run.checked_sub(width)?,
                 })
@@ -348,7 +460,19 @@ impl Conflict {
                     if !text[..at].ends_with('}') {
                         return None;
                     }
-                    return insertions(text, open, at, Brace, false);
+                    return insertions(text, open, at, Brace, false, None);
+                }
+                // A repeated call closer just before a consequence ends
+                // can strand its else. Try every removal in the block.
+                // A lone closer could instead be missing an opener.
+                if parent == Some(b'{')
+                    && close == b')'
+                    && text[..at].ends_with(')')
+                    && let Some(rest) = skip_trivia(&text[at + 1..]).strip_prefix('}')
+                    && let tail = skip_trivia(rest)
+                    && tail.starts_with("else")
+                {
+                    return extra(Paren, Some((open, text.len() - tail.len())));
                 }
                 // A block detached from its call can instead be missing
                 // the call opener. Keep that case on the ordinary path.
@@ -357,15 +481,20 @@ impl Conflict {
                 {
                     return None;
                 }
-                extra(if close == b')' {
-                    Paren
-                } else if text[at..].starts_with("]]") {
-                    DoubleBracket
-                } else {
-                    Bracket
-                })
+                extra(
+                    if close == b')' {
+                        Paren
+                    } else if text[at..].starts_with("]]") {
+                        DoubleBracket
+                    } else {
+                        Bracket
+                    },
+                    None,
+                )
             }
-            (b'(', b'}') if braces == -1 && text[..at].trim_end().ends_with('}') => extra(Brace),
+            (b'(', b'}') if braces == -1 && text[..at].trim_end().ends_with('}') => {
+                extra(Brace, None)
+            }
             (b'(', b'}') | (b'[', b'}' | b')' | b']') => {
                 let kind = if bytes[open] == b'(' {
                     Paren
@@ -381,9 +510,37 @@ impl Conflict {
                     if !self.inside_call || skip_trivia(&text[at + 1..]).starts_with(']') {
                         return None;
                     }
-                    insertions(text, open, at, Bracket, false)
+                    insertions(text, open, at, Bracket, false, None)
                 } else {
-                    insertions(text, open, at, kind, false)
+                    let mut handler = None;
+                    if kind == Paren
+                        && let Some(body) = self.parent
+                        && bytes[body] == b'{'
+                        && let Some(arguments) = self.grandparent
+                        && bytes[arguments] == b'('
+                        && follows_keyword(&text[..arguments], "tryCatch")
+                        && handler_body(text, tokens, body)
+                    {
+                        let sites = operand_sites(text);
+                        let operand = match sites.as_slice() {
+                            &[site]
+                                if site > at
+                                    && text[at..site].contains('\n')
+                                    && text[..site].trim_end().ends_with("<-") =>
+                            {
+                                Some(site)
+                            }
+                            [] if text[open..at].trim_end().contains('\n') => None,
+                            _ => return insertions(text, open, at, kind, false, None),
+                        };
+                        handler = Some(Handler {
+                            arguments,
+                            body,
+                            close: at,
+                            operand,
+                        });
+                    }
+                    insertions(text, open, at, kind, false, handler)
                 }
             }
             _ => None,
@@ -407,7 +564,7 @@ impl Conflict {
 /// Scan once for a body brace at header depth. Skip blocks that supply a
 /// default, sequence or condition, including bodies of nested control forms.
 /// Only a function can have an empty header. After `in` a sequence must follow.
-/// Decline paired faults, including nested ones.
+/// Decline competing header faults, including nested ones.
 fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
     let bytes = text.as_bytes();
     let mut stack = Vec::new();
@@ -486,6 +643,7 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
                             .iter()
                             .any(|&(p, kind)| bytes[p] == b'(' && kind.is_none()),
                         parent: stack.last().map(|&(p, _)| p),
+                        grandparent: stack.iter().rev().nth(1).map(|&(p, _)| p),
                     });
                 }
                 let Some((open, header)) = frame else {
@@ -535,7 +693,14 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
         // Function and loop headers use main's established body-brace
         // repair. Only the new if-condition repair competes with calls.
         if header.kind == HeaderKind::If {
-            return insertions(text, header.open, header.at, DelimiterKind::Paren, true);
+            return insertions(
+                text,
+                header.open,
+                header.at,
+                DelimiterKind::Paren,
+                true,
+                None,
+            );
         }
         return Some(vec![Repair::Header(header)]);
     }
@@ -548,11 +713,14 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
     if !stack.is_empty() {
         return None;
     }
-    operands(text)
+    let [at] = *operand_sites(text).as_slice() else {
+        return None;
+    };
+    Some(vec![Repair::Operand { at }])
 }
 
-/// Try one placeholder at a single missing operand in a parenthesized or
-/// subscript expression. Ordinary suffix recovery handles free-standing
+/// Find up to two missing operands in parenthesized or subscript
+/// expressions. Ordinary suffix recovery handles free-standing
 /// arithmetic, where either operator could be stray. An assignment arrow
 /// always requires a right-hand side. A semicolon also fixes the end of
 /// an incomplete expression. Both apply outside parentheses and brackets.
@@ -560,7 +728,7 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
 /// A scanner boundary never splits a string, comment or compound operator.
 /// The whitespace scans are disjoint. Each site is an independent fault,
 /// so a second site rules out a clean single edit before any trial parse.
-fn operands(text: &str) -> Option<Vec<Repair>> {
+fn operand_sites(text: &str) -> Vec<usize> {
     let mut choices = Vec::new();
     let mut stack = Vec::new();
     parser_pool::scan_recovery_boundaries(text, |at, byte| {
@@ -573,7 +741,7 @@ fn operands(text: &str) -> Option<Vec<Repair>> {
                 || (matches!(stack.last(), Some(b'(' | b'[')) || byte == b';')
                     && before.ends_with(['+', '-', '*', '/', '^'])
             {
-                choices.push(Repair::Operand { at });
+                choices.push(at);
             }
         }
         match byte {
@@ -584,17 +752,48 @@ fn operands(text: &str) -> Option<Vec<Repair>> {
             _ => {}
         }
     });
-    (choices.len() == 1).then_some(choices)
+    choices
 }
 
-/// Require one observable result across all clean repairs. A clean tree
-/// can still contain juxtaposed expressions on the edit row. Reports on
+/// Handler trials take priority but never displace ordinary recovery on
+/// failure. The final insertion names the original conflict, even when
+/// earlier boundaries belong to nested calls. Rebuild the ordinary set
+/// from that conflict so its commas, edits and trial limit are unchanged.
+/// If even the smaller handler set exceeds the limit, both sets decline.
+pub(super) fn confirm(
+    root: Node,
+    text: &str,
+    tokens: &[usize],
+    targets: &mut Option<(&mut Vec<handlers::AssignmentTarget>, bool)>,
+) -> Option<Vec<Diagnostic>> {
+    let repairs = candidates(root, text, tokens)?;
+    confirm_trials(&repairs, text, tokens, targets).or_else(|| {
+        let Repair::Missing {
+            handler: Some(_),
+            open,
+            at,
+            kind,
+        } = *repairs.last()?
+        else {
+            return None;
+        };
+        let ordinary = insertions(text, open, at, kind, false, None)?;
+        confirm_trials(&ordinary, text, tokens, targets)
+    })
+}
+
+/// Require one observable result across all clean repairs. A handler with
+/// one later assignment gap tests both insertions in the same parse at
+/// each boundary. The gap is fixed before counting candidates, so it
+/// neither multiplies the search nor starts another recovery pass.
+///
+/// A clean tree can contain juxtaposed expressions on an edit row. Reports on
 /// other rows survive if every eligible trial agrees on their original
 /// positions. Even a trial excluded by its edit row must identify the
 /// same opener and repair kind if its delimiters can be verified.
 /// A refused parse or an unverifiable clean edit leaves agreement unknown.
-pub(super) fn confirm(
-    root: Node,
+fn confirm_trials(
+    repairs: &[Repair],
     text: &str,
     tokens: &[usize],
     targets: &mut Option<(&mut Vec<handlers::AssignmentTarget>, bool)>,
@@ -602,17 +801,31 @@ pub(super) fn confirm(
     let data = targets.as_ref().is_some_and(|(_, data)| *data);
     let mut clean = None;
     let mut identity = None;
-    for repair in candidates(root, text, tokens)? {
+    for repair in repairs {
         let edit @ (offset, removed, insert) = repair.edit(text);
         let mut source = text.to_owned();
+        let operand = repair.later_operand();
+        if let Some(site) = operand {
+            source.insert(site, '0');
+        }
         source.replace_range(offset..offset + removed, insert);
         let tree = parser_pool::parse_r(&source).ok()?;
         let trial = tree.root_node();
         if trial.has_error() {
             continue;
         }
-        if matches!(repair, Repair::Operand { .. })
-            && handlers::juxtaposition::has_unreported_no_gap_pair(trial, &source)
+        if matches!(
+            repair,
+            Repair::Operand { .. }
+                | Repair::Extra {
+                    consequence: Some(_),
+                    ..
+                }
+                | Repair::Missing {
+                    handler: Some(_),
+                    ..
+                }
+        ) && handlers::juxtaposition::has_unreported_no_gap_pair(trial, &source)
         {
             return None;
         }
@@ -620,8 +833,12 @@ pub(super) fn confirm(
         let at = position(text, offset);
         // A verified edit can identify a different opener even when
         // juxtaposition or another report on its row rules it out.
-        let excluded = !matches!(&repair, Repair::Header(h) if h.kind != HeaderKind::If)
-            && reports.iter().any(|d| d.range.start.line == at.line);
+        let later = operand.map(|site| (site, position(text, site)));
+        let excluded = !matches!(repair, Repair::Header(h) if h.kind != HeaderKind::If)
+            && reports.iter().any(|d| {
+                d.range.start.line == at.line
+                    || later.is_some_and(|(_, p)| d.range.start.line == p.line)
+            });
         let verified = repair.verify(trial);
         if excluded && verified.is_none() {
             continue;
@@ -639,6 +856,18 @@ pub(super) fn confirm(
         }
         let mut trial_targets = Vec::new();
         handlers::collect_invalid_assignment_targets(trial, &source, data, &mut trial_targets);
+        // Undo the later insertion first, in trial byte coordinates.
+        // Its UTF-16 column is unchanged by the earlier line's edit.
+        if let Some((site, pos)) = later {
+            remap(
+                (site + insert.len(), 0, "0"),
+                pos,
+                trial,
+                &mut reports,
+                &mut trial_targets,
+            )?;
+            reports.push(Repair::Operand { at: site }.diagnostic(text, tokens));
+        }
         remap(edit, at, trial, &mut reports, &mut trial_targets)?;
         reports.insert(0, repair.diagnostic(text, tokens));
         let result = (reports, trial_targets);
