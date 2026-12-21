@@ -575,6 +575,8 @@ When VS Code opens a folder in Restricted Mode, Raven's language server runs non
 
 Raven also keeps its reading inside an untrusted workspace. A `source()` call, source directive, `tar_source()` directory, `import::from()` module, or `box::use()` module whose path leads outside the workspace folders, such as `source("../shared/setup.R")` or a `# raven: cd` above the workspace root, isn't read. Its names don't enter scope, hover, or go-to-definition, and it adds no link between files. A `source()` path or source directive is reported as `unresolved-source-path` with "not read in restricted mode". An outside `box::use()` module is reported as `box-module-not-found` and an outside `import::from()` module as `import-module-not-found`. An outside `tar_source()` directory adds nothing.
 
+This also applies to file and folder links. If a link leads outside the workspace folders, Raven won't read its target. Links within a folder or between two open workspace folders still work.
+
 Path completion doesn't list folders outside the workspace, and Raven doesn't look above the workspace for a Rhino `rhino.yml` or a Shiny app. A folder you remove from the workspace counts as outside from then on. A trusted workspace follows such paths as usual, for example to a monorepo's shared scripts. When no folder is open, nothing counts as outside.
 
 On the command line, use [`raven --untrusted check`](cli.md#untrusted-workspaces) to apply the same restrictions.

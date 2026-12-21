@@ -1501,14 +1501,15 @@ also follows a link only to a file it would read on its own (inside the
 workspace, outside pruned directories, with a collected extension), through
 `workspace_walk::LinkContainment`; CLI config discovery applies the same rule
 to a linked `raven.toml`/`.lintr`, and a restricted `raven graph` leaves out
-the rows whose call site or directive is in a file containment wouldn't admit
-(a module reached through such a link is still read for names). Source
-paths also stay inside a restricted workspace: path resolution
-(`path_resolve::resolve_path_rich`) refuses any `source()`, directive,
-`tar_source()`, or `import::from()` target outside the workspace folders before
-probing it, `box_use::path::resolve_local_module` drops outside bases, and path
-completion, Rhino root discovery, and Shiny application discovery stop at the
-workspace folders. All of them ask `workspace_trust::source_boundary`, which
+the rows whose call site or directive is in a file containment wouldn't admit.
+Source paths must stay inside the workspace folders both as written after
+normalization and after resolving links. `SourceBoundary::contains` checks the
+longest existing ancestor so a missing file under an outside link gets the
+same refusal as an existing file. This covers `source()`, directives,
+`tar_source()`, and `import::from()` through `path_resolve::resolve_path_rich`.
+Box checks its bases and each module component. Path completion, Rhino root
+discovery, and Shiny application discovery stop at the workspace folders.
+All of them ask `workspace_trust::source_boundary`, which
 reads the folders each `WorldState` records in its own
 `WorkspaceFolderRegistration` (`WorldState::register_workspace_folders`) at
 `initialize`, on folder changes, and in the CLI setup. Each caller passes the

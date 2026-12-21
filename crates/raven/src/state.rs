@@ -742,7 +742,7 @@ fn case_correct_open_path_for_workspaces(
 ) -> Option<PathBuf> {
     let base = workspace_base_for_path_in(path, workspace_folders)
         .or_else(|| filesystem_root_base(path))?;
-    crate::cross_file::path_resolve::canonicalize_case_below_unique(&base, path)
+    crate::cross_file::path_resolve::canonicalize_case_below_unique(&base, path, None)
 }
 
 fn symlink_target_open_path_for_workspaces(

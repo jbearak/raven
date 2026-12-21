@@ -71,14 +71,9 @@
 //!   (`workspace_walk::admits_config_file`). The
 //!   language server doesn't set this; its config warnings go to its log.
 //!
-//! A file that `source()`, `# raven: source`, `import::from()`, or
-//! `box::use()` reaches through a link is still read when its path lies
-//! inside the workspace (see below): only the names it defines reach another
-//! file's diagnostics, never its text. `raven graph` leaves out the rows
-//! whose call site or directive is in a file `admit_named` would refuse, so a
-//! path an outside module spells isn't printed (`cli::graph::Quotable`); a
-//! `# raven: cd` in such a file still reaches the resolved paths of a
-//! workspace file that names it with `# raven: sourced-by`. A
+//! A link that stays inside the workspace can still lead to a file the walk
+//! skips. `raven graph` omits rows whose call site or directive is in a file
+//! `admit_named` would refuse (`cli::graph::Quotable`). A
 //! named path is admitted as spelled, before `raven parse` collapses its
 //! `..`. Trusted walks follow every link, as monorepo layouts need.
 //!
@@ -91,18 +86,18 @@
 //! - Path resolution (`path_resolve::resolve_path_rich`, through
 //!   `PathContext::source_boundary`) for `source()`, forward and backward
 //!   directives, `tar_source()`, and `import::from()`: a target outside is
-//!   never probed or returned. `source()` paths and directives report it as
+//!   never read or returned. `source()` paths and directives report it as
 //!   `unresolved-source-path` ("not read in restricted mode"); an
 //!   `import::from()` module is `import-module-not-found`, and a
 //!   `tar_source()` directory adds nothing.
 //! - `box::use()` (`box_use::path::resolve_local_module`): an outside base
-//!   is skipped unless the spec names a workspace folder below it; the import
-//!   is `box-module-not-found`. Rhino root discovery
+//!   is skipped unless the spec names a workspace folder below it. An outside
+//!   module component also yields `box-module-not-found`. Rhino root discovery
 //!   (`box_use::path::rhino_root`) stops at the workspace folder, and no
 //!   outside box search root is watched (`Backend::refresh_box_path_watches`).
 //! - Shiny application discovery (`cross_file::shiny`,
-//!   `candidate_application_root`) ignores an application root outside, such
-//!   as the parent of a workspace folder named `R`.
+//!   `candidate_application_root`) ignores outside roots, such as the parent
+//!   of a workspace folder named `R`, and outside entry files and helpers.
 //! - Path completion (`file_path_intellisense`,
 //!   `resolve_completion_base_directories`) drops an outside directory before
 //!   listing it.
@@ -113,8 +108,11 @@
 //!   library paths (`WorldState::restricted_read_refused`). A closed file
 //!   keeps what it resolved before a folder was removed.
 //!
-//! The boundary is decided on the normalized path before any filesystem
-//! probe. Without a workspace folder there is none. Each `WorldState` (a
+//! The normalized path must be inside a workspace folder before any probe.
+//! For `source()`, directives, `tar_source()`, `import::from()`, and `box::use()`,
+//! the real location must also be inside a workspace folder. Links within
+//! or between folders work. Links outside are refused like other outside paths.
+//! Without a workspace folder there is no boundary. Each `WorldState` (a
 //! server or a CLI run) records its folders and trust in a
 //! `WorkspaceFolderRegistration` through
 //! `WorldState::register_workspace_folders`, at `initialize`, on
@@ -265,13 +263,16 @@ fn folder_paths<'a>(
 
 /// Whether an owner with `trust` and `folders` must not read the closed file
 /// `path` on demand: the owner is restricted and has a folder, and `path`
-/// lies in none of its folders and in no library path in `lib_paths`.
+/// lies in none of its folders (as written and after resolving links, see
+/// [`SourceBoundary::contains`]) and in no library path in `lib_paths`.
 ///
 /// Path resolution already refuses such targets, but a closed file keeps the
 /// URIs it resolved before a folder was removed (`tar_source()` members,
 /// `box::use()` modules), and on-demand loaders read those URIs as stored.
 /// The library paths stay readable because a `source(system.file())` target
-/// lies there.
+/// lies there. They are tested as written: Restricted Mode never lets the
+/// workspace choose a library path, and a library may hold packages that are
+/// links into a store elsewhere (Nix, Guix).
 pub(crate) fn restricted_read_refused(
     trust: WorkspaceTrust,
     folders: &[tower_lsp::lsp_types::Url],
@@ -283,24 +284,170 @@ pub(crate) fn restricted_read_refused(
     }
     let folders = folder_paths(folders);
     !folders.is_empty()
-        && !SourceBoundary(folders).contains(path)
-        && !SourceBoundary(lib_paths.to_vec()).contains(path)
+        && !SourceBoundary::new(folders).contains(path)
+        && !lexically_inside(lib_paths, path)
+}
+
+/// Whether `path`, as written, lies in one of `folders`. A path with a `..`
+/// component is never inside: resolve it first.
+fn lexically_inside(folders: &[std::path::PathBuf], path: &std::path::Path) -> bool {
+    !path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+        && folders.iter().any(|folder| path.starts_with(folder))
 }
 
 /// The folders a source target must stay inside, for a context whose
 /// Restricted Mode confinement applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SourceBoundary(Vec<std::path::PathBuf>);
+pub(crate) struct SourceBoundary {
+    folders: Vec<std::path::PathBuf>,
+    canonical_folders: Vec<std::path::PathBuf>,
+}
 
 impl SourceBoundary {
-    /// Whether `path` lies inside one of the folders. A lexical test, so a
-    /// path with a `..` component is never inside: resolve it first.
-    pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
-        !path
-            .components()
-            .any(|component| component == std::path::Component::ParentDir)
-            && self.0.iter().any(|folder| path.starts_with(folder))
+    fn new(folders: Vec<std::path::PathBuf>) -> Self {
+        let canonical_folders = folders
+            .iter()
+            .map(|folder| folder.canonicalize().unwrap_or_else(|_| folder.clone()))
+            .collect();
+        Self {
+            folders,
+            canonical_folders,
+        }
     }
+
+    /// Both the normalized path and its real location must lie in a folder,
+    /// though a link can cross between folders. Reject unresolved `..` before
+    /// touching disk. Check the longest existing ancestor so a missing name
+    /// below a link out of the workspace gets the same refusal as an existing
+    /// one. A dangling link is judged by where it points, so creating its
+    /// target doesn't change the answer: an internal link to a file not yet
+    /// written stays inside (and watchable), and one pointing out is refused
+    /// whether or not its target exists. A target this can't place (a `..`
+    /// after a dangling link, see `resolve_link_target`) is refused until it
+    /// resolves. Any other lookup error, such as a link loop, cannot prove
+    /// containment.
+    pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
+        lexically_inside(&self.folders, path) && self.real_location_inside(path)
+    }
+
+    /// Whether the real location of `path`'s longest existing ancestor lies
+    /// in a canonical folder, following dangling links through their targets.
+    fn real_location_inside(&self, path: &std::path::Path) -> bool {
+        use std::io::ErrorKind;
+        // About the kernel's own limit on links in one lookup.
+        const MAX_DANGLING_LINKS: usize = 40;
+
+        let mut path = path.to_path_buf();
+        'links: for _ in 0..=MAX_DANGLING_LINKS {
+            // Names below the current ancestor, innermost first.
+            let mut missing = Vec::new();
+            let mut current = path.as_path();
+            loop {
+                match current.canonicalize() {
+                    Ok(real) => {
+                        return self
+                            .canonical_folders
+                            .iter()
+                            .any(|folder| real.starts_with(folder));
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return false,
+                }
+                match current.symlink_metadata() {
+                    // A genuinely absent name: its parent decides.
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        let (Some(parent), Some(name)) = (current.parent(), current.file_name())
+                        else {
+                            return false;
+                        };
+                        missing.push(name.to_os_string());
+                        current = parent;
+                    }
+                    // A dangling link: continue from where it points.
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        let (Ok(target), Some(parent)) =
+                            (std::fs::read_link(current), current.parent())
+                        else {
+                            return false;
+                        };
+                        let Some(mut next) = resolve_link_target(parent, &target) else {
+                            return false;
+                        };
+                        for name in missing.iter().rev() {
+                            next.push(name);
+                        }
+                        path = next;
+                        continue 'links;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Where a link in `parent` whose target is `target` points, resolving each
+/// existing component (links included) before a later `..` applies to it, as
+/// the OS does. A `..` after a missing name pops it, which is where it will
+/// lead once that name exists as a plain directory (not a link). `None` when
+/// a `..` follows a link that doesn't resolve or any other lookup error,
+/// since no lexical answer is sure to match. A rooted
+/// target keeps its drive or UNC prefix (Windows), or the link's own when it
+/// has none; a drive-relative target such as `D:x` is refused, since it
+/// depends on a per-drive working directory.
+fn resolve_link_target(
+    parent: &std::path::Path,
+    target: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+
+    let mut current = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    let mut components = target.components().peekable();
+    if let Some(Component::Prefix(prefix)) = components.peek().copied() {
+        if !target.has_root() {
+            return None;
+        }
+        current = PathBuf::from(prefix.as_os_str());
+        components.next();
+    }
+    for component in components {
+        match component {
+            Component::Prefix(_) => return None,
+            Component::RootDir => {
+                let mut rooted = match current.components().next() {
+                    Some(Component::Prefix(prefix)) => PathBuf::from(prefix.as_os_str()),
+                    _ => PathBuf::new(),
+                };
+                rooted.push(component.as_os_str());
+                current = rooted;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                match current.canonicalize() {
+                    Ok(real) => current = real,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && current
+                                .symlink_metadata()
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+                    Err(_) => return None,
+                }
+                current.pop();
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                if let Ok(real) = current.canonicalize() {
+                    current = real;
+                }
+            }
+        }
+    }
+    Some(current)
 }
 
 /// The boundary for resolving source targets from `file` against
@@ -338,7 +485,8 @@ pub(crate) fn source_boundary(
         .filter(|entry| entry.restricted)
         .flat_map(|entry| entry.folders.iter().cloned())
         .collect();
-    (!folders.is_empty()).then_some(SourceBoundary(folders))
+    drop(registry);
+    (!folders.is_empty()).then(|| SourceBoundary::new(folders))
 }
 
 /// [`source_boundary`] for a resolver handed the importing file and the
@@ -440,12 +588,133 @@ mod tests {
         tower_lsp::lsp_types::Url::from_file_path(path).unwrap()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn source_boundary_checks_link_targets_in_all_workspace_folders() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let tree = tempfile::tempdir().unwrap();
+        let ws = tree.path().join("ws");
+        let ext = tree.path().join("ext");
+        let opened = tree.path().join("opened");
+        fs::create_dir_all(ws.join("real")).unwrap();
+        fs::create_dir(&ext).unwrap();
+        fs::write(ext.join("helper.R"), "").unwrap();
+        fs::write(ws.join("real/local.R"), "").unwrap();
+        symlink("../ext", ws.join("linked")).unwrap();
+        symlink("../ext/helper.R", ws.join("file.R")).unwrap();
+        symlink("../ext/missing.R", ws.join("dangling.R")).unwrap();
+        symlink("real", ws.join("alias")).unwrap();
+        symlink("ws", &opened).unwrap();
+
+        let registration = WorkspaceFolderRegistration::new();
+        registration.replace(WorkspaceTrust::Restricted, [&url(&ws)]);
+        let boundary = source_boundary(Some(&ws), None).unwrap();
+        assert!(!boundary.contains(&ws.join("linked/helper.R")));
+        assert!(!boundary.contains(&ws.join("linked/missing.R")));
+        assert!(!boundary.contains(&ws.join("file.R")));
+        assert!(!boundary.contains(&ws.join("dangling.R")));
+        // A dangling link is judged by its target: inside stays inside (so a
+        // file not yet written remains watchable), and a chain that ends
+        // outside is refused before and after its target exists.
+        symlink("real/later.R", ws.join("pending.R")).unwrap();
+        symlink("dangling.R", ws.join("chain.R")).unwrap();
+        assert!(boundary.contains(&ws.join("pending.R")));
+        assert!(!boundary.contains(&ws.join("chain.R")));
+        fs::write(ext.join("missing.R"), "").unwrap();
+        assert!(!boundary.contains(&ws.join("chain.R")));
+        fs::remove_file(ext.join("missing.R")).unwrap();
+        // A `..` after a link in the target applies to the link's target.
+        fs::create_dir_all(ws.join("real/nested")).unwrap();
+        fs::create_dir_all(ws.join("real/generated")).unwrap();
+        fs::write(ws.join("generated"), "").unwrap();
+        symlink("real/nested", ws.join("nested-alias")).unwrap();
+        symlink("nested-alias/../generated/later.R", ws.join("climb.R")).unwrap();
+        assert!(boundary.contains(&ws.join("climb.R")));
+        fs::write(ws.join("real/generated/later.R"), "").unwrap();
+        assert!(boundary.contains(&ws.join("climb.R")));
+        // And a `..` after a link out stays outside, even when the same name
+        // exists inside the workspace.
+        fs::create_dir(ext.join("d")).unwrap();
+        fs::write(ws.join("later.R"), "").unwrap();
+        symlink(ext.join("d"), ws.join("out-dir")).unwrap();
+        symlink("out-dir/../later.R", ws.join("escape.R")).unwrap();
+        assert!(!boundary.contains(&ws.join("escape.R")));
+        fs::write(ext.join("later.R"), "").unwrap();
+        assert!(!boundary.contains(&ws.join("escape.R")));
+        symlink("loop-b.R", ws.join("loop-a.R")).unwrap();
+        symlink("loop-a.R", ws.join("loop-b.R")).unwrap();
+        assert!(!boundary.contains(&ws.join("loop-a.R")));
+        assert!(boundary.contains(&ws.join("alias/local.R")));
+        assert!(boundary.contains(&ws.join("alias/missing.R")));
+
+        // A library may hold a package that links into a store elsewhere, as
+        // Nix and Guix profiles do; the workspace never chooses the library.
+        let library = tree.path().join("library");
+        fs::create_dir_all(ext.join("store/pkg")).unwrap();
+        fs::write(ext.join("store/pkg/x.R"), "").unwrap();
+        fs::create_dir(&library).unwrap();
+        symlink(ext.join("store/pkg"), library.join("pkg")).unwrap();
+        assert!(!restricted_read_refused(
+            WorkspaceTrust::Restricted,
+            &[url(&ws)],
+            std::slice::from_ref(&library),
+            &library.join("pkg/x.R"),
+        ));
+
+        // A library root can itself be a symlink, as with Homebrew R.
+        assert!(!restricted_read_refused(
+            WorkspaceTrust::Restricted,
+            &[url(&ext)],
+            std::slice::from_ref(&opened),
+            &opened.join("real/local.R"),
+        ));
+
+        registration.replace(WorkspaceTrust::Restricted, [&url(&opened), &url(&ext)]);
+        let boundary = source_boundary(Some(&opened), None).unwrap();
+        assert!(boundary.contains(&opened.join("real/local.R")));
+        assert!(boundary.contains(&opened.join("linked/helper.R")));
+        assert!(!boundary.contains(&ws.join("real/local.R")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_target_absolute_path_replaces_the_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_link_target(parent.path(), std::path::Path::new("/raven-missing/x.R")),
+            Some(std::path::PathBuf::from("/raven-missing/x.R"))
+        );
+    }
+
+    /// A rooted Windows target keeps its drive, or the link's drive when it
+    /// names none, and a drive-relative target is refused.
+    #[cfg(windows)]
+    #[test]
+    fn link_target_keeps_drive_prefix() {
+        use std::path::{Path, PathBuf};
+
+        let parent = Path::new(r"Q:\raven-missing\ws");
+        assert_eq!(
+            resolve_link_target(parent, Path::new(r"R:\ws\later.R")),
+            Some(PathBuf::from(r"R:\ws\later.R"))
+        );
+        assert_eq!(
+            resolve_link_target(parent, Path::new(r"\ws\later.R")),
+            Some(PathBuf::from(r"Q:\ws\later.R"))
+        );
+        assert_eq!(resolve_link_target(parent, Path::new(r"R:later.R")), None);
+    }
+
     /// A registration replaces its own folders: a folder it no longer lists
     /// is outside, and dropping it lifts its boundary.
     #[test]
     fn a_registration_replaces_its_folders_and_drops_them() {
         let tree = tempfile::tempdir().unwrap();
         let (a, b) = (tree.path().join("a"), tree.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
         let file = a.join("main.R");
         let registration = WorkspaceFolderRegistration::new();
         registration.replace(WorkspaceTrust::Restricted, [&url(&a), &url(&b)]);

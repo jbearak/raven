@@ -459,6 +459,9 @@ jobs:
       - name: Windows path display tests
         run: cargo test -p raven --features test-support --lib 'cli::graph::tests::verbatim_root'
 
+      - name: Restricted Mode link target resolution
+        run: cargo test -p raven --features test-support --lib 'workspace_trust::tests::link_target_keeps_drive_prefix'
+
       - name: Windows package output path and curl tests
         run: >-
           cargo test -p raven --features test-support --lib --

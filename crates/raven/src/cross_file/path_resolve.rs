@@ -203,7 +203,7 @@ impl PathContext {
     /// A trusted owner, or a file in no registered folder with no registered
     /// root, is not confined.
     ///
-    /// A confined resolution never reads, probes, or selects a target
+    /// A confined resolution never reads or selects a target
     /// outside the boundary, so a repository cannot use `source("../x.R")`
     /// (or a `# raven: cd` above its root) to pull an outside file into
     /// scope, hover, or definition. One step may still list an outside
@@ -726,8 +726,8 @@ fn case_mismatch_if_corrected(
 ///
 /// This is the single choke point for Restricted Mode's source containment,
 /// in both directions: a context [`PathContext::confined_to_workspace`]
-/// skips every candidate outside the workspace folders before probing it, and
-/// a typed path that normalizes outside comes back with `path: None` and
+/// skips every candidate outside the workspace folders, including links out.
+/// A typed path that leads outside comes back with `path: None` and
 /// `outside_restricted_workspace` set. Every forward consumer (dependency
 /// graph, scope, missing-file diagnostics, go-to-definition, completion,
 /// `tar_source()`, `import::from()`) and every backward-directive parent read
@@ -751,18 +751,15 @@ fn resolve_path_with_probe(
         return ResolveOutcome::unresolved(None);
     }
 
-    // Restricted Mode: a candidate outside the workspace folders is neither
-    // probed nor selected, and if the typed path lands there, it is reported
-    // as refused rather than returned. Decided on the normalized path, so
-    // the outcome is the same whether or not the outside file exists.
+    // Restricted Mode rejects paths outside the workspace folders, including
+    // links out, before the existence probe used to select a candidate.
     let boundary = context.source_boundary();
     let allowed = |candidate: &Path| {
         boundary
             .as_ref()
             .is_none_or(|boundary| boundary.contains(candidate))
     };
-    // Case correction only rewrites spelling below an allowed prefix, so a
-    // corrected path stays inside; recheck it anyway before returning it.
+    // A spelling correction can select a link, so check the corrected path too.
     let accept = |corrected: PathBuf, mismatch| {
         if allowed(&corrected) {
             ResolveOutcome::resolved(corrected, mismatch)
@@ -806,7 +803,9 @@ fn resolve_path_with_probe(
             // fallback; it is the case-leniency that now applies to backward
             // directives too.
             Some(canonical) => {
-                if let Some(corrected) = resolve_single_ci_match(workspace_root, &canonical) {
+                if let Some(corrected) =
+                    resolve_single_ci_match(workspace_root, &canonical, boundary.as_ref())
+                {
                     accept(corrected, Some(CaseMismatchRegime::CaseSensitiveFs))
                 } else {
                     // Return the lexical path for missing-file diagnostics.
@@ -916,7 +915,7 @@ fn resolve_path_with_probe(
     // path), never an alternate resolution base.
     if canonical_allowed
         && let Some(prefix) = scan_prefix
-        && let Some(corrected) = resolve_single_ci_match(prefix, &canonical)
+        && let Some(corrected) = resolve_single_ci_match(prefix, &canonical, boundary.as_ref())
     {
         return accept(corrected, Some(CaseMismatchRegime::CaseSensitiveFs));
     }
@@ -925,7 +924,8 @@ fn resolve_path_with_probe(
     // This comes after every exact candidate, preserving exact-wins ordering,
     // but before the workspace CI fallback to retain the base priority above.
     if let Some((file_dir, fallback_canonical)) = implicit_file_dir_candidate
-        && let Some(corrected) = resolve_single_ci_match(&file_dir, &fallback_canonical)
+        && let Some(corrected) =
+            resolve_single_ci_match(&file_dir, &fallback_canonical, boundary.as_ref())
     {
         return accept(corrected, Some(CaseMismatchRegime::CaseSensitiveFs));
     }
@@ -935,7 +935,8 @@ fn resolve_path_with_probe(
         let workspace_resolved = workspace_root.join(path);
         if let Some(workspace_canonical) = normalize_path(&workspace_resolved)
             && allowed(&workspace_canonical)
-            && let Some(corrected) = resolve_single_ci_match(workspace_root, &workspace_canonical)
+            && let Some(corrected) =
+                resolve_single_ci_match(workspace_root, &workspace_canonical, boundary.as_ref())
         {
             return accept(corrected, Some(CaseMismatchRegime::CaseSensitiveFs));
         }
@@ -956,8 +957,12 @@ fn resolve_path_with_probe(
 /// match (both `templates.R` and `templates.r` present) so no arbitrary entry
 /// is silently chosen. Returns `None` when ambiguous, genuinely absent, or when
 /// nothing below `base` needed case-correction (a real typo).
-fn resolve_single_ci_match(base: &Path, full: &Path) -> Option<PathBuf> {
-    let corrected = canonicalize_case_below_unique(base, full)?;
+fn resolve_single_ci_match(
+    base: &Path,
+    full: &Path,
+    boundary: Option<&crate::workspace_trust::SourceBoundary>,
+) -> Option<PathBuf> {
+    let corrected = canonicalize_case_below_unique(base, full, boundary)?;
     // Only a *case* difference counts; an identical result that doesn't exist is
     // a genuine missing file, not a case mismatch.
     (corrected != full && corrected.exists()).then_some(corrected)
@@ -967,7 +972,11 @@ fn resolve_single_ci_match(base: &Path, full: &Path) -> Option<PathBuf> {
 /// `base` must resolve to an exact entry or to exactly one case-insensitive
 /// match (via [`real_entry_name_unique`]). Returns `None` if any component has
 /// no match or 2+ case-insensitive matches. Issue #530.
-pub(crate) fn canonicalize_case_below_unique(base: &Path, full: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_case_below_unique(
+    base: &Path,
+    full: &Path,
+    boundary: Option<&crate::workspace_trust::SourceBoundary>,
+) -> Option<PathBuf> {
     let suffix = full.strip_prefix(base).ok()?;
     let mut result = base.to_path_buf();
     for component in suffix.components() {
@@ -975,6 +984,12 @@ pub(crate) fn canonicalize_case_below_unique(base: &Path, full: &Path) -> Option
             std::path::Component::Normal(name) => {
                 let real = real_entry_name_unique(&result, name)?;
                 result.push(real);
+                // After a correction the original path check no longer covers
+                // this prefix. Stop before listing a link's outside directory,
+                // whether or not the rest of the path exists there.
+                if boundary.is_some_and(|b| !full.starts_with(&result) && !b.contains(&result)) {
+                    return None;
+                }
             }
             // Suffix is relative and normalized; non-Normal components are not
             // expected, but pass them through defensively.
@@ -2260,6 +2275,7 @@ mod tests {
     fn restricted_workspace_never_probes_or_returns_outside_targets() {
         let tree = tempfile::tempdir().unwrap();
         let root = tree.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
         let restricted = Url::from_file_path(&root).unwrap();
         let registration = crate::workspace_trust::WorkspaceFolderRegistration::new();
         registration.replace(
