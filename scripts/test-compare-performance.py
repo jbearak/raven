@@ -29,9 +29,21 @@ def paired(ratios, spread=0.01):
 
 class ComparisonTests(unittest.TestCase):
     def test_reproducible_regression_fails(self):
-        comparison = PERF.compare(paired([1.08, 1.09, 1.08]), 5)
+        comparison = PERF.compare(paired([1.15, 1.20, 1.18]), 10)
         self.assertEqual(comparison["regressions"], ["scope"])
-        self.assertAlmostEqual(comparison["rows"][0]["change_percent"], 8)
+        self.assertAlmostEqual(comparison["rows"][0]["change_percent"], 18)
+
+    def test_layout_noise_passes_even_with_tight_bounds(self):
+        results = paired([1.012, 1.066, 1.15], spread=0.001)
+        # The median clears the old 5% threshold, but the first pair does not.
+        for threshold in (5, 10):
+            with self.subTest(threshold=threshold):
+                comparison = PERF.compare(results, threshold)
+                self.assertEqual(comparison["regressions"], [])
+                self.assertAlmostEqual(comparison["rows"][0]["change_percent"], 6.6)
+
+    def test_one_pair_at_threshold_passes(self):
+        self.assertEqual(PERF.compare(paired([1.10, 1.15, 1.18]), 10)["regressions"], [])
 
     def test_small_change_improvement_and_one_noisy_pair_pass(self):
         for ratios in ([1.01, 1.02, 1.01], [0.9, 0.9, 0.9], [1.08, 0.99, 1.08]):
@@ -86,8 +98,8 @@ class RunnerTests(unittest.TestCase):
             executable = root / "binary"
             executable.write_bytes(b"test executable")
             for label, measurements, expected in (
-                ("clean", paired([1.01] * 3), 0),
-                ("regression", paired([1.08] * 3), 1),
+                ("clean", paired([1.08] * 3), 0),
+                ("regression", paired([1.15] * 3), 1),
                 ("broken", ValueError("No measurements"), 1),
             ):
                 output = root / label

@@ -85,7 +85,7 @@ jobs:
         run: |
           python3 scripts/compare-performance.py \
             --base .perf-base --candidate . \
-            --output "${{ runner.temp }}/raven-performance" --threshold 5
+            --output "${{ runner.temp }}/raven-performance" --threshold 10
 
       - name: Publish benchmark summary
         if: always()

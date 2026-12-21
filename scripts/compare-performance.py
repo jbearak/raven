@@ -159,7 +159,7 @@ def compare(results, threshold):
         ratios = [c["mean"] / b["mean"] for b, c in zip(base, candidate)]
         lower_ratios = [c["lower"] / b["upper"] for b, c in zip(base, candidate)]
         median_ratio = statistics.median(ratios)
-        regression = median_ratio > 1 + threshold / 100 and min(lower_ratios) > 1
+        regression = min(ratios) > 1 + threshold / 100 and min(lower_ratios) > 1
         rows.append({
             "name": name, "base_ns": statistics.median(b["mean"] for b in base),
             "candidate_ns": statistics.median(c["mean"] for c in candidate),
@@ -179,8 +179,9 @@ def report(comparison, metadata):
              f"Base `{metadata['revisions']['base']}` → candidate `{metadata['revisions']['candidate']}`.", "",
              "Both revisions were built with the same Rust toolchain and measured on this runner.",
              "Three paired runs reverse order in the middle pair. No cached measurements are used.", "",
-             f"The gate fails for a median slowdown above {comparison['threshold_percent']:g}% when "
-             "candidate lower / base upper 95% confidence bounds exceed 1 in every pair.",
+             "The gate flags a regression only when both conditions hold in all three pairs. "
+             f"The mean slowdown must exceed {comparison['threshold_percent']:g}%, and the candidate's "
+             "lower 95% confidence bound must exceed the base's upper bound.",
              "This is a conservative repeatability check, not a combined statistical confidence level.", "",
              "| Benchmark | Base µs | Candidate µs | Paired changes | Median change | Gate |",
              "|---|---:|---:|---|---:|---|"]
@@ -208,7 +209,7 @@ def main():
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New output directory")
-    parser.add_argument("--threshold", type=float, default=5)
+    parser.add_argument("--threshold", type=float, default=10)
     args = parser.parse_args()
     if not math.isfinite(args.threshold) or args.threshold <= 0:
         parser.error("--threshold must be a finite positive percentage")

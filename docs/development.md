@@ -125,11 +125,15 @@ and production graph/streaming queries, deep graph scopes, and streaming sweeps
 at depths 1 and 5. Each invocation requests a 1-second warmup, 2-second measurement, and
 20 samples; benchmark groups can override the sample count.
 
-The check fails when a benchmark's median paired slowdown exceeds 5% and, in
-all three pairs, the candidate's lower 95% mean-estimate bound exceeds the base's
-upper bound. This repeatability rule catches persistent costs while rejecting a
-single noisy repeat; it does not establish a combined confidence level. Reports
-show every paired change, including noisy results that do not fail the gate.
+The gate flags a regression only if both conditions hold in all three pairs.
+The candidate's mean runtime must exceed the base's by more than 10%, and the
+candidate's lower 95% confidence bound for the mean must exceed the base's upper
+bound. Each revision reuses one binary per suite, so code layout changes can
+repeatedly slow down unchanged code. The threshold reduces these false alarms
+but misses real slowdowns of 10% or less in any one pair, even when the median
+exceeds 10%. Reports show each paired change and the median. The paired runs
+do not establish a combined confidence level.
+
 Missing/invalid measurements and benchmark-set drift between repeats fail the
 job. Added or removed benchmarks are listed explicitly and do not suppress
 comparisons of common benchmarks. The `performance-comparison` artifact retains
@@ -145,7 +149,7 @@ python3 scripts/compare-performance.py --base /path/to/base \
 ```
 
 Use Python 3.11 or later and install the candidate's pinned Rust toolchain first.
-`--threshold` changes the local slowdown limit; CI fixes it at 5%. Inspect the
+`--threshold` changes the local slowdown limit. CI fixes it at 10%. Inspect the
 paired results and controls before attributing changes to code. A green job
 alone is insufficient when the report identifies noisy measurements.
 
