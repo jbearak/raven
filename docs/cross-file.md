@@ -415,7 +415,7 @@ Raven requires all of these:
 
 In a testthat `helper*.R` or `setup*.R` file, the batch's definitions reach the test files too, as described in [Package development](r-package-dev.md#helper-and-setup-files-teststestthathelperr-setupr). That works in a project that isn't a package. A `.Rprofile` that sources a directory this way contributes the batch to [its startup prelude](rprofile.md).
 
-Project-excluded files don't take part. If a matching entry is a directory, a directory entry or matching file can't be read, or there are more than 256 matches, Raven drops the whole batch. The `raven check` text footer explains why, and the editor warns once per session, except for a batch in a startup file such as `.Rprofile`, which appears only in the debug log. Check that each match is a readable script and narrow the directory if needed. Missing and empty directories stay watched, so creating a file there later updates the analysis.
+Project-excluded files don't take part. If a matching entry is a directory, a directory entry or matching file can't be read, or there are more than 256 matches, Raven drops the whole batch. The `raven check` text footer explains why, and the editor warns once per session. A batch in a startup file such as `.Rprofile` appears only in the debug log. A batch in a testthat helper or setup file is noted only when that file is checked or open too, as with `raven check tests`, because test files see it through the test preamble rather than a `source()` call. Check that each match is a readable script and narrow the directory if needed. Missing and empty directories stay watched, so creating a file there later updates the analysis.
 
 </details>
 
