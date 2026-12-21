@@ -126,14 +126,14 @@ impl std::error::Error for BoxResolveError {}
 ///
 /// For an importing file in a restricted workspace (found from
 /// `workspace_root`, the owning server's first folder, or else from the file),
-/// nothing outside the workspace folders is probed (see
+/// no module outside the workspace folders is returned (see
 /// [`crate::workspace_trust`]). A base
 /// inside them is used as is. A base outside them (`../` above the root, or a
 /// search root elsewhere) is used only when the spec's leading components
 /// name a workspace folder below it, as `box::use(../B/mod)` names sibling
 /// folder `B`; matching then starts at that folder, so the outside base is
-/// never listed. Module components are plain directory entry names, so they
-/// cannot climb out of an allowed base.
+/// never listed. Check each matched component too, since even a plain entry
+/// name can be a link out of an allowed base.
 pub fn resolve_local_module(
     importing_uri: &Url,
     spec: &BoxSpec,
@@ -154,7 +154,7 @@ pub fn resolve_local_module(
     let mut mismatch = None;
     let mut searched = Vec::new();
     for (base, components) in bases {
-        match resolve_at_base(&base, components) {
+        match resolve_at_base(&base, components, boundary.as_ref()) {
             Ok(resolved) => return Ok(resolved),
             Err(error @ BoxResolveError::CaseMismatch { .. }) => {
                 if mismatch.is_none() {
@@ -225,7 +225,11 @@ fn module_bases<'a>(
     }
 }
 
-fn resolve_at_base(base: &Path, components: &[String]) -> Result<ResolvedModule, BoxResolveError> {
+fn resolve_at_base(
+    base: &Path,
+    components: &[String],
+    boundary: Option<&crate::workspace_trust::SourceBoundary>,
+) -> Result<ResolvedModule, BoxResolveError> {
     let Some((name, dirs)) = components.split_last() else {
         // classify_module never produces an empty component list, but fail
         // conservatively rather than panic if that invariant is ever violated.
@@ -235,7 +239,7 @@ fn resolve_at_base(base: &Path, components: &[String]) -> Result<ResolvedModule,
 
     // Pass 1: an exact (case-sensitive) match, honouring candidate order.
     for (parts, kind) in &candidates {
-        if let SuffixResolution::Exact(path) = resolve_suffix(base, parts)
+        if let SuffixResolution::Exact(path) = resolve_suffix(base, parts, boundary)
             && let Ok(uri) = Url::from_file_path(&path)
         {
             return Ok(ResolvedModule { uri, kind: *kind });
@@ -245,7 +249,7 @@ fn resolve_at_base(base: &Path, components: &[String]) -> Result<ResolvedModule,
     // Pass 2: a case-only mismatch — a real error to diagnose, not a match. The
     // first candidate that exists case-insensitively wins the report.
     for (parts, _) in &candidates {
-        if let SuffixResolution::Folded(found) = resolve_suffix(base, parts) {
+        if let SuffixResolution::Folded(found) = resolve_suffix(base, parts, boundary) {
             return Err(BoxResolveError::CaseMismatch {
                 expected: join_parts(base, parts),
                 found,
@@ -446,7 +450,11 @@ enum SuffixResolution {
 
 /// Walk `parts` below `base`, matching each component case-exactly where
 /// possible and folding a single case-insensitive match otherwise.
-fn resolve_suffix(base: &Path, parts: &[String]) -> SuffixResolution {
+fn resolve_suffix(
+    base: &Path,
+    parts: &[String],
+    boundary: Option<&crate::workspace_trust::SourceBoundary>,
+) -> SuffixResolution {
     let mut cur = base.to_path_buf();
     let mut folded = false;
     for part in parts {
@@ -457,6 +465,9 @@ fn resolve_suffix(base: &Path, parts: &[String]) -> SuffixResolution {
                 cur.push(real);
             }
             ComponentMatch::None => return SuffixResolution::Missing,
+        }
+        if boundary.is_some_and(|boundary| !boundary.contains(&cur)) {
+            return SuffixResolution::Missing;
         }
     }
     // The terminal candidate must be a regular file. A directory named like

@@ -953,8 +953,14 @@ fn expand_request(
                 .or(context.workspace_root.as_deref())
                 .or_else(|| context.file_path.parent())
                 .unwrap_or(&path);
+            // The resolved directory is inside, but a link below it may lead out.
+            let boundary = context.source_boundary();
             let Ok(entries) = crate::workspace_walk::try_walk_counted(workspace, &path, |entry| {
-                entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+                entry.depth() == 0
+                    || (!entry.file_name().to_string_lossy().starts_with('.')
+                        && boundary.as_ref().is_none_or(|boundary| {
+                            !entry.path_is_symlink() || boundary.contains(entry.path())
+                        }))
             }) else {
                 continue;
             };

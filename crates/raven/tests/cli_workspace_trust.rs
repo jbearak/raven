@@ -732,8 +732,7 @@ fn untrusted_note_names_links_to_pruned_and_ancestor_directories() {
 /// An `import::from()` module outside the workspace, reached by a relative
 /// path, an absolute path, or a committed link, has its own `source()` calls
 /// as its text: `raven graph` must not print their paths in either format.
-/// A restricted run reads the linked module to resolve names and doesn't read
-/// the relative one at all.
+/// A restricted run refuses all three paths.
 #[test]
 fn untrusted_graph_leaves_out_what_an_outside_module_sources() {
     use std::os::unix::fs::symlink;
@@ -777,9 +776,7 @@ fn untrusted_graph_leaves_out_what_an_outside_module_sources() {
                 "{args:?} leaked {marker}:\n{stdout}\n{stderr}"
             );
         }
-        // The workspace's own import edge through the link stays; the
-        // relative path leads outside, so it is not read.
-        assert!(stdout.contains("linked.R"), "{args:?}: {stdout}");
+        assert!(!stdout.contains("linked.R"), "{args:?}: {stdout}");
         assert!(!stdout.contains("relative.R"), "{args:?}: {stdout}");
     }
     // The fixture is meaningful: a trusted graph prints each module's calls.
@@ -845,6 +842,83 @@ fn untrusted_runs_do_not_read_sources_outside_the_workspace() {
     let graph = run_in_outside_source_workspace(&["--untrusted", "graph"]);
     assert!(!graph.contains("-> "), "{graph}");
     assert!(graph.contains("0 edge(s), 1 dropped"), "{graph}");
+}
+
+fn linked_source_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::fs::symlink;
+
+    let tree = tempfile::tempdir().unwrap();
+    let ws = tree.path().join("ws");
+    let ext = tree.path().join("ext");
+    fs::create_dir(&ws).unwrap();
+    fs::create_dir(&ext).unwrap();
+    fs::write(ext.join("helper.R"), "helper_fn <- function() 1\n").unwrap();
+    symlink("../ext", ws.join("linked")).unwrap();
+    (tree, ws)
+}
+
+#[test]
+fn untrusted_check_refuses_sources_linked_outside_the_workspace() {
+    let (tree, ws) = linked_source_workspace();
+    fs::write(
+        ws.join("main.R"),
+        "source(\"linked/helper.R\")\nhelper_fn()\n",
+    )
+    .unwrap();
+
+    let args = [
+        "--untrusted",
+        "check",
+        "--no-config",
+        "--format",
+        "json",
+        "--max-severity",
+        "off",
+    ];
+    let (restricted, _) = run_in(&ws, &args);
+    assert!(
+        restricted.contains("unresolved-source-path"),
+        "{restricted}"
+    );
+    assert!(
+        restricted.contains("not read in restricted mode"),
+        "{restricted}"
+    );
+    assert!(
+        restricted.contains("helper_fn is not defined"),
+        "{restricted}"
+    );
+
+    let (trusted, _) = run_in(&ws, &args[1..]);
+    assert_eq!(trusted.trim(), "[]");
+
+    // Even case correction must not reveal whether the outside file exists.
+    fs::write(ws.join("case.R"), "source(\"LINKED/helper.R\")\n").unwrap();
+    let (present, _) = run_in(&ws, &args);
+    fs::remove_file(tree.path().join("ext/helper.R")).unwrap();
+    let (missing, _) = run_in(&ws, &args);
+    assert_eq!(missing, present);
+}
+
+/// The box base, tar_source directory, and Shiny root are all inside.
+#[test]
+fn untrusted_graph_skips_outside_links_in_box_tar_source_and_shiny() {
+    let (_tree, ws) = linked_source_workspace();
+    fs::create_dir(ws.join("R")).unwrap();
+    std::os::unix::fs::symlink("../../ext/helper.R", ws.join("R/from_out.R")).unwrap();
+    fs::write(
+        ws.join("app.R"),
+        "box::use(./linked/helper[helper_fn])\ntargets::tar_source(\"R\")\n",
+    )
+    .unwrap();
+
+    let args = ["--untrusted", "graph", "--no-config"];
+    let (restricted, _) = run_in(&ws, &args);
+    assert!(!restricted.contains("-> "), "{restricted}");
+    let (trusted, _) = run_in(&ws, &args[1..]);
+    assert!(trusted.contains("(shiny,"), "{trusted}");
+    assert!(trusted.contains("-> linked/helper.R"), "{trusted}");
+    assert!(trusted.contains("-> R/from_out.R"), "{trusted}");
 }
 
 /// Trusted runs keep following `..` out of the workspace (a monorepo's

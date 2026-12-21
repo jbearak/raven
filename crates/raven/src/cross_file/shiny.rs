@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::Url;
 
 use crate::config_file::exclusions::CompiledWorkspaceExclusions;
+use crate::workspace_trust::SourceBoundary;
 
 use super::types::{ShinyApplicationMetadata, ShinyApplicationMode, ShinyFileRole};
 
@@ -63,7 +64,8 @@ pub(crate) fn discover_shiny_application(
     let Some(path) = uri.to_file_path().ok() else {
         return ShinyExpansion::default();
     };
-    let Some(application_root) = candidate_application_root(&path, workspace_root) else {
+    let Some((application_root, boundary)) = candidate_application_root(&path, workspace_root)
+    else {
         return ShinyExpansion::default();
     };
 
@@ -78,9 +80,16 @@ pub(crate) fn discover_shiny_application(
         ..ShinyExpansion::default()
     };
 
+    // A conventional file, the R directory, or an individual helper may
+    // itself be a link outside an otherwise allowed application root.
+    let allowed = |path: &Path| {
+        boundary
+            .as_ref()
+            .is_none_or(|boundary| boundary.contains(path))
+    };
     let root_entries = conventional_entries(&application_root)
         .into_iter()
-        .filter(|entry| !exclusions.is_excluded_path(entry))
+        .filter(|entry| !exclusions.is_excluded_path(entry) && allowed(entry))
         .collect::<Vec<_>>();
     let server = select_case_insensitive_file(&root_entries, "server.R");
     let app = select_case_insensitive_file(&root_entries, "app.R");
@@ -97,11 +106,13 @@ pub(crate) fn discover_shiny_application(
     let helpers_dir = application_root.join("R");
     // Without an entry every file is a candidate and no helper is returned,
     // so `R/` is not read at all.
-    let helpers = if mode.is_none() || exclusions.can_prune_directory(&helpers_dir) {
-        Vec::new()
-    } else {
-        read_helpers(&helpers_dir, exclusions)
-    };
+    let helpers =
+        if mode.is_none() || exclusions.can_prune_directory(&helpers_dir) || !allowed(&helpers_dir)
+        {
+            Vec::new()
+        } else {
+            read_helpers(&helpers_dir, exclusions, allowed)
+        };
 
     let role = match mode {
         Some(ShinyApplicationMode::Legacy) => {
@@ -255,15 +266,21 @@ fn canonical_identity_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The application directory for `path`. In a restricted workspace (found
+/// The application directory for `path` and the boundary for its members.
+/// In a restricted workspace (found
 /// from `workspace_root`, or else from `path`) a root outside the workspace
 /// folders (the parent of a workspace folder named `R`) is ignored, so its
 /// entry files are never read (see [`crate::workspace_trust`]).
-fn candidate_application_root(path: &Path, workspace_root: Option<&Url>) -> Option<PathBuf> {
+fn candidate_application_root(
+    path: &Path,
+    workspace_root: Option<&Url>,
+) -> Option<(PathBuf, Option<SourceBoundary>)> {
     let root = conventional_application_root(path)?;
-    crate::workspace_trust::source_boundary_for_file(workspace_root, Some(path))
+    let boundary = crate::workspace_trust::source_boundary_for_file(workspace_root, Some(path));
+    boundary
+        .as_ref()
         .is_none_or(|boundary| boundary.contains(&root))
-        .then_some(root)
+        .then_some((root, boundary))
 }
 
 fn conventional_application_root(path: &Path) -> Option<PathBuf> {
@@ -333,7 +350,7 @@ pub(crate) fn prepare_application_entries(
     workspace_root: Option<&Url>,
 ) -> Option<(PathBuf, ApplicationEntries)> {
     let path = uri.to_file_path().ok()?;
-    let root = candidate_application_root(&path, workspace_root)?;
+    let (root, _) = candidate_application_root(&path, workspace_root)?;
     let entries = conventional_entries(&root);
     Some((root, ApplicationEntries(entries)))
 }
@@ -387,7 +404,11 @@ fn read_conventional_entries(directory: &Path) -> Vec<PathBuf> {
 /// entry type), or when it has more than [`MAX_SHINY_HELPERS`] helpers. Each of
 /// those empties the batch whatever else the directory holds, so the scan
 /// stops at the first one it meets.
-fn read_helpers(helpers_dir: &Path, exclusions: &CompiledWorkspaceExclusions) -> Vec<PathBuf> {
+fn read_helpers(
+    helpers_dir: &Path,
+    exclusions: &CompiledWorkspaceExclusions,
+    allowed: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(helpers_dir) else {
         return Vec::new();
     };
@@ -404,7 +425,7 @@ fn read_helpers(helpers_dir: &Path, exclusions: &CompiledWorkspaceExclusions) ->
         let path = entry.path();
         // `_disable_autoload.R` has an R extension too, so this test comes
         // first without hiding the marker.
-        if !has_r_extension(&path) || exclusions.is_excluded_path(&path) {
+        if !has_r_extension(&path) || exclusions.is_excluded_path(&path) || !allowed(&path) {
             continue;
         }
         let name = entry.file_name();
