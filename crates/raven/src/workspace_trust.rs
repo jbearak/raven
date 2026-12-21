@@ -370,13 +370,9 @@ impl SourceBoundary {
                         else {
                             return false;
                         };
-                        let base = parent
-                            .canonicalize()
-                            .unwrap_or_else(|_| parent.to_path_buf());
-                        let joined = base.join(target);
-                        let mut next =
-                            crate::cross_file::path_resolve::normalize_path_public(&joined)
-                                .unwrap_or(joined);
+                        let Some(mut next) = resolve_link_target(parent, &target) else {
+                            return false;
+                        };
                         for name in missing.iter().rev() {
                             next.push(name);
                         }
@@ -389,6 +385,48 @@ impl SourceBoundary {
         }
         false
     }
+}
+
+/// Where a link in `parent` whose target is `target` points, resolving each
+/// existing component (links included) before a later `..` applies to it, as
+/// the OS does. A `..` after a missing plain name pops it, which is where it
+/// will lead once that directory exists. `None` when a `..` follows a link
+/// that doesn't resolve, since no lexical answer is sure to match.
+fn resolve_link_target(
+    parent: &std::path::Path,
+    target: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+
+    let mut current = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    for component in target.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                current = std::path::PathBuf::from(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(real) = current.canonicalize() {
+                    current = real;
+                } else if current
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return None;
+                }
+                current.pop();
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                if let Ok(real) = current.canonicalize() {
+                    current = real;
+                }
+            }
+        }
+    }
+    Some(current)
 }
 
 /// The boundary for resolving source targets from `file` against
@@ -566,6 +604,15 @@ mod tests {
         fs::write(ext.join("missing.R"), "").unwrap();
         assert!(!boundary.contains(&ws.join("chain.R")));
         fs::remove_file(ext.join("missing.R")).unwrap();
+        // A `..` after a link in the target applies to the link's target.
+        fs::create_dir_all(ws.join("real/nested")).unwrap();
+        fs::create_dir_all(ws.join("real/generated")).unwrap();
+        fs::write(ws.join("generated"), "").unwrap();
+        symlink("real/nested", ws.join("nested-alias")).unwrap();
+        symlink("nested-alias/../generated/later.R", ws.join("climb.R")).unwrap();
+        assert!(boundary.contains(&ws.join("climb.R")));
+        fs::write(ws.join("real/generated/later.R"), "").unwrap();
+        assert!(boundary.contains(&ws.join("climb.R")));
         symlink("loop-b.R", ws.join("loop-a.R")).unwrap();
         symlink("loop-a.R", ws.join("loop-b.R")).unwrap();
         assert!(!boundary.contains(&ws.join("loop-a.R")));
