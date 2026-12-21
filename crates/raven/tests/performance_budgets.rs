@@ -926,7 +926,7 @@ fn check_fanout_file(root: &std::path::Path, file: &str, label: &str, truncated:
     let start = Instant::now();
     let output = std::process::Command::new(raven_bin())
         .current_dir(root)
-        .args(["check", "--no-color", file])
+        .args(["check", "--workspace", ".", "--no-color", file])
         .output()
         .unwrap();
     let budget_ms = if truncated {
@@ -982,7 +982,8 @@ fn budget_source_shadow_chain_many_scopes() {
 fn budget_source_fanout_after_cyclic_cutoff() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // The first branch exhausts the budget. The independent second branch
+    // Read the first branch's competing definitions to keep its walk
+    // order-sensitive and exhaust the budget. The independent second branch
     // doubles at each level if completed results stop entering the memo.
     for i in 0..8 {
         let mut code = String::new();
@@ -991,12 +992,12 @@ fn budget_source_fanout_after_cyclic_cutoff() {
                 writeln!(code, "source(\"m{j}.R\")").unwrap();
             }
         }
-        writeln!(code, "v{i} <- {i}").unwrap();
+        writeln!(code, "shared <- {i}").unwrap();
         std::fs::write(root.join(format!("m{i}.R")), code).unwrap();
     }
     std::fs::write(
         root.join("f0.R"),
-        "source(\"m0.R\")\nsource(\"f1.R\")\nprint(leaf + missing_probe)\n",
+        "source(\"m0.R\")\nsource(\"f1.R\")\nprint(shared + leaf + missing_probe)\n",
     )
     .unwrap();
     for i in 1..21 {
@@ -1464,7 +1465,8 @@ fn budget_source_fanout_ring_of_long_files() {
     let dir = tempfile::tempdir().unwrap();
     for i in 0..20 {
         let mut code = format!("source(\"f{}.R\")\n", (i + 1) % 20).repeat(2);
-        writeln!(code, "x{i} <- 1").unwrap();
+        // Read the competing binding before the local definition.
+        writeln!(code, "shared <- shared + {i}").unwrap();
         for j in 0..150 {
             writeln!(code, "pad{i}_{j} <- {j}\nuse{i}_{j} <- pad{i}_{j} + 1").unwrap();
         }
@@ -1481,7 +1483,7 @@ fn budget_source_fanout_ring_of_long_function_bodies() {
     let dir = tempfile::tempdir().unwrap();
     for i in 0..20 {
         let mut code = format!("source(\"f{}.R\")\n", (i + 1) % 20).repeat(2);
-        writeln!(code, "x{i} <- 1\nf <- function() {{").unwrap();
+        writeln!(code, "x{i} <- 1\nprint(f)\nf <- function() {{").unwrap();
         for j in 0..5000 {
             writeln!(code, "  a{j} <- {j}").unwrap();
         }

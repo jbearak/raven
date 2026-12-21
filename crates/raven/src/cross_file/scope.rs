@@ -1860,6 +1860,8 @@ pub(crate) struct ForwardChildMemo {
     /// Scope values cannot be shared between all phases, but a cyclic
     /// traversal must charge all visits to cyclic files to the same budget.
     frames: ScopeFrameBudget,
+    /// See [`ParentPrefixCache::deduplicate_forward_visits`].
+    deduplicate_forward_visits: bool,
     /// Set only on the diagnostic stream's forward sweep. Prefix and
     /// provenance queries keep their own memos and need the full walk.
     skip_redundant_child_prefixes: bool,
@@ -2162,6 +2164,15 @@ impl ForwardChildMemo {
         })
     }
 
+    /// The two ordinary parent prefixes use the diagnostic root's inputs.
+    /// Other isolated queries can use different artifacts or execution-order
+    /// merges, so they share the budget but keep path-local visits.
+    fn for_prefix(owner: &std::cell::RefCell<Self>) -> std::cell::RefCell<Self> {
+        let memo = Self::isolated(owner);
+        memo.borrow_mut().deduplicate_forward_visits = owner.borrow().deduplicate_forward_visits;
+        memo
+    }
+
     /// [`Self::isolated`] with an empty [`Self::tar_revisits`], for a
     /// resolution whose artifact lookup differs from the query's. A reused
     /// revisit skips the lookups that produced it, so that resolution must
@@ -2208,6 +2219,7 @@ impl ForwardChildMemo {
         std::cell::RefCell::new(Self {
             standalone_ctx: ctx,
             frames: prefix_cache.diagnostic_budget.clone().unwrap_or_default(),
+            deduplicate_forward_visits: prefix_cache.deduplicate_forward_visits,
             ..Self::default()
         })
     }
@@ -7761,7 +7773,7 @@ fn resolve_selective_import_bindings(
 /// environment), while later timeline events can overwrite the aliases again.
 /// Shared by the recursive resolver and the streaming path so both agree on
 /// what a `data()` call makes visible.
-fn expand_data_load(
+pub(crate) fn expand_data_load(
     stems: &[String],
     package: &Option<String>,
     attached_packages: &HashSet<String>,
@@ -8057,6 +8069,10 @@ pub struct ParentPrefixCache {
     /// Point queries and streams already share this cache. Only a diagnostic
     /// pass also shares a budget. Interactive queries keep independent limits.
     diagnostic_budget: Option<ScopeFrameBudget>,
+    /// Set only for a diagnostic root whose observable bindings and package
+    /// visibility are independent of repeated forward visits and child prefixes.
+    /// See `DiagnosticsSnapshot::can_deduplicate_forward_visits`.
+    pub(crate) deduplicate_forward_visits: bool,
 }
 
 impl ParentPrefixCache {
@@ -10285,7 +10301,13 @@ where
     // parent's own STEP 2 by the revisit guard. The backward walk itself still
     // shares the live `visited` for cycle pruning — only STEP 2's forward
     // children are isolated.
-    let forward_visited_base = if isolate_forward_source_visits {
+    //
+    // For ordinary diagnostics with path-independent results, sibling
+    // sources can share one DFS within this timeline. Keep that map
+    // separate from the backward walk and allow partial visits to widen.
+    let deduplicate = !merge_policy.is_execution_order()
+        && forward_child_memo.borrow().deduplicate_forward_visits;
+    let mut forward_visited_base = if isolate_forward_source_visits {
         Some(visited.clone())
     } else {
         None
@@ -10308,7 +10330,9 @@ where
     // STEP 1: Process parent context from dependency graph edges
     // Skip on re-visit: parent symbols were already collected on the first visit.
     // Re-visits only need to extend the timeline (STEP 2) to the wider position.
-    if is_revisit {
+    if is_revisit || (deduplicate && inherited_attached_packages_authoritative) {
+        // On an eligible forward call, inherited bindings are filtered on
+        // export and the prefix cannot change package visibility at the root.
         // On re-visit, jump directly to STEP 2 with the wider position.
         // We don't need parent symbols again — they were already merged
         // into the caller's scope during the first visit.
@@ -10914,7 +10938,7 @@ where
                         return scope;
                     }
 
-                    let mut child_scope = if isolate_forward_source_visits {
+                    let mut child_scope = if isolate_forward_source_visits && !deduplicate {
                         // Keep the cycle guard path-local for real
                         // forward source execution. The current path's
                         // visits must still be visible to the child so
@@ -11006,7 +11030,7 @@ where
                             child_ctx,
                             max_depth,
                             current_depth + 1,
-                            visited,
+                            forward_visited_base.as_mut().unwrap_or(visited),
                             packages_for_child, // Pass inherited packages to child
                             attached_packages_for_child,
                             true,
@@ -12009,7 +12033,7 @@ where
         let prefix_forward_child_memo =
             if graph.prefix_memo_share_safe(queried_uri, max_depth, PREFIX_MEMO_SHARE_PROBE_BUDGET)
             {
-                let memo = ForwardChildMemo::isolated(&forward_child_memo);
+                let memo = ForwardChildMemo::for_prefix(&forward_child_memo);
                 memo.borrow_mut().standalone_ctx = standalone_ctx;
                 Some(memo)
             } else {
@@ -14000,6 +14024,9 @@ where
         // queries always run at (MAX, MAX) which is full-EOF, so the
         // `query_inside_function` bit is always false for child URIs.
         let child_prefix = (self.resolution_depth == 0).then(|| {
+            if self.forward_child_memo.borrow().deduplicate_forward_visits {
+                return Arc::default();
+            }
             if (self.get_artifacts)(&child_uri).is_none_or(|child| {
                 // One leading ordinary source can also precede the leaf's
                 // definitions. Any names it contributes lose the inherited
@@ -14359,7 +14386,7 @@ where
     let prefix_forward_child_memo = match shared_prefix_forward_child_memo {
         Some(memo) => memo,
         None => {
-            ephemeral_prefix_memo = ForwardChildMemo::isolated(owner);
+            ephemeral_prefix_memo = ForwardChildMemo::for_prefix(owner);
             &ephemeral_prefix_memo
         }
     };
