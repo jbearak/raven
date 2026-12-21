@@ -3935,3 +3935,33 @@ fn budget_check_broken_closers() {
     assert!(large < small * 3, "{small:?} -> {large:?}");
     assert_within_budget("check_broken_closers", large, 5_000);
 }
+
+/// Exercise one successful operand insertion, twelve dirty trials and a
+/// cluster too large to try. All three read a growing valid tail.
+#[test]
+fn budget_check_missing_operands() {
+    let measure = |n: usize| {
+        let tail = format!("q <- 1 # {}\n", "long tail ".repeat(20)).repeat(2 * n);
+        let single = format!("list(x <- * 1,\n  {{ a b }})\n{tail}");
+        let dozen = format!("{}\n{tail}", "x <- * 1; ".repeat(12));
+        let cluster = format!("{}\n{tail}", "x <- * 1; ".repeat(n));
+        median_of_3(|| {
+            for (source, expected) in [(&single, 2), (&dozen, 12), (&cluster, n)] {
+                let (status, report, _) =
+                    check_with_deadline("missing_operands", "operand.R", source);
+                assert_eq!(status.code(), Some(1));
+                assert_eq!(report.matches("[syntax-error]").count(), expected);
+                if expected == 2 {
+                    assert!(report.contains("operand.R:2:7 error: Unexpected expression"));
+                }
+            }
+        })
+    };
+    let small = measure(500);
+    let large = measure(1_000);
+    assert!(
+        large < small * 3 + Duration::from_millis(150),
+        "{small:?} -> {large:?}"
+    );
+    assert_within_budget("check_missing_operands", large, 5_000);
+}

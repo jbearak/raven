@@ -115,7 +115,9 @@ fn check(text: &str) -> Trial {
 #[test]
 fn header_trial_properties() {
     // A stride coprime to both grid sizes samples every axis.
-    assert_eq!(sweep(37), (24, 361));
+    // The operand scan also tries x <- * 1 between malformed
+    // parameters and a missing argument comma. All such trials are dirty.
+    assert_eq!(sweep(37), (24, 361 + 1));
     // Include actual assignment targets on both paths and a same-line
     // insertion before a non-BMP character and a juxtaposition report.
     assert_eq!(
@@ -131,7 +133,7 @@ fn header_trial_properties() {
 #[test]
 #[ignore = "Full header trial sweep, 21,696 inputs"]
 fn all_header_trial_properties() {
-    assert_eq!(sweep(1), (768, 13_440));
+    assert_eq!(sweep(1), (768, 13_440 + 36));
 }
 
 fn sweep(stride: usize) -> (usize, usize) {
@@ -665,5 +667,64 @@ fn operator_interiors_do_not_consume_trials() {
         let repairs = insertions(&code, 0, code.len(), DelimiterKind::Paren, false).unwrap();
         let positions: Vec<_> = repairs.iter().map(|r| r.edit(&code).0).collect();
         assert_eq!(positions, [1, 2, 2 + op.len(), code.len()], "{op}");
+    }
+}
+
+#[test]
+fn operand_trial_properties() {
+    let mut clean = 0;
+    let mut dirty = 0;
+    for eol in ["\n", "\r\n"] {
+        for fault in ["x <- * 1", "a + * b", "a * / b", "(a + )"] {
+            for later in ["x y", "x <- 1 y <- 2", "z <- * 2", "f(x y)", "x[1"] {
+                let code =
+                    format!("list({fault},\n  function() {{\n    {later}\n    TRUE <- 1\n  }})\n")
+                        .replace('\n', eol);
+                match check(&code) {
+                    Trial::Clean => clean += 1,
+                    Trial::Dirty => dirty += 1,
+                    other => panic!("{other:?}: {code}"),
+                }
+            }
+        }
+    }
+    assert_eq!((clean, dirty), (16, 24));
+}
+
+#[test]
+fn operand_trials_decline_the_entire_cluster_over_budget() {
+    for n in [12, 13] {
+        let text = "x <- * 1; ".repeat(n);
+        let tree = parser_pool::parse_r(&text).unwrap();
+        let choices = candidates(
+            tree.root_node(),
+            &text,
+            &parser_pool::recovery_tokens(&text),
+        );
+        assert_eq!(choices.map(|v| v.len()), (n == 12).then_some(12));
+        assert_eq!(
+            check(&text),
+            if n == 12 { Trial::Dirty } else { Trial::None }
+        );
+    }
+}
+
+#[test]
+fn operand_confirmation_falls_back_with_an_independent_parse_error() {
+    // A later juxtaposition survives the clean parse, a second syntax
+    // hole does not. Compare all reports and targets with confirmation off
+    // for the latter, including a loose subscript from the operator grid.
+    assert_eq!(check("list(x <- * 1,\n  { a b })\n"), Trial::Clean);
+    for source in [
+        "x <- * 1\na <- b +\n c\nx <- df[keep,\na <- b; c <- d\na * b; b * c\ng <- function(y) {\n z <- x[[1]\n}\n",
+        "f <- function(x) {\n  x <- 1 + * 2\n  m <- mean(x\n  return(m)\n}",
+        "list(x <- * 1,\n  { f(x y) })\n",
+        "list(x <- * 1,\n  { z <- * 2 })\n",
+        "list(x <- * 1, { a b })\n",
+    ] {
+        assert!(
+            matches!(check(source), Trial::Dirty | Trial::None),
+            "{source}"
+        );
     }
 }

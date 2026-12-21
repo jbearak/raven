@@ -1,5 +1,5 @@
-//! Verify one suspected header or delimiter fault against the grammar before
-//! replacing any of the reports from the body it swallowed.
+//! Verify one suspected header, delimiter or operand fault against the
+//! grammar before replacing reports from surrounding code.
 
 use super::{HeaderKind, before_token, follows_keyword, header_kind, needs_operand, skip_trivia};
 use crate::{
@@ -71,6 +71,9 @@ impl Header {
 }
 
 enum Repair {
+    Operand {
+        at: usize,
+    },
     Header(Header),
     Condition {
         at: usize,
@@ -108,7 +111,7 @@ impl Repair {
             Self::Missing { open, .. }
             | Self::HalfBracket { open, .. }
             | Self::ArgumentComma { open, .. } => open,
-            Self::Condition { at, .. } | Self::Extra { at, .. } => at,
+            Self::Condition { at, .. } | Self::Extra { at, .. } | Self::Operand { at } => at,
         };
         (std::mem::discriminant(self), open)
     }
@@ -118,6 +121,7 @@ impl Repair {
         match *self {
             Self::Header(ref h) => (h.at, usize::from(h.replaces(text)), h.token),
             Self::Condition { at, .. } => (at, 0, "("),
+            Self::Operand { at } => (at, 0, "0"),
             Self::Missing { kind, at, .. } => (at, 0, kind.closer_str()),
             Self::HalfBracket { at, .. } => (at, 1, "]]"),
             Self::Extra { kind, at } => (at, kind.closer_str().len(), ""),
@@ -131,6 +135,7 @@ impl Repair {
         let range = Range::new(pos(at), pos(at + width));
         match *self {
             Self::Header(ref h) => h.diagnostic(text, tokens),
+            Self::Operand { .. } => report(range, "Missing operand"),
             Self::Condition { .. } => report(range, "Missing opening `(`"),
             Self::Missing { kind, open, .. } => {
                 let left = kind.opener_str();
@@ -190,6 +195,12 @@ impl Repair {
                 (node.kind() == "arguments" && node.start_byte() == open).then_some(())
             }
             Self::HalfBracket { open, at } => pair(open, at + 2, &["arguments"]),
+            Self::Operand { at } => {
+                let operand = trial.named_descendant_for_byte_range(at, at + 1)?;
+                (operand.byte_range() == (at..at + 1)
+                    && operand.parent()?.kind() == "binary_operator")
+                    .then_some(())
+            }
             Self::Extra { .. } => Some(()),
         }
     }
@@ -531,7 +542,49 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
     if let Some(conflict) = conflict {
         return conflict.repairs(text, tokens, braces);
     }
-    bounded(commas.into_iter())
+    if !commas.is_empty() {
+        return bounded(commas.into_iter());
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    operands(text)
+}
+
+/// Try one placeholder at every missing operand in a parenthesized or
+/// subscript expression. Ordinary suffix recovery handles free-standing
+/// arithmetic, where either operator could be stray. An assignment arrow
+/// always requires a right-hand side. A semicolon also fixes the end of
+/// an incomplete expression. Both apply outside parentheses and brackets.
+///
+/// A scanner boundary never splits a string, comment or compound operator.
+/// The whitespace scans are disjoint. Count all sites before parsing, with
+/// one overflow slot to decline the entire set. Never combine edits.
+fn operands(text: &str) -> Option<Vec<Repair>> {
+    let mut choices = Vec::new();
+    let mut stack = Vec::new();
+    parser_pool::scan_recovery_boundaries(text, |at, byte| {
+        if choices.len() > MAX_TRIALS {
+            return;
+        }
+        if matches!(byte, b'*' | b'/' | b')' | b']' | b';') {
+            let before = text[..at].trim_end_matches([' ', '\t']);
+            if before.ends_with("<-")
+                || (matches!(stack.last(), Some(b'(' | b'[')) || byte == b';')
+                    && before.ends_with(['+', '-', '*', '/', '^'])
+            {
+                choices.push(Repair::Operand { at });
+            }
+        }
+        match byte {
+            b'(' | b'[' | b'{' => stack.push(byte),
+            b')' | b']' | b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    });
+    (1..=MAX_TRIALS).contains(&choices.len()).then_some(choices)
 }
 
 /// Require one observable result across all clean repairs. A clean tree
