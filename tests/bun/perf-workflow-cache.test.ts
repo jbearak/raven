@@ -14,7 +14,7 @@ describe("performance comparison", () => {
   test("uses the exact event base and never restores cached measurements", () => {
     expect(workflow).toContain("github.event.pull_request.base.sha || github.event.before");
     expect(workflow).toContain("--base .perf-base --candidate .");
-    expect(workflow).toContain("--threshold 5");
+    expect(workflow).toMatch(/--threshold 10\b/);
     expect(workflow).not.toContain("criterion-main-baseline");
     expect(workflow).not.toContain("path: target/criterion");
     expect(workflow).not.toContain("critcmp");
