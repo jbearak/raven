@@ -551,20 +551,20 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
     operands(text)
 }
 
-/// Try one placeholder at every missing operand in a parenthesized or
+/// Try one placeholder at a single missing operand in a parenthesized or
 /// subscript expression. Ordinary suffix recovery handles free-standing
 /// arithmetic, where either operator could be stray. An assignment arrow
 /// always requires a right-hand side. A semicolon also fixes the end of
 /// an incomplete expression. Both apply outside parentheses and brackets.
 ///
 /// A scanner boundary never splits a string, comment or compound operator.
-/// The whitespace scans are disjoint. Count all sites before parsing, with
-/// one overflow slot to decline the entire set. Never combine edits.
+/// The whitespace scans are disjoint. Each site is an independent fault,
+/// so a second site rules out a clean single edit before any trial parse.
 fn operands(text: &str) -> Option<Vec<Repair>> {
     let mut choices = Vec::new();
     let mut stack = Vec::new();
     parser_pool::scan_recovery_boundaries(text, |at, byte| {
-        if choices.len() > MAX_TRIALS {
+        if choices.len() > 1 {
             return;
         }
         if matches!(byte, b'*' | b'/' | b')' | b']' | b';') {
@@ -584,7 +584,7 @@ fn operands(text: &str) -> Option<Vec<Repair>> {
             _ => {}
         }
     });
-    (1..=MAX_TRIALS).contains(&choices.len()).then_some(choices)
+    (choices.len() == 1).then_some(choices)
 }
 
 /// Require one observable result across all clean repairs. A clean tree
@@ -610,6 +610,11 @@ pub(super) fn confirm(
         let trial = tree.root_node();
         if trial.has_error() {
             continue;
+        }
+        if matches!(repair, Repair::Operand { .. })
+            && handlers::juxtaposition::has_unreported_no_gap_pair(trial, &source)
+        {
+            return None;
         }
         let mut reports = handlers::syntax_in_tree(trial, &source);
         let at = position(text, offset);

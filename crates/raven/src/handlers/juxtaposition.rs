@@ -78,6 +78,35 @@ pub(super) fn collect_juxtaposed_expression_errors(
     diagnostics.extend(found);
 }
 
+/// A clean operand trial can still hide a fault like `2x`. Only veto pairs
+/// the ordinary check would skip, leaving malformed hex numbers reportable.
+pub(super) fn has_unreported_no_gap_pair(root: Node, text: &str) -> bool {
+    debug_assert!(!root.has_error());
+    let mut utf16 = Utf16Cursor::new(text);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let sequence = matches!(node.kind(), "program" | "braced_expression");
+        let mut previous: Option<Node> = None;
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.is_extra() {
+                previous = None;
+                continue;
+            }
+            if sequence
+                && let Some(first) = previous
+                && first.end_byte() == child.start_byte()
+                && juxtaposition(first, child, &mut utf16).is_none()
+            {
+                return true;
+            }
+            previous = Some(child);
+            stack.push(child);
+        }
+    }
+    false
+}
+
 /// Push onto `found` each pair of `sequence`'s statements the rule matches.
 fn check_sequence(sequence: Node, utf16: &mut Utf16Cursor<'_>, found: &mut Vec<Diagnostic>) {
     let mut cursor = sequence.walk();

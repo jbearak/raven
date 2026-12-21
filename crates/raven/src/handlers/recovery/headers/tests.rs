@@ -676,11 +676,26 @@ fn operand_trial_properties() {
     let mut dirty = 0;
     for eol in ["\n", "\r\n"] {
         for fault in ["x <- * 1", "a + * b", "a * / b", "(a + )"] {
-            for later in ["x y", "x <- 1 y <- 2", "z <- * 2", "f(x y)", "x[1"] {
+            for (later, expected) in [
+                ("x y", Trial::Clean),
+                ("x <- 1 y <- 2", Trial::Clean),
+                ("z <- 1 + * 2", Trial::Dirty),
+                ("f(x y)", Trial::Dirty),
+                ("x[1 2]", Trial::Dirty),
+            ] {
                 let code =
                     format!("list({fault},\n  function() {{\n    {later}\n    TRUE <- 1\n  }})\n")
                         .replace('\n', eol);
-                match check(&code) {
+                let tree = parser_pool::parse_r(&code).unwrap();
+                let tokens = parser_pool::recovery_tokens(&code);
+                let repairs = candidates(tree.root_node(), &code, &tokens);
+                assert!(
+                    matches!(repairs.as_deref(), Some([Repair::Operand { .. }])),
+                    "{code}"
+                );
+                let trial = check(&code);
+                assert_eq!(trial, expected, "{code}");
+                match trial {
                     Trial::Clean => clean += 1,
                     Trial::Dirty => dirty += 1,
                     other => panic!("{other:?}: {code}"),
@@ -692,39 +707,21 @@ fn operand_trial_properties() {
 }
 
 #[test]
-fn operand_trials_decline_the_entire_cluster_over_budget() {
-    for n in [12, 13] {
+fn operand_trials_decline_multiple_sites_before_parsing() {
+    for n in [2, 12, 13] {
         let text = "x <- * 1; ".repeat(n);
-        let tree = parser_pool::parse_r(&text).unwrap();
-        let choices = candidates(
-            tree.root_node(),
-            &text,
-            &parser_pool::recovery_tokens(&text),
-        );
-        assert_eq!(choices.map(|v| v.len()), (n == 12).then_some(12));
-        assert_eq!(
-            check(&text),
-            if n == 12 { Trial::Dirty } else { Trial::None }
-        );
+        assert_eq!(check(&text), Trial::None, "{n} sites");
     }
 }
 
 #[test]
 fn operand_confirmation_falls_back_with_an_independent_parse_error() {
-    // A later juxtaposition survives the clean parse, a second syntax
-    // hole does not. Compare all reports and targets with confirmation off
-    // for the latter, including a loose subscript from the operator grid.
-    assert_eq!(check("list(x <- * 1,\n  { a b })\n"), Trial::Clean);
-    for source in [
-        "x <- * 1\na <- b +\n c\nx <- df[keep,\na <- b; c <- d\na * b; b * c\ng <- function(y) {\n z <- x[[1]\n}\n",
-        "f <- function(x) {\n  x <- 1 + * 2\n  m <- mean(x\n  return(m)\n}",
-        "list(x <- * 1,\n  { f(x y) })\n",
-        "list(x <- * 1,\n  { z <- * 2 })\n",
-        "list(x <- * 1, { a b })\n",
+    for (source, expected) in [
+        ("list(x <- * 1,\n  { a b })\n", Trial::Clean),
+        ("list(x <- * 1,\n  { f(x y) })\n", Trial::Dirty),
+        ("list(x <- * 1,\n  { z <- * 2 })\n", Trial::None),
+        ("list(x <- * 1, { a b })\n", Trial::Dirty),
     ] {
-        assert!(
-            matches!(check(source), Trial::Dirty | Trial::None),
-            "{source}"
-        );
+        assert_eq!(check(source), expected, "{source}");
     }
 }
