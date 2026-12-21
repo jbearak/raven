@@ -614,7 +614,7 @@ grid::grid.draw(draw_legend(ids, cols)[[1]])
 "#;
 
 #[test]
-#[ignore = "Backport PR 14b - several removals move an argument into a nested call"]
+#[ignore = "Backport PR 14b – several removals move an argument into a nested call"]
 fn recovery_keeps_the_extra_closer_after_a_multiline_call() {
     let code = AMBIGUOUS_MULTILINE_CALL;
     assert_fault_starts(code, &[(7, 6)]);
@@ -659,7 +659,7 @@ plot(xy[["lon"]], xy[["lat"]])
 "#;
 
 #[test]
-#[ignore = "Backport PR 14b - several removals move an argument into a nested call"]
+#[ignore = "Backport PR 14b – several removals move an argument into a nested call"]
 fn recovery_keeps_the_lone_closer_after_multiline_ifelse() {
     let code = AMBIGUOUS_MULTILINE_IFELSE;
     assert_fault_starts(code, &[(7, 5)]);
@@ -688,7 +688,7 @@ extract(model)
 "#;
 
 #[test]
-#[ignore = "Backport PR 14b - several removals move an argument into a nested call"]
+#[ignore = "Backport PR 14b – several removals move an argument into a nested call"]
 fn recovery_keeps_the_lone_closer_after_multiline_filter() {
     let code = AMBIGUOUS_MULTILINE_FILTER;
     assert_fault_starts(code, &[(7, 5)]);
@@ -1096,9 +1096,7 @@ fn recovery_finds_the_missing_while_opener() {
     assert_fault_starts(code, &[(3, 11)]);
 }
 
-#[test]
-fn recovery_finds_the_unclosed_function_body_in_a_callback() {
-    let code = r#"srv <- function(input) {
+const UNCLOSED_FUNCTION_BODY: &str = r#"srv <- function(input) {
   observe({
     f <- function(x) {
       x + 1
@@ -1106,6 +1104,11 @@ fn recovery_finds_the_unclosed_function_body_in_a_callback() {
   })
 }
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b – more than twelve closer positions"]
+fn recovery_finds_the_unclosed_function_body_in_a_callback() {
+    let code = UNCLOSED_FUNCTION_BODY;
     assert_fault_starts(code, &[(3, 22)]);
 }
 
@@ -1150,9 +1153,7 @@ fn recovery_finds_a_missing_condition_opener_inside_a_callback() {
     assert_fault_starts(code, &[(4, 8)]);
 }
 
-#[test]
-fn recovery_closes_a_call_after_its_callback_body() {
-    let code = r#"previewServer <- function(id, tbl) {
+const UNCLOSED_CALLBACK_CALL: &str = r#"previewServer <- function(id, tbl) {
   moduleServer(id, function(input, output, session) {
     selected <- reactive({
       req(input$key)
@@ -1174,12 +1175,15 @@ fn recovery_closes_a_call_after_its_callback_body() {
 }
 previewServer("left", rows)
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b – more than twelve closer positions"]
+fn recovery_closes_a_call_after_its_callback_body() {
+    let code = UNCLOSED_CALLBACK_CALL;
     assert_fault_starts(code, &[(2, 15)]);
 }
 
-#[test]
-fn recovery_finds_the_unclosed_condition_block_inside_a_call() {
-    let code = r#"filterServer <- function(id, data) {
+const UNCLOSED_CONDITION_BLOCK: &str = r#"filterServer <- function(id, data) {
   moduleServer(id, function(input, output, session) {
     reactive({
       d <- data()
@@ -1191,7 +1195,22 @@ fn recovery_finds_the_unclosed_condition_block_inside_a_call() {
   })
 }
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b – more than twelve closer positions"]
+fn recovery_finds_the_unclosed_condition_block_inside_a_call() {
+    let code = UNCLOSED_CONDITION_BLOCK;
     assert_fault_starts(code, &[(5, 30)]);
+}
+
+#[test]
+fn fallback_for_callbacks_above_the_closer_trial_limit() {
+    assert_fault_starts(UNCLOSED_FUNCTION_BODY, &[(1, 24), (6, 4), (7, 1)]);
+    assert_fault_starts(UNCLOSED_CALLBACK_CALL, &[(1, 36), (2, 15)]);
+    assert_fault_starts(
+        UNCLOSED_CONDITION_BLOCK,
+        &[(1, 36), (9, 6), (10, 3), (10, 4), (11, 1)],
+    );
 }
 
 #[test]

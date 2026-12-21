@@ -618,7 +618,7 @@ fn may_hold_raw_string(text: &str) -> bool {
 
 /// Whether `byte` can end an identifier or number, so an `r` after it does
 /// not start a token.
-pub(crate) fn word_byte(byte: u8) -> bool {
+fn word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte >= 0x80
 }
 
@@ -701,11 +701,29 @@ pub(crate) fn recovery_tokens(full: &str) -> Vec<usize> {
     tokens
 }
 
-/// Visit code bytes using exactly the lexical rules of [`recovery_tokens`].
-/// Only the first byte of a string, comment, infix operator or double
-/// bracket is visited.
-pub(crate) fn scan_recovery_code(text: &str, visit: impl FnMut(usize, u8)) {
-    scan_code(text, Lexing::Recovery, visit);
+/// Visit possible insertion points in recovery code. A word, string,
+/// infix operator or double bracket is indivisible. Keep both sides of
+/// newlines, which can terminate a statement after an insertion. A comment
+/// and its line ending form one separator, as does CRLF.
+pub(crate) fn scan_recovery_boundaries(text: &str, mut visit: impl FnMut(usize, u8)) {
+    let mut word_end = None;
+    let mut comment = false;
+    scan_code(text, Lexing::Recovery, |at, byte| {
+        if comment {
+            // scan_code resumes at the newline after a comment.
+            comment = false;
+            return;
+        }
+        comment = byte == b'#';
+        if word_byte(byte) && word_end.replace(at + 1) == Some(at) {
+            return;
+        }
+        if byte == b'\n' {
+            visit(at - usize::from(text[..at].ends_with('\r')), byte);
+        } else if !byte.is_ascii_whitespace() {
+            visit(at, byte);
+        }
+    });
 }
 
 fn scan_code(text: &str, lexing: Lexing, mut visit: impl FnMut(usize, u8)) -> BracketScan {

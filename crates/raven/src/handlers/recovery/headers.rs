@@ -213,101 +213,59 @@ fn bounded(repairs: impl Iterator<Item = Repair>) -> Option<Vec<Repair>> {
     (1..=MAX_TRIALS).contains(&choices.len()).then_some(choices)
 }
 
-/// Walk from the unmatched opener to the conflict. A closer can also
-/// belong to a nested opener of the same kind, shifting the remaining
-/// closers out one level. A different delimiter blocks that shift.
-/// An `if` body can also start before the brace, as in `if (f)(x)`.
-/// A lone half of `]]` may instead be the last byte of a complete
-/// closer if a nested single subscript takes the inserted `]`.
+/// Try the same closer at every token boundary from the unmatched opener
+/// through the conflict. Track the immediate owner even inside unlike
+/// delimiters. An insertion there can shift several later closers.
+/// Adjacent identical copies produce the same source. Use the last copy,
+/// as for removals, so the edit still names the unmatched opener.
 fn insertions(
     text: &str,
     open: usize,
     end: usize,
     kind: DelimiterKind,
-    header: Option<Header>,
+    is_condition: bool,
 ) -> Option<Vec<Repair>> {
+    let repair = |owner, at| {
+        if is_condition && owner == open {
+            Repair::Header(Header {
+                kind: HeaderKind::If,
+                open,
+                at,
+                close: at,
+                token: ")",
+            })
+        } else if at == end && kind == DelimiterKind::Bracket && text[open..].starts_with("[[") {
+            Repair::HalfBracket { open, at }
+        } else {
+            Repair::Missing {
+                kind,
+                open: owner,
+                at,
+            }
+        }
+    };
     let mut choices = Vec::new();
     let mut stack = Vec::new();
-    let mut blocked = 0;
-    let mut operand = false;
-    let half = kind == DelimiterKind::Bracket && text[open..].starts_with("[[");
-    let token = kind.closer_str();
-    parser_pool::scan_recovery_code(&text[open..end], |offset, byte| {
-        if choices.len() > MAX_TRIALS {
-            return;
+    parser_pool::scan_recovery_boundaries(&text[open..end], |offset, byte| {
+        if choices.len() >= MAX_TRIALS {
+            return; // The conflict itself still needs one slot.
         }
         let at = open + offset;
-        if blocked == 0
-            && let Some(&owner) = stack.last()
+        if let Some(&owner) = stack.last()
+            && !text[at..].starts_with(kind.closer_str())
         {
-            // In a callback, try every block whose brace may have
-            // closed its parent, and the boundary before a later argument.
-            let candidate = if kind == DelimiterKind::Brace {
-                byte == b'}' || (byte == b',' && owner == open)
-            } else if half && text[owner..].starts_with("[[") {
-                // Only the final lone bracket can complete a double one.
-                false
-            } else {
-                operand && !parser_pool::word_byte(byte) && !text[at..].starts_with(token)
-            };
-            if candidate {
-                choices.push(if header.is_some() && owner == open {
-                    Repair::Header(Header {
-                        kind: HeaderKind::If,
-                        open,
-                        at,
-                        close: at,
-                        token: ")",
-                    })
-                } else {
-                    Repair::Missing {
-                        kind,
-                        open: owner,
-                        at,
-                    }
-                });
-            }
+            choices.push(repair(owner, at));
         }
         match byte {
-            b'(' | b'[' | b'{' => {
-                let matches = byte == text.as_bytes()[open]
-                    && (byte != b'['
-                        || half
-                        || text[at..].starts_with("[[") == (kind == DelimiterKind::DoubleBracket));
-                if blocked == 0 && matches {
-                    stack.push(at);
-                } else {
-                    blocked += 1;
-                }
-            }
-            b')' | b']' | b'}' if blocked > 0 => blocked -= 1,
+            b'(' | b'[' | b'{' => stack.push(at),
             b')' | b']' | b'}' => {
                 stack.pop();
             }
             _ => {}
         }
-        operand = parser_pool::word_byte(byte) || b")]}\"'`,".contains(&byte);
-        // Empty calls and subscripts can also precede an operator,
-        // e.g. both x[-1] and x[]-1 parse. Don't split a word or number.
-        if matches!(byte, b'(' | b'[') && blocked == 0 {
-            let after = at + kind.opener_str().len();
-            operand = text[after..end]
-                .trim_start_matches([' ', '\t', '\r'])
-                .starts_with(['+', '-', '~', '?', '(', '[', '#', '\n']);
-        }
     });
-    if let Some(h) = header {
-        choices.push(Repair::Header(h));
-    } else if half {
-        choices.push(Repair::HalfBracket { open, at: end });
-    } else if operand && kind != DelimiterKind::Brace {
-        choices.push(Repair::Missing {
-            kind,
-            open,
-            at: end,
-        });
-    }
-    bounded(choices.into_iter())
+    choices.push(repair(open, end));
+    (choices.len() <= MAX_TRIALS).then_some(choices)
 }
 
 /// Save only the first unmatched closer, along with the surrounding
@@ -335,28 +293,33 @@ impl Conflict {
         let first = tokens.partition_point(|&p| p <= open);
         let region = &tokens[first..=self.index];
         let extra = |kind: DelimiterKind| {
-            let token = kind.closer_str();
-            // Deleting any copy in a run like `))` yields identical input.
-            // Keep the last copy, where the unmatched closer occurs.
-            bounded(
-                region
+            // Removing the same width anywhere in a run gives identical
+            // text. Visit its first scanner token and report the last
+            // copy, even when the scanner grouped two brackets as one.
+            let width = kind.closer_str().len();
+            bounded(region.iter().copied().filter_map(|start| {
+                if bytes[start] != close || bytes[start - 1] == close {
+                    return None;
+                }
+                let run = bytes[start..at + width]
                     .iter()
-                    .copied()
-                    .filter(|&p| {
-                        text[p..].starts_with(token) && !text[p + token.len()..].starts_with(token)
-                    })
-                    .map(|at| Repair::Extra { kind, at }),
-            )
+                    .take_while(|&&byte| byte == close)
+                    .count();
+                Some(Repair::Extra {
+                    kind,
+                    at: start + run.checked_sub(width)?,
+                })
+            }))
         };
         match (bytes[open], close) {
             (b'{', b')' | b']') => {
                 if braces == 1 && close == b')' && parent == Some(b'(') {
-                    // Hold the callback's `})` fixed. Any nested block at
-                    // call depth could have consumed the next outer brace.
+                    // Only infer a missing block closer in a callback
+                    // whose final brace is followed by the call closer.
                     if !text[..at].ends_with('}') {
                         return None;
                     }
-                    return insertions(text, open, at, Brace, None);
+                    return insertions(text, open, at, Brace, false);
                 }
                 // A block detached from its call can instead be missing
                 // the call opener. Keep that case on the ordinary path.
@@ -389,9 +352,9 @@ impl Conflict {
                     if !self.inside_call || skip_trivia(&text[at + 1..]).starts_with(']') {
                         return None;
                     }
-                    return insertions(text, open, at, Bracket, None);
+                    return insertions(text, open, at, Bracket, false);
                 }
-                insertions(text, open, at, kind, None)
+                insertions(text, open, at, kind, false)
             }
             _ => None,
         }
@@ -529,16 +492,7 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
         // Function and loop headers use main's established body-brace
         // repair. Only the new if-condition repair competes with calls.
         if header.kind == HeaderKind::If {
-            // The body brace represents the final boundary, including
-            // any intervening whitespace and comments.
-            let index = tokens.partition_point(|&at| at < header.at);
-            return insertions(
-                text,
-                header.open,
-                before_token(text, tokens, index).len(),
-                DelimiterKind::Paren,
-                Some(header),
-            );
+            return insertions(text, header.open, header.at, DelimiterKind::Paren, true);
         }
         return Some(vec![Repair::Header(header)]);
     }
@@ -550,7 +504,9 @@ fn candidates(root: Node, text: &str, tokens: &[usize]) -> Option<Vec<Repair>> {
 
 /// Require one observable result across all clean repairs. A clean tree
 /// can still contain juxtaposed expressions on the edit row. Reports on
-/// other rows survive if every trial agrees on their original positions.
+/// other rows survive if every eligible trial agrees on their original
+/// positions. Even a trial excluded by its edit row must identify the
+/// same repair if the predicted delimiters can be verified.
 /// A refused parse or an unverifiable clean edit leaves agreement unknown.
 pub(super) fn confirm(
     root: Node,
@@ -560,6 +516,7 @@ pub(super) fn confirm(
 ) -> Option<Vec<Diagnostic>> {
     let data = targets.as_ref().is_some_and(|(_, data)| *data);
     let mut clean = None;
+    let mut diagnostic = None;
     for repair in candidates(root, text, tokens)? {
         let edit @ (offset, removed, insert) = repair.edit(text);
         let mut source = text.to_owned();
@@ -571,25 +528,37 @@ pub(super) fn confirm(
         }
         let mut reports = handlers::syntax_in_tree(trial, &source);
         let at = position(text, offset);
-        // Existing function and loop repairs have a fixed boundary.
-        // Preserve independent errors in their same-line bodies.
-        if !matches!(&repair, Repair::Header(h) if h.kind != HeaderKind::If)
-            && reports.iter().any(|d| d.range.start.line == at.line)
-        {
+        // A verified edit can identify a different opener even when
+        // juxtaposition or another report on its row rules it out.
+        let excluded = !matches!(&repair, Repair::Header(h) if h.kind != HeaderKind::If)
+            && reports.iter().any(|d| d.range.start.line == at.line);
+        let verified = repair.verify(trial);
+        if excluded && verified.is_none() {
             continue;
         }
-        repair.verify(trial)?;
+        verified?;
+        let report = repair.diagnostic(text, tokens);
+        if diagnostic
+            .as_ref()
+            .is_some_and(|previous| *previous != report)
+        {
+            return None;
+        }
+        diagnostic = Some(report);
+        if excluded {
+            continue;
+        }
         let mut trial_targets = Vec::new();
         handlers::collect_invalid_assignment_targets(trial, &source, data, &mut trial_targets);
         remap(edit, at, trial, &mut reports, &mut trial_targets)?;
-        reports.insert(0, repair.diagnostic(text, tokens));
         let result = (reports, trial_targets);
         if clean.as_ref().is_some_and(|previous| *previous != result) {
             return None;
         }
         clean = Some(result);
     }
-    let (reports, trial_targets) = clean?;
+    let (mut reports, trial_targets) = clean?;
+    reports.insert(0, diagnostic?);
     if let Some((targets, _)) = targets {
         **targets = trial_targets;
     }

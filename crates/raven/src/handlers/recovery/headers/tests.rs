@@ -28,6 +28,7 @@ fn check(text: &str) -> Trial {
         && let Some(repairs) = candidates(root, text, &tokens)
     {
         kind = Trial::Dirty;
+        let mut excluded = Vec::new();
         let mut clean = repairs.into_iter().filter_map(|repair| {
             let mut fixed = text.to_owned();
             let (offset, width, token) = repair.edit(text);
@@ -44,6 +45,9 @@ fn check(text: &str) -> Trial {
             if !matches!(&repair, Repair::Header(h) if h.kind != HeaderKind::If)
                 && expected.iter().any(|d| d.range.start.line == at.line)
             {
+                if repair.verify(trial).is_some() {
+                    excluded.push(repair.diagnostic(text, &tokens));
+                }
                 return None;
             }
             let mut expected_targets = Vec::new();
@@ -75,7 +79,7 @@ fn check(text: &str) -> Trial {
             Some((expected, expected_targets))
         });
         if let Some(first) = clean.next() {
-            if clean.all(|result| result == first) {
+            if clean.all(|result| result == first) && excluded.iter().all(|d| *d == first.0[0]) {
                 (expected, expected_targets) = first;
                 kind = Trial::Clean;
             } else {
@@ -111,7 +115,7 @@ fn check(text: &str) -> Trial {
 #[test]
 fn header_trial_properties() {
     // A stride coprime to both grid sizes samples every axis.
-    assert_eq!(sweep(37), (24, 361));
+    assert_eq!(sweep(37), (24, 360));
     // Include actual assignment targets on both paths and a same-line
     // insertion before a non-BMP character and a juxtaposition report.
     assert_eq!(
@@ -127,7 +131,7 @@ fn header_trial_properties() {
 #[test]
 #[ignore = "Full header trial sweep, 21,696 inputs"]
 fn all_header_trial_properties() {
-    assert_eq!(sweep(1), (768, 13_440));
+    assert_eq!(sweep(1), (768, 13_376));
 }
 
 fn sweep(stride: usize) -> (usize, usize) {
@@ -382,6 +386,7 @@ fn loop_header_trial_properties() {
 fn closer_trial_properties() {
     let mut clean = 0;
     let mut dirty = 0;
+    let mut skipped = 0;
     for fault in [
         "if (ok) { print(x)",
         "local({ print(x) }",
@@ -410,12 +415,13 @@ fn closer_trial_properties() {
                 match check(&text) {
                     Trial::Clean => clean += 1,
                     Trial::Dirty => dirty += 1,
-                    Trial::Ambiguous | Trial::None => panic!("no unique trial for {text}"),
+                    Trial::None => skipped += 1,
+                    Trial::Ambiguous => panic!("ambiguous trial for {text}"),
                 }
             }
         }
     }
-    assert_eq!((clean, dirty), (90, 30));
+    assert_eq!((clean, dirty, skipped), (74, 26, 20));
 
     // Exercise the edit line as well as later lines. Both byte and UTF-16
     // endpoints must map through a two-byte insertion or deletion.
@@ -451,6 +457,7 @@ fn closer_trial_properties() {
 #[test]
 fn ambiguous_closer_positions_keep_original_reports() {
     for code in [
+        "observe({ f(a, g(\n  {p q}, b,\n  c) })\n",
         "f(x[1\n <- 1)",
         "f(x[[1\n <- 1)",
         "f(x[y[[i]\n ] + z)",
@@ -514,7 +521,7 @@ fn closer_positions_from_deletions() {
             }
         }
     }
-    assert_eq!((cases, accepted), (1120, 352));
+    assert_eq!((cases, accepted), (1120, 288));
 }
 
 fn deletion_positions(base: &str) -> Vec<(usize, usize)> {
@@ -551,6 +558,28 @@ fn declines_instead_of_truncating_the_search() {
         MAX_TRIALS
     );
     assert_eq!(check(&dirty), Trial::Dirty);
+
+    // Count the eligible parses in the agreeing performance case.
+    // The three boundaries immediately after a plus sign stay dirty.
+    let agreeing = format!("observe({{ f(x\n{} }})\n", " + y\n".repeat(3));
+    let tree = parser_pool::parse_r(&agreeing).unwrap();
+    let tokens = parser_pool::recovery_tokens(&agreeing);
+    let choices = candidates(tree.root_node(), &agreeing, &tokens).unwrap();
+    assert_eq!(choices.len(), MAX_TRIALS);
+    let mut eligible = 0;
+    for repair in choices {
+        let mut fixed = agreeing.clone();
+        let (at, _, token) = repair.edit(&agreeing);
+        fixed.insert_str(at, token);
+        let tree = parser_pool::parse_r(&fixed).unwrap();
+        let root = tree.root_node();
+        if !root.has_error() && handlers::syntax_in_tree(root, &fixed).is_empty() {
+            eligible += 1;
+        }
+    }
+    assert_eq!(eligible, 9);
+    assert_eq!(check(&agreeing), Trial::Clean);
+    assert_eq!(check(&agreeing.replacen('x', "x + y", 1)), Trial::None);
 }
 
 #[test]
@@ -583,4 +612,38 @@ fn agreeing_closer_positions_confirm() {
             assert_eq!(check(&text), Trial::Clean, "{text}");
         }
     }
+}
+
+#[test]
+fn nested_subscript_across_a_double_bracket_can_take_the_closer() {
+    for eol in ["\n", "\r\n"] {
+        assert_declined(&format!("f(a[{eol}  b[[x[i + z]]] + k)"));
+    }
+}
+
+#[test]
+fn empty_arguments_can_take_the_closer_before_a_comma() {
+    for eol in ["\n", "\r\n"] {
+        assert_declined(&format!("f(a[{eol}  b[, i] + k)"));
+        assert_declined(&format!("observe({{ f({eol}  g(, i) + k }})"));
+    }
+}
+
+#[test]
+fn an_edit_row_error_cannot_hide_a_different_opener() {
+    for eol in ["\n", "\r\n"] {
+        // A smaller version of the multiline case above fits the cap.
+        let code = "observe({ f(g({p q}, b,\n  c) })\n".replace('\n', eol);
+        assert_eq!(check(&code), Trial::Ambiguous);
+        assert_declined(&code);
+    }
+}
+
+#[test]
+fn removing_one_bracket_also_counts_double_bracket_runs() {
+    // Each run has one distinct single-byte removal, even when the
+    // scanner consumes both brackets as one token.
+    let source = |n| format!("observe({{ {}x] }})", "a[[1]]; ".repeat(n));
+    assert_eq!(check(&source(MAX_TRIALS - 1)), Trial::Clean);
+    assert_eq!(check(&source(MAX_TRIALS)), Trial::None);
 }
