@@ -3898,3 +3898,40 @@ fn budget_check_400_overlong_package_names() {
     );
     assert_within_budget("check_400_overlong_package_names", elapsed, 5000);
 }
+
+/// A cluster on one line stays below the fault-row gate. Exercise the
+/// twelve-trial cap both with an independent operator error and with
+/// nine agreeing clean parses. Every trial reads a growing valid tail.
+#[test]
+fn budget_check_broken_closers() {
+    let measure = |n: usize| {
+        let first = "observe({ print(x)) })\n";
+        let tail = format!("q <- 1 # {}\n", "long tail ".repeat(20)).repeat(2 * n);
+        let cluster = "print(x)); ".repeat(n);
+        let single = format!("{first}{tail}");
+        let many = format!("{first}{cluster}\n{tail}");
+        let dozen = format!(
+            "observe({{ {}print(x)) }})\nz <- * 2\n{tail}",
+            "f(x); ".repeat(11)
+        );
+        let agreeing = format!("observe({{ f(x\n{} }})\n{tail}", " + y\n".repeat(3));
+        median_of_3(|| {
+            for (source, expected, column) in [
+                (&single, 1, 19),
+                (&many, 3, 19),
+                (&dozen, 3, 85),
+                (&agreeing, 1, 12),
+            ] {
+                let (status, report, _) =
+                    check_with_deadline("broken_closers", "closers.R", source);
+                assert_eq!(status.code(), Some(1));
+                assert_eq!(report.matches("[syntax-error]").count(), expected);
+                assert!(report.contains(&format!("closers.R:1:{column} error:")));
+            }
+        })
+    };
+    let small = measure(500);
+    let large = measure(1_000);
+    assert!(large < small * 3, "{small:?} -> {large:?}");
+    assert_within_budget("check_broken_closers", large, 5_000);
+}

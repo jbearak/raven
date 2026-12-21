@@ -528,14 +528,12 @@ const EXTRA_CLOSER: &str =
     "f <- function(xs) {\n  lapply(xs, function(x) {\n    print(x))\n  })\n}\n";
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_an_extra_closer_in_a_callback() {
     assert_fault_starts(EXTRA_CLOSER, &[(3, 13)]);
     assert_eq!(collect(EXTRA_CLOSER)[0].message, "Missing opening `(`");
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_an_extra_closer_after_a_nested_callback() {
     let code = r#"f <- function(xs) {
   lapply(xs, function(x) {
@@ -549,7 +547,7 @@ fn recovery_finds_an_extra_closer_after_a_nested_callback() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_keeps_the_callback_fault_after_a_reported_subscript() {
     let code = r#"g <- function(y) {
   y[[1][[2]]
@@ -564,7 +562,6 @@ f <- function(xs) {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_reports_the_stray_closer_after_an_indented_callback() {
     let code = r#"f <- function(xs) {
   lapply(xs, function(x) { result <- print
@@ -578,7 +575,6 @@ fn recovery_reports_the_stray_closer_after_an_indented_callback() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_keeps_the_extra_closer_on_the_nested_callback() {
     let code = r#"run_queue <- function(paths) {
   lapply(paths, function(path) { key <- path
@@ -594,7 +590,6 @@ run_queue(c("in", "out"))
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_keeps_the_extra_closer_after_a_removed_wrapper() {
     let code = r#"f <- function(xs) {
   opts <- defaults
@@ -606,10 +601,7 @@ fn recovery_keeps_the_extra_closer_after_a_removed_wrapper() {
     assert_fault_starts(code, &[(5, 7)]);
 }
 
-#[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
-fn recovery_keeps_the_extra_closer_after_a_multiline_call() {
-    let code = r#"draw_legend <- function(labs, palette) {
+const AMBIGUOUS_MULTILINE_CALL: &str = r#"draw_legend <- function(labs, palette) {
   Map(function(label, key) {
     fill <- palette[[key]]
     grid::grobTree(
@@ -620,8 +612,26 @@ fn recovery_keeps_the_extra_closer_after_a_multiline_call() {
 }
 grid::grid.draw(draw_legend(ids, cols)[[1]])
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b – several removals move an argument into a nested call"]
+fn recovery_keeps_the_extra_closer_after_a_multiline_call() {
+    let code = AMBIGUOUS_MULTILINE_CALL;
     assert_fault_starts(code, &[(7, 6)]);
 
+    assert_detached_sprintf_fallback();
+}
+
+#[test]
+fn fallback_for_ambiguous_multiline_call() {
+    let code = AMBIGUOUS_MULTILINE_CALL;
+    // Removing an earlier closer can also make textGrob an argument to rectGrob.
+    assert_fault_starts(code, &[(7, 6), (8, 3), (8, 23), (9, 1)]);
+
+    assert_detached_sprintf_fallback();
+}
+
+fn assert_detached_sprintf_fallback() {
     // Removing the opener between stop and sprintf also leaves
     // a complete call. Its closing line already has a diagnostic.
     let code = r#"if (ready) {
@@ -635,10 +645,7 @@ topic <- args[1]
     assert_fault_starts(code, &[(1, 12), (5, 4), (6, 1)]);
 }
 
-#[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
-fn recovery_keeps_the_lone_closer_after_multiline_ifelse() {
-    let code = r#"coords <- function(d) {
+const AMBIGUOUS_MULTILINE_IFELSE: &str = r#"coords <- function(d) {
   within(d, {
     lat <- deg + min / 60
     lon <- ifelse(
@@ -650,13 +657,22 @@ fn recovery_keeps_the_lone_closer_after_multiline_ifelse() {
 xy <- coords(data)
 plot(xy[["lon"]], xy[["lat"]])
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b – several removals move an argument into a nested call"]
+fn recovery_keeps_the_lone_closer_after_multiline_ifelse() {
+    let code = AMBIGUOUS_MULTILINE_IFELSE;
     assert_fault_starts(code, &[(7, 5)]);
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
-fn recovery_keeps_the_lone_closer_after_multiline_filter() {
-    let code = r#"extract <- function(json) {
+fn fallback_for_ambiguous_multiline_ifelse() {
+    let code = AMBIGUOUS_MULTILINE_IFELSE;
+    // Removing an earlier closer can also put the last argument inside abs.
+    assert_fault_starts(code, &[(7, 5), (8, 3), (8, 4), (9, 1)]);
+}
+
+const AMBIGUOUS_MULTILINE_FILTER: &str = r#"extract <- function(json) {
   tryCatch({
     entry <- json[["tags"]]
     Filter(
@@ -670,11 +686,22 @@ fn recovery_keeps_the_lone_closer_after_multiline_filter() {
 }
 extract(model)
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b – several removals move an argument into a nested call"]
+fn recovery_keeps_the_lone_closer_after_multiline_filter() {
+    let code = AMBIGUOUS_MULTILINE_FILTER;
     assert_fault_starts(code, &[(7, 5)]);
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+fn fallback_for_ambiguous_multiline_filter() {
+    let code = AMBIGUOUS_MULTILINE_FILTER;
+    // Removing an earlier closer can also put unlist inside nzchar.
+    assert_fault_starts(code, &[(7, 5), (8, 3), (11, 4), (12, 1)]);
+}
+
+#[test]
 fn recovery_allows_later_arguments_after_a_nested_callback() {
     let code = r#"tryCatch({
   local({
@@ -688,7 +715,6 @@ fn recovery_allows_later_arguments_after_a_nested_callback() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_allows_later_arguments_after_an_early_closer() {
     let code = r#"withCallingHandlers({
   data.frame(a = c(1, 2)), b = 3)
@@ -700,7 +726,7 @@ fn recovery_allows_later_arguments_after_an_early_closer() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_allows_a_space_before_the_extra_callback_closer() {
     let code = r#"f <- function(xs) {
   lapply(xs, function(x) {
@@ -768,7 +794,7 @@ const BROKEN_R6: &str = r#"Queue <- R6::R6Class("Queue",
 "#;
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_keeps_both_operator_faults_before_a_mismatched_subscript() {
     let code = format!("z <- * 2\nw <- * 3\n{BROKEN_R6}");
     assert_r6_faults(&code, 6, &[(1, 6), (2, 6)]);
@@ -782,7 +808,7 @@ fn recovery_preserves_the_suffix_after_earlier_operator_faults() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_skips_valid_statements_and_comments_between_operator_faults() {
     for middle in ["ok <- 1", "# hi"] {
         let code = format!("z <- * 2\n{middle}\nw <- * 3\n{BROKEN_R6}");
@@ -793,21 +819,21 @@ fn recovery_skips_valid_statements_and_comments_between_operator_faults() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_skips_a_clean_multiline_assignment_between_operator_faults() {
     let code = format!("x <- * 1\na <- b +\n c\ny <- * 3\n{BROKEN_R6}");
     assert_r6_faults(&code, 8, &[(1, 6), (4, 6)]);
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_keeps_distinct_operator_faults_on_the_first_row() {
     let code = format!("x <- * 1; y <- * 3\n{BROKEN_R6}");
     assert_r6_faults(&code, 5, &[(1, 6), (1, 16)]);
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_keeps_distinct_operator_faults_in_the_first_call() {
     let code = format!("x <- list(* 1, * 2)\n{BROKEN_R6}");
     assert_r6_faults(&code, 5, &[(1, 11), (1, 16)]);
@@ -871,14 +897,13 @@ fn recovery_keeps_a_missing_comma_past_a_subscript_separator() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_keeps_a_broken_call_before_a_mismatched_subscript() {
     let code = format!("z <- * 2\nprint(* 3)\n{BROKEN_R6}");
     assert_r6_faults(&code, 6, &[(1, 6), (2, 7)]);
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_the_missing_else_if_opener_before_an_alternative() {
     let code = r#"server <- function(input) {
   observe({
@@ -963,7 +988,6 @@ hist(values, breaks = 12)
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_the_missing_while_opener_in_a_function() {
     let code = r#"f <- function(x) {
   while x > 1) {
@@ -976,7 +1000,6 @@ fn recovery_finds_the_missing_while_opener_in_a_function() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_the_missing_else_if_opener_at_top_level() {
     let code = r#"if (a) {
   1
@@ -988,7 +1011,7 @@ fn recovery_finds_the_missing_else_if_opener_at_top_level() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_keeps_a_mismatch_in_a_later_callback_statement() {
     let code = r#"f <- function(xs) {
   lapply(xs, function(x) {
@@ -1002,7 +1025,6 @@ fn recovery_keeps_a_mismatch_in_a_later_callback_statement() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_closes_a_double_bracket_in_a_method() {
     let code = r#"Queue <- R6::R6Class("Queue",
   public = list(
@@ -1024,7 +1046,6 @@ while (q$size() > 0) {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_the_early_call_closer_before_a_comma() {
     let code = r#"server <- function(input, output, session) {
   output$stats <- renderTable({
@@ -1036,7 +1057,6 @@ fn recovery_finds_the_early_call_closer_before_a_comma() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_the_missing_comma_before_a_block() {
     let code = r#"test_that("parse_dates handles mixed formats" {
   x <- c("2024-01-02", "02/01/2024", NA)
@@ -1049,7 +1069,6 @@ fn recovery_finds_the_missing_comma_before_a_block() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_the_missing_opener_after_else_if() {
     let code = r#"server <- function(input) {
   observe({
@@ -1065,7 +1084,6 @@ fn recovery_finds_the_missing_opener_after_else_if() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_the_missing_while_opener() {
     let code = r#"srv <- function(input) {
   observe({
@@ -1078,10 +1096,7 @@ fn recovery_finds_the_missing_while_opener() {
     assert_fault_starts(code, &[(3, 11)]);
 }
 
-#[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
-fn recovery_finds_the_unclosed_function_body_in_a_callback() {
-    let code = r#"srv <- function(input) {
+const UNCLOSED_FUNCTION_BODY: &str = r#"srv <- function(input) {
   observe({
     f <- function(x) {
       x + 1
@@ -1089,11 +1104,15 @@ fn recovery_finds_the_unclosed_function_body_in_a_callback() {
   })
 }
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b – more than twelve closer positions"]
+fn recovery_finds_the_unclosed_function_body_in_a_callback() {
+    let code = UNCLOSED_FUNCTION_BODY;
     assert_fault_starts(code, &[(3, 22)]);
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_a_stray_square_bracket_in_a_callback() {
     let code = EXTRA_CLOSER.replace("print(x))", "print(x)]");
     assert_fault_starts(&code, &[(3, 13)]);
@@ -1101,13 +1120,12 @@ fn recovery_finds_a_stray_square_bracket_in_a_callback() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_keeps_an_operator_fault_after_a_stray_closer() {
     assert_fault_starts(&format!("{EXTRA_CLOSER}z <- * 2\n"), &[(3, 13), (6, 6)]);
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_an_extra_closer_in_a_calling_handler() {
     let code = r#"with_logging <- function(expr) {
   withCallingHandlers(
@@ -1122,7 +1140,6 @@ fn recovery_finds_an_extra_closer_in_a_calling_handler() {
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn recovery_finds_a_missing_condition_opener_inside_a_callback() {
     let code = r#"server <- function(input, output, session) {
   observe({
@@ -1136,10 +1153,7 @@ fn recovery_finds_a_missing_condition_opener_inside_a_callback() {
     assert_fault_starts(code, &[(4, 8)]);
 }
 
-#[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
-fn recovery_closes_a_call_after_its_callback_body() {
-    let code = r#"previewServer <- function(id, tbl) {
+const UNCLOSED_CALLBACK_CALL: &str = r#"previewServer <- function(id, tbl) {
   moduleServer(id, function(input, output, session) {
     selected <- reactive({
       req(input$key)
@@ -1161,13 +1175,15 @@ fn recovery_closes_a_call_after_its_callback_body() {
 }
 previewServer("left", rows)
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b – more than twelve closer positions"]
+fn recovery_closes_a_call_after_its_callback_body() {
+    let code = UNCLOSED_CALLBACK_CALL;
     assert_fault_starts(code, &[(2, 15)]);
 }
 
-#[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
-fn recovery_finds_the_unclosed_condition_block_inside_a_call() {
-    let code = r#"filterServer <- function(id, data) {
+const UNCLOSED_CONDITION_BLOCK: &str = r#"filterServer <- function(id, data) {
   moduleServer(id, function(input, output, session) {
     reactive({
       d <- data()
@@ -1179,11 +1195,26 @@ fn recovery_finds_the_unclosed_condition_block_inside_a_call() {
   })
 }
 "#;
+
+#[test]
+#[ignore = "Backport PR 14b – more than twelve closer positions"]
+fn recovery_finds_the_unclosed_condition_block_inside_a_call() {
+    let code = UNCLOSED_CONDITION_BLOCK;
     assert_fault_starts(code, &[(5, 30)]);
 }
 
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
+fn fallback_for_callbacks_above_the_closer_trial_limit() {
+    assert_fault_starts(UNCLOSED_FUNCTION_BODY, &[(1, 24), (6, 4), (7, 1)]);
+    assert_fault_starts(UNCLOSED_CALLBACK_CALL, &[(1, 36), (2, 15)]);
+    assert_fault_starts(
+        UNCLOSED_CONDITION_BLOCK,
+        &[(1, 36), (9, 6), (10, 3), (10, 4), (11, 1)],
+    );
+}
+
+#[test]
+#[ignore = "Backport PR 14b – paired faults leave a dirty trial"]
 fn recovery_confirms_two_calls_in_separate_callbacks() {
     let code = r#"with_retry <- function(f, times = 3, wait = 0.5) {
   function(...) {
@@ -2020,7 +2051,6 @@ fn faults_beside_a_broken_condition_are_reported_on_their_own_lines() {
 /// When a call or subset above `dev.off()` or `print(x)` lacks a closer,
 /// the final brace still closes the function. Blame the broken line.
 #[test]
-#[ignore = "Backport PR 14 – closer and condition repairs"]
 fn missing_closer_above_a_call_and_block_closer_is_reported_on_its_line() {
     let opens = [
         "df[[\"name\"]",
@@ -2402,5 +2432,38 @@ fn recovery_ignores_loop_keywords_in_comments_before_a_call() {
     for comment in ["note", "while", "for", "repeat", "waiting for"] {
         let code = format!("for (i in seq_along # {comment}\n  (xs) {{\n  print(i)\n}}\n");
         assert_fault_starts(&code, &[(2, 8)]);
+    }
+}
+
+#[test]
+fn an_excluded_call_boundary_can_name_the_same_if_opener() {
+    for condition in ["!is.null(x)", "nchar(x) > 0", "f(x) == g(y)"] {
+        for eol in ["\n", "\r\n"] {
+            let code = format!("if ({condition} {{{eol}  y{eol}}}{eol}");
+            assert_fault_starts(&code, &[(1, 4)]);
+        }
+    }
+}
+
+#[test]
+fn missing_double_closer_after_a_nested_subscript() {
+    for (code, start) in [
+        ("f(x[[a[1] + 2)", (1, 4)),
+        ("observe({ y <- x[[ids[i] })", (1, 17)),
+        ("observe({\n  y <- x[[ids[i]\n})", (2, 9)),
+        ("f(x[[a[1]\n  , 2)", (1, 4)),
+    ] {
+        for eol in ["\n", "\r\n"] {
+            assert_fault_starts(&code.replace('\n', eol), &[start]);
+        }
+    }
+}
+
+#[test]
+fn unclosed_if_range_ends_before_trailing_trivia() {
+    for eol in ["\n", "\r\n"] {
+        let code = format!("observe({{{eol} if (ok # why{eol} {{ y }}{eol}}})");
+        assert_fault_starts(&code, &[(2, 5)]);
+        assert_eq!(collect(&code)[0].range.end, Position::new(1, 7));
     }
 }

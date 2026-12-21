@@ -20902,7 +20902,8 @@ fn syntax_and_assignment_diagnostics(
 
 /// Keep byte ranges until recovery and suppression are final. An ignored
 /// target needs neither a formatted message nor UTF-16 columns.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[derive(PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 struct AssignmentTarget {
     bytes: std::ops::Range<usize>,
     start_row: u32,
@@ -21109,7 +21110,8 @@ fn check_invalid_assignment_target(
 }
 
 /// Severity + label for an offending assignment target.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[derive(PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 struct TargetClassification {
     severity: DiagnosticSeverity,
     label: &'static str,

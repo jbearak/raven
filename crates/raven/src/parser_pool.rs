@@ -701,6 +701,48 @@ pub(crate) fn recovery_tokens(full: &str) -> Vec<usize> {
     tokens
 }
 
+/// Visit possible insertion points in recovery code. A word, string,
+/// operator or double bracket is indivisible. Splitting a multi-byte
+/// operator cannot parse cleanly and wastes a trial. Keep both sides of
+/// newlines, which can terminate a statement after an insertion. A comment
+/// and its line ending form one separator, as does CRLF.
+pub(crate) fn scan_recovery_boundaries(text: &str, mut visit: impl FnMut(usize, u8)) {
+    let mut word_end = None;
+    let mut operator_end = 0;
+    let mut comment = false;
+    scan_code(text, Lexing::Recovery, |at, byte| {
+        if at < operator_end {
+            return;
+        }
+        if comment {
+            // scan_code resumes at the newline after a comment.
+            comment = false;
+            return;
+        }
+        comment = byte == b'#';
+        if word_byte(byte) && word_end.replace(at + 1) == Some(at) {
+            return;
+        }
+        if byte == b'\n' {
+            visit(at - usize::from(text[..at].ends_with('\r')), byte);
+        } else if !byte.is_ascii_whitespace() {
+            operator_end = at
+                + match &text.as_bytes()[at..] {
+                    [b'<', b'<', b'-', ..] | [b'-', b'>', b'>', ..] | [b':', b':', b':', ..] => 3,
+                    [b'<', b'-', ..]
+                    | [b'-', b'>', ..]
+                    | [b':' | b'=' | b'!' | b'<' | b'>', b'=', ..]
+                    | [b'&', b'&', ..]
+                    | [b'|', b'|' | b'>', ..]
+                    | [b':', b':', ..]
+                    | [b'*', b'*', ..] => 2,
+                    _ => 1,
+                };
+            visit(at, byte);
+        }
+    });
+}
+
 fn scan_code(text: &str, lexing: Lexing, mut visit: impl FnMut(usize, u8)) -> BracketScan {
     const PAREN: u8 = b'(';
     const BRACE: u8 = b'{';
