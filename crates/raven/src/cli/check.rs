@@ -436,6 +436,9 @@ impl PreparedDiskOpen {
 pub(crate) struct CliContextualProviderPlan {
     pub(crate) extras: std::collections::HashSet<Url>,
     pub(crate) divergence: bool,
+    /// Providers this plan installed into the index (issue #1062), including
+    /// an oversized one the index keeps only as artifacts.
+    pub(crate) installed: Vec<Url>,
 }
 
 /// Materialize and select context-sensitive tar providers for one CLI target.
@@ -454,6 +457,7 @@ pub(crate) fn prepare_cli_contextual_providers(
     let max_visited = state.cross_file_config.max_transitive_dependents_visited;
 
     let mut collected = crate::cross_file::tar_source::ContextualTarProviders::default();
+    let mut installed = Vec::new();
     for _ in 0..max_depth.max(1) {
         let Some(root_metadata) = state.get_enriched_metadata(uri) else {
             break;
@@ -475,8 +479,10 @@ pub(crate) fn prepare_cli_contextual_providers(
             {
                 continue;
             }
-            installed_any |=
-                materialize_cli_contextual_provider(state, execution, workspace_root.as_ref());
+            if materialize_cli_contextual_provider(state, execution, workspace_root.as_ref()) {
+                installed_any = true;
+                installed.push(execution.uri.clone());
+            }
         }
         if !installed_any {
             break;
@@ -487,6 +493,7 @@ pub(crate) fn prepare_cli_contextual_providers(
         return CliContextualProviderPlan {
             extras: Default::default(),
             divergence: collected.divergence,
+            installed,
         };
     }
     let neighborhood = state.cross_file_graph.collect_neighborhood(
@@ -501,6 +508,35 @@ pub(crate) fn prepare_cli_contextual_providers(
             .filter(|provider| !neighborhood.contains(provider))
             .collect(),
         divergence: collected.divergence,
+        installed,
+    }
+}
+
+/// Opening a target from disk replaces its graph edges with the ones its own
+/// context gives and drops its cached text, and closing it restores neither.
+/// When an earlier target installed it as a provider (issue #1062), other
+/// providers checked after it still read both, so reinstall them from the
+/// index: the edges from its metadata, which an oversized provider keeps
+/// without a full entry, and the text when the full entry holds it.
+fn restore_materialized_provider_state(state: &mut crate::state::WorldState, uri: &Url) {
+    let Some(metadata) = state.workspace_index.get_metadata(uri) else {
+        return;
+    };
+    let workspace_root = state.workspace_folders.first().cloned();
+    let graph_metadata =
+        state.metadata_for_dependency_graph(uri, &metadata, workspace_root.as_ref());
+    state.cross_file_graph.update_file(
+        uri,
+        graph_metadata.as_ref(),
+        workspace_root.as_ref(),
+        |_| None,
+    );
+    if let Some(entry) = state.workspace_index.get(uri) {
+        state.cross_file_file_cache.insert(
+            uri.clone(),
+            entry.snapshot.clone(),
+            entry.contents.to_string(),
+        );
     }
 }
 
@@ -2205,8 +2241,10 @@ async fn compute_file_diagnostics(
     state: &mut crate::state::WorldState,
     uri: &Url,
     failed_batches: &mut FailedBatches,
+    materialized: &mut std::collections::HashSet<Url>,
 ) -> Vec<Diagnostic> {
     let contextual_providers = prepare_cli_contextual_providers(state, uri);
+    materialized.extend(contextual_providers.installed.iter().cloned());
     let Some((sync_diags, missing_file_checks, failures)) =
         compute_file_diagnostics_sync(state, uri, &state.documents, &contextual_providers)
     else {
@@ -2280,6 +2318,8 @@ async fn collect_target_diagnostics(
             .to_file_path()
             .is_ok_and(|path| targets.contains(&path))
     });
+    // Providers installed while checking targets, from any target's plan.
+    let mut materialized = std::collections::HashSet::new();
     let mut contextual_provider_plans = std::collections::HashMap::new();
     let mut active_conditional_packages = std::collections::HashMap::new();
     for path in targets {
@@ -2288,6 +2328,7 @@ async fn collect_target_diagnostics(
         };
         if state.workspace_index.contains(&uri) {
             let plan = prepare_cli_contextual_providers(state, &uri);
+            materialized.extend(plan.installed.iter().cloned());
             contextual_provider_plans.insert(uri.clone(), plan);
             active_conditional_packages.insert(
                 uri.clone(),
@@ -2299,10 +2340,21 @@ async fn collect_target_diagnostics(
     // Phase 1 (parallel, CPU-bound): indexed targets only. A target that is not
     // in the workspace index (disk-fallback) or whose path can't be a URL is
     // skipped here and handled sequentially below.
+    // Fix the phase split now. Checking a disk-fallback target below can
+    // install a provider into the index; a later target that provider
+    // happens to be still needs its own diagnostics (issue #1062).
+    let indexed_targets: std::collections::HashSet<Url> = targets
+        .iter()
+        .filter_map(|path| Url::from_file_path(path).ok())
+        .filter(|uri| state.workspace_index.contains(uri))
+        .collect();
     let sync_results: Vec<SyncResult> = targets
         .par_iter()
         .filter_map(|path| {
             let uri = Url::from_file_path(path).ok()?;
+            if !indexed_targets.contains(&uri) {
+                return None;
+            }
             // Reuse the already-parsed `Document` from the scan (tree included),
             // exactly as the sequential path did — no disk re-read / re-parse.
             let entry = state.workspace_index.get(&uri)?;
@@ -2369,7 +2421,7 @@ async fn collect_target_diagnostics(
             .iter()
             .filter_map(|path| Url::from_file_path(path).ok())
             .filter(|uri| {
-                !state.workspace_index.contains(uri)
+                !indexed_targets.contains(uri)
                     && !state
                         .cross_file_config
                         .model_language_switched_off(crate::file_type::file_type_from_uri(uri))
@@ -2380,7 +2432,12 @@ async fn collect_target_diagnostics(
             })
             .collect()
     };
-    for path in targets {
+    // A target that an earlier target installed as a provider is checked
+    // after every other target: reopening it from disk replaces graph edges
+    // and cached text that the others may still read (issue #1062).
+    let mut queue: std::collections::VecDeque<(&PathBuf, bool)> =
+        targets.iter().map(|path| (path, false)).collect();
+    while let Some((path, deferred)) = queue.pop_front() {
         let Ok(uri) = Url::from_file_path(path) else {
             eprintln_escaped!(
                 "raven check: cannot convert path to URL: {}",
@@ -2389,8 +2446,14 @@ async fn collect_target_diagnostics(
             operator_error = true;
             continue;
         };
-        if state.workspace_index.contains(&uri) {
+        if indexed_targets.contains(&uri) {
             continue; // already handled in the parallel phase
+        }
+        // Only providers a plan installed: scanned and system.file() entries
+        // keep their order, oversized ones included.
+        if !deferred && materialized.contains(&uri) {
+            queue.push_back((path, true));
+            continue;
         }
         // Apply the per-language gate BEFORE touching the file. A default-off
         // model target must produce nothing at all — not an encoding finding,
@@ -2441,8 +2504,11 @@ async fn collect_target_diagnostics(
             .unwrap_or_default();
         loaded_packages.extend(active_conditional_packages_for_uri(state, &uri));
         reported_loaded_packages.extend(loaded_packages);
-        let diags = compute_file_diagnostics(state, &uri, failed_batches).await;
+        let diags = compute_file_diagnostics(state, &uri, failed_batches, &mut materialized).await;
         state.close_document(&uri);
+        if materialized.contains(&uri) {
+            restore_materialized_provider_state(state, &uri);
+        }
         for d in diags {
             all_diags.push((path.clone(), d));
         }
@@ -4322,8 +4388,13 @@ infixContinuationStyle = "indented"
                     // parent_content map).
                     super::open_disk_fallback_target(&mut state, &uri, path, &text, None);
                 }
-                let diags =
-                    compute_file_diagnostics(&mut state, &uri, &mut FailedBatches::default()).await;
+                let diags = compute_file_diagnostics(
+                    &mut state,
+                    &uri,
+                    &mut FailedBatches::default(),
+                    &mut std::collections::HashSet::new(),
+                )
+                .await;
                 state.close_document(&uri);
                 for d in diags {
                     all.push((path.clone(), d));
