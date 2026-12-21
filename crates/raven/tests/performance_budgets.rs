@@ -3966,7 +3966,9 @@ fn budget_check_missing_operands() {
 }
 
 /// A missing call closer and a later operand share a single trial tree.
-/// Double both a cluster of operand faults and a long, valid tail.
+/// Double both a cluster of operand faults and a long, valid tail. The dirty
+/// case declines all twelve handler trials and falls back to the ordinary
+/// closer search, so it times the 24-parse worst case.
 #[test]
 fn budget_check_broken_handlers() {
     let measure = |n: usize| {
@@ -3976,8 +3978,19 @@ fn budget_check_broken_handlers() {
         let cluster = format!("{handler}{}\n{tail}", "z <- * 2; ".repeat(n));
         let branch = format!("f <- function(x) {{ if (x) {{\n  f(x))\n}} else 2 }}\n{tail}");
         let many = branch.replace("  f(x))", &format!("  {}f(x))", "f(x); ".repeat(n)));
+        // Twelve handler boundaries, all dirty because of `f(1 2)`, then the
+        // ordinary closer search: the 24-parse worst case.
+        let dirty = format!(
+            "tryCatch(x, error = function(e) {{\n  message(-x + y + z + w\n  NULL\n}})\nf(1 2)\n{tail}"
+        );
         median_of_3(|| {
-            for (source, expected) in [(&single, 2), (&cluster, 1), (&branch, 1), (&many, 3)] {
+            for (source, expected) in [
+                (&single, 2),
+                (&cluster, 1),
+                (&branch, 1),
+                (&many, 3),
+                (&dirty, 2),
+            ] {
                 let (status, report, _) =
                     check_with_deadline("broken_handlers", "handler.R", source);
                 assert_eq!(status.code(), Some(1));
