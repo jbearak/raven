@@ -483,6 +483,8 @@ An extra `)` at the end of an `if` block can make a valid `else` look out of pla
 
 An R syntax error can make later statements look like part of the same call. When Raven can identify a separate statement after a newline or `;`, it checks the rest of that block or file again. This can reveal a second error, such as `x <- 1 y <- 2`, or clear a misleading assignment warning. If the boundary is unclear, fix the first error and check again.
 
+A missing or extra quote in a block can make a later string look unclosed, even when that string spans several lines. If the first line break after a broken call appears to fall inside a string, Raven keeps the error on that call. Check the quotes there even if Raven points to an opening `(`.
+
 <details markdown="1">
 <summary>Parse error messages and what triggers them</summary>
 
