@@ -321,11 +321,13 @@ impl SourceBoundary {
     /// though a link can cross between folders. Reject unresolved `..` before
     /// touching disk. Check the longest existing ancestor so a missing name
     /// below a link out of the workspace gets the same refusal as an existing
-    /// one. A dangling link is judged by where it points, so the answer is the
-    /// same before and after its target is created: an internal link to a
-    /// file not yet written stays inside (and watchable), and one pointing out
-    /// is refused whether or not its target exists. Any other lookup error,
-    /// such as a link loop, cannot prove containment.
+    /// one. A dangling link is judged by where it points, so creating its
+    /// target doesn't change the answer: an internal link to a file not yet
+    /// written stays inside (and watchable), and one pointing out is refused
+    /// whether or not its target exists. A target this can't place (a `..`
+    /// after a dangling link, see `resolve_link_target`) is refused until it
+    /// resolves. Any other lookup error, such as a link loop, cannot prove
+    /// containment.
     pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
         lexically_inside(&self.folders, path) && self.real_location_inside(path)
     }
@@ -389,9 +391,10 @@ impl SourceBoundary {
 
 /// Where a link in `parent` whose target is `target` points, resolving each
 /// existing component (links included) before a later `..` applies to it, as
-/// the OS does. A `..` after a missing plain name pops it, which is where it
-/// will lead once that directory exists. `None` when a `..` follows a link
-/// that doesn't resolve, since no lexical answer is sure to match. A rooted
+/// the OS does. A `..` after a missing name pops it, which is where it will
+/// lead once that name exists as a plain directory (not a link). `None` when
+/// a `..` follows a link that doesn't resolve or any other lookup error,
+/// since no lexical answer is sure to match. A rooted
 /// target keeps its drive or UNC prefix (Windows), or the link's own when it
 /// has none; a drive-relative target such as `D:x` is refused, since it
 /// depends on a per-drive working directory.
@@ -425,13 +428,14 @@ fn resolve_link_target(
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                if let Ok(real) = current.canonicalize() {
-                    current = real;
-                } else if current
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
-                    return None;
+                match current.canonicalize() {
+                    Ok(real) => current = real,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && current
+                                .symlink_metadata()
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+                    Err(_) => return None,
                 }
                 current.pop();
             }
