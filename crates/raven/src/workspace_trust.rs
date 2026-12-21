@@ -613,6 +613,15 @@ mod tests {
         assert!(boundary.contains(&ws.join("climb.R")));
         fs::write(ws.join("real/generated/later.R"), "").unwrap();
         assert!(boundary.contains(&ws.join("climb.R")));
+        // And a `..` after a link out stays outside, even when the same name
+        // exists inside the workspace.
+        fs::create_dir(ext.join("d")).unwrap();
+        fs::write(ws.join("later.R"), "").unwrap();
+        symlink(ext.join("d"), ws.join("out-dir")).unwrap();
+        symlink("out-dir/../later.R", ws.join("escape.R")).unwrap();
+        assert!(!boundary.contains(&ws.join("escape.R")));
+        fs::write(ext.join("later.R"), "").unwrap();
+        assert!(!boundary.contains(&ws.join("escape.R")));
         symlink("loop-b.R", ws.join("loop-a.R")).unwrap();
         symlink("loop-a.R", ws.join("loop-b.R")).unwrap();
         assert!(!boundary.contains(&ws.join("loop-a.R")));
