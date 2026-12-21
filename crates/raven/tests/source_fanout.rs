@@ -35,7 +35,7 @@ fn check(root: &std::path::Path) -> String {
 fn check_files(root: &std::path::Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_raven"))
         .current_dir(root)
-        .args(["check", "--no-color"])
+        .args(["check", "--no-color", "--workspace", "."])
         .args(args)
         .output()
         .unwrap();
@@ -52,6 +52,36 @@ fn check_cycle(root: &std::path::Path, expected: usize, truncated: bool) {
     );
     assert!(!stdout.contains("[undefined-variable]"), "{stdout}");
     assert_eq!(stdout.contains("cyclic source()"), truncated, "{stdout}");
+}
+
+#[test]
+fn guarded_cycle_keeps_call_positions_and_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    for (file, code) in [
+        (
+            "a.R",
+            "# raven: cd sub\nearly <- from_b\nif (!exists('helper_b')) source('b.R')\n\
+             late <- from_b + helper_b(1) + from_c\nbad <- never_defined\n",
+        ),
+        ("b.R", "wrong_directory <- 3\n"),
+        (
+            "sub/b.R",
+            "source('../a.R')\nsource('c.R')\nfrom_b <- 1\nhelper_b <- function(x) x\n",
+        ),
+        ("sub/c.R", "from_c <- 2\n"),
+    ] {
+        std::fs::write(root.join(file), code).unwrap();
+    }
+    let stdout = check_files(root, &["a.R"]);
+    assert!(
+        stdout.contains("'from_b' is used before it's available (sourced on line 3)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("never_defined is not defined"), "{stdout}");
+    assert!(!stdout.contains("a.R:4:"), "{stdout}");
+    assert!(!stdout.contains("cyclic source()"), "{stdout}");
 }
 
 #[test]
@@ -98,7 +128,9 @@ fn mutual_sources(count: usize) -> tempfile::TempDir {
                 writeln!(code, "source(\"f{j}.R\")").unwrap();
             }
         }
-        writeln!(code, "w{i} <- v{i}").unwrap();
+        // Cutoff tests read this competing binding in the caller so the
+        // winning provider is observable outside the cycle.
+        writeln!(code, "shared <- v{i}").unwrap();
         std::fs::write(dir.path().join(format!("f{i}.R")), code).unwrap();
     }
     dir
@@ -120,7 +152,7 @@ fn cyclic_cutoff_still_follows_later_acyclic_sources() {
     let dir = mutual_sources(10);
     std::fs::write(
         dir.path().join("main.R"),
-        "source(\"f0.R\")\nsource(\"end.R\")\nprint(after_cycle)\n",
+        "source(\"f0.R\")\nsource(\"end.R\")\nprint(after_cycle + shared)\n",
     )
     .unwrap();
     std::fs::write(dir.path().join("end.R"), "source(\"tail.R\")\n").unwrap();
@@ -134,7 +166,7 @@ fn late_cutoff_withholds_earlier_undefined_findings_only() {
     // Target reads produce an undefined-variable finding before the scope walk.
     std::fs::write(
         dir.path().join("_targets.R"),
-        "source(\"f0.R\")\nprint(unresolved_name)\ntargets::tar_read(missing_target)\n\
+        "source(\"f0.R\")\nprint(unresolved_name + shared)\ntargets::tar_read(missing_target)\n\
          list(targets::tar_target(known_target, 1))\nsource(\"absent.R\")\n",
     )
     .unwrap();
@@ -284,7 +316,7 @@ fn truncated_cycle_cannot_hide_a_leaf_and_blame_the_caller() {
 }
 
 #[test]
-fn truncated_helpers_do_not_blame_later_sources() {
+fn cyclic_helpers_resolve_without_blaming_later_sources() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.R"), "cfg <- list(n = 1)\n").unwrap();
     let names = ["load", "clean", "model", "plot", "report", "utils"];
@@ -299,7 +331,7 @@ fn truncated_helpers_do_not_blame_later_sources() {
         }
         std::fs::write(dir.path().join(format!("{name}.R")), code).unwrap();
     }
-    check_cycle(dir.path(), 6, true);
+    check_cycle(dir.path(), 6, false);
 }
 
 #[test]
@@ -324,7 +356,8 @@ fn provenance_queries_share_one_file_budget() {
     let dir = mutual_sources(6);
     std::fs::write(dir.path().join("tail.R"), "future_export <- 2\n").unwrap();
     let main = dir.path().join("main.R");
-    let mut code = String::from("source(\"f0.R\")\nprint(future_export)\nsource(\"tail.R\")\n");
+    let mut code =
+        String::from("source(\"f0.R\")\nprint(future_export + shared)\nsource(\"tail.R\")\n");
     std::fs::write(&main, &code).unwrap();
     let single = check(dir.path());
     assert!(single.contains("used before it's available"), "{single}");

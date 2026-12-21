@@ -1855,6 +1855,8 @@ mod indentation_advice_policy_tests {
 enum SourceEffects {
     Empty,
     Bindings,
+    /// Only unconditional top-level attachments in addition to bindings.
+    Attachments,
     General,
 }
 
@@ -1889,13 +1891,410 @@ impl DiagnosticsSnapshot {
                         | scope::ScopeEvent::FunctionScope { .. }
                         | scope::ScopeEvent::Declaration { .. }
                         | scope::ScopeEvent::Removal { .. }
-                        | scope::ScopeEvent::DataLoad { .. } => effects = SourceEffects::Bindings,
+                        | scope::ScopeEvent::DataLoad { .. } => {
+                            if effects == SourceEffects::Empty {
+                                effects = SourceEffects::Bindings;
+                            }
+                        }
+                        scope::ScopeEvent::PackageLoad {
+                            attaches: true,
+                            requires_attached: None,
+                            function_scope: None,
+                            ..
+                        } => effects = SourceEffects::Attachments,
                         _ => return SourceEffects::General,
                     }
                 }
             }
             effects
         })
+    }
+
+    /// A forward child's omitted prefix must not supply a new package.
+    /// Direct callers replay their own loads through the call site even on
+    /// a rejected revisit. Their earlier ordinary sources also run, at EOF:
+    /// if a caller was already visited at least that far, those loads have
+    /// already flowed up the backward walk. Only follow acyclic helpers, so
+    /// the queried file or another caller on that path cannot block them.
+    /// Both prefix cutoffs include these calls (hoisting can only widen one).
+    /// A load only in the root stays positional: both merge directions
+    /// filter packages whose only origin is the querying file.
+    fn can_share_attachments(
+        &self,
+        root: &Url,
+        loads: &[(&Url, &str)],
+        first_source: Option<&Url>,
+        follow_helpers: bool,
+    ) -> bool {
+        use crate::cross_file::SourceLocality;
+        use crate::cross_file::dependency::{ordinary_source_edge_at, source_edges_by_site};
+        use scope::ScopeEvent;
+        let graph = &self.cross_file_graph;
+        if loads.iter().all(|&(uri, _)| uri == root) {
+            return true;
+        }
+        let mut callers = HashMap::new();
+        for edge in graph.iter_dependents(root) {
+            if &edge.from != root
+                && edge.locality == SourceLocality::Global
+                && scope::parent_edge_lends_scope(
+                    edge,
+                    self.metadata_map.get(root).map(AsRef::as_ref),
+                    self.cross_file_config.backward_dependencies,
+                )
+            {
+                let site = (
+                    edge.call_site_line.unwrap_or(u32::MAX),
+                    edge.call_site_column.unwrap_or(u32::MAX),
+                );
+                let latest = callers.entry(&edge.from).or_insert(site);
+                *latest = (*latest).max(site);
+            }
+        }
+
+        let mut inherited = HashSet::new();
+        let mut helpers = HashSet::new();
+        let mut pending: Vec<_> = callers.into_iter().collect();
+        while let Some((uri, cutoff)) = pending.pop() {
+            let Some(file) = self.artifacts_map.get(uri) else {
+                continue;
+            };
+            let edges = source_edges_by_site(graph, uri);
+            for event in &file.timeline {
+                match event {
+                    ScopeEvent::PackageLoad {
+                        package,
+                        line,
+                        column,
+                        ..
+                    } if (*line, *column) <= cutoff => {
+                        inherited.insert(package.as_str());
+                    }
+                    ScopeEvent::Source {
+                        line,
+                        column,
+                        source,
+                        ..
+                    } if follow_helpers
+                        && (*line, *column) < cutoff
+                        && let Some(edge) =
+                            ordinary_source_edge_at(&edges, *line, *column, source)
+                        && &edge.to != root
+                        && !graph.cyclic_files().contains(&edge.to)
+                        && helpers.insert(&edge.to) =>
+                    {
+                        pending.push((&edge.to, (u32::MAX, u32::MAX)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // A private setup leaf sourced first is invisible to the backward
+        // walk (root is already visited at EOF). Its loads become visible at
+        // the first call in both walks. Bare data() needs a constant input
+        // even within that call, so keep the stricter entry check for it.
+        let private_leaf = first_source.filter(|&uri| {
+            follow_helpers
+                && graph.iter_dependencies(uri).next().is_none()
+                && graph.iter_dependents(uri).all(|edge| &edge.from == root)
+        });
+        loads.iter().all(|&(uri, package)| {
+            uri == root || private_leaf == Some(uri) || inherited.contains(package)
+        })
+    }
+
+    /// Positions at which a child can query this caller instead of EOF.
+    /// A backward directive can point inside a function even when there
+    /// is no statically resolved source event there.
+    fn parent_query_sites(&self, uri: &Url) -> std::collections::BTreeSet<scope::Position> {
+        self.cross_file_graph
+            .iter_dependencies(uri)
+            .filter(|edge| {
+                scope::parent_edge_lends_scope(
+                    edge,
+                    self.metadata_map.get(&edge.to).map(AsRef::as_ref),
+                    self.cross_file_config.backward_dependencies,
+                )
+            })
+            .filter_map(|edge| {
+                Some(scope::Position::new(
+                    edge.call_site_line?,
+                    edge.call_site_column.unwrap_or(u32::MAX),
+                ))
+            })
+            .collect()
+    }
+
+    /// Ordinary diagnostic queries can share forward visits when the
+    /// observable result is a union of fixed EOF bindings. A single file
+    /// can redefine or remove its own names: its timeline still runs in
+    /// order, and a partial backward visit can still widen to EOF. Ordinary
+    /// forward merges export bindings, never removal tombstones. A removal
+    /// of another file's binding would make a later re-source observable.
+    fn can_deduplicate_forward_visits(&self, root: &Url, node: Node) -> bool {
+        use crate::cross_file::dependency::{ordinary_source_edge_at, source_edges_by_site};
+        use scope::ScopeEvent;
+        let graph = &self.cross_file_graph;
+        let depth = self.cross_file_config.max_chain_depth;
+        let cyclic = graph.scope_cyclic_files();
+        if cyclic.is_empty() || depth <= 2 * cyclic.len() + 1 {
+            return false;
+        }
+        let effects = self.source_effects();
+        if !matches!(
+            effects,
+            SourceEffects::Bindings | SourceEffects::Attachments
+        ) {
+            return false;
+        }
+        let mut data_loads = Vec::new();
+        let mut attachments = Vec::new();
+        let mut first_source = None;
+        let mut late_attach = false;
+        let mut follow_helpers = true;
+
+        let mut owners = HashMap::new();
+        let mut removed = HashSet::new();
+        let mut competing = HashSet::new();
+        let mut declared = HashSet::new();
+        let mut local = HashMap::new();
+        let mut callers = 0;
+        for (uri, file) in &self.artifacts_map {
+            let edges = source_edges_by_site(graph, uri);
+            let mut query_sites = None;
+            // Include backward directives without a matching timeline event
+            // and resolved sources without a matching graph edge.
+            let mut caller = graph.iter_dependencies(uri).next().is_some();
+            // A package barrier can prevent an earlier backward visit from
+            // lending a helper's loads. Direct loads still get replayed.
+            if effects == SourceEffects::Attachments
+                && graph
+                    .iter_dependencies(uri)
+                    .any(|edge| edge.locality != crate::cross_file::SourceLocality::Global)
+            {
+                follow_helpers = false;
+            }
+            for event in &file.timeline {
+                match event {
+                    ScopeEvent::Def {
+                        symbol,
+                        function_scope: None,
+                        visible_from_line,
+                        visible_from_column,
+                        ..
+                    } => {
+                        if symbol.source_uri != *uri {
+                            return false;
+                        }
+                        let name = symbol.name.as_ref();
+                        if owners.insert(name, uri).is_some_and(|owner| owner != uri) {
+                            competing.insert(name);
+                        }
+                        if uri == root {
+                            local
+                                .entry(name)
+                                .or_insert((*visible_from_line, *visible_from_column));
+                        }
+                    }
+                    ScopeEvent::Removal {
+                        symbols,
+                        function_scope: None,
+                        ..
+                    } => {
+                        for name in symbols {
+                            let name = name.as_str();
+                            if owners.insert(name, uri).is_some_and(|owner| owner != uri) {
+                                return false;
+                            }
+                            removed.insert(name);
+                        }
+                    }
+                    ScopeEvent::Declaration {
+                        symbol,
+                        line,
+                        function_scope: None,
+                        ..
+                    } => {
+                        declared.insert(symbol.name.as_ref());
+                        if uri == root {
+                            local
+                                .entry(symbol.name.as_ref())
+                                .or_insert((*line, u32::MAX));
+                        }
+                    }
+                    ScopeEvent::Removal {
+                        function_scope: Some(frame),
+                        line,
+                        column,
+                        ..
+                    } => {
+                        // Inactive at EOF, but a parent query after rm() in
+                        // this frame can observe a later source restoring a
+                        // binding. Index sites once for all local removals.
+                        let sites = query_sites.get_or_insert_with(|| self.parent_query_sites(uri));
+                        if sites
+                            .range(frame.start..=frame.end)
+                            .next_back()
+                            .is_some_and(|&site| site > scope::Position::new(*line, *column))
+                        {
+                            return false;
+                        }
+                    }
+                    ScopeEvent::Def { .. } | ScopeEvent::FunctionScope { .. } => {}
+                    ScopeEvent::PackageLoad { package, .. } => {
+                        attachments.push((uri, package.as_str()));
+                        late_attach |= uri == root && first_source.is_some();
+                    }
+                    ScopeEvent::DataLoad { stems, package, .. } => {
+                        data_loads.push((uri, stems, package));
+                    }
+                    ScopeEvent::Source {
+                        line,
+                        column,
+                        source,
+                        function_scope: None,
+                        ..
+                    } if source.inherits_symbols() => {
+                        let edge = ordinary_source_edge_at(&edges, *line, *column, source);
+                        let Some(target) = edge.map(|e| &e.to).or(source.resolved_uri.as_ref())
+                        else {
+                            return false;
+                        };
+                        // The graph must account for every path used to prove
+                        // that a setup file is acyclic or private to the root.
+                        follow_helpers &= edge.is_some_and(|e| e.lends_scope());
+                        if uri == root {
+                            first_source.get_or_insert(target);
+                        }
+                        caller = true;
+                    }
+                    _ => return false,
+                }
+            }
+            callers += usize::from(caller);
+        }
+
+        // A recursion path can walk backward once per caller, widen one
+        // visit (which skips the parent walk), then enter each caller at
+        // EOF once. Each direction has at most one leaf. Leave room for
+        // the final rejected revisit so a depth cutoff can't hide a later,
+        // shorter path. Wide fans of leaves don't lengthen the path.
+        let bound = self.artifacts_map.len().min(callers + 1);
+        if depth <= 2 * bound + 1 {
+            return false;
+        }
+
+        // Bare data() can select different aliases on a revisit after a late attach.
+        let bare_data = data_loads.iter().any(|(_, _, package)| package.is_none());
+        if bare_data && late_attach {
+            return false;
+        }
+        if !self.can_share_attachments(
+            root,
+            &attachments,
+            first_source.filter(|_| !bare_data),
+            follow_helpers,
+        ) {
+            return false;
+        }
+        if !data_loads.is_empty()
+            && self.cross_file_config.packages_enabled
+            && self.package_library_ready
+        {
+            // A standalone edge drops the provider. Otherwise every forward
+            // call sees the same packages. As with a Def, rule out a second
+            // owner or removal of a dataset alias absent from the literal stems.
+            if self.metadata_map.values().any(|m| m.standalone) {
+                return false;
+            }
+            let mut attached = HashSet::new();
+            if bare_data {
+                scope::seed_contributed_packages(
+                    self.package_query_uri.as_ref().unwrap_or(root),
+                    &self.scope_contribution,
+                    &mut attached,
+                );
+                attached.extend(attachments.into_iter().map(|(_, pkg)| pkg.to_owned()));
+            }
+            let provider = scope::DataAliasProvider {
+                lookup: &|pkg, stem| self.package_library.data_objects_for_stem_sync(pkg, stem),
+                base_packages: self.package_library.base_packages(),
+            };
+            let mut aliases = HashMap::new();
+            for (uri, stems, package) in data_loads {
+                for (name, _) in scope::expand_data_load(stems, package, &attached, &provider) {
+                    if owners.get(name.as_ref()).is_some_and(|&owner| owner != uri)
+                        || removed.contains(name.as_ref())
+                        || aliases.insert(name, uri).is_some_and(|owner| owner != uri)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // A real local definition wins over all ordinary sources, including
+        // later ones. A declaration (e.g. exists("x")) can retain an inherited
+        // marker and suppress re-export. Keep the stricter last-source check
+        // for those names so no pre-call provider query can observe a change.
+        // Operators and implicit replacement functions aren't identifiers.
+        if competing.is_empty() && declared.is_empty() {
+            return true;
+        }
+        if competing
+            .union(&declared)
+            .any(|name| removed.contains(name) || !crate::r_names::is_syntactic_r_name(name))
+        {
+            return false;
+        }
+        let last_source = self.directive_meta.sources.iter().map(|s| s.line).max();
+        let data_overridden = self
+            .directive_meta
+            .nse_declarations
+            .iter()
+            .any(|d| d.name == "data");
+        let lines = scope::LineIndex::new(&self.text);
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "identifier" {
+                let name = crate::r_names::canonical_use_name(node_text(node, &self.text));
+                if (declared.contains(name) || competing.contains(name))
+                    && (local
+                        .get(name)
+                        .is_none_or(|&at| scope::node_start_position_utf16(node, &lines) < at)
+                        || (declared.contains(name)
+                            && last_source
+                                .is_some_and(|at| node.start_position().row as u32 <= at)))
+                {
+                    let chain = lineage_chain(node);
+                    if is_structural_non_reference_in(Lineage::new(&chain), &self.text) {
+                        continue;
+                    }
+                    // A positional name in data(mtcars) is the literal
+                    // dataset stem. Named controls and nested expressions
+                    // can still read a competing binding before the call.
+                    if !data_overridden
+                        && let [_, arg, _, call, ..] = &*chain
+                        && arg.kind() == "argument"
+                        && arg.child_by_field_name("name").is_none()
+                        && call.kind() == "call"
+                        && let Some(func) = call.child_by_field_name("function")
+                        && match node_text(func, &self.text) {
+                            "data" => !owners.contains_key("data"),
+                            "utils::data" => true,
+                            _ => false,
+                        }
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+            } else {
+                stack.extend(node.named_children(&mut node.walk()));
+            }
+        }
+        true
     }
 
     /// Binding queries don't read the execution chain. For an effect-free
@@ -2621,10 +3020,12 @@ fn diagnostics_from_snapshot_counting(
 
     let mut diagnostics = Vec::new();
 
-    snapshot
-        .parent_prefix_cache
-        .borrow_mut()
-        .start_diagnostic_pass();
+    {
+        let mut cache = snapshot.parent_prefix_cache.borrow_mut();
+        cache.start_diagnostic_pass();
+        cache.deduplicate_forward_visits =
+            snapshot.can_deduplicate_forward_visits(uri, tree.root_node());
+    }
 
     // F2 Step 3: the `unused-suppression` sweep. Active when any `expect`
     // directive is present (always reported) OR the project-wide
@@ -70573,6 +70974,302 @@ mod pass_scope_retention_tests {
     }
 
     #[test]
+    fn guarded_mutual_sources_keep_undefined_diagnostics() {
+        let files: Vec<_> = (0..7)
+            .map(|i| {
+                let mut code: String = (0..7)
+                    .filter(|&j| j != i)
+                    .map(|j| format!("if (!exists('h{j}_0')) source('m{j}.R')\n"))
+                    .collect();
+                for k in 0..10 {
+                    code.push_str(&format!("h{i}_{k} <- function(x) x + {k}\n"));
+                }
+                code.push_str(&format!(
+                    "use{i} <- h{}_3(1)\nbad{i} <- undefined_{i}\n",
+                    (i + 1) % 7
+                ));
+                (format!("m{i}.R"), code)
+            })
+            .collect();
+        let (state, uri) = state_with(
+            &files
+                .iter()
+                .map(|(name, code)| (name.as_str(), code.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let (messages, _) = run(&state, &uri);
+        assert_eq!(state.cross_file_graph.scope_frame_truncations(), 0);
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].starts_with("Circular dependency:"));
+        assert_eq!(messages[1], "undefined_0 is not defined");
+    }
+
+    #[test]
+    fn guarded_cycle_with_attachments_rebindings_and_wide_fanout() {
+        let mut files = vec![];
+        for i in 0..7 {
+            let mut code = String::from("for (i in 1:3) print(i)\n");
+            if i == 0 {
+                code.push_str("library(stats)\n");
+            } else if i == 1 {
+                code.push_str("require(tools)\n");
+            }
+            for j in 0..7 {
+                if j != i {
+                    code.push_str(&format!("if (!exists('helper{j}')) source('m{j}.R')\n"));
+                }
+            }
+            code.push_str(&format!("helper{i} <- function(x) x\nout <- {i}\n"));
+            files.push((format!("m{i}.R"), code));
+        }
+        for i in 0..28 {
+            files[0].1.push_str(&format!("source('leaf{i}.R')\n"));
+            files.push((format!("leaf{i}.R"), format!("leaf{i} <- {i}\n")));
+        }
+        files[0].1.push_str("res <- 1; res <- res + 1\ntmp <- 1; rm(tmp)\nprint(res + leaf27 + tmp + undefined_0)\n");
+        let (state, uri) = state_with(
+            &files
+                .iter()
+                .map(|(name, code)| (name.as_str(), code.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let (messages, _) = run(&state, &uri);
+        assert_eq!(state.cross_file_graph.scope_frame_truncations(), 0);
+        assert!(messages[0].starts_with("Circular dependency:"));
+        assert_eq!(
+            &messages[1..],
+            ["tmp is not defined", "undefined_0 is not defined"]
+        );
+    }
+
+    fn shares_walk(state: &WorldState, uri: &Url) -> bool {
+        let snapshot = super::DiagnosticsSnapshot::build(state, uri).unwrap();
+        snapshot.can_deduplicate_forward_visits(uri, snapshot.tree.as_ref().unwrap().root_node())
+    }
+
+    #[test]
+    fn caller_setup_files_must_run_before_the_call() {
+        let eligible = |root, caller| {
+            let (state, uri) = state_with(&[
+                ("a.R", root),
+                ("b.R", caller),
+                ("setup.R", "source('packages.R')\n"),
+                ("packages.R", "library(tools)\n"),
+            ]);
+            shares_walk(&state, &uri)
+        };
+        let root = "source('b.R')\nfile_ext('a')\n";
+        assert!(eligible(root, "source('setup.R'); source('a.R')\n"));
+        assert!(!eligible(root, "source('a.R'); source('setup.R')\n"));
+        assert!(eligible(
+            "source('packages.R')\nsource('b.R')\n",
+            "source('packages.R')\nsource('a.R')\n"
+        ));
+        // A helper shared with a late caller isn't private to the root.
+        assert!(!eligible(
+            "source('packages.R')\nsource('b.R')\n",
+            "source('a.R')\nsource('packages.R')\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn private_setup_leaf_is_visible_from_its_first_source() {
+        let (mut state, uri) = state_with(&[
+            (
+                "a.R",
+                "file_ext('a')\nsource('utils.R')\nsource('b.R')\nfile_ext('b')\n",
+            ),
+            ("b.R", "source('a.R')\nfile_ext('b')\n"),
+            ("utils.R", "library(tools)\nutil_fn <- function() 1\n"),
+        ]);
+        state.package_library_ready = true;
+        state
+            .package_library
+            .insert_package(PackageInfo::new(
+                "tools".into(),
+                HashSet::from(["file_ext".into()]),
+            ))
+            .await;
+        let b = uri.join("b.R").unwrap();
+        for root in [&uri, &b] {
+            assert!(shares_walk(&state, root));
+            let (messages, _) = run(&state, root);
+            assert_eq!(
+                messages.iter().filter(|m| m.contains("file_ext")).count(),
+                usize::from(root == &uri),
+                "{messages:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_data_loads_require_stable_aliases() {
+        for (root, data, expected) in [
+            ("source('b.R')\n", "data(mtcars)", true),
+            ("source('b.R')\ndata(mtcars)\n", "data(mtcars)", true),
+            (
+                "source('b.R')\nprint(mtcars)\ndata(mtcars)\n",
+                "data(mtcars)",
+                false,
+            ),
+            (
+                "source('b.R')\ndata(mtcars, package=mtcars)\n",
+                "data(mtcars)",
+                false,
+            ),
+            ("library(survey)\nsource('b.R')\n", "data(api)", true),
+            ("source('b.R')\nlibrary(survey)\n", "data(api)", false),
+            (
+                "source('b.R')\nlibrary(survey)\n",
+                "data(api, package='survey')",
+                true,
+            ),
+            (
+                "library(survey)\nsource('b.R')\nrm(apistrat)\n",
+                "data(api)",
+                false,
+            ),
+            (
+                "library(survey)\nsource('b.R')\n",
+                "# raven: standalone\ndata(api)",
+                false,
+            ),
+        ] {
+            let name = if data == "data(mtcars)" {
+                "mtcars"
+            } else {
+                "apistrat"
+            };
+            let (mut state, uri) = state_with(&[
+                ("a.R", &format!("{root}print({name})\n")),
+                ("b.R", &format!("{data}\nsource('a.R')\n")),
+            ]);
+            state.package_library_ready = true;
+            let mut info = PackageInfo::new("survey".into(), HashSet::new());
+            info.data_aliases
+                .insert("api".into(), vec!["apistrat".into()]);
+            state.package_library.insert_package(info).await;
+            assert_eq!(shares_walk(&state, &uri), expected, "{root} {data}");
+            if expected {
+                let (messages, _) = run(&state, &uri);
+                assert!(!messages.iter().any(|m| m.contains(name)), "{messages:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn backward_call_site_can_activate_a_function_local_removal() {
+        let (state, uri) = state_with(&[
+            (
+                "step.R",
+                "# raven: sourced-by main.R line=5\nprint(alpha)\n",
+            ),
+            (
+                "main.R",
+                r#"source("config.R")
+run_step <- function(path, alpha = 0.01) {
+  print(alpha)
+  rm(alpha)
+  source(path, local = TRUE)
+}
+source("models.R")
+run_step("step.R")
+"#,
+            ),
+            (
+                "config.R",
+                "alpha <- 0.05\nconfig_loaded <- TRUE\nif (!exists('fit')) source('models.R')\n",
+            ),
+            (
+                "models.R",
+                "if (!exists('config_loaded')) source('config.R')\nfit <- function(x) mean(x)\n",
+            ),
+        ]);
+        // The second source can restore config.R's alpha after rm(alpha).
+        let (messages, _) = run(&state, &uri);
+        assert!(messages.is_empty(), "{messages:?}");
+        assert!(!shares_walk(&state, &uri));
+    }
+
+    #[test]
+    fn backward_call_site_outside_the_removal_range_still_shares() {
+        for site in ["line=3", "line=6", ""] {
+            let (state, uri) = state_with(&[
+                (
+                    "step.R",
+                    &format!("# raven: sourced-by main.R {site}\nprint(alpha)\n"),
+                ),
+                (
+                    "main.R",
+                    "source('a.R')\nf <- function(alpha) {\n  print(alpha)\n  rm(alpha)\n}\nsource('b.R')\n",
+                ),
+                ("a.R", "alpha <- 1\nsource('b.R')\n"),
+                ("b.R", "source('a.R')\n"),
+            ]);
+            assert!(shares_walk(&state, &uri), "{site}");
+        }
+    }
+
+    #[test]
+    fn function_local_removal_does_not_remove_an_exported_binding() {
+        let (state, uri) = state_with(&[
+            ("a.R", "source('b.R')\nprint(tmp + missing_name)\n"),
+            (
+                "b.R",
+                "source('a.R')\ntmp <- 1\nh <- function(x) { tmp <- x; y <- tmp + 1; rm(tmp); y }\n",
+            ),
+        ]);
+        assert!(shares_walk(&state, &uri));
+        let (messages, _) = run(&state, &uri);
+        assert_eq!(&messages[1..], ["missing_name is not defined"]);
+    }
+
+    #[test]
+    fn shared_walk_requires_unobservable_forward_prefixes() {
+        let eligible = |a, b| {
+            let (state, uri) = state_with(&[("a.R", a), ("b.R", b)]);
+            shares_walk(&state, &uri)
+        };
+        let a = "source('b.R')\nprint(x)\n";
+        // Only the first caller guarantees tools at entry. In the second,
+        // a prefix inherited by another invocation can affect package lookup.
+        assert!(eligible(a, "require(tools)\nsource('a.R')\nx <- 1\n"));
+        assert!(!eligible(a, "source('a.R')\nrequire(tools)\nx <- 1\n"));
+        assert!(eligible(a, "source('a.R')\nx <- 1\nrm(x)\nx <- 2\n"));
+        assert!(!eligible(
+            "source('b.R')\nrm(x)\nsource('b.R')\n",
+            "source('a.R')\nx <- 1\n"
+        ));
+        // An assignment's RHS precedes the new binding, even on one line.
+        assert!(!eligible(
+            "source('b.R')\nx <- x + 1\n",
+            "source('a.R')\nx <- 1\n"
+        ));
+    }
+
+    #[test]
+    fn inherited_guard_declaration_does_not_hide_an_early_read() {
+        // m0 inherits x1 from a caller. Its exists() declaration keeps the
+        // inherited marker, so sourcing m0 must not export x1 back into m1.
+        let (state, uri) = state_with(&[
+            (
+                "m1.R",
+                "if (!exists('x0')) source('m0.R')\nprint(x1)\nif (!exists('x1')) source('m1.R')\nsource('m2.R')\n",
+            ),
+            ("m0.R", "if (!exists('x1')) source('m1.R')\n"),
+            ("m2.R", "if (!exists('x3')) source('m3.R')\n"),
+            ("m3.R", "if (!exists('x0')) source('m0.R')\n"),
+        ]);
+        let (messages, _) = run(&state, &uri);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m == "'x1' is used before it's available (sourced on line 3)"),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
     fn cycle_revisit_preserves_pre_call_default_provenance() {
         let (state, uri) = state_with(&[
             (
@@ -70637,7 +71334,7 @@ mod pass_scope_retention_tests {
 
     #[test]
     fn late_cutoff_withholds_both_kinds_of_missing_package() {
-        let check = |repeats| {
+        let check = |repeats, last, truncated| {
             let (mut state, uri) = state_with(&[
                 (
                     "main.R",
@@ -70646,7 +71343,7 @@ mod pass_scope_retention_tests {
                 ("a.R", &"source('b.R')\n".repeat(repeats)),
                 ("b.R", &"source('c.R')\n".repeat(repeats)),
                 ("c.R", &"source('d.R')\n".repeat(repeats)),
-                ("d.R", "source('a.R')\n"),
+                ("d.R", last),
             ]);
             state
                 .workspace_folders
@@ -70662,11 +71359,12 @@ mod pass_scope_retention_tests {
             let messages = run(&state, &uri).0;
             assert_eq!(
                 state.cross_file_graph.scope_frame_truncations() > 0,
-                repeats > 1
+                truncated
             );
             messages
         };
-        let complete = check(1);
+        let cycle = "source('a.R')\n";
+        let complete = check(1, cycle, false);
         assert!(
             complete
                 .iter()
@@ -70677,7 +71375,10 @@ mod pass_scope_retention_tests {
             complete.iter().any(|m| m.contains("No installed package")),
             "{complete:?}"
         );
-        let truncated = check(120);
+        // Root-only loads now fit even with repeated calls. An attachment
+        // inside the cycle can still depend on a forward child's prefix.
+        assert_eq!(check(120, cycle, false), complete);
+        let truncated = check(120, "source('a.R')\nlibrary(tools)\n", true);
         assert!(truncated.is_empty(), "{truncated:?}");
     }
 
