@@ -555,22 +555,22 @@ fn needs_operand(code: &str) -> bool {
         || follows_keyword(code, "repeat")
 }
 
-/// Match a line-final `)` back to its opener, which can precede the fault.
+/// Return the code before the matching opener of a trailing `)`.
 /// Only balanced suffix boundaries are checked, so the walks over successive
 /// headers don't overlap. Scanner tokens distinguish comments from quoted `#`.
-fn ends_header(text: &str, tokens: &[usize]) -> bool {
+fn before_parens<'a>(text: &'a str, tokens: &[usize]) -> Option<&'a str> {
     let mut depth = 0;
     for (index, &at) in tokens.iter().enumerate().rev() {
         match text.as_bytes()[at] {
             b')' => depth += 1,
             b'(' if depth == 1 => {
-                return header_kind(before_token(text, tokens, index)).is_some();
+                return Some(before_token(text, tokens, index));
             }
             b'(' => depth -= 1,
             _ => {}
         }
     }
-    false
+    None
 }
 
 /// An operator, open argument list, control keyword or header
@@ -588,7 +588,10 @@ fn continued(text: &str, tokens: &[usize], index: usize) -> bool {
     let code = text[line..end].trim_end();
     code.is_empty()
         || needs_operand(code)
-        || (code.ends_with(')') && ends_header(text, &tokens[..index]))
+        || (code.ends_with(')')
+            && before_parens(text, &tokens[..index])
+                .and_then(header_kind)
+                .is_some())
 }
 
 enum Purpose {

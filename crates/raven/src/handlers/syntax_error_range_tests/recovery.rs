@@ -516,6 +516,33 @@ fn recovery_keeps_a_later_operator_fault_after_a_broken_handler() {
 }
 
 #[test]
+fn try_catch_if_blocks_keep_ordinary_closer_recovery() {
+    for (prefix, suffix) in [
+        ("tryCatch(if (ok)", ", error = stop)"),
+        ("tryCatch(x, error = function(e) if (verbose)", ")"),
+        ("tryCatch(x, finally = if (ok)", ")"),
+    ] {
+        for eol in ["\n", "\r\n"] {
+            let code = format!("{prefix} {{\n  message(x\n  NULL\n}}{suffix}\n").replace('\n', eol);
+            assert_fault_starts(&code, &[(2, 10)]);
+            assert_fault_starts(&format!("{code}a b{eol}"), &[(2, 10), (5, 3)]);
+        }
+    }
+}
+
+#[test]
+fn try_catch_last_handler_statement_keeps_a_later_operand_fault() {
+    for header in ["function(e)", "\\(e)"] {
+        for eol in ["\n", "\r\n"] {
+            let code = format!(
+                "tryCatch(x, error = {header} {{\n  message(conditionMessage(e) # log\n}})\nz <- * 2\n"
+            );
+            assert_fault_starts(&code.replace('\n', eol), &[(2, 10), (4, 6)]);
+        }
+    }
+}
+
+#[test]
 #[ignore = "Backport PR 16b – independent condition and handler faults"]
 fn recovery_keeps_a_later_condition_fault_after_a_broken_handler() {
     let code = format!("{BROKEN_HANDLER}if x > 1) {{\n  print(x)\n}}\n");

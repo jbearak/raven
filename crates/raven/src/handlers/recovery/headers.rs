@@ -81,6 +81,38 @@ struct Handler {
     operand: Option<usize>,
 }
 
+/// A closing parenthesis before a block can also belong to an `if`
+/// inside the handler or to the protected expression itself. Only a
+/// function supplied directly as a named handler gets special trials.
+fn handler_body(text: &str, tokens: &[usize], body: usize) -> bool {
+    let index = tokens.partition_point(|&at| at < body);
+    if !before_token(text, tokens, index).ends_with(')') {
+        return false;
+    }
+    let Some(prefix) = super::before_parens(text, &tokens[..index]) else {
+        return false;
+    };
+    let Some(binding) = prefix
+        .strip_suffix("function")
+        .or_else(|| prefix.strip_suffix('\\'))
+    else {
+        return false;
+    };
+    let code_before = |end| {
+        super::trim_trivia(
+            &text[..end],
+            &tokens[..tokens.partition_point(|&at| at < end)],
+        )
+    };
+    let Some(name) = code_before(binding.len()).strip_suffix('=') else {
+        return false;
+    };
+    let tag = code_before(name.len()).trim_end_matches(['`', '"', '\'']);
+    !name.ends_with(['=', '!', '<', '>'])
+        && !follows_keyword(tag, "expr")
+        && !follows_keyword(tag, "finally")
+}
+
 const HANDLER_CLOSER: &str = ") ";
 
 enum Repair {
@@ -484,17 +516,13 @@ impl Conflict {
                     if kind == Paren
                         && let Some(body) = self.parent
                         && bytes[body] == b'{'
-                        && text[..body].trim_end().ends_with(')')
-                        // Only extend the search when the call can have
-                        // swallowed a later statement in the handler.
-                        && text[open..at].trim_end().contains('\n')
                         && let Some(arguments) = self.grandparent
                         && bytes[arguments] == b'('
                         && follows_keyword(&text[..arguments], "tryCatch")
+                        && handler_body(text, tokens, body)
                     {
                         let sites = operand_sites(text);
                         let operand = match sites.as_slice() {
-                            [] => None,
                             &[site]
                                 if site > at
                                     && text[at..site].contains('\n')
@@ -502,6 +530,12 @@ impl Conflict {
                             {
                                 Some(site)
                             }
+                            // A final call without a qualifying later gap
+                            // needs only ordinary closer recovery.
+                            _ if !text[open..at].trim_end().contains('\n') => {
+                                return insertions(text, open, at, kind, false, None);
+                            }
+                            [] => None,
                             _ => return None,
                         };
                         handler = Some(Handler {

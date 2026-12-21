@@ -510,6 +510,7 @@ fn ambiguous_closer_positions_keep_original_reports() {
 #[test]
 fn closer_positions_from_deletions() {
     let mut accepted = 0;
+    let mut paired = 0;
     let mut cases = 0;
 
     for base in [
@@ -541,12 +542,19 @@ fn closer_positions_from_deletions() {
                     {
                         accepted += 1;
                         assert_eq!(reports[0].range.start, want, "{text}");
+                        if tail == "z <- * 2\n" {
+                            // Only the final print(e) in the handler can
+                            // share a repair with the independent operand.
+                            paired += 1;
+                            assert!(code.contains("print(e\n"));
+                            assert_eq!(reports[1].range.start, Position::new(11, 5), "{text}");
+                        }
                     }
                 }
             }
         }
     }
-    assert_eq!((cases, accepted), (1120, 296));
+    assert_eq!((cases, accepted, paired), (1120, 298, 2));
 }
 
 fn deletion_positions(base: &str) -> Vec<(usize, usize)> {
