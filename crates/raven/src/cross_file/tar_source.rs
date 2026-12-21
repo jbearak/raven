@@ -859,7 +859,8 @@ pub fn tar_source_watch_paths(
     paths
 }
 
-/// Return stat-free lexical and previously published watch paths.
+/// Return lexical and previously published watch paths. Stat-free in a
+/// trusted workspace; Restricted Mode's boundary check resolves candidates.
 pub(crate) fn tar_source_lexical_watch_paths(
     metadata: &CrossFileMetadata,
     uri: &Url,
@@ -2215,6 +2216,44 @@ mod tests {
                 .tar_source_expansion_watch_paths
                 .contains(&root.join("real-dir").canonicalize().unwrap()),
             "directory symlink target must remain watchable"
+        );
+    }
+
+    /// Restricted Mode still watches an internal link whose target is not
+    /// written yet, so creating the target refreshes the batch.
+    #[cfg(unix)]
+    #[test]
+    fn restricted_broken_internal_link_target_remains_watchable() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        symlink("missing-target.R", root.join("broken.R")).unwrap();
+        let parent = root.join("_targets.R");
+        let code = "targets::tar_source(\"broken.R\")\n";
+        touch(&parent, code);
+        let registration = crate::workspace_trust::WorkspaceFolderRegistration::new();
+        registration.replace(
+            crate::workspace_trust::WorkspaceTrust::Restricted,
+            [&Url::from_directory_path(root).unwrap()],
+        );
+
+        let metadata = finalize(root, &parent, code);
+        let watched = |path: &Path| {
+            metadata
+                .tar_source_expansion_watch_paths
+                .contains(&path.to_path_buf())
+                || metadata.tar_source_expansion_watch_paths.contains(
+                    &root
+                        .canonicalize()
+                        .unwrap()
+                        .join(path.strip_prefix(root).unwrap()),
+                )
+        };
+        assert!(
+            watched(&root.join("missing-target.R")),
+            "broken internal link target must remain watchable in restricted mode: {:?}",
+            metadata.tar_source_expansion_watch_paths
         );
     }
 

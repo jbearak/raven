@@ -263,13 +263,16 @@ fn folder_paths<'a>(
 
 /// Whether an owner with `trust` and `folders` must not read the closed file
 /// `path` on demand: the owner is restricted and has a folder, and `path`
-/// lies in none of its folders and in no library path in `lib_paths`.
+/// lies in none of its folders (as written and after resolving links, see
+/// [`SourceBoundary::contains`]) and in no library path in `lib_paths`.
 ///
 /// Path resolution already refuses such targets, but a closed file keeps the
 /// URIs it resolved before a folder was removed (`tar_source()` members,
 /// `box::use()` modules), and on-demand loaders read those URIs as stored.
 /// The library paths stay readable because a `source(system.file())` target
-/// lies there.
+/// lies there. They are tested as written: Restricted Mode never lets the
+/// workspace choose a library path, and a library may hold packages that are
+/// links into a store elsewhere (Nix, Guix).
 pub(crate) fn restricted_read_refused(
     trust: WorkspaceTrust,
     folders: &[tower_lsp::lsp_types::Url],
@@ -282,7 +285,16 @@ pub(crate) fn restricted_read_refused(
     let folders = folder_paths(folders);
     !folders.is_empty()
         && !SourceBoundary::new(folders).contains(path)
-        && !SourceBoundary::new(lib_paths.to_vec()).contains(path)
+        && !lexically_inside(lib_paths, path)
+}
+
+/// Whether `path`, as written, lies in one of `folders`. A path with a `..`
+/// component is never inside: resolve it first.
+fn lexically_inside(folders: &[std::path::PathBuf], path: &std::path::Path) -> bool {
+    !path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+        && folders.iter().any(|folder| path.starts_with(folder))
 }
 
 /// The folders a source target must stay inside, for a context whose
@@ -309,35 +321,70 @@ impl SourceBoundary {
     /// though a link can cross between folders. Reject unresolved `..` before
     /// touching disk. Check the longest existing ancestor so a missing name
     /// below a link out of the workspace gets the same refusal as an existing
-    /// one. A dangling link or other lookup error cannot prove containment.
+    /// one. A dangling link is judged by where it points, so the answer is the
+    /// same before and after its target is created: an internal link to a
+    /// file not yet written stays inside (and watchable), and one pointing out
+    /// is refused whether or not its target exists. Any other lookup error,
+    /// such as a link loop, cannot prove containment.
     pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
-        use std::io::ErrorKind;
+        lexically_inside(&self.folders, path) && self.real_location_inside(path)
+    }
 
-        if path
-            .components()
-            .any(|component| component == std::path::Component::ParentDir)
-            || !self.folders.iter().any(|folder| path.starts_with(folder))
-        {
-            return false;
-        }
-        for ancestor in path.ancestors() {
-            match ancestor.canonicalize() {
-                Ok(real) => {
-                    return self
-                        .canonical_folders
-                        .iter()
-                        .any(|folder| real.starts_with(folder));
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    // Only skip a genuinely absent component, never a dangling link.
-                    if !ancestor
-                        .symlink_metadata()
-                        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-                    {
-                        return false;
+    /// Whether the real location of `path`'s longest existing ancestor lies
+    /// in a canonical folder, following dangling links through their targets.
+    fn real_location_inside(&self, path: &std::path::Path) -> bool {
+        use std::io::ErrorKind;
+        // About the kernel's own limit on links in one lookup.
+        const MAX_DANGLING_LINKS: usize = 40;
+
+        let mut path = path.to_path_buf();
+        'links: for _ in 0..=MAX_DANGLING_LINKS {
+            // Names below the current ancestor, innermost first.
+            let mut missing = Vec::new();
+            let mut current = path.as_path();
+            loop {
+                match current.canonicalize() {
+                    Ok(real) => {
+                        return self
+                            .canonical_folders
+                            .iter()
+                            .any(|folder| real.starts_with(folder));
                     }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return false,
                 }
-                Err(_) => return false,
+                match current.symlink_metadata() {
+                    // A genuinely absent name: its parent decides.
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        let (Some(parent), Some(name)) = (current.parent(), current.file_name())
+                        else {
+                            return false;
+                        };
+                        missing.push(name.to_os_string());
+                        current = parent;
+                    }
+                    // A dangling link: continue from where it points.
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        let (Ok(target), Some(parent)) =
+                            (std::fs::read_link(current), current.parent())
+                        else {
+                            return false;
+                        };
+                        let base = parent
+                            .canonicalize()
+                            .unwrap_or_else(|_| parent.to_path_buf());
+                        let joined = base.join(target);
+                        let mut next =
+                            crate::cross_file::path_resolve::normalize_path_public(&joined)
+                                .unwrap_or(joined);
+                        for name in missing.iter().rev() {
+                            next.push(name);
+                        }
+                        path = next;
+                        continue 'links;
+                    }
+                    _ => return false,
+                }
             }
         }
         false
@@ -509,8 +556,35 @@ mod tests {
         assert!(!boundary.contains(&ws.join("linked/missing.R")));
         assert!(!boundary.contains(&ws.join("file.R")));
         assert!(!boundary.contains(&ws.join("dangling.R")));
+        // A dangling link is judged by its target: inside stays inside (so a
+        // file not yet written remains watchable), and a chain that ends
+        // outside is refused before and after its target exists.
+        symlink("real/later.R", ws.join("pending.R")).unwrap();
+        symlink("dangling.R", ws.join("chain.R")).unwrap();
+        assert!(boundary.contains(&ws.join("pending.R")));
+        assert!(!boundary.contains(&ws.join("chain.R")));
+        fs::write(ext.join("missing.R"), "").unwrap();
+        assert!(!boundary.contains(&ws.join("chain.R")));
+        fs::remove_file(ext.join("missing.R")).unwrap();
+        symlink("loop-b.R", ws.join("loop-a.R")).unwrap();
+        symlink("loop-a.R", ws.join("loop-b.R")).unwrap();
+        assert!(!boundary.contains(&ws.join("loop-a.R")));
         assert!(boundary.contains(&ws.join("alias/local.R")));
         assert!(boundary.contains(&ws.join("alias/missing.R")));
+
+        // A library may hold a package that links into a store elsewhere, as
+        // Nix and Guix profiles do; the workspace never chooses the library.
+        let library = tree.path().join("library");
+        fs::create_dir_all(ext.join("store/pkg")).unwrap();
+        fs::write(ext.join("store/pkg/x.R"), "").unwrap();
+        fs::create_dir(&library).unwrap();
+        symlink(ext.join("store/pkg"), library.join("pkg")).unwrap();
+        assert!(!restricted_read_refused(
+            WorkspaceTrust::Restricted,
+            &[url(&ws)],
+            std::slice::from_ref(&library),
+            &library.join("pkg/x.R"),
+        ));
 
         // A library root can itself be a symlink, as with Homebrew R.
         assert!(!restricted_read_refused(

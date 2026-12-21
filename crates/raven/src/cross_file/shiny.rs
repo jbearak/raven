@@ -425,12 +425,17 @@ fn read_helpers(
         let path = entry.path();
         // `_disable_autoload.R` has an R extension too, so this test comes
         // first without hiding the marker.
-        if !has_r_extension(&path) || exclusions.is_excluded_path(&path) || !allowed(&path) {
+        if !has_r_extension(&path) || exclusions.is_excluded_path(&path) {
             continue;
         }
         let name = entry.file_name();
         if os_str_eq_ignore_ascii_case(&name, OsStr::new("_disable_autoload.R")) {
             return Vec::new();
+        }
+        // Only the marker's name is read, so it counts whatever it is, even a
+        // dangling or outside link. A helper must be allowed.
+        if !allowed(&path) {
+            continue;
         }
         if os_str_starts_with_ascii_dot(&name) || !is_regular_file(&entry, &path) {
             continue;
@@ -569,6 +574,26 @@ mod tests {
             &serde_json::json!({ "workspace": { "exclude": patterns } }),
             vec![root.to_path_buf()],
         )
+    }
+
+    /// The disable marker counts even when the boundary refuses it (a
+    /// dangling or outside link), because only its name is read.
+    #[cfg(unix)]
+    #[test]
+    fn refused_disable_marker_still_disables_helpers() {
+        let root = TempDir::new().unwrap();
+        let helpers = root.path().join("R");
+        write(&helpers.join("helper.R"));
+        std::os::unix::fs::symlink("missing-marker", helpers.join("_disable_autoload.R")).unwrap();
+        let allowed = |path: &Path| path.exists();
+        assert!(
+            read_helpers(&helpers, &CompiledWorkspaceExclusions::default(), allowed).is_empty()
+        );
+        std::fs::remove_file(helpers.join("_disable_autoload.R")).unwrap();
+        assert_eq!(
+            read_helpers(&helpers, &CompiledWorkspaceExclusions::default(), allowed),
+            [helpers.join("helper.R")]
+        );
     }
 
     #[test]
