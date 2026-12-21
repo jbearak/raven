@@ -403,11 +403,22 @@ fn block_faults(
         && quote.start_position().row > body.end_position().row
         && first.range.start.line == body.start_position().row as u32
     {
-        let mut string = first.clone();
-        string.range.start = position(quote.start_byte());
-        string.range.end = position(quote.end_byte());
         super::collect_syntax_errors(body, text, &mut reports);
-        reports.push(string);
+        // A stray quote can hide the first newline after the body and
+        // pair with a later string's opener. A newline inside that string
+        // then looks like code, so only the first newline is evidence.
+        let newline = body.end_byte() + text[body.end_byte()..].find('\n')?;
+        if tokens.binary_search(&newline).is_ok() {
+            let mut string = first.clone();
+            string.range.start = position(quote.start_byte());
+            string.range.end = position(quote.end_byte());
+            reports.push(string);
+        } else if reports.len() != 1 {
+            // A missing opening quote can expose string contents as code,
+            // even a whole nested call. Without a unique body error, keep
+            // the original string report.
+            return None;
+        }
     } else if diagnostics.len() <= 2
         && diagnostics.iter().all(|d| {
             d.message.starts_with("Unclosed `")

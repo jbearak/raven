@@ -1574,6 +1574,127 @@ fn recovery_keeps_the_if_header_with_a_braceless_consequence() {
 }
 
 #[test]
+fn missing_quote_does_not_blame_a_later_string() {
+    let code = r#"f <- function(data) {
+  replacement <- "version="
+  pattern <- paste0("^, replacement, ".*")
+  keep <- data$name %in%
+    names &
+    data$repository != "local"
+  keep
+}
+"#;
+    assert_fault_starts(code, &[(3, 20)]);
+}
+
+#[test]
+fn stray_quote_does_not_blame_a_later_string() {
+    let code = r#"{
+  print("hi"")
+  "a;b"
+}
+"#;
+    assert_fault_starts(code, &[(2, 8)]);
+}
+
+#[test]
+fn missing_quote_in_nested_calls_keeps_one_fault() {
+    let code = r#"{
+  if (x) stop(paste(y, : distribution not found"))
+  "a"
+}
+"#;
+    assert_fault_starts(code, &[(2, 14)]);
+}
+
+#[test]
+fn missing_opening_quote_does_not_report_string_contents_as_code() {
+    let code = r#"f <- function() {
+  message(Reading file (please wait)")
+  x <- read.csv("data.csv")
+}
+"#;
+    assert_fault_starts(code, &[(2, 37)]);
+}
+
+#[test]
+fn missing_opening_quote_can_expose_an_apparent_missing_comma() {
+    let code = r#"f <- function() {
+  message(c('a' 'b'), '.csv'")
+  message("ok")
+}
+"#;
+    assert_fault_starts(code, &[(2, 29)]);
+    assert_fault_starts(&code.replace("message(c(", "message(\"c("), &[]);
+}
+
+#[test]
+fn missing_quote_before_multiline_sql_does_not_blame_a_later_comparison() {
+    let code = r#"f <- function(con, data) {
+  pattern <- paste0("^, x, ".*")
+  query <- "SELECT name
+    FROM packages"
+  keep <- data$name != "local"
+  keep
+}
+"#;
+    assert_fault_starts(code, &[(2, 20)]);
+}
+
+#[test]
+fn stray_quote_does_not_blame_a_multiline_glue_string() {
+    let code = r#"g <- function(x) {
+  message("done"")
+  glue::glue("Hello {x},
+    welcome back.")
+}
+"#;
+    assert_fault_starts(code, &[(2, 10)]);
+}
+
+#[test]
+fn stray_quote_does_not_blame_a_multiline_query() {
+    let code = r#"f <- function() {
+  print("hi"")
+  query <- "SELECT name
+FROM users"
+}
+"#;
+    assert_fault_starts(code, &[(2, 8)]);
+}
+
+#[test]
+fn missing_comma_in_a_nested_call_is_reported_after_fixing_the_quote() {
+    let code = r#"f <- function() {
+  x <- paste0(c("a" "b"), ".csv"")
+  message("ok")
+}
+"#;
+    assert_fault_starts(code, &[(2, 33)]);
+    assert_fault_starts(&code.replace("\"\"", "\""), &[(2, 17)]);
+}
+
+#[test]
+fn broken_call_keeps_a_later_unclosed_string() {
+    for (body, faults) in [
+        ("c(1 2)", [(2, 10), (3, 8)]),
+        ("c(1 2, \"first\nsecond\")", [(2, 12), (4, 8)]),
+        ("c(1 2) # a \" in a comment", [(2, 10), (3, 8)]),
+        (
+            "c(1 2)\n  sql <- \"SELECT name\nFROM users\"",
+            [(2, 10), (5, 8)],
+        ),
+        (
+            "c(1 2)\n  sql <- r\"(SELECT \"id\"\nFROM users)\"",
+            [(2, 10), (5, 8)],
+        ),
+    ] {
+        let code = format!("f <- function() {{\n  x <- {body}\n  y <- \"abc\n}}\n");
+        assert_fault_starts(&code, &faults);
+    }
+}
+
+#[test]
 fn recovery_distinguishes_an_unclosed_string_from_a_comment_hiding_a_brace() {
     assert_fault_rows(
         "f <- function() {\n  x <- list(if (a {1}), 2)\n  x <- 1; y <- \"unterminated # }\n}\n",
