@@ -820,7 +820,8 @@ fn spawn_watcher_into_journal(
     debounce: Duration,
     journal: Arc<LibpathWatchJournal>,
 ) -> Option<LibpathWatcherHandle> {
-    use notify::{RecursiveMode, Watcher};
+    use notify::event::AccessKind;
+    use notify::{EventKind, RecursiveMode, Watcher};
 
     if paths.is_empty() {
         log::info!("LibpathWatcher: no paths to watch, skipping");
@@ -828,7 +829,7 @@ fn spawn_watcher_into_journal(
     }
 
     // Internal channel: notify -> debounce task. Use a std::sync::mpsc because
-    // notify v6 only accepts a synchronous EventHandler closure.
+    // notify only accepts a synchronous EventHandler closure.
     // Bounded pre-activation journal: a watcher can receive a burst while its
     // baseline snapshot is still scanning a large library. Raw-channel
     // overflow deposits a sticky full-rescan obligation instead of growing
@@ -838,10 +839,20 @@ fn spawn_watcher_into_journal(
     let overflow_journal = Arc::clone(&journal);
 
     let mut watcher =
-        match notify::recommended_watcher(move |res| match raw_tx_cloned.try_send(res) {
-            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                overflow_journal.require_rescan();
+        match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            // On Linux, notify 7 and later also report every open, including
+            // reads. Our own snapshot scans and package loads would then look
+            // like package changes and retrigger this watcher forever.
+            if let Ok(event) = &res
+                && matches!(event.kind, EventKind::Access(AccessKind::Open(_)))
+            {
+                return;
+            }
+            match raw_tx_cloned.try_send(res) {
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    overflow_journal.require_rescan();
+                }
             }
         }) {
             Ok(w) => w,
@@ -1307,6 +1318,30 @@ mod watcher_tests {
                 panic!("expected Changed, got terminal/rescan")
             }
         }
+    }
+
+    /// inotify reports opens; a read must not look like a package upgrade.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watcher_ignores_reads_but_reports_writes() {
+        let t = tempdir().unwrap();
+        make_pkg(t.path(), "foo");
+        let description = t.path().join("foo").join("DESCRIPTION");
+
+        let (tx, mut rx) = mpsc::channel::<LibpathEvent>(16);
+        let _handle = spawn_watcher(vec![t.path().to_path_buf()], Duration::from_millis(100), tx)
+            .expect("watcher attached");
+
+        std::fs::read(&description).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+        assert!(event.is_err(), "a read was reported: {event:?}");
+
+        std::fs::write(&description, "Package: foo\nVersion: 2.0\n").unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("write reported in time")
+            .expect("channel not closed");
+        assert!(event.affected_packages().contains("foo"), "{event:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
