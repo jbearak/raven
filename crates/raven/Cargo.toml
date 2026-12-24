@@ -35,7 +35,7 @@ serde_json = { version = "1.0.94", features = ["preserve_order"] }
 yaml-rust2 = { version = "0.13", default-features = false }
 tokio = { version = "1.26.0", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tower = "0.4"
+tower = "0.5"
 tower-lsp.workspace = true
 tree-sitter = "=0.26.11"
 tree-sitter-jags = { path = "../tree-sitter-jags" }
