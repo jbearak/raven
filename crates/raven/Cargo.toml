@@ -37,7 +37,7 @@ tokio = { version = "1.26.0", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tower = "0.4"
 tower-lsp.workspace = true
-tree-sitter = "=0.26.9"
+tree-sitter = "=0.26.11"
 tree-sitter-jags = { path = "../tree-sitter-jags" }
 tree-sitter-r = { git = "https://github.com/r-lib/tree-sitter-r", rev = "8ac99ed1e7ad319737fc11dde20c07d1e1942383" }
 tree-sitter-stan = { path = "../tree-sitter-stan" }
@@ -52,7 +52,7 @@ streaming-iterator = "0.1"
 lru = "0.16"
 memchr = "2"
 unicode-ident = "1"
-notify = { version = "6.1", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
 parking_lot = "0.12"
 percent-encoding = "2"
 # `raven packages update` checks names.db against its published SHA-256.
@@ -70,7 +70,7 @@ nu-ansi-term = "0.50"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-xdg = "2.5.2"
+xdg = "3.0.0"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"

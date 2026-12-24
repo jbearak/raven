@@ -815,6 +815,35 @@ pub fn spawn_watcher(
     Some(handle)
 }
 
+/// Queue one notify event for the debounce loop.
+///
+/// On Linux, notify 7 and later also report every open, including reads. Our
+/// own snapshot scans and package loads would then look like package changes
+/// and retrigger the watcher forever, so opens are dropped here.
+///
+/// Those opens still take up space in the kernel's inotify queue. When it
+/// overflows, notify reports lost events with a pathless `Rescan` event, so
+/// nothing says which packages changed and a full rescan is due.
+fn forward_raw_event(
+    res: notify::Result<notify::Event>,
+    raw_tx: &std::sync::mpsc::SyncSender<notify::Result<notify::Event>>,
+    journal: &LibpathWatchJournal,
+) {
+    use notify::EventKind;
+    use notify::event::AccessKind;
+
+    if let Ok(event) = &res {
+        if event.need_rescan() {
+            journal.require_rescan();
+        } else if matches!(event.kind, EventKind::Access(AccessKind::Open(_))) {
+            return;
+        }
+    }
+    if let Err(std::sync::mpsc::TrySendError::Full(_)) = raw_tx.try_send(res) {
+        journal.require_rescan();
+    }
+}
+
 fn spawn_watcher_into_journal(
     paths: Vec<PathBuf>,
     debounce: Duration,
@@ -828,7 +857,7 @@ fn spawn_watcher_into_journal(
     }
 
     // Internal channel: notify -> debounce task. Use a std::sync::mpsc because
-    // notify v6 only accepts a synchronous EventHandler closure.
+    // notify only accepts a synchronous EventHandler closure.
     // Bounded pre-activation journal: a watcher can receive a burst while its
     // baseline snapshot is still scanning a large library. Raw-channel
     // overflow deposits a sticky full-rescan obligation instead of growing
@@ -837,19 +866,15 @@ fn spawn_watcher_into_journal(
     let raw_tx_cloned = raw_tx.clone();
     let overflow_journal = Arc::clone(&journal);
 
-    let mut watcher =
-        match notify::recommended_watcher(move |res| match raw_tx_cloned.try_send(res) {
-            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                overflow_journal.require_rescan();
-            }
-        }) {
-            Ok(w) => w,
-            Err(e) => {
-                log::warn!("LibpathWatcher: failed to construct watcher: {e}");
-                return None;
-            }
-        };
+    let mut watcher = match notify::recommended_watcher(move |res| {
+        forward_raw_event(res, &raw_tx_cloned, &overflow_journal);
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            log::warn!("LibpathWatcher: failed to construct watcher: {e}");
+            return None;
+        }
+    };
 
     let mut attached: Vec<PathBuf> = Vec::new();
     for p in &paths {
@@ -1309,6 +1334,30 @@ mod watcher_tests {
         }
     }
 
+    /// inotify reports opens; a read must not look like a package upgrade.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watcher_ignores_reads_but_reports_writes() {
+        let t = tempdir().unwrap();
+        make_pkg(t.path(), "foo");
+        let description = t.path().join("foo").join("DESCRIPTION");
+
+        let (tx, mut rx) = mpsc::channel::<LibpathEvent>(16);
+        let _handle = spawn_watcher(vec![t.path().to_path_buf()], Duration::from_millis(100), tx)
+            .expect("watcher attached");
+
+        std::fs::read(&description).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+        assert!(event.is_err(), "a read was reported: {event:?}");
+
+        std::fs::write(&description, "Package: foo\nVersion: 2.0\n").unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("write reported in time")
+            .expect("channel not closed");
+        assert!(event.affected_packages().contains("foo"), "{event:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn watcher_returns_none_when_no_paths_attach() {
         let (tx, mut rx) = mpsc::channel::<LibpathEvent>(16);
@@ -1481,6 +1530,24 @@ mod tests {
         assert!(!journal.try_activate());
         let mut delivery = waiter.await.unwrap().unwrap();
         assert_eq!(delivery.event(), &changed(&["alpha"], &[], &[]));
+        delivery.ack();
+    }
+
+    #[tokio::test]
+    async fn lost_notify_events_require_a_rescan() {
+        let journal = LibpathWatchJournal::new_buffering();
+        let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel(4);
+        let lost =
+            notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        forward_raw_event(Ok(lost), &raw_tx, &journal);
+        assert!(raw_rx.try_recv().is_ok(), "the snapshot is refreshed too");
+
+        assert!(journal.try_activate());
+        let mut delivery = tokio::time::timeout(Duration::from_secs(5), journal.claim())
+            .await
+            .expect("a rescan is recorded")
+            .unwrap();
+        assert_eq!(delivery.event(), &LibpathEvent::Rescan);
         delivery.ack();
     }
 

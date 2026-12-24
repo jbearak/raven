@@ -2690,10 +2690,10 @@
   "dependencies": {
     "@glideapps/glide-data-grid": "6.0.3",
     "apache-arrow": "^21.2.0",
-    "dompurify": "3.5.1",
-    "js-yaml": "^4.3.2",
+    "dompurify": "3.5.2",
+    "js-yaml": "^4.3.3",
     "jsonc-parser": "^3.3.1",
-    "markdown-it": "^14.3.3",
+    "markdown-it": "^15.1.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "vscode-languageclient": "^12.0.0",
@@ -2713,11 +2713,11 @@
     "minimatch@^10": "11.0.13"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "@types/js-yaml": "^4.0.9",
     "@types/jsdom": "^28.0.1",
     "@types/mocha": "^10.0.10",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/react": "^18.3.11",
     "@types/react-dom": "^18.3.1",
     "@types/vscode": "^1.91.0",
@@ -2727,13 +2727,12 @@
     "esbuild": "^0.28.2",
     "esbuild-svelte": "^0.9.5",
     "fast-check": "^4.11.0",
-    "jsdom": "^29.1.1",
+    "jsdom": "^31.3.0",
     "mocha": "^11.0.0",
     "ovsx": "1.5.0",
     "patch-package": "8.0.1",
     "stanc3": "2.39.1",
-    "svelte": "^5.61.0",
-    "svelte-preprocess": "^6.0.6",
-    "typescript": "^5.0.0"
+    "svelte": "^5.63.0",
+    "typescript": "^7.0.2"
   }
 }

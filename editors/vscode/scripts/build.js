@@ -4,8 +4,6 @@ const path = require('path');
 const esbuild = require('esbuild');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const sveltePlugin = require('esbuild-svelte').default ?? require('esbuild-svelte');
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const sveltePreprocess = require('svelte-preprocess').default ?? require('svelte-preprocess');
 
 const { assertGlidePatched } = require('./check-glide-patch');
 
@@ -81,7 +79,6 @@ async function buildSvelteWebview(name, entry) {
         conditions: ['svelte', 'browser'],
         plugins: [
             sveltePlugin({
-                preprocess: sveltePreprocess(),
                 compilerOptions: { css: 'external' },
             }),
         ],
