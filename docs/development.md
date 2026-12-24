@@ -60,7 +60,7 @@ cargo build --release -p raven
 - Run (stdio): `RAVEN_PERF=1 cargo run -p raven -- --stdio`
 - Unit tests: `cargo test -p raven`
 - Integration tests: `cargo test -p raven --features test-support -- --test`
-- Bun tests (TypeScript): `bun test` (from repo root; `bunfig.toml` sets root to `./tests/bun`). The release-tag tests run `scripts/check-release-tag.sh`, which needs `python3` 3.11 or later on PATH.
+- Bun tests (TypeScript): `bun test` (from repo root; `bunfig.toml` sets root to `./tests/bun`). Needs Bun 1.5.0 or later: jsdom 31 fails on older versions. The release-tag tests run `scripts/check-release-tag.sh`, which needs `python3` 3.11 or later on PATH.
 - Full local workspace suite (Rust, Bun, and VS Code): `RAVEN_RUN_WORKSPACE_SUITE=1 bun test tests/bun/workspace-suite.test.ts`
 - VS Code extension tests: `cd editors/vscode && bun run test`
 - Setup (build + install + package): `./scripts/setup.sh`

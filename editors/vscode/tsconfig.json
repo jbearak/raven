@@ -8,9 +8,14 @@
     "rootDir": "src",
     "strict": true,
     "skipLibCheck": true,
+    // esbuild resolves the webviews' CSS imports. TypeScript 7 reports them as
+    // missing modules (TS2882) unless this check is off.
+    "noUncheckedSideEffectImports": false,
     // vscode-languageclient 12 and its protocol/jsonrpc dependencies publish
     // their typings only through package.json `exports`, which `node10`
-    // resolution ignores. `node16` would read them, but it also makes tsc keep
+    // resolution ignores. TypeScript 7 dropped `node10` and reads `exports`
+    // here by default, so the mappings are for editors whose bundled
+    // TypeScript is older. `node16` would read them, but it also makes tsc keep
     // `import()` as a real ESM import in the CommonJS output under `out/`.
     // These mappings point at the same typings files `exports` names, and
     // name the `.d.ts` files so only type checking uses them: the emitted
