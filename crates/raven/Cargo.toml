@@ -56,7 +56,7 @@ notify = { version = "8.2", default-features = false, features = ["macos_fsevent
 parking_lot = "0.12"
 percent-encoding = "2"
 # `raven packages update` checks names.db against its published SHA-256.
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 toml = "1.2"
 globset = "0.4"
