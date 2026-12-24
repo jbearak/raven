@@ -52,7 +52,7 @@ streaming-iterator = "0.1"
 lru = "0.16"
 memchr = "2"
 unicode-ident = "1"
-notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "9.0", default-features = false, features = ["macos_fsevent"] }
 parking_lot = "0.12"
 percent-encoding = "2"
 # `raven packages update` checks names.db against its published SHA-256.
