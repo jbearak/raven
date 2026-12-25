@@ -1234,7 +1234,10 @@ background task that loads the packages the file needs. Scheduling a file
 cancels its pending pass, so that task schedules the edited file again only
 after it loaded something, and then also at `editedFileDebounceMs`. It used to do
 so on every edit at `revalidationDebounceMs`, so in a file that used a package
-`editedFileDebounceMs` had no effect. "Nothing to load" is judged against the
+`editedFileDebounceMs` had no effect. The default is 200 ms because most
+people type with 100 to 300 ms between keys: typing a 16-character call at
+200 ms per key published 16 times with a delay of 50 or 100 ms, twice flagging a
+half-typed name, and 10 times with 200 ms, never flagging one. "Nothing to load" is judged against the
 packages that were warm when the edit committed
 (`package_library::WarmPackages`), before its pass could start. The live cache
 could not tell: a package that another task loads while the pass runs would look

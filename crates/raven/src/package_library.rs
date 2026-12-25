@@ -7098,12 +7098,6 @@ pub(crate) mod tests {
         assert!(prefetched.is_symbol_from_loaded_packages("g", &["prov0".to_string()]));
     }
 
-    /// A prefetch cancelled while computing its combined entries leaves the
-    /// requested packages in the per-package cache without combined entries.
-    /// The next prefetch must still compute those entries; skipping every
-    /// package it finds in the per-package cache would leave the exports of
-    /// their dependencies unavailable.
-    #[cfg(unix)]
     /// The set is as of its capture: a package another task loads later must
     /// still count as cold, because work that started in between did not see it.
     #[tokio::test]
@@ -7135,6 +7129,12 @@ pub(crate) mod tests {
         assert!(!before.describes(&replacement));
     }
 
+    /// A prefetch cancelled while computing its combined entries leaves the
+    /// requested packages in the per-package cache without combined entries.
+    /// The next prefetch must still compute those entries; skipping every
+    /// package it finds in the per-package cache would leave the exports of
+    /// their dependencies unavailable.
+    #[cfg(unix)]
     #[tokio::test]
     async fn prefetch_after_cancelled_prefetch_computes_combined_entries() {
         use std::os::unix::fs::PermissionsExt;
