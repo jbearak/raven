@@ -1,6 +1,8 @@
 pub mod fixture_workspace;
 pub mod standalone_hub;
 
+pub use crate::message_queue::edit_passes_for_backlog_for_test;
+
 /// Time package extraction on a pre-parsed tree independently of other document passes.
 pub fn extract_data_packages(tree: &Option<tree_sitter::Tree>, text: &str) -> Vec<String> {
     crate::state::extract_data_packages(tree, text)

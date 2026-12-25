@@ -46,6 +46,7 @@ pub mod jags;
 pub mod jags_builtins;
 pub mod libpath_watcher;
 pub mod linting;
+pub(crate) mod message_queue;
 pub mod namespace_completion;
 pub mod namespace_parser;
 pub mod nse;

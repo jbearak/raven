@@ -19,7 +19,6 @@ use tower::Service;
 use tower_lsp::Client;
 use tower_lsp::LanguageServer;
 use tower_lsp::LspService;
-use tower_lsp::Server;
 use tower_lsp::jsonrpc::{
     Error as JsonRpcError, Id as JsonRpcId, Request as JsonRpcRequest, Response as JsonRpcResponse,
     Result,
@@ -48,7 +47,8 @@ use crate::state::{
 use crate::utf16::utf16_column_to_byte_offset;
 use crate::workspace_trust::WorkspaceTrust;
 tokio::task_local! {
-    static CURRENT_LSP_REQUEST_ID: JsonRpcId;
+    /// Set by `message_queue` around the handler of each request.
+    pub(crate) static CURRENT_LSP_REQUEST_ID: JsonRpcId;
 }
 
 #[cfg(test)]
@@ -1677,15 +1677,14 @@ struct ActiveCancellableRequest {
 
 /// Request-scoped cooperative cancellation registry for interactive LSP work.
 ///
-/// `tower-lsp` only runs the built-in `$/cancelRequest` handler when that
-/// notification's future is polled. Raven keeps `Server::concurrency_level(1)`
-/// to preserve ordered text-sync handling, so cancellation notifications can sit
-/// behind an in-flight request. `RequestCancellationService` therefore updates
-/// this registry synchronously in `Service::call`, before tower-lsp queues the
-/// notification future, and request handlers poll the matching token while doing
-/// CPU-bound work under the `WorldState` read guard.
+/// This is how a request that is already running learns that it was cancelled;
+/// [`crate::message_queue`] answers the ones that have not started.
+/// `RequestCancellationService` sits outside that queue and updates this
+/// registry synchronously in `Service::call`, as each message is read, and
+/// request handlers poll the matching token while doing CPU-bound work under
+/// the `WorldState` read guard.
 #[derive(Debug, Default)]
-struct RequestCancellationRegistry {
+pub(crate) struct RequestCancellationRegistry {
     active: StdRwLock<HashMap<JsonRpcId, ActiveCancellableRequest>>,
 }
 
@@ -1752,18 +1751,24 @@ impl RequestCancellationRegistry {
         let request = active.get(id)?;
         (request.kind == kind).then(|| request.token.clone())
     }
+
+    #[cfg(test)]
+    pub(crate) fn current_definition_is_cancelled_for_test(&self) -> Option<bool> {
+        self.token_for_current_request(CancellableRequestKind::GotoDefinition)
+            .map(|token| token.is_cancelled())
+    }
 }
 
-type RequestCancellationFuture<E> =
+pub(crate) type RequestCancellationFuture<E> =
     Pin<Box<dyn Future<Output = std::result::Result<Option<JsonRpcResponse>, E>> + Send + 'static>>;
 
-struct RequestCancellationService<S> {
+pub(crate) struct RequestCancellationService<S> {
     inner: S,
     registry: Arc<RequestCancellationRegistry>,
 }
 
 impl<S> RequestCancellationService<S> {
-    fn new(inner: S, registry: Arc<RequestCancellationRegistry>) -> Self {
+    pub(crate) fn new(inner: S, registry: Arc<RequestCancellationRegistry>) -> Self {
         Self { inner, registry }
     }
 
@@ -2542,8 +2547,8 @@ impl Backend {
     /// Runs detached from the `initialized` handler. Building the library
     /// spawns R to read `.libPaths()` and expand `exportPattern` exports, and
     /// on a project whose `renv/activate.R` is slow that spawn alone takes
-    /// 10–15 s. tower-lsp dispatches Raven's messages in order (see
-    /// `concurrency_level(1)`), so while `initialized` awaited this build every
+    /// 10–15 s. Raven handles messages one at a time (see
+    /// [`crate::message_queue`]), so while `initialized` awaited this build every
     /// request the editor sent — hover, references, completion — sat in the
     /// queue behind it. Handlers already tolerate a not-ready library
     /// (`package_library_ready` gates every package-aware path), so nothing
@@ -4770,8 +4775,8 @@ enum WorkspaceScanDriverMode {
     /// still (`wait_for_workspace_scan_quiet_window`) because concurrent
     /// `did_change`s are what keep beating the CAS.
     Detached,
-    /// Awaited inside an LSP notification handler. tower-lsp runs handlers one
-    /// at a time (`concurrency_level(1)`), so nothing the quiet window is
+    /// Awaited inside an LSP notification handler. Handlers run one at a time
+    /// ([`crate::message_queue`]), so nothing the quiet window is
     /// designed to wait for can arrive while the handler holds the queue; the
     /// sleeps would only freeze hover, completion, and diagnostics. Retries
     /// run back to back.
@@ -18029,6 +18034,10 @@ struct ConfigChangeSnapshot {
 #[path = "backend_discovery_tests.rs"]
 mod discovery_tests;
 
+#[cfg(test)]
+#[path = "backend_message_queue_tests.rs"]
+mod message_queue_tests;
+
 impl ConfigChangeSnapshot {
     /// Capture every pre-recompute input used by downstream change detection.
     /// Keeping construction here prevents reload call sites from silently
@@ -18127,7 +18136,7 @@ const OPEN_TRANSITION_DISK_RETRIES: usize = 1;
 ///   editor closes and reopens the file.
 ///
 /// The bound matters because the handler occupies the server's only dispatch
-/// slot (`concurrency_level(1)`): every later message waits for it. Retrying
+/// slot ([`crate::message_queue`]): every later message waits for it. Retrying
 /// without limit would stall the server under continuous background writes,
 /// and giving up leaves a tab the server never answers for, since a later
 /// `didChange` finds no record to edit. A locked attempt costs one derivation
@@ -25585,14 +25594,17 @@ pub async fn start_lsp(startup_trust: WorkspaceTrust) -> anyhow::Result<()> {
         Backend::handle_semantic_tokens_for_r_string,
     )
     .finish();
-    let service = RequestCancellationService::new(service, request_cancellation);
-    // Force sequential message processing to prevent out-of-order did_change
-    // notifications from corrupting incremental text sync.
-    // tower-lsp 0.20 defaults to buffer_unordered(4) which can reorder messages.
-    Server::new(stdin, stdout, socket)
-        .concurrency_level(1)
-        .serve(service)
-        .await;
+    // The queue runs handlers one at a time and in order, which incremental text
+    // sync depends on. tower-lsp 0.20 alone defaults to buffer_unordered(4),
+    // which can reorder messages.
+    crate::message_queue::serve(
+        service,
+        |queue| RequestCancellationService::new(queue, request_cancellation),
+        stdin,
+        stdout,
+        socket,
+    )
+    .await;
 
     Ok(())
 }

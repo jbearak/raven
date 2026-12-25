@@ -403,8 +403,8 @@ A retry reuses the previous attempt's disk-scan result when the scan inputs
 lost race costs one re-derivation, not a second walk. Scans awaited inline in
 a notification handler (`run_workspace_scan_transaction_inline`, used by the
 configuration and exclusion-reload paths) never sleep: with
-`concurrency_level(1)` no `did_change` can arrive while the handler holds the
-queue, so the quiet window could only freeze the editor.
+handlers running one at a time, no `did_change` can be handled while this one
+holds the queue, so the quiet window could only freeze the editor.
 Exhaustion is logged at `warn` and leaves the workspace unindexed until the
 next config or watched-file trigger, so the ceiling must stay comfortably above
 the number of edits a user can land during one scan-plus-derivation. The
@@ -613,7 +613,7 @@ at most one R child runs for any library build. While the startup task is in
 flight (`Backend::startup_package_build_active`) neither `didOpen` nor the
 request-path prefetch callers (`did_change`, on-demand prerequisite indexing,
 via `ensure_package_library_initialized`) wait on it: they proceed with the
-not-ready library and the build's commit republishes every open document. Because tower-lsp runs with `concurrency_level(1)`,
+not-ready library and the build's commit republishes every open document. Because handlers run one at a time,
 anything awaited inside a notification handler stalls every queued request;
 awaiting the build in `initialized` (or in the first `didOpen`) cost ~20 s
 before the first references/definition response on a renv project and used to
@@ -1252,7 +1252,7 @@ its later fresh capture could attach delayed work to a remove/re-add lifecycle
 that did not exist when the batch committed. An activity-only notification
 uses the same arrival sequencer but changes only activity hints.
 
-Raven intentionally keeps `tower-lsp` at `.concurrency_level(1)` so text-sync notifications remain ordered. Do not use global LSP concurrency to speed up diagnostics. Dependency-triggered fan-out is localized in `crates/raven/src/backend.rs`: `publish_diagnostics_for_uris_bounded` runs the normal debounced diagnostic pipeline for an already-computed URI set with a small fixed concurrency limit (`DIAGNOSTIC_FANOUT_CONCURRENCY`). Each worker rebuilds its own snapshot and commits through the monotonic gate.
+Raven runs message handlers one at a time, in the order the messages were read, so text-sync notifications remain ordered (see [Inbound message queue](#inbound-message-queue)). Do not run handlers concurrently to speed up diagnostics. Dependency-triggered fan-out is localized in `crates/raven/src/backend.rs`: `publish_diagnostics_for_uris_bounded` runs the normal debounced diagnostic pipeline for an already-computed URI set with a small fixed concurrency limit (`DIAGNOSTIC_FANOUT_CONCURRENCY`). Each worker rebuilds its own snapshot and commits through the monotonic gate.
 
 ### Closed-file disk resync and commit (#558, #650)
 
@@ -1299,9 +1299,22 @@ Watched-file invalid UTF-8 is treated as potentially transient on the immediate 
 
 After a successful outer commit, package-wide exact open candidates, closed-file candidates, and any immediate routing/system-file transfer are merged through one activity-capped finalizer. If routing must continue asynchronously, that worker retains the entire untouched finalization bundle until the exact routing owner or a validated successor converges; package/closed candidates are never finalized early or recaptured by URI. CREATED/CHANGED handlers keep their asynchronous acknowledgement contract by spawning the batch, while DELETED-only handlers await commit and finalization before returning.
 
+### Inbound message queue
+
+`message_queue.rs` sits between tower-lsp and the handlers. tower-lsp calls it for each message as it reads it, and the message is queued. One loop on its own thread takes messages out and runs their handlers in order, so the reader keeps reading while a handler computes. This is what keeps a burst of typing in a large file from building a backlog:
+
+- A starting `didChange` takes the `didChange`s for the same document that are directly behind it and applies them in one pass. Any other message between two edits keeps them apart, so a request sees the text as of its own place in the queue.
+- `$/cancelRequest` answers a queued request with `RequestCancelled` (-32800) without running it, and edits on either side of it can then merge. A request that is running finishes, unless its handler polls a cancellation token (next section).
+
+`start_lsp()` passes `usize::MAX` to `Server::concurrency_level`. That is safe because tower-lsp no longer runs handlers: its futures only wait for replies. Any small limit would block the reader once unanswered requests filled tower-lsp's 100-message channel. That is a deadlock when a handler awaits the client (`initialized` registers file watches and waits), because the client's answer sits behind those messages. Never pass a message to the `LspService` from anywhere but the queue's loop.
+
+The queue is bounded by bytes instead (`HELD_BYTES_LIMIT`), and the loop pauses when the client stops reading replies (`UNSENT_REPLIES_LIMIT`). `exit`, end of input, and a read error close the queue: queued work is dropped, queued requests get `RequestCancelled`, and the running handler is dropped at its next await. A client that pipes a session in and closes stdin must therefore wait for its replies first. A handler panic still ends the process, so that the editor restarts the server.
+
+The module doc lists the invariants. `message_queue_tests.rs` checks random sessions against strict one-at-a-time processing; after changing the queue, run it with a larger `PROPTEST_CASES`.
+
 ### Interactive request cancellation
 
-Raven keeps `tower-lsp` at `.concurrency_level(1)` to preserve ordered text sync, which means tower-lsp's built-in `$/cancelRequest` notification can be delayed behind the in-flight request it is supposed to cancel. `start_lsp()` wraps the `LspService` in `RequestCancellationService`, which intercepts `$/cancelRequest` synchronously in `Service::call` and records cancellations in a request-id keyed registry before tower-lsp queues the notification.
+A request that has already started is not touched by the queue. `RequestCancellationService` sits outside the queue, so it sees every message as it is read. It intercepts `$/cancelRequest` synchronously in `Service::call` and records cancellations in a request-id keyed registry, which running handlers poll. A newer request of the same kind also cancels older ones there.
 
 Interactive handlers that can spend noticeable time in cross-file scope resolution should use a request-scoped `DiagCancelToken` from the registry and poll it through long loops and scope helpers. Qualified-member go-to-definition threads this token through `goto_definition_with_cancel` → `resolve_qualified_member_with_cancel` → `get_cross_file_scope_with_cache`, including per-candidate validation. New interactive multi-position resolvers should follow the same pattern: keep a request-local `ParentPrefixCache`, pass the token into every scope lookup, and check the token between candidate batches while still preserving a single `WorldState` snapshot.
 
