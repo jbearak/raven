@@ -33,7 +33,8 @@
 //!   arguments (`signature_cache`), which uses the library's own R.
 //! - `raven console` refuses to start before R discovery (`console::main`),
 //!   since both embedded and plain R can execute workspace code.
-//! - Help lookups run R with `--vanilla` in a fresh private directory, so the
+//! - Help lookups, in the long-lived process (`help::process`) or one-shot,
+//!   run R with `--vanilla` in a fresh private directory, so the
 //!   workspace `.Rprofile` and `.Renviron` are not loaded (`help::HelpRuntime`).
 //! - The `R/sysdata.rda` fallback, which asks R to deserialize a workspace
 //!   file, is skipped (`backend::sysdata_r_fallback_needed`).

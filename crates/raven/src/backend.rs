@@ -19541,6 +19541,7 @@ impl LanguageServer for Backend {
             state.retire_all_diagnostic_lifecycles();
             state.cancel_package_seed_retry();
             state.signature_cache.close();
+            state.help_cache.close_process();
             let reconcile_wake = state.library_routing_reconcile_wake();
             let reconcile_wake_generation = state.library_routing_reconcile_wake_generation();
             let retired_watcher = state.drain_library_routing_tails_for_shutdown();
@@ -20512,6 +20513,7 @@ impl LanguageServer for Backend {
                 }
             }
             state.register_workspace_folders();
+            state.help_cache.stop_process();
             state.begin_discovery_refresh();
             // Removed workspace roots cease to own automatic entries. Preserve
             // only those still consumed from remaining roots or open buffers.
@@ -23590,7 +23592,7 @@ impl Backend {
         packages.dedup();
         if packages.is_empty() {
             let library = self.state.read().await.package_library.clone();
-            fetch_package_arguments(&self.state, &library, &[]).await;
+            prepare_function_help(&self.state, &library, &[]).await;
         } else {
             let _ = prefetch_current_package_library(&self.state, &packages).await;
         }
@@ -25783,7 +25785,7 @@ async fn prefetch_current_package_library(
             continue;
         }
         if Arc::ptr_eq(&state_arc.read().await.package_library, &library) {
-            fetch_package_arguments(state_arc, &library, packages).await;
+            prepare_function_help(state_arc, &library, packages).await;
             return true;
         }
         tokio::task::yield_now().await;
@@ -25791,10 +25793,13 @@ async fn prefetch_current_package_library(
     false
 }
 
-/// Have R read the arguments of every function that `packages` and the default
+/// Get R ready for the first call and hover in the documents that are open.
+///
+/// Reads the arguments of every function that `packages` and the default
 /// packages export, in the background, so that completion and signature help
-/// find them ready (see `signature_cache`). Cheap when they were read before.
-async fn fetch_package_arguments(
+/// find them ready (see `signature_cache`), and starts the help process. Cheap
+/// when that was done before.
+async fn prepare_function_help(
     state_arc: &Arc<RwLock<WorldState>>,
     library: &Arc<crate::package_library::PackageLibrary>,
     packages: &[String],
@@ -25808,10 +25813,12 @@ async fn fetch_package_arguments(
         .cloned()
         .collect();
     let state = state_arc.read().await;
-    if Arc::ptr_eq(&state.package_library, library) {
-        let base = library.base_packages().iter().cloned();
-        state.signature_cache.fetch(library, base.chain(installed));
+    if !Arc::ptr_eq(&state.package_library, library) {
+        return;
     }
+    let base = library.base_packages().iter().cloned();
+    state.signature_cache.fetch(library, base.chain(installed));
+    state.prestart_help();
 }
 
 pub(crate) async fn prefetch_packages_for_open_documents(
@@ -25820,7 +25827,7 @@ pub(crate) async fn prefetch_packages_for_open_documents(
 ) {
     let _ = prefetch_packages_for_open_documents_into(state_arc, pkg_lib, true).await;
     // The default packages, for documents that load no package.
-    fetch_package_arguments(state_arc, pkg_lib, &[]).await;
+    prepare_function_help(state_arc, pkg_lib, &[]).await;
 }
 
 async fn prefetch_packages_for_open_documents_into(
@@ -58562,6 +58569,77 @@ lineLength = 200
             hover.await.unwrap().is_none(),
             "no help text means no hover"
         );
+    }
+
+    /// Whichever comes last, the package library or the first document, starts
+    /// the help process, so the first hover doesn't wait for R to start. Only
+    /// one runs, and a library change stops it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_help_process_starts_before_the_first_hover() {
+        use std::os::unix::fs::PermissionsExt;
+        use tower_lsp::lsp_types::{DidOpenTextDocumentParams, TextDocumentItem};
+
+        for document_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (r, log) = (dir.path().join("R"), dir.path().join("log"));
+            // Only the help process is started without `--vanilla`.
+            std::fs::write(
+                &r,
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in --version) echo 'R version 4.5.0' >&2; exit 0 ;; --vanilla) echo /; exit 0 ;; esac\n\
+                     echo $$ >> '{}'\nexec sleep 60\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let started = || -> Vec<libc::pid_t> {
+                let log = std::fs::read_to_string(&log).unwrap_or_default();
+                log.lines().map(|pid| pid.parse().unwrap()).collect()
+            };
+            // SAFETY: signal 0 only checks whether the process exists.
+            let is_running = |pid| unsafe { libc::kill(pid, 0) == 0 };
+            async fn eventually(what: &str, done: impl Fn() -> bool) {
+                for _ in 0..500 {
+                    if done() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                panic!("timed out: {what}");
+            }
+
+            let (svc, _socket) = tower_lsp::LspService::new(Backend::new);
+            let backend = svc.inner();
+            {
+                let mut state = backend.state.write().await;
+                state.cross_file_config.packages_enabled = true;
+                state.cross_file_config.packages_r_path = Some(r);
+            }
+            let open = backend.did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: Url::parse("untitled:first").unwrap(),
+                    language_id: "r".to_string(),
+                    version: 1,
+                    text: "library(stats)\nmean(1)\n".to_string(),
+                },
+            });
+            if document_first {
+                open.await;
+                assert!(backend.ensure_package_library_initialized().await);
+            } else {
+                assert!(backend.ensure_package_library_initialized().await);
+                open.await;
+            }
+            eventually("the help process starts", || !started().is_empty()).await;
+            backend.state.read().await.prestart_help();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(started().len(), 1, "document first: {document_first}");
+            let pid = started()[0];
+            backend.state.read().await.help_cache.stop_process();
+            eventually("the help process stops", || !is_running(pid)).await;
+        }
     }
 
     /// Typing `f(` while R reads the package's arguments: completion and

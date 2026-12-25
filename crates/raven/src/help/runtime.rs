@@ -39,8 +39,8 @@ impl HelpRuntime {
     /// alive until the child exits. An error means the directory could not be
     /// created, and the caller must not spawn R at all.
     ///
-    /// Stdin is always null: R must never read the server's stdin, which is
-    /// the LSP's JSON-RPC stream.
+    /// Stdin is null: R must never read the server's stdin, which is the LSP's
+    /// JSON-RPC stream. The long-lived process replaces it with a private pipe.
     pub(crate) fn command(&self) -> std::io::Result<(Command, Option<tempfile::TempDir>)> {
         let mut cmd = Command::new(&self.r_path);
         cmd.stdin(std::process::Stdio::null());
