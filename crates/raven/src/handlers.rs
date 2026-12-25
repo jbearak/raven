@@ -2687,6 +2687,15 @@ impl DiagnosticsSnapshot {
         self.rmd_declared_params && name == "params"
     }
 
+    /// Whether the undefined-variable check is put off for now, because the
+    /// workspace scan or a startup load has yet to supply names. The check runs
+    /// and publishes again once it has.
+    fn undefined_variables_deferred(&self) -> bool {
+        self.undefined_variables_withheld
+            || (waits_for_workspace_scan(&self.cross_file_config, &self.directive_meta)
+                && !self.workspace_scan_complete)
+    }
+
     fn scope_truncated(&self) -> bool {
         self.parent_prefix_cache.borrow().truncated()
     }
@@ -3362,12 +3371,13 @@ fn diagnostics_from_snapshot_counting(
             snapshot.cross_file_config.condition_assignment_severity,
         ));
         // A skipped check cannot prove that its suppression was unused.
+        let skipped = truncated || snapshot.undefined_variables_deferred();
         let checkable = snapshot
             .directive_meta
             .suppression_directives
             .iter()
             .filter(|d| {
-                !truncated
+                !skipped
                     || !SCOPE_DEPENDENT_CODES
                         .iter()
                         .any(|code| d.what.covers(Some(code)))
@@ -11373,10 +11383,9 @@ fn collect_undefined_variables_from_snapshot(
     // Defer all undefined-variable diagnostics until the workspace scan
     // completes; the post-scan force-republish will then re-run this collector
     // with the full dep graph in place.
-    let defer_pending_workspace_scan =
-        waits_for_workspace_scan(&snapshot.cross_file_config, &snapshot.directive_meta)
-            && !snapshot.workspace_scan_complete;
-    if defer_pending_workspace_scan || snapshot.undefined_variables_withheld {
+    //
+    // Package data that startup is still loading defers them the same way.
+    if snapshot.undefined_variables_deferred() {
         return;
     }
 

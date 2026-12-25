@@ -397,14 +397,23 @@ mod withholding {
         startup
     }
 
-    async fn check(startup: &Startup, uri: &Url) -> BTreeSet<String> {
+    async fn diagnostics(startup: &Startup, uri: &Url) -> Vec<Diagnostic> {
         let state = startup.backend().state.read().await;
         let snapshot = handlers::DiagnosticsSnapshot::build(&state, uri).unwrap();
         handlers::diagnostics_from_snapshot(&snapshot, uri, &handlers::DiagCancelToken::never())
             .unwrap()
-            .into_iter()
-            .map(|diagnostic| diagnostic.message)
-            .collect()
+    }
+
+    async fn check(startup: &Startup, uri: &Url) -> BTreeSet<String> {
+        let diagnostics = diagnostics(startup, uri).await;
+        diagnostics.into_iter().map(|d| d.message).collect()
+    }
+
+    async fn check_lines(startup: &Startup, uri: &Url) -> Vec<u32> {
+        let diagnostics = diagnostics(startup, uri).await;
+        let mut lines: Vec<_> = diagnostics.iter().map(|d| d.range.start.line).collect();
+        lines.sort_unstable();
+        lines
     }
 
     async fn finish(startup: &Startup, load: StartupLoad) {
@@ -457,6 +466,29 @@ mod withholding {
             "{published:?}"
         );
         assert!(!published.iter().any(|m| m.contains("zz_missing")));
+    }
+
+    /// A withheld check says nothing about the comments that expect its
+    /// findings, nor about those that expect a finding from the library.
+    #[tokio::test]
+    async fn a_withheld_check_does_not_make_its_suppressions_look_unused() {
+        let startup = waiting(&[(
+            "a.R",
+            "library(provider) # raven: expect[package-not-installed]\n\
+             zz_missing # raven: expect[undefined-variable]\n\
+             1 # raven: expect[undefined-variable]\n",
+        )])
+        .await;
+        let uri = startup.open("a.R").await;
+        assert_eq!(check_lines(&startup, &uri).await, Vec::<u32>::new());
+
+        finish(&startup, StartupLoad::PackageInputs).await;
+        finish(&startup, StartupLoad::Library).await;
+        assert_eq!(
+            check_lines(&startup, &uri).await,
+            [0, 2],
+            "once the check runs, the two comments that match nothing are reported"
+        );
     }
 
     /// A check that ran while withheld can finish after the release. If its
