@@ -576,6 +576,31 @@ async fn the_reader_waits_at_the_byte_limit() {
     );
 }
 
+/// tower-lsp polls its reader and writer in one task, which hides a missing wake.
+#[tokio::test]
+async fn an_owed_answer_wakes_a_reader_that_waits_at_the_limit() {
+    let queue = MessageQueue::new(1);
+    let mut service = queue.service();
+    let _ = service.call(open(A, 1, ".")).await;
+    let reader = tokio::spawn(async move {
+        std::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        service
+    });
+    settle().await;
+    assert!(!reader.is_finished());
+    queue.0.held.answer_is_owed(Id::Number(1));
+    let mut service = tokio::time::timeout(Duration::from_secs(20), reader)
+        .await
+        .expect("the reader is woken")
+        .unwrap();
+    // It stops again once the client has answered.
+    queue.0.held.answer_arrived(&Id::Number(1));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(service.poll_ready(&mut cx).is_pending());
+}
+
 #[tokio::test]
 async fn handlers_wait_while_the_client_reads_no_replies() {
     let mut session = Session::start(HELD_BYTES_LIMIT).await;
