@@ -55,7 +55,7 @@ import { CLS_VALUE } from './radix';
 import { iterateBatches } from './batch-iter';
 import { throwIfAborted } from './abort';
 import { BIN_COUNT, binEdges, binIndex, binsFrom, coveringDoubles } from './histograms';
-import { isInt64Type } from './filter';
+import { isInt64Type } from './int64-type';
 import { isNullAt } from './sort';
 import {
     BigIntCounter,

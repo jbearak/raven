@@ -35,7 +35,7 @@ import type { ArrowSliceReader } from './arrow-reader';
 import type { HistogramBin } from './messages';
 import { iterateBatches } from './batch-iter';
 import { throwIfAborted } from './abort';
-import { isInt64Type } from './filter';
+import { isInt64Type } from './int64-type';
 
 export const BIN_COUNT = 50;
 

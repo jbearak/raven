@@ -56,6 +56,7 @@ import { ColumnScan } from './filter-scan';
 import type { ColumnTest, NumberTest } from './filter-scan';
 import { canRuleOut, isCaseless, utf8Needle } from './filter-text';
 import type { TextMatch } from './filter-text';
+import { isInt64Type } from './int64-type';
 
 export type FilterContext = {
     labelsOn: boolean;
@@ -359,11 +360,6 @@ export function dateBoundMs(input: string, col: ColumnSchema): number {
         return zonedTimeToMs(iso, col.timeZone ?? 'UTC');
     }
     return Date.parse(iso);
-}
-
-/** An Arrow Int64 / Uint64 column (a `bit64::integer64` in R). */
-export function isInt64Type(arrowType: string): boolean {
-    return /^U?[Ii]nt64$/.test(arrowType);
 }
 
 /** A numeric bound as a double: the number itself, or numeric text read
