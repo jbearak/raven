@@ -1776,6 +1776,18 @@ the seam.
   shared footer; see `footer_stream` in `cli/check.rs`), the language server
   raises `window/showMessage`, then resolution degrades to the next tier. A
   missing or unreadable database never hard-fails the LSP or the build.
+- **The used set comes from syntax trees, not the index:** `raven packages
+  fetch` and `freeze --used` list the packages a project names with
+  `scan_workspace_referenced_packages` (`cli/packages.rs`). It parses files in
+  parallel through `state::map_workspace_trees`, which walks the same files as
+  the workspace scan but builds no metadata, scope artifacts, or graph. A bare
+  `p_load()` is the exception: it counts only where `pacman` is attached,
+  perhaps by another file, so one anywhere in the workspace makes the command
+  build the full index as well. A new loader form that depends on another file
+  must set `LibraryCall::requires_attached`, or this pass will count it
+  everywhere. Skipping the index cut the local work before `fetch`'s first
+  request from 76 s and 4.1 GB to 7 s and 77 MB on a 15,000-file workspace;
+  `budget_fetch_package_names_builds_no_index` counts index builds.
 - **Tier 3 locator order:** environment overrides still win, then the user-data
   sidecar installed by `raven packages update`, then an exe-relative sidecar
   (e.g. one placed next to the binary by hand). Installs normally have only the
