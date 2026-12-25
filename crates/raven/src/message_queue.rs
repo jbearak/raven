@@ -32,7 +32,10 @@
 //! - **End of session.** `exit`, end of input, a read error and dropping the
 //!   service all close the queue. Queued work is dropped, the running handler is
 //!   dropped at its next await, and [`QueueInput`] reports end of input so that
-//!   tower-lsp's server loop returns even if the client keeps stdin open.
+//!   tower-lsp's server loop returns even if the client keeps stdin open. Two
+//!   things that tower-lsp 0.20 answers with a panic are normal by then, and are
+//!   kept from it: a reply that can't be written because the client is gone
+//!   ([`QueueOutput`]), and a client's answer that nobody waits for any more.
 //!
 //! # Why it cannot deadlock
 //!
@@ -107,7 +110,7 @@ pub(crate) async fn serve<S, T, I, O>(
     T::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     T::Future: Send,
     I: AsyncRead + Unpin,
-    O: AsyncWrite,
+    O: AsyncWrite + Unpin,
 {
     let queue = MessageQueue::new(held_bytes_limit);
     // A thread of its own, so that neither a long handler nor busy runtime
@@ -117,11 +120,15 @@ pub(crate) async fn serve<S, T, I, O>(
     let handlers = queue.clone();
     let handlers = tokio::task::spawn_blocking(move || runtime.block_on(handlers.run(service)));
 
-    let server = Server::new(queue.input(input), output, queue.socket(socket))
-        // These futures only wait for replies. Any smaller number would let
-        // unanswered requests stop the reader; see the module doc on order.
-        .concurrency_level(usize::MAX)
-        .serve(layer(queue.service()));
+    let server = Server::new(
+        queue.input(input),
+        queue.output(output),
+        queue.socket(socket),
+    )
+    // These futures only wait for replies. Any smaller number would let
+    // unanswered requests stop the reader; see the module doc on order.
+    .concurrency_level(usize::MAX)
+    .serve(layer(queue.service()));
     tokio::join!(server, async {
         if let Err(error) = handlers.await {
             std::panic::resume_unwind(error.into_panic());
@@ -185,12 +192,21 @@ impl MessageQueue {
         }
     }
 
+    /// Wrap the output to the client so that its end closes the queue.
+    fn output<W>(&self, inner: W) -> QueueOutput<W> {
+        QueueOutput {
+            inner,
+            queue: self.clone(),
+            broken: false,
+        }
+    }
+
     /// Wrap the client socket so that the queue knows which answers handlers may
     /// be waiting for.
     fn socket(&self, inner: ClientSocket) -> QueueSocket {
         QueueSocket {
             inner,
-            held: Arc::clone(&self.0.held),
+            queue: self.clone(),
         }
     }
 
@@ -441,17 +457,65 @@ impl<R: AsyncRead + Unpin> AsyncRead for QueueInput<R> {
     }
 }
 
+/// See [`MessageQueue::output`].
+///
+/// Once a write fails, this one and all later ones claim to succeed. tower-lsp
+/// stops taking replies after an error, and then panics on the next one.
+struct QueueOutput<W> {
+    inner: W,
+    queue: MessageQueue,
+    broken: bool,
+}
+
+impl<W> QueueOutput<W> {
+    fn unless_broken<T>(
+        &mut self,
+        when_broken: T,
+        write: impl FnOnce(&mut W) -> Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if !self.broken {
+            match ready!(write(&mut self.inner)) {
+                Ok(done) => return Poll::Ready(Ok(done)),
+                Err(error) => {
+                    log::info!("The client stopped reading: {error}");
+                    self.broken = true;
+                    self.queue.close();
+                }
+            }
+        }
+        Poll::Ready(Ok(when_broken))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for QueueOutput<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.unless_broken(buf.len(), |inner| Pin::new(inner).poll_write(cx, buf))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.unless_broken((), |inner| Pin::new(inner).poll_flush(cx))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.unless_broken((), |inner| Pin::new(inner).poll_shutdown(cx))
+    }
+}
+
 /// See [`MessageQueue::socket`].
 struct QueueSocket {
     inner: ClientSocket,
-    held: Arc<HeldBytes>,
+    queue: MessageQueue,
 }
 
 /// One direction of a [`QueueSocket`]: requests on their way to the client, or
 /// the client's answers.
 struct SocketHalf<T> {
     inner: T,
-    held: Arc<HeldBytes>,
+    queue: MessageQueue,
 }
 
 impl Loopback for QueueSocket {
@@ -462,11 +526,11 @@ impl Loopback for QueueSocket {
         let (requests, responses) = self.inner.split();
         let half = SocketHalf {
             inner: requests,
-            held: Arc::clone(&self.held),
+            queue: self.queue.clone(),
         };
         let other = SocketHalf {
             inner: responses,
-            held: self.held,
+            queue: self.queue,
         };
         (half, other)
     }
@@ -478,7 +542,7 @@ impl<T: Stream<Item = Request> + Unpin> Stream for SocketHalf<T> {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Request>> {
         let request = ready!(Pin::new(&mut self.inner).poll_next(cx));
         if let Some(id) = request.as_ref().and_then(Request::id) {
-            self.held.answer_is_owed(id.clone());
+            self.queue.0.held.answer_is_owed(id.clone());
         }
         Poll::Ready(request)
     }
@@ -492,7 +556,11 @@ impl<T: Sink<Response> + Unpin> Sink<Response> for SocketHalf<T> {
     }
 
     fn start_send(mut self: Pin<&mut Self>, response: Response) -> Result<(), T::Error> {
-        self.held.answer_arrived(response.id());
+        self.queue.0.held.answer_arrived(response.id());
+        if self.queue.is_closed() {
+            // The handler that asked is gone, and tower-lsp insists on one.
+            return Ok(());
+        }
         Pin::new(&mut self.inner).start_send(response)
     }
 

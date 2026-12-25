@@ -1310,7 +1310,7 @@ After a successful outer commit, package-wide exact open candidates, closed-file
 
 The queue is bounded by bytes instead (`HELD_BYTES_LIMIT`, 64 MB), and the loop pauses when the client stops reading replies (`UNSENT_REPLIES_LIMIT`). The limit does not bring the deadlock back: while the client owes an answer to one of the server's own requests, the reader goes on past it. `QueueSocket` tracks those requests. The module doc explains why no wait can depend on itself; keep that argument true when you add one.
 
-`exit`, end of input, and a read error close the queue: queued work is dropped, queued requests get `RequestCancelled`, and the running handler is dropped at its next await. A client that pipes a session in and closes stdin must therefore wait for its replies first. A handler panic still ends the process, so that the editor restarts the server.
+`exit`, end of input, and a read error close the queue: queued work is dropped, queued requests get `RequestCancelled`, and the running handler is dropped at its next await. A client that pipes a session in and closes stdin must therefore wait for its replies first. A handler panic still ends the process, so that the editor restarts the server. (It ends when the client sends its next message or closes stdin, because tokio waits for the read that is under way.) Replies that can no longer be written, and answers that arrive after `exit`, are dropped before tower-lsp sees them: it would panic.
 
 The module doc lists the invariants. `message_queue_tests.rs` checks random sessions against strict one-at-a-time processing; after changing the queue, run it with a larger `PROPTEST_CASES`.
 

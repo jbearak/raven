@@ -847,7 +847,6 @@ async fn the_server_loop_ends_when_the_client_disconnects_with_a_full_queue() {
     let (inner, socket, state) = TextServer::service(0);
     let (mut input, server_input) = tokio::io::duplex(1 << 20);
     let (server_output, mut output) = tokio::io::duplex(1 << 16);
-    // Kept open: tower-lsp 0.20 panics when it writes a reply to a closed pipe.
     tokio::spawn(async move { tokio::io::copy(&mut output, &mut tokio::io::sink()).await });
     let server = tokio::spawn(serve(
         inner,
@@ -870,6 +869,91 @@ async fn the_server_loop_ends_when_the_client_disconnects_with_a_full_queue() {
         .expect("it ends")
         .unwrap();
     assert!(state.log().len() <= 1, "{:?}", state.log());
+}
+
+/// An editor that is killed closes both pipes while requests are queued. Their
+/// replies can't be written, which must not look like a crash of the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_is_gone_ends_the_server_loop_without_a_panic() {
+    for input_ends_too in [true, false] {
+        let (inner, socket, _state) = TextServer::service(0);
+        let (mut input, server_input) = tokio::io::duplex(1 << 20);
+        let (server_output, mut output) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(serve(
+            inner,
+            |queue| queue,
+            server_input,
+            server_output,
+            socket,
+            HELD_BYTES_LIMIT,
+        ));
+        let mut messages = frame_request(&initialize());
+        input.write_all(&messages).await.unwrap();
+        assert_eq!(read_message(&mut output).await["id"], "init");
+        messages.clear();
+        for i in 0..40 {
+            messages.extend(frame_request(&hover(i, A)));
+        }
+        // The first one runs until it is dropped; cancelling answers the others.
+        for i in 1..40 {
+            messages.extend(frame_request(&cancel(json!(i))));
+        }
+        drop(output);
+        input.write_all(&messages).await.unwrap();
+        if input_ends_too {
+            drop(input);
+        } else {
+            // The next message shows that the client is gone.
+            settle().await;
+            let _ = input.write_all(&frame_request(&hover(99, A))).await;
+        }
+        tokio::time::timeout(Duration::from_secs(20), server)
+            .await
+            .expect("it ends")
+            .expect("it does not panic");
+    }
+}
+
+/// A client may answer the server's question right after it sent `exit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_after_exit_is_ignored() {
+    let (inner, socket, _state) = TextServer::service(1_000_000);
+    let (mut input, server_input) = tokio::io::duplex(1 << 20);
+    let (server_output, mut output) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(serve(
+        inner,
+        |queue| queue,
+        server_input,
+        server_output,
+        socket,
+        HELD_BYTES_LIMIT,
+    ));
+    let ask = notification(
+        "workspace/didChangeConfiguration",
+        json!({"settings": null}),
+    );
+    input
+        .write_all(&frame_request(&initialize()))
+        .await
+        .unwrap();
+    assert_eq!(read_message(&mut output).await["id"], "init");
+    input.write_all(&frame_request(&ask)).await.unwrap();
+    let question = read_message(&mut output).await;
+    assert_eq!(question["method"], "workspace/configuration");
+    let mut last = frame_request(&Request::build("exit").finish());
+    // Time for the handler that asked to be dropped before its answer is handled.
+    // All of it must fit in one read, because nothing is read after `exit`.
+    for _ in 0..80 {
+        last.extend(frame_request(&notification("$/x", json!({}))));
+    }
+    let answer = json!({"jsonrpc": "2.0", "id": question["id"], "result": [null]});
+    last.extend(frame(&answer));
+    assert!(last.len() < 8 * 1024, "{}", last.len());
+    input.write_all(&last).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), server)
+        .await
+        .expect("it ends")
+        .expect("it does not panic");
 }
 
 /// The process ends when a handler panics, so that the editor restarts it. A
