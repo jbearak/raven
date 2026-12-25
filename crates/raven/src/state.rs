@@ -14399,12 +14399,71 @@ pub(crate) fn apply_workspace_scan_chunk_overrides(
 }
 
 pub fn scan_workspace(folders: &[Url], max_chain_depth: usize) -> WorkspaceScanResult {
+    scan_workspace_with_exclusions(folders, max_chain_depth, &standalone_exclusions(folders))
+}
+
+/// The exclusions of a scan given no settings: `.gitignore` only, since
+/// `[workspace].exclude` reaches a scan through its merged settings.
+fn standalone_exclusions(folders: &[Url]) -> crate::config_file::CompiledWorkspaceExclusions {
     let mut exclusions = crate::config_file::compile_workspace_exclusions(
         &serde_json::Value::Null,
         folders.iter().filter_map(|uri| uri.to_file_path().ok()),
     );
     exclusions.refresh_gitignore();
-    scan_workspace_with_exclusions(folders, max_chain_depth, &exclusions)
+    exclusions
+}
+
+/// Parse every file [`scan_workspace`] would index and return what `visit`
+/// makes of each syntax tree and the text it was parsed from, in walk order.
+///
+/// For callers that need only the syntax. It builds no metadata, scope
+/// artifacts, or dependency graph, which take most of the index's time, and
+/// each worker drops a file's text and tree before it reads the next, so
+/// memory doesn't grow with the workspace. Like the index, it skips a file
+/// that can't be read, decoded, or parsed. `visit` runs on rayon's workers.
+pub(crate) fn map_workspace_trees<T: Send>(
+    folders: &[Url],
+    visit: impl Fn(&Tree, &str) -> T + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+
+    let (paths, _) = discover_workspace_files(folders, &standalone_exclusions(folders), None);
+    paths
+        .par_iter()
+        .filter_map(|path| {
+            let text = read_source(path).ok()?;
+            let uri = Url::from_file_path(path).ok()?;
+            let file_type = file_type_from_uri(&uri);
+            let masked = analysis_mask(classify_chunk_document(uri.path()), file_type, &text);
+            let analysis_text = masked.as_deref().unwrap_or(&text);
+            let (tree, _) = parse_document_text(analysis_text, file_type, None);
+            Some(visit(&tree?, analysis_text))
+        })
+        .collect()
+}
+
+/// The files a workspace scan reads, in walk order, and each directory or
+/// entry the walk couldn't read, with the error.
+fn discover_workspace_files(
+    folders: &[Url],
+    exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+    mut containment: Option<&mut crate::workspace_walk::LinkContainment>,
+) -> (Vec<PathBuf>, Vec<(PathBuf, std::io::Error)>) {
+    let mut paths = Vec::new();
+    let mut errors = Vec::new();
+    for folder in folders {
+        log::info!("Scanning folder: {}", folder);
+        if let Ok(path) = folder.to_file_path() {
+            errors.extend(collect_files_matching_for_discovery_with_entry_errors(
+                &path,
+                &mut paths,
+                is_stat_model_extension,
+                exclusions,
+                containment.as_deref_mut(),
+            ));
+        }
+    }
+    (paths, errors)
 }
 
 pub fn scan_workspace_with_exclusions(
@@ -14476,6 +14535,19 @@ pub(crate) struct WorkspaceScanReport {
     pub(crate) refused: Vec<PathBuf>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Workspace indexes built by calls on this thread, so a test can assert
+    /// that a command which needs only syntax builds none.
+    static WORKSPACE_INDEX_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many workspace indexes calls on this thread have built.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn workspace_index_builds() -> u64 {
+    WORKSPACE_INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
 /// [`scan_workspace_with_box_context`], also reporting the discovered files,
 /// the ones it couldn't process, and failed source batches.
 pub(crate) fn scan_workspace_reporting(
@@ -14487,13 +14559,14 @@ pub(crate) fn scan_workspace_reporting(
 ) -> (WorkspaceScanResult, WorkspaceScanReport) {
     use rayon::prelude::*;
 
+    #[cfg(any(test, feature = "test-support"))]
+    WORKSPACE_INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
+
     // Path resolution keeps its first-folder fallback. Recursive source walks
     // use the caller's containing folder from the compiled exclusions.
     let workspace_root = folders.first().cloned();
 
     // Phase 1: Collect file paths (serial directory walk — fast, I/O-bound)
-    let mut file_paths: Vec<PathBuf> = Vec::new();
-    let mut unlisted = Vec::new();
     // Links between folders stay readable: each folder is a root.
     let mut containment = crate::workspace_walk::LinkContainment::for_trust(
         trust,
@@ -14501,23 +14574,11 @@ pub(crate) fn scan_workspace_reporting(
             .iter()
             .filter_map(|folder| folder.to_file_path().ok()),
     );
-    for folder in folders {
-        log::info!("Scanning folder: {}", folder);
-        if let Ok(path) = folder.to_file_path() {
-            let errors = collect_files_matching_for_discovery_with_entry_errors(
-                &path,
-                &mut file_paths,
-                is_stat_model_extension,
-                exclusions,
-                containment.as_mut(),
-            );
-            unlisted.extend(
-                errors
-                    .into_iter()
-                    .map(|(dir, error)| (dir, error.to_string())),
-            );
-        }
-    }
+    let (file_paths, errors) = discover_workspace_files(folders, exclusions, containment.as_mut());
+    let unlisted = errors
+        .into_iter()
+        .map(|(dir, error)| (dir, error.to_string()))
+        .collect();
 
     log::info!(
         "Collected {} file paths for parallel processing",
