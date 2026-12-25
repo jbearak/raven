@@ -337,6 +337,9 @@ async fn readers_agree_with_r_about_the_installed_library() {
         "agreed on {} dataset indexes and {} export lists; left to R: {left_to_r:?}",
         compared.0, compared.1
     );
-    assert!(compared.0 > 0 && compared.1 > 0, "nothing compared");
+    // A small library, such as CI's, can hold no package whose exports the files
+    // settle: base packages go to R when its version isn't the embedded table's.
+    assert!(compared.0 > 0, "no dataset index compared");
+    assert!(compared.1 > 0 || !every_package, "no export list compared");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
