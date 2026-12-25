@@ -29,6 +29,8 @@ mod contributions;
 pub mod r6;
 use contributions::ScopeContributions;
 pub(crate) use contributions::{rprofile_prelude_applies, test_helper_sources_for_symbol};
+mod merged_exports;
+use merged_exports::MergedExports;
 mod visited;
 use visited::Visited;
 mod evaluation;
@@ -2518,7 +2520,8 @@ thread_local! {
 }
 
 /// Entries this thread's scope resolutions copied between frames since the last
-/// call.
+/// call: visited files, and the symbols and files of reused child scopes. A
+/// budget test holds this to a few entries per caller of a hub.
 #[cfg(any(test, feature = "test-support"))]
 pub fn take_entries_copied() -> u64 {
     ENTRIES_COPIED.replace(0)
@@ -2597,6 +2600,9 @@ fn resolve_forward_child_memoized(
     packages_for_child: &HashSet<String>,
     attached_packages_for_child: &HashSet<String>,
     is_cancelled: &dyn Fn() -> bool,
+    // The enclosing parent walks when the caller is one of their frames, which
+    // merges only what those walks still lack of a memoized scope.
+    merged: Option<&MergedExports<'_>>,
     compute: impl FnOnce() -> ScopeAtPosition,
 ) -> ScopeAtPosition {
     let Some(cycle_fp) = cycle_fp.filter(|_| !forward_child_memo_disabled()) else {
@@ -2630,7 +2636,14 @@ fn resolve_forward_child_memoized(
         if let Some((arc, compute_depth)) = borrowed.entries.get(&key)
             && child_depth <= *compute_depth
         {
-            return (**arc).clone();
+            let scope = match merged {
+                Some(merged) => merged.remaining(arc),
+                None => arc.clone(),
+            };
+            note_entries_copied(
+                scope.symbols.len() + scope.chain.len() + scope.visible_positions.len(),
+            );
+            return Arc::unwrap_or_clone(scope);
         }
     }
     if let Some(scope) = sibling_cutoffs.as_ref().and_then(|map| map.get(&key)) {
@@ -8063,6 +8076,7 @@ where
         None,
         &forward_child_memo,
         SourceBindingMerge::Ordinary,
+        None,
     )
 }
 
@@ -8411,6 +8425,7 @@ where
                 is_cancelled,
                 &forward_child_memo,
                 SourceBindingMerge::Ordinary,
+                None,
             );
             let arc = Arc::new(computed);
             if forward_child_memo.borrow().frames.rejected() == rejected_before {
@@ -8464,6 +8479,7 @@ where
         None,
         &forward_child_memo,
         SourceBindingMerge::Ordinary,
+        None,
     )
 }
 
@@ -8621,6 +8637,8 @@ fn parent_prefix_at<F, G>(
     // (issue #472).
     forward_child_memo: &std::cell::RefCell<ForwardChildMemo>,
     merge_policy: SourceBindingMerge<'_>,
+    // Parent walks this one runs inside; see [`MergedExports`].
+    merged: Option<&MergedExports<'_>>,
 ) -> ParentPrefix
 where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
@@ -8804,6 +8822,7 @@ where
             })
     });
 
+    let exports = MergedExports::within(merged);
     for edge in parent_edges {
         if forward_child_memo.borrow().blocked(graph, &edge.from) {
             continue;
@@ -8940,6 +8959,7 @@ where
                 }),
             forward_child_memo,
             merge_policy,
+            (!merge_policy.is_execution_order()).then_some(&exports),
         );
 
         // A queried tar member sees the exact prefix of siblings executed
@@ -9094,6 +9114,7 @@ where
             &parent_scope.visible_positions,
         );
         prefix.depth_exceeded.extend(parent_scope.depth_exceeded);
+        exports.settle(&prefix);
 
         // NonInheriting destinations are a hard package barrier: unlike a
         // function-scoped CurrentFrame edge, their external/unknown environment
@@ -9829,6 +9850,7 @@ where
                     None,
                     &member_forward_memo,
                     merge_policy,
+                    None,
                 ))
             };
             let resolved = match revisit_key {
@@ -10101,6 +10123,9 @@ fn scope_at_position_with_graph_recursive<F, G>(
     // set)` is resolved once per top-level query. See [`ForwardChildMemo`].
     forward_child_memo: &std::cell::RefCell<ForwardChildMemo>,
     merge_policy: SourceBindingMerge<'_>,
+    // The parent walks this frame belongs to, or `None` for a queried file and
+    // for a forward child, whose complete scope can be memoized.
+    merged: Option<&MergedExports<'_>>,
 ) -> ScopeAtPosition
 where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
@@ -10133,6 +10158,11 @@ where
     // `ForwardChildMemo`. On a miss we record the key and store the
     // truncation-free result at the clean tail return below.
     //
+    // A frame of a parent walk (`merged`) never takes the hook: its child is a
+    // contributing file and is always in `visited`. Its scope can also leave out
+    // names the walk already holds (see `MergedExports`), so it must not be
+    // stored whatever the guard says.
+    //
     // The conditions are ordered cheapest-first: integer/`Option` checks, then
     // the per-query cache-context presence (absent ⇒ not the diagnostics path ⇒
     // no metadata lookup), then the metadata + acyclic + fingerprint/membership
@@ -10141,6 +10171,7 @@ where
         super::standalone_cache::StandaloneCacheCtx,
         super::standalone_cache::StandaloneScopeKey,
     )> = if !merge_policy.is_execution_order()
+        && merged.is_none()
         && line == u32::MAX
         && column == u32::MAX
         && current_depth >= 1
@@ -10432,6 +10463,7 @@ where
                     is_cancelled,
                     forward_child_memo,
                     merge_policy,
+                    merged,
                 );
 
                 scope
@@ -10998,6 +11030,7 @@ where
                             packages_for_child,
                             attached_packages_for_child,
                             is_cancelled,
+                            merged,
                             || {
                                 // Clone the ancestor snapshot taken before
                                 // STEP 1 (not the live `visited`), so cousin
@@ -11036,6 +11069,7 @@ where
                                     None,
                                     forward_child_memo,
                                     merge_policy,
+                                    None,
                                 )
                             },
                         )
@@ -11069,6 +11103,7 @@ where
                             None,
                             forward_child_memo,
                             merge_policy,
+                            None,
                         )
                     };
                     extend_visible_positions(
@@ -13503,6 +13538,7 @@ where
             self.is_cancelled,
             &ForwardChildMemo::isolated(&creator_memo),
             merge_policy,
+            None,
         ));
         let metadata = get_metadata(uri);
         let path_ctx = metadata
@@ -13542,6 +13578,7 @@ where
             None,
             &ForwardChildMemo::isolated(&creator_memo),
             merge_policy,
+            None,
         );
         if unavailable.get()
             || self.forward_child_memo.borrow().frames.rejected() != rejected_before
@@ -14130,6 +14167,7 @@ where
             &empty_packages,
             &attached_packages_for_child,
             self.is_cancelled,
+            None,
             || {
                 scope_at_position_with_graph_recursive(
                     &child_uri,
@@ -14160,6 +14198,7 @@ where
                     None,
                     &self.forward_child_memo,
                     SourceBindingMerge::Ordinary,
+                    None,
                 )
             },
         );
@@ -14442,6 +14481,7 @@ where
         is_cancelled,
         prefix_forward_child_memo,
         SourceBindingMerge::Ordinary,
+        None,
     );
     let arc = Arc::new(computed);
     if owner.borrow().frames.rejected() != rejected_before {
@@ -18695,6 +18735,66 @@ source("child.R", local = TRUE)
              no poisoned/truncated entry was served; got: {:?}",
             scaller.symbols.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn standalone_cache_not_poisoned_by_a_parent_walk() {
+        // `z_main` is resolved at EOF as one of leaf's parents. By then the
+        // walk has merged the hub's exports from earlier callers, so z_main's
+        // frame leaves them out. If that scope were stored, a file sourcing
+        // `z_main` later would lose the hub's functions.
+        use crate::cross_file::standalone_cache::StandaloneScopeCache;
+        let root = Url::parse("file:///proj").unwrap();
+        let file = |name: &str| root.join(&format!("proj/{name}")).unwrap();
+        let caller = "source(\"hub.r\")\nsource(\"leaf.r\")\n";
+        let main = format!("# raven: standalone\n{caller}main_fn <- function() 1\n");
+        let (leaf, z_main, report) = (file("leaf.r"), file("z_main.r"), file("report.r"));
+        let (arts, metas, graph) = build_cache_scenario(
+            &root,
+            &[
+                (file("hub.r"), "hub_fn <- function() 2\nhub_var <- 3\n"),
+                (leaf.clone(), "leaf_fn <- function() hub_fn()\n"),
+                (file("a.r"), caller),
+                (file("b.r"), caller),
+                (file("c.r"), caller),
+                (z_main.clone(), &main),
+                (report.clone(), "source(\"z_main.r\")\n"),
+            ],
+        );
+        let cache = Arc::new(StandaloneScopeCache::new());
+        let rev = graph.edge_revision();
+        let mut prefix_cache = ParentPrefixCache::new();
+        scope_at_position_with_graph_cached_with_standalone_cache(
+            &leaf,
+            0,
+            24, // inside leaf_fn's body, so parents are queried at EOF
+            &|u: &Url| arts.get(u).cloned(),
+            &|u: &Url| metas.get(u).cloned(),
+            &graph,
+            Some(&root),
+            64,
+            &HashSet::new(),
+            true,
+            crate::cross_file::config::BackwardDependencyMode::Auto,
+            &|| false,
+            &mut prefix_cache,
+            None,
+            None,
+            Some(crate::cross_file::standalone_cache::StandaloneCacheCtx {
+                cache: cache.clone(),
+                edge_revision: rev,
+                package_config_generation: 0,
+            }),
+        );
+        assert_eq!(cache.len(), 0, "a parent-walk frame was stored");
+        let scope = resolve_eof_cached(&report, &arts, &metas, &graph, &root, &cache, rev, 0);
+        for name in ["main_fn", "leaf_fn", "hub_fn", "hub_var"] {
+            assert!(
+                scope.symbols.contains_key(name),
+                "{name} missing; got {:?}",
+                scope.symbols.keys().collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

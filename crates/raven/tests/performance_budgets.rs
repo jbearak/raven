@@ -696,6 +696,83 @@ fn budget_scope_resolution_50_file_workspace_auto() {
     );
 }
 
+/// Entries copied per caller while resolving `leaf.R`, which `callers` scripts
+/// source after a hub that exports `exports` functions.
+fn hub_entries_copied_per_caller(callers: usize, exports: usize) -> f64 {
+    use raven::cross_file::{self, DependencyGraph};
+
+    let root = Url::parse("file:///project/").unwrap();
+    let hub = (0..exports).map(|i| format!("fn_{i} <- function(x) x\n"));
+    let mut files = vec![
+        (
+            "leaf.R".to_owned(),
+            "use <- function() fn_0(1)\n".to_owned(),
+        ),
+        ("hub.R".to_owned(), hub.collect()),
+    ];
+    files.extend((0..callers).map(|i| {
+        let code = format!("source(\"hub.R\")\nout_{i} <- fn_0({i})\nsource(\"leaf.R\")\n");
+        (format!("run_{i:04}.R"), code)
+    }));
+    let (mut artifacts, mut metadata) = (HashMap::new(), HashMap::new());
+    let mut graph = DependencyGraph::new();
+    for (name, code) in &files {
+        let uri = root.join(name).unwrap();
+        let tree = raven::parser_pool::with_parser(|parser| parser.parse(code, None)).unwrap();
+        let meta = Arc::new(cross_file::extract_metadata(code));
+        graph.update_file(&uri, &meta, Some(&root), |_| None);
+        let file = cross_file::compute_artifacts(&uri, &tree, code);
+        artifacts.insert(uri.clone(), Arc::new(file));
+        metadata.insert(uri, meta);
+    }
+    cross_file::take_entries_copied();
+    let scope = cross_file::scope_at_position_with_graph(
+        &root.join("leaf.R").unwrap(),
+        0,
+        20,
+        &|uri| artifacts.get(uri).cloned(),
+        &|uri| metadata.get(uri).cloned(),
+        &graph,
+        Some(&root),
+        20,
+        &HashSet::new(),
+        true,
+        cross_file::config::BackwardDependencyMode::Auto,
+        &|| false,
+        None,
+        None,
+    );
+    let copied = cross_file::take_entries_copied();
+    // The walk reached the hub and every caller.
+    assert!(
+        scope
+            .symbols
+            .contains_key(format!("fn_{}", exports - 1).as_str())
+    );
+    assert!(
+        scope
+            .symbols
+            .contains_key(format!("out_{}", callers - 1).as_str())
+    );
+    copied as f64 / callers as f64
+}
+
+/// The parent walk of a shared file visits every script that sources it. What
+/// one script costs must not grow with what their common hub exports, or more
+/// than logarithmically with the number of scripts. This counts copied map
+/// entries, not time.
+#[test]
+fn hub_callers_copy_few_entries() {
+    for (callers, exports) in [(100, 200), (800, 200), (800, 20)] {
+        let per_caller = hub_entries_copied_per_caller(callers, exports);
+        println!("{callers} callers, {exports} exports: {per_caller:.1} entries per caller");
+        assert!(
+            per_caller < 40.0,
+            "{callers} callers of a hub with {exports} exports copied {per_caller:.1} entries each"
+        );
+    }
+}
+
 // Source fan-out (issue #978). Measure one open document, as on didOpen.
 // Cancel a runaway walk so a regression in the cyclic case can't exhaust
 // the test runner before it gets to the time assertion.
