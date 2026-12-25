@@ -576,6 +576,201 @@ fn breakpoint_in_sent_code_stops_with_stack_locals_and_evaluate() {
     assert!(!c.text().contains("raven.debug_hook"), "{}", c.text());
 }
 
+/// Run `f(6)`, which loops over `i`. Returns the passes it stops at, calling
+/// `at_stop` with the number of stops so far at each, and what the debugger
+/// printed.
+fn passes_stopped_at(
+    c: &Console,
+    d: &mut Dap,
+    run: usize,
+    mut at_stop: impl FnMut(&mut Dap, usize),
+) -> (Vec<u32>, Vec<String>) {
+    let start = d.mark();
+    let mut from = start;
+    let mut stops = Vec::new();
+    c.send(&format!("invisible(f(6)); cat('ran', {run}, '\\n')"), None);
+    let deadline = Instant::now() + TIMEOUT;
+    while !c.text().contains(&format!("ran {run}")) {
+        assert!(Instant::now() < deadline, "f(6) never ended: {stops:?}");
+        if d.count("stopped", from) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        stops.push(d.locals()["i"].parse().unwrap());
+        at_stop(d, stops.len());
+        from = d.mark();
+        d.req("continue", json!({"threadId": 1}));
+    }
+    let said = d.msgs.lock().unwrap()[start..]
+        .iter()
+        .filter(|m| m["event"] == "output")
+        .map(|m| m["body"]["output"].as_str().unwrap().trim().to_string())
+        .collect();
+    (stops, said)
+}
+
+/// The hook keeps a breakpoint's parsed condition and hit count between
+/// passes: each kind must still stop where it says, and an edit must count at
+/// the next pass, whether R is stopped, running, or idle.
+#[test]
+fn every_kind_of_breakpoint_stops_at_its_passes_and_follows_edits() {
+    if !r_available() {
+        return;
+    }
+    let c = Console::spawn();
+    let end = c.dir.join("end");
+    let src = &format!(
+        "f <- function(n) {{\n  for (i in seq_len(n)) {{\n    y <- i\n  }}\n  y\n}}\n\
+         slow <- function(n) {{\n  for (i in seq_len(n)) {{\n    Sys.sleep(0.01)\n    \
+         if (file.exists('{}')) break\n  }}\n  'ended'\n}}\n",
+        end.display()
+    );
+    let b = c.write_file("b.R", src);
+    let mut d = Dap::connect(&c);
+    d.req("configurationDone", json!({}));
+    let set = |d: &mut Dap, bps: Value| {
+        d.req(
+            "setBreakpoints",
+            json!({"source": {"path": b}, "breakpoints": bps}),
+        );
+    };
+    set(&mut d, json!([{"line": 3}, {"line": 9}]));
+    c.send(src, Some(&b));
+    let all: Vec<u32> = (1..=6).collect();
+    let mut run = 0;
+    for (bp, stops, said) in [
+        (json!({"condition": "i == 4"}), vec![4], vec![]),
+        (json!({"hitCondition": " 5 "}), vec![5, 6], vec![]),
+        (json!({"hitCondition": ">=5"}), vec![5, 6], vec![]),
+        (json!({"hitCondition": "> 5"}), vec![6], vec![]),
+        (json!({"hitCondition": "== 3"}), vec![3], vec![]),
+        (json!({"hitCondition": "<2"}), vec![1], vec![]),
+        (json!({"hitCondition": "<= 2"}), vec![1, 2], vec![]),
+        (json!({"hitCondition": "%3"}), vec![3, 6], vec![]),
+        // Not a hit count: always stops.
+        (json!({"hitCondition": "junk"}), all, vec![]),
+        // Passes that fail the condition are no hits.
+        (
+            json!({"condition": "i > 3", "hitCondition": "== 2"}),
+            vec![5],
+            vec![],
+        ),
+        // Reported at every pass, and stops.
+        (
+            json!({"condition": "i >", "hitCondition": "6"}),
+            vec![6],
+            vec!["Breakpoint condition failed"; 6],
+        ),
+        (
+            json!({"condition": "nosuch", "hitCondition": "6"}),
+            vec![6],
+            vec!["Breakpoint condition failed: object 'nosuch' not found"; 6],
+        ),
+        (
+            json!({"logMessage": "at {i}", "condition": "i > 2", "hitCondition": "%2"}),
+            vec![],
+            vec!["at 4", "at 6"],
+        ),
+    ] {
+        // Its removal starts the hit count over.
+        set(&mut d, json!([]));
+        let mut at = bp.clone();
+        at["line"] = json!(3);
+        set(&mut d, json!([at]));
+        c.send(src, Some(&b));
+        run += 1;
+        let (got, out) = passes_stopped_at(&c, &mut d, run, |_, _| {});
+        assert_eq!(got, stops, "{bp}");
+        assert_eq!(out.len(), said.len(), "{bp}: {out:?}");
+        for (out, said) in out.iter().zip(said) {
+            assert!(out.starts_with(said), "{bp}: {out}");
+        }
+    }
+
+    // Edited, then removed, while stopped.
+    let when = |cond: &str| json!([{"line": 3, "condition": cond}]);
+    set(&mut d, when("i == 2"));
+    let (got, _) = passes_stopped_at(&c, &mut d, 100, |d, n| match n {
+        1 => set(d, when("i >= 4")),
+        2 => set(d, when("i >= 6")),
+        _ => set(d, json!([])),
+    });
+    assert_eq!(got, [2, 4, 6]);
+    // While R is idle: set again, as before the edits and removal.
+    set(&mut d, when("i == 2"));
+    c.send(src, Some(&b));
+    assert_eq!(passes_stopped_at(&c, &mut d, 101, |_, _| {}).0, [2]);
+
+    // While R runs: a condition that never holds, then one that does, then
+    // none, then no breakpoint.
+    let slow = |cond: &str| json!([{"line": 9, "condition": cond}]);
+    set(&mut d, slow("i < 0"));
+    c.send(src, Some(&b));
+    let mut m = d.mark();
+    c.send("slow(3000)", None);
+    let mut last = 0;
+    for next in [slow("TRUE"), json!([{"line": 9}])] {
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(d.count("stopped", m), 0);
+        set(&mut d, next);
+        d.event("stopped", m);
+        let i: u32 = d.locals()["i"].parse().unwrap();
+        assert!(i > last + 1, "stopped at {i} after {last}");
+        last = i;
+        set(&mut d, slow("i < 0"));
+        m = d.mark();
+        d.req("continue", json!({"threadId": 1}));
+    }
+    set(&mut d, json!([]));
+    std::thread::sleep(Duration::from_millis(100));
+    std::fs::write(&end, "").unwrap();
+    c.expect("[1] \"ended\"");
+    assert_eq!(d.count("stopped", m), 0);
+}
+
+/// A breakpoint in a loop is asked about at every pass. Parsing its condition
+/// and hit count each time made a million passes take 43 seconds.
+#[test]
+fn a_breakpoint_is_parsed_once_however_often_it_is_passed() {
+    if !r_available() {
+        return;
+    }
+    let c = Console::spawn();
+    let src = "f <- function(n) {\n  for (i in seq_len(n)) {\n    y <- i\n  }\n  y\n}\n";
+    let b = c.write_file("b.R", src);
+    let mut d = Dap::connect(&c);
+    d.req(
+        "setBreakpoints",
+        json!({"source": {"path": b}, "breakpoints": [
+            {"line": 3, "condition": "i > 0", "hitCondition": "> 1000000"}
+        ]}),
+    );
+    d.req("configurationDone", json!({}));
+    c.send(src, Some(&b));
+    // Count from inside base's own functions, so their callers see no change.
+    c.send(
+        r#"calls <- new.env()
+calls$n <- 0
+for (nm in c("parse", "regexec")) {
+    counted <- get(nm, envir = baseenv())
+    body(counted) <- bquote({
+        base::assign("n", base::get("n", envir = .(calls)) + 1, envir = .(calls))
+        .(body(counted))
+    })
+    unlockBinding(nm, baseenv())
+    assign(nm, counted, envir = baseenv())
+}
+{ calls$n <- 0; invisible(f(500)); cat("parsed", calls$n, "times\n") }"#,
+        None,
+    );
+    c.expect(" times\r\n");
+    let text = c.text();
+    let n = text.rsplit("parsed ").next().unwrap();
+    let n: u32 = n.split(' ').next().unwrap().parse().unwrap();
+    // Once each, and never zero: that would mean nothing was counted.
+    assert!((1..=4).contains(&n), "{n} parses in 500 passes");
+}
+
 #[test]
 fn conditions_logpoints_top_level_stops_and_stepping_across_expressions() {
     if !r_available() {
