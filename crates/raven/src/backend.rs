@@ -20015,11 +20015,16 @@ impl LanguageServer for Backend {
             return;
         }
 
-        // Compute affected files and debounce config while holding write lock
-        let (mut work_items, packages_to_prefetch, packages_enabled, package_routing) =
+        // Compute affected files and debounce config while holding write lock.
+        // `warm_at_commit` (`None` when packages are disabled) is captured here,
+        // before any diagnostics pass for this edit can start.
+        let (mut work_items, packages_to_prefetch, warm_at_commit, package_routing) =
             if let Some(mut effects) = detached_live_effects {
                 let state = self.state.read().await;
-                let packages_enabled = state.cross_file_config.packages_enabled;
+                let warm_at_commit = state
+                    .cross_file_config
+                    .packages_enabled
+                    .then(|| crate::package_library::WarmPackages::capture(&state.package_library));
                 let packages_to_prefetch = effects
                     .open
                     .as_ref()
@@ -20030,7 +20035,7 @@ impl LanguageServer for Backend {
                 (
                     effects.revalidations,
                     packages_to_prefetch,
-                    packages_enabled,
+                    warm_at_commit,
                     package_routing,
                 )
             } else {
@@ -20182,8 +20187,10 @@ impl LanguageServer for Backend {
                     log::warn!("Ignoring didChange for unopened document {uri}");
                     return;
                 };
-                // Capture package settings for background prefetch
+                // Capture package settings and warmth for background prefetch
                 let packages_enabled = state.cross_file_config.packages_enabled;
+                let warm_at_commit = packages_enabled
+                    .then(|| crate::package_library::WarmPackages::capture(&state.package_library));
 
                 // Extract and enrich metadata from the prepared document's exact
                 // analysis view, then atomically install one coherent record.
@@ -20298,7 +20305,7 @@ impl LanguageServer for Backend {
                 (
                     effects.revalidations,
                     packages_to_prefetch,
-                    packages_enabled,
+                    warm_at_commit,
                     package_routing,
                 )
             };
@@ -20324,14 +20331,13 @@ impl LanguageServer for Backend {
                 .collect();
         }
 
-        // Background prefetch package exports (without holding WorldState lock)
-        // After prefetch completes, schedule diagnostic revalidation so newly
+        // Background prefetch package exports (without holding WorldState lock).
+        // When it loads something, schedule diagnostic revalidation so newly
         // cached exports clear false-positive "undefined variable" diagnostics.
-        if packages_enabled {
+        if let Some(warm_at_commit) = warm_at_commit {
             let state_arc = self.state.clone();
             let client = self.client.clone();
             let revalidation_uri = uri.clone();
-            let direct_packages = packages_to_prefetch;
             let traversal_truncation = self.traversal_truncation.clone();
             // URIs already force-marked + scheduled by the synchronous
             // dependency-graph path above. The sibling republish below must
@@ -20341,88 +20347,87 @@ impl LanguageServer for Backend {
             let scheduled_uris: std::collections::HashSet<Url> =
                 work_items.iter().map(|ticket| ticket.uri.clone()).collect();
             tokio::spawn(async move {
-                // Extend direct library_calls with inherited packages from
-                // parent source() chains. Snapshot under the lock, release it,
-                // then run scope resolution outside the lock.
-                let mut all_packages: std::collections::HashSet<String> =
-                    direct_packages.into_iter().collect();
+                // Snapshot under the lock, release it, then decide outside it:
+                // the decision may need scope resolution.
+                let (probe, same_library, dependents_capped) = {
+                    let state = state_arc.read().await;
+                    let Some(document) = state.documents.get(&revalidation_uri) else {
+                        return; // Document was closed
+                    };
+                    let last_line = document.text().lines().count().saturating_sub(1) as u32;
+                    (
+                        state
+                            .build_package_scope_snapshot(&[(revalidation_uri.clone(), last_line)]),
+                        warm_at_commit.describes(&state.package_library),
+                        scheduled_uris.len()
+                            >= state.cross_file_config.max_revalidations_per_trigger,
+                    )
+                }; // read lock released
 
-                {
-                    let probe = {
-                        let state = state_arc.read().await;
-                        if !state.documents.contains_key(&revalidation_uri) {
-                            return; // Document was closed
-                        }
-                        let last_line = state
-                            .documents
-                            .get(&revalidation_uri)
-                            .map(|d| d.text().lines().count().saturating_sub(1) as u32)
-                            .unwrap_or(0);
-                        state.build_package_scope_snapshot(&[(revalidation_uri.clone(), last_line)])
-                    }; // read lock released
-
-                    all_packages.extend(probe.packages_to_warm());
-                }
-
-                if all_packages.is_empty() {
+                let EditPackages { packages, all_warm } = probe
+                    .packages_for_edit(packages_to_prefetch, |package| {
+                        same_library && warm_at_commit.contains(package)
+                    });
+                if packages.is_empty() {
                     return;
                 }
 
-                // Filter the merged set to drop suspicious names from
-                // inherited/loaded packages (parents may carry unvalidated
-                // entries through scope resolution). Mirrors the
-                // `prefetch_packages_for_open_documents` filter so every
-                // prefetch call site applies the same validation.
-                // `is_valid_package_name` already rejects the underscore-prefixed
-                // load_all() sentinel; the explicit guard is defense-in-depth.
-                let packages_vec: Vec<String> = all_packages
-                    .into_iter()
-                    .filter(|p| {
-                        is_valid_package_name(p) && !crate::package_library::is_load_all_sentinel(p)
-                    })
-                    .collect();
-                if packages_vec.is_empty() {
+                // The edit's own pass saw every package that was warm at commit,
+                // so repeating it is only worthwhile after a load. Scheduling it
+                // anyway would cancel the pending pass and start the wait again.
+                // An edited file the commit did not schedule (deferred routing)
+                // still needs this one.
+                let republish_edited = !all_warm || !scheduled_uris.contains(&revalidation_uri);
+                // Siblings change only after a load too, but a commit that hit
+                // `max_revalidations_per_trigger` left dependents out, and this
+                // refresh reaches those that name the same packages.
+                let republish_siblings = !all_warm || dependents_capped;
+                if !republish_edited && !republish_siblings {
                     return;
                 }
-                log::trace!("Background prefetching {} packages", packages_vec.len());
-                let _ = prefetch_current_package_library(&state_arc, &packages_vec).await;
+                if !all_warm {
+                    let packages: Vec<String> = packages.iter().cloned().collect();
+                    log::trace!("Background prefetching {} packages", packages.len());
+                    let _ = prefetch_current_package_library(&state_arc, &packages).await;
+                }
 
-                // Warming a package can change `pkg::member` / missing-package
-                // diagnostics in OTHER open documents that reference it but do
-                // not `source()` this file (issue #503), so collect those
-                // siblings and force-republish them alongside the edited file.
-                let warmed: std::collections::HashSet<String> = packages_vec.into_iter().collect();
-
-                // After prefetch completes, trigger diagnostic revalidation
-                let (debounce_ms, trigger, sibling_jobs) = {
+                let (edited_job, sibling_jobs, sibling_debounce_ms) = {
                     let state = state_arc.read().await;
                     if !state.documents.contains_key(&revalidation_uri) {
                         return; // Document was closed during prefetch
                     }
-                    state
-                        .diagnostics_gate
-                        .mark_force_republish(&revalidation_uri);
-                    let trigger = DiagnosticsTrigger::capture(&state, &revalidation_uri);
+                    let edited_job = republish_edited.then(|| {
+                        state
+                            .diagnostics_gate
+                            .mark_force_republish(&revalidation_uri);
+                        (
+                            DiagnosticsTrigger::capture(&state, &revalidation_uri),
+                            state.cross_file_config.edited_file_debounce_ms,
+                        )
+                    });
 
-                    // Cross-document sibling republish (issue #503), excluding the
-                    // edited file (revalidated below by its own version bump).
+                    // Warming a package can change `pkg::member` / missing-package
+                    // diagnostics in OTHER open documents that reference it but do
+                    // not `source()` this file (issue #503), so force-republish
+                    // those siblings alongside the edited file.
                     let mut sibling_jobs: Vec<(Url, DiagnosticsTrigger)> = Vec::new();
-                    for sib in open_docs_referencing_packages(&state, &warmed) {
-                        // Skip the edited file (revalidated by its own version
-                        // bump) and any URI the synchronous path already marked +
-                        // scheduled — re-marking would leak a phantom force
-                        // counter.
-                        if sib == revalidation_uri || scheduled_uris.contains(&sib) {
-                            continue;
+                    if republish_siblings {
+                        for sib in open_docs_referencing_packages(&state, &packages) {
+                            // Skip the edited file (it has its own pass) and any URI
+                            // the synchronous path already marked + scheduled —
+                            // re-marking would leak a phantom force counter.
+                            if sib == revalidation_uri || scheduled_uris.contains(&sib) {
+                                continue;
+                            }
+                            state.diagnostics_gate.mark_force_republish(&sib);
+                            let strigger = DiagnosticsTrigger::capture(&state, &sib);
+                            sibling_jobs.push((sib, strigger));
                         }
-                        state.diagnostics_gate.mark_force_republish(&sib);
-                        let strigger = DiagnosticsTrigger::capture(&state, &sib);
-                        sibling_jobs.push((sib, strigger));
                     }
                     (
-                        state.cross_file_config.revalidation_debounce_ms,
-                        trigger,
+                        edited_job,
                         sibling_jobs,
+                        state.cross_file_config.revalidation_debounce_ms,
                     )
                 };
 
@@ -20431,21 +20436,23 @@ impl LanguageServer for Backend {
                         state_arc.clone(),
                         client.clone(),
                         sib,
-                        debounce_ms,
+                        sibling_debounce_ms,
                         strigger,
                         Some(traversal_truncation.clone()),
                     ));
                 }
 
-                run_debounced_diagnostics(
-                    state_arc,
-                    client,
-                    revalidation_uri,
-                    debounce_ms,
-                    trigger,
-                    Some(traversal_truncation),
-                )
-                .await;
+                if let Some((trigger, debounce_ms)) = edited_job {
+                    run_debounced_diagnostics(
+                        state_arc,
+                        client,
+                        revalidation_uri,
+                        debounce_ms,
+                        trigger,
+                        Some(traversal_truncation),
+                    )
+                    .await;
+                }
             });
         }
 
@@ -26210,7 +26217,81 @@ pub(crate) struct ScopeProbeSnapshot {
     pub(crate) scope_contribution: crate::package_state::PackageScopeContribution,
 }
 
+/// What one edit's background package task works from; see
+/// [`ScopeProbeSnapshot::packages_for_edit`].
+struct EditPackages {
+    packages: std::collections::HashSet<String>,
+    /// Every one of `packages` was warm already, so there is nothing to load.
+    all_warm: bool,
+}
+
 impl ScopeProbeSnapshot {
+    /// The packages whose data the snapshot's documents may need, given the
+    /// edited document's `direct` ones, and whether all of them are warm.
+    /// Names that must not be prefetched are left out.
+    ///
+    /// Finding out which packages reach a document resolves its scope, which
+    /// walks the whole neighborhood. That matters only for deciding what to
+    /// load, so when everything the neighborhood names is warm the walk is
+    /// skipped and `packages` is that wider set.
+    fn packages_for_edit(
+        &self,
+        direct: Vec<String>,
+        is_warm: impl Fn(&str) -> bool,
+    ) -> EditPackages {
+        // Parents may carry unvalidated names through scope resolution.
+        // `is_valid_package_name` already rejects the underscore-prefixed
+        // load_all() sentinel; the explicit guard is defense-in-depth.
+        let prefetchable = |package: &String| {
+            is_valid_package_name(package) && !crate::package_library::is_load_all_sentinel(package)
+        };
+        let mut packages: std::collections::HashSet<String> =
+            direct.into_iter().filter(prefetchable).collect();
+        let mut named = self.named_packages();
+        named.retain(prefetchable);
+        if packages
+            .iter()
+            .chain(&named)
+            .all(|package| is_warm(package))
+        {
+            packages.extend(named);
+            return EditPackages {
+                packages,
+                all_warm: true,
+            };
+        }
+        packages.extend(self.packages_to_warm().filter(prefetchable));
+        let all_warm = packages.iter().all(|package| is_warm(package));
+        EditPackages { packages, all_warm }
+    }
+
+    /// Every package [`Self::packages_to_warm`] could return, found without
+    /// resolving any scope. Resolution takes packages from three places: load
+    /// events, targets worker declarations and, for the queried documents
+    /// only, workspace contributions (profile, testthat preamble).
+    fn named_packages(&self) -> std::collections::HashSet<String> {
+        use crate::cross_file::scope;
+        let mut packages = std::collections::HashSet::new();
+        for meta in self.metadata_map.values() {
+            packages.extend(meta.referenced_packages().map(str::to_owned));
+        }
+        for artifacts in self.artifacts_map.values() {
+            for event in &artifacts.timeline {
+                if let scope::ScopeEvent::PackageLoad { package, .. } = event {
+                    packages.insert(package.to_string());
+                }
+            }
+        }
+        for (uri, _) in &self.docs {
+            scope::seed_contributed_packages(
+                self.package_query_uris.get(uri).unwrap_or(uri),
+                &self.scope_contribution,
+                &mut packages,
+            );
+        }
+        packages
+    }
+
     /// One incomplete probe is enough to warm every possible load in the
     /// snapshot. Scan the inventory at most once, even for many open files.
     fn packages_to_warm(&self) -> impl Iterator<Item = String> {
@@ -36010,7 +36091,9 @@ mod refresh_packages_tests {
         add("main.R", &("source('f0.R')\n".repeat(3) + "source('g.R')"));
         let probe = state.build_package_scope_snapshot(&[(file("main.R"), 3)]);
         assert!(probe.packages_by_document().next().unwrap().2);
-        assert!(probe.packages_to_warm().any(|pkg| pkg == "shiny"));
+        let walked: std::collections::HashSet<String> = probe.packages_to_warm().collect();
+        assert!(walked.contains("shiny"));
+        assert!(walked.is_subset(&probe.named_packages()));
     }
 
     #[test]
@@ -36070,6 +36153,90 @@ mod refresh_packages_tests {
             packages,
             std::collections::HashSet::from(["profile_pkg".to_owned()])
         );
+    }
+
+    /// An edit skips the scope walk when every named package is warm, so a
+    /// package that only the walk finds would never be loaded. The truncated
+    /// walk is covered by `truncated_package_probe_keeps_loads_beyond_the_cycle`.
+    #[test]
+    fn named_packages_cover_every_package_the_probe_can_return() {
+        use crate::cross_file::scope::FORWARD_CHILD_COMPUTE_COUNT;
+        use std::collections::{BTreeMap, BTreeSet, HashSet};
+        let mut state = crate::state::WorldState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| Url::from_file_path(dir.path().join(name)).unwrap();
+        let files = [
+            (
+                "main.R",
+                "library(parentpkg)\nsource('child.R')\nlibrary(laterpkg)",
+            ),
+            (
+                "child.R",
+                "source('leaf.R')\nf <- function() library(ownpkg)",
+            ),
+            ("leaf.R", "library(leafpkg)"),
+            (
+                "_targets.R",
+                "library(targets)\ntar_option_set(packages = 'workerpkg')",
+            ),
+            ("tests/testthat/test-a.R", "x <- 1"),
+        ];
+        for (name, text) in files {
+            let uri = file(name);
+            state.open_document(uri.clone(), text, Some(1));
+            state.cross_file_graph.update_file(
+                &uri,
+                &crate::cross_file::extract_metadata(text),
+                None,
+                |_| None,
+            );
+        }
+
+        let mut seen = HashSet::new();
+        for (name, _) in files {
+            let mut probe = state.build_package_scope_snapshot(&[(file(name), 10)]);
+            let contribution = &mut probe.scope_contribution;
+            contribution.rprofile_root = Some(dir.path().to_owned());
+            contribution.rprofile_attached_packages =
+                Arc::new(BTreeSet::from(["profilepkg".to_owned()]));
+            contribution.test_preamble_root = Some(dir.path().to_owned());
+            contribution.test_attached_packages = Arc::new(BTreeSet::from(["testthat".to_owned()]));
+            contribution.test_helper_attached_packages = Arc::new(BTreeMap::from([(
+                dir.path().join("tests/testthat/helper.R"),
+                Arc::new(BTreeSet::from(["helperpkg".to_owned()])),
+            )]));
+
+            let walked: HashSet<String> = probe.packages_to_warm().collect();
+            let named = probe.named_packages();
+            assert!(
+                walked.is_subset(&named),
+                "{name}: the walk found {:?}",
+                walked.difference(&named).collect::<Vec<_>>()
+            );
+            seen.extend(walked);
+
+            let before = FORWARD_CHILD_COMPUTE_COUNT.get();
+            let warm =
+                probe.packages_for_edit(vec!["direct".into(), "not a name".into()], |_| true);
+            assert!(warm.all_warm);
+            assert!(warm.packages.contains("direct") && !warm.packages.contains("not a name"));
+            assert_eq!(
+                FORWARD_CHILD_COMPUTE_COUNT.get(),
+                before,
+                "{name}: nothing to load, so no scope may be resolved"
+            );
+        }
+        // The fixture is only worth something if the walk uses every source.
+        for package in [
+            "parentpkg",
+            "leafpkg",
+            "workerpkg",
+            "profilepkg",
+            "testthat",
+            "helperpkg",
+        ] {
+            assert!(seen.contains(package), "{package} missing from {seen:?}");
+        }
     }
 
     #[test]
@@ -64708,6 +64875,225 @@ infixContinuationStyle = "aligned"
             .unwrap_or_default()
         } else {
             Vec::new()
+        }
+    }
+
+    /// How many diagnostics passes an edit causes once packages are involved.
+    ///
+    /// The commit schedules the edited file itself. The background package task
+    /// may add a pass only when it loaded something, because scheduling cancels
+    /// the pending pass and starts its wait again. The two waits are far apart
+    /// here, so a needless one shows as a publish that never arrives.
+    mod edit_package_passes {
+        use super::*;
+
+        const EDITED_MS: u64 = 150;
+        const NEVER_MS: u64 = 60_000;
+
+        fn install_package(tmp: &TempDir, name: &str) {
+            let dir = tmp.path().join(".raven-test-library").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("DESCRIPTION"),
+                format!("Package: {name}\nVersion: 1.0\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("NAMESPACE"), format!("export({name}_fn)\n")).unwrap();
+        }
+
+        /// Wait until `uri` has published `version` with no pass or force
+        /// marker left over.
+        async fn settle(backend: &Backend, uri: &Url, version: i32) {
+            assert!(
+                wait_for_state(backend, 5_000, |state| {
+                    !state.diagnostics_gate.can_publish(uri, version)
+                        && !state.cross_file_revalidation.has_pending_for_test(uri)
+                })
+                .await,
+                "{uri} never published version {version}: another pass replaced its own"
+            );
+        }
+
+        async fn passes(backend: &Backend) -> u64 {
+            backend
+                .state
+                .read()
+                .await
+                .cross_file_revalidation
+                .scheduled_count_for_test()
+        }
+
+        /// Edit `uri`, let everything settle, and return the passes it took.
+        async fn edit(backend: &Backend, uri: &Url, version: i32, text: &str) -> u64 {
+            let before = passes(backend).await;
+            change_doc(backend, uri, version, text).await;
+            settle(backend, uri, version).await;
+            // Long enough for a late package task to schedule its pass.
+            tokio::time::sleep(std::time::Duration::from_millis(EDITED_MS)).await;
+            settle(backend, uri, version).await;
+            passes(backend).await - before
+        }
+
+        async fn is_warm(backend: &Backend, package: &str) -> bool {
+            let state = backend.state.read().await;
+            crate::package_library::WarmPackages::capture(&state.package_library).contains(package)
+        }
+
+        /// Open `text` as subject.R beside `files`, with `packages` installed.
+        async fn open_subject(
+            tmp: &TempDir,
+            packages: &[&str],
+            files: &[(&str, &str)],
+            text: &str,
+        ) -> (tower_lsp::LspService<Backend>, Url) {
+            for package in packages {
+                install_package(tmp, package);
+            }
+            for (name, text) in files {
+                fs::write(tmp.path().join(name), text).unwrap();
+            }
+            let svc = service_in_synthetic_package_workspace(tmp).await;
+            let uri = Url::from_file_path(tmp.path().join("subject.R")).unwrap();
+            open_doc(svc.inner(), &uri, "r", 1, text).await;
+            settle(svc.inner(), &uri, 1).await;
+            let mut state = svc.inner().state.write().await;
+            state.workspace_scan_complete = true;
+            state.cross_file_config.edited_file_debounce_ms = EDITED_MS;
+            state.cross_file_config.revalidation_debounce_ms = NEVER_MS;
+            drop(state);
+            (svc, uri)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn edit_with_warm_packages_runs_only_its_own_pass() {
+            let tmp = TempDir::new().unwrap();
+            let text = "source(\"setup.R\")\nlibrary(ownpkg)\nsetuppkg_fn()\n";
+            let (svc, uri) = open_subject(
+                &tmp,
+                &["ownpkg", "setuppkg"],
+                &[("setup.R", "library(setuppkg)\n")],
+                text,
+            )
+            .await;
+            let backend = svc.inner();
+            assert!(is_warm(backend, "ownpkg").await && is_warm(backend, "setuppkg").await);
+
+            assert_eq!(edit(backend, &uri, 2, &format!("{text}x <- 1\n")).await, 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn edit_that_adds_a_package_loads_it_and_republishes() {
+            let tmp = TempDir::new().unwrap();
+            let (svc, uri) = open_subject(&tmp, &["newpkg"], &[], "x <- 1\n").await;
+            let backend = svc.inner();
+            assert!(!is_warm(backend, "newpkg").await);
+
+            // The second pass must use the edited file's own wait too.
+            let text = "library(newpkg)\nnewpkg_fn()\n";
+            assert_eq!(edit(backend, &uri, 2, text).await, 2);
+            assert!(is_warm(backend, "newpkg").await);
+            let state = backend.state.read().await;
+            let found = snapshot_diagnostics(&state, &uri);
+            assert!(found.is_empty(), "{found:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn package_that_is_not_installed_is_tried_once() {
+            let tmp = TempDir::new().unwrap();
+            let (svc, uri) = open_subject(&tmp, &[], &[], "x <- 1\n").await;
+            let backend = svc.inner();
+
+            assert_eq!(edit(backend, &uri, 2, "library(missingpkg)\n").await, 2);
+            assert_eq!(
+                edit(backend, &uri, 3, "library(missingpkg)\nx <- 1\n").await,
+                1
+            );
+        }
+
+        /// A package loaded after the call that sources this file never reaches
+        /// it, so it stays cold. It must not cost every edit a second pass.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn cold_package_out_of_scope_does_not_repeat_the_pass() {
+            let tmp = TempDir::new().unwrap();
+            let text = "# raven: sourced-by main.R\nearlypkg_fn()\n";
+            let (svc, uri) = open_subject(
+                &tmp,
+                &["earlypkg", "laterpkg"],
+                &[(
+                    "main.R",
+                    "library(earlypkg)\nsource(\"subject.R\")\nlibrary(laterpkg)\n",
+                )],
+                text,
+            )
+            .await;
+            let backend = svc.inner();
+            // Opening the file indexed main.R on demand, which warmed all of its
+            // packages. A workspace scan does not, so start over as if it had
+            // supplied main.R.
+            let mut library = crate::package_library::PackageLibrary::new_empty();
+            library.add_library_paths(&[tmp.path().join(".raven-test-library")]);
+            assert!(library.prefetch_packages(&["earlypkg".into()]).await);
+            backend.state.write().await.package_library = Arc::new(library);
+
+            assert_eq!(edit(backend, &uri, 2, &format!("{text}x <- 1\n")).await, 1);
+            assert!(
+                !is_warm(backend, "laterpkg").await,
+                "precondition: the edit met a cold package in its neighborhood"
+            );
+        }
+
+        /// The commit schedules at most `max_revalidations_per_trigger` files.
+        /// The package task's sibling refresh reaches some of the rest, and must
+        /// keep doing so when there is nothing to load.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn capped_edit_still_refreshes_siblings_that_name_its_packages() {
+            let tmp = TempDir::new().unwrap();
+            let (svc, uri) = open_subject(&tmp, &["ownpkg"], &[], "library(ownpkg)\n").await;
+            let backend = svc.inner();
+            let dependent = Url::from_file_path(tmp.path().join("dependent.R")).unwrap();
+            {
+                let mut state = backend.state.write().await;
+                state.cross_file_config.max_revalidations_per_trigger = 1;
+                state.cross_file_config.revalidation_debounce_ms = EDITED_MS;
+            }
+            open_doc(
+                backend,
+                &dependent,
+                "r",
+                1,
+                "source(\"subject.R\")\nownpkg::ownpkg_fn()\nadded()\n",
+            )
+            .await;
+            settle(backend, &dependent, 1).await;
+
+            let text = "library(ownpkg)\nadded <- function() 1\n";
+            assert_eq!(edit(backend, &uri, 2, text).await, 2);
+            settle(backend, &dependent, 1).await;
+            assert_eq!(
+                backend
+                    .state
+                    .read()
+                    .await
+                    .did_change_reservation_snapshot_for_test,
+                vec![(uri, EDITED_MS)],
+                "precondition: the cap left the dependent out of the commit"
+            );
+        }
+
+        /// Without a pass from the commit, the package task's is the only one.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn edit_the_commit_did_not_schedule_is_still_published() {
+            let tmp = TempDir::new().unwrap();
+            let (svc, uri) = open_subject(&tmp, &["ownpkg"], &[], "library(ownpkg)\n").await;
+            let backend = svc.inner();
+            backend
+                .state
+                .write()
+                .await
+                .cross_file_config
+                .max_revalidations_per_trigger = 0;
+
+            assert_eq!(edit(backend, &uri, 2, "library(ownpkg)\nx <- 1\n").await, 1);
         }
     }
 

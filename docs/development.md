@@ -29,7 +29,7 @@ Key code entry points:
 - Real-time updates / diagnostics gating: `crates/raven/src/cross_file/revalidation.rs`
 - On-demand indexing (synchronous, in `did_open`): `crates/raven/src/backend.rs` (`index_file_on_demand`, `index_forward_chain`, `index_backward_chain`)
 - Package loading: `crates/raven/src/package_library.rs`
-- Namespace member authority: `crates/raven/src/package_library.rs` (`namespace_member_status_sync`) — the single source of truth for the `namespace-member-not-found` diagnostic. **Not** `get_exports_sync` (which powers `pkg::` completion). It is synchronous and never spawns R or mutates the cache, so a not-yet-warmed package returns `Unknown` and the diagnostic surfaces only after background warming republishes. Exports-completeness is stamped at every load path and never downgraded by `insert_package` (see `docs/package-database.md`). Because warming `pkg` can change `pkg::member` diagnostics in *other* open docs, the `did_change` background prefetch force-republishes siblings found via `open_docs_referencing_packages` (`backend.rs`, issue #503).
+- Namespace member authority: `crates/raven/src/package_library.rs` (`namespace_member_status_sync`) — the single source of truth for the `namespace-member-not-found` diagnostic. **Not** `get_exports_sync` (which powers `pkg::` completion). It is synchronous and never spawns R or mutates the cache, so a not-yet-warmed package returns `Unknown` and the diagnostic surfaces only after background warming republishes. Exports-completeness is stamped at every load path and never downgraded by `insert_package` (see `docs/package-database.md`). Because warming `pkg` can change `pkg::member` diagnostics in *other* open docs, a `did_change` whose background prefetch loads something force-republishes siblings found via `open_docs_referencing_packages` (`backend.rs`, issue #503).
 - Package state: `crates/raven/src/package_state/` (`PackageState`, `derive_package_state()`)
 - Package namespace: `crates/raven/src/package_namespace.rs` (workspace detection, namespace model)
 - Help rendering: `crates/raven/src/help/` (Rd2txt, Rd2HTML)
@@ -1228,6 +1228,27 @@ the live lifecycle's pending worker. Lifecycle transitions go through
 the cancel + gate-clear pairing cannot drift between call sites.
 
 See `crates/raven/src/cross_file/revalidation.rs`.
+
+An edit schedules its own file at `editedFileDebounceMs` and then starts a
+background task that loads the packages the file needs. Scheduling a file
+cancels its pending pass, so that task schedules the edited file again only
+after it loaded something, and then also at `editedFileDebounceMs`. It used to do
+so on every edit at `revalidationDebounceMs`, so in a file that used a package
+`editedFileDebounceMs` had no effect. "Nothing to load" is judged against the
+packages that were warm when the edit committed
+(`package_library::WarmPackages`), before its pass could start. The live cache
+could not tell: a package that another task loads while the pass runs would look
+warm although the pass missed it.
+
+`ScopeProbeSnapshot::packages_for_edit` first compares every package named in the
+file's neighborhood with that set, which needs no scope resolution. Only when one
+is cold does it resolve which packages reach the file. A cold package that
+doesn't reach the file, such as one that a parent loads after the `source()`
+call, is not loaded, so each edit repeats that resolution, though not the
+diagnostics pass. The task keeps two of its old duties when nothing was loaded:
+it publishes an edited file that the commit left unscheduled (deferred routing),
+and when the commit reached `maxRevalidationsPerTrigger` it still refreshes open
+files that name the same packages.
 
 For deterministic race tests, `WorldState::diagnostics_test_pause`
 (test/test-support builds only) can park a diagnostics worker in the
