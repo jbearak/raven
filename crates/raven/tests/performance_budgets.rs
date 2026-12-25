@@ -1610,6 +1610,43 @@ fn budget_single_file_completion() {
     assert_within_budget("single_file_completion", elapsed, 20);
 }
 
+/// Indexing a package used to compute each file's scope artifacts three times:
+/// in the scan's parallel pass, again in its serial loop, and again for the
+/// package's facts. The editor's graph derivation added two more.
+#[test]
+fn budget_package_index_computes_artifacts_once() {
+    use raven::package_state::*;
+    use raven::state::{WorldState, scan_workspace};
+    use raven::test_utils::artifact_computations::ArtifactComputations;
+    use tower_lsp::lsp_types::Url;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("R")).unwrap();
+    let mut state = WorldState::new();
+    state.package_inputs.workspace_root = Some(dir.path().to_path_buf());
+    state.package_inputs.description = Some(DescriptionInput {
+        text: "Package: pkg\n".into(),
+    });
+    for i in 0..40 {
+        let path = dir.path().join(format!("R/f{i}.R"));
+        let text = format!("#' @export\nf{i} <- function(x) f{}(x)\n", (i + 1) % 40);
+        std::fs::write(&path, &text).unwrap();
+        let input = RFileInput {
+            kind: RFileKind::Source,
+            content_digest: ContentDigest::of(&text),
+            text: text.into(),
+        };
+        state.package_inputs.r_files.insert(path, input);
+    }
+    let computed = ArtifactComputations::watch(dir.path());
+    let folder = Url::from_file_path(dir.path()).unwrap();
+    state.apply_workspace_index(scan_workspace(&[folder], 20));
+    state.apply_package_event(&PackageInputDelta::Initial);
+    let counts = computed.counts();
+    assert_eq!(counts.len(), 40);
+    assert!(counts.values().all(|count| *count == 1), "{counts:?}");
+}
+
 // ---------------------------------------------------------------------------
 // derive_package_state budget
 // Requirements: 2.11 — single-file delta in 500-file workspace < 50ms median
