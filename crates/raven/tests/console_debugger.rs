@@ -3735,3 +3735,187 @@ fn code_sent_at_an_error_stop_ends_it_and_runs_at_top_level() {
     d.req("continue", json!({"threadId": 1}));
     c.expect("after warning");
 }
+
+/// Code sent from the editor pays for the debugger's check for masked base
+/// functions at every prompt, so that check must not ask R about each name
+/// in each attached package. Counts calls to `exists()`, which it makes once
+/// per name and frame when it walks the search path in R.
+#[test]
+fn prompt_work_does_not_grow_with_attached_packages() {
+    if !r_available() {
+        return;
+    }
+    let c = Console::spawn();
+    // Count from inside base's own `exists()`, so its callers see no change.
+    c.send(
+        r#"for (i in 1:20) attach(NULL, name = paste0("frame", i))
+calls <- new.env()
+counted <- base::exists
+body(counted) <- bquote({
+    base::assign("n", base::get("n", envir = .(calls)) + 1, envir = .(calls))
+    .(body(base::exists))
+})
+unlockBinding("exists", baseenv()); assign("exists", counted, envir = baseenv())
+calls$n <- 0
+1
+2
+3
+4
+cat("exists", "calls:", calls$n, "\n")"#,
+        None,
+    );
+    c.expect("exists calls: ");
+    let deadline = Instant::now() + TIMEOUT;
+    let calls = loop {
+        let text = c.text();
+        let rest = text.split("exists calls: ").nth(1).unwrap().to_string();
+        if let Some((n, _)) = rest.split_once(' ') {
+            break n.parse::<u32>().unwrap();
+        }
+        assert!(Instant::now() < deadline, "no count:\n{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        calls < 50,
+        "five prompts with 20 frames attached called exists() {calls} times"
+    );
+}
+
+/// What the terminal shows from sending `code` until R is back at its prompt.
+fn shown_by(c: &Console, code: &str) -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let done = format!("done-{}.", N.fetch_add(1, Ordering::SeqCst));
+    let from = c.text().len();
+    c.send(code, None);
+    // Not echoed whole, so only the output matches.
+    let (a, b) = done.split_at(4);
+    c.send(&format!("cat('{a}', '{b}\\n', sep = '')"), None);
+    c.expect(&done);
+    c.text()[from..].to_string()
+}
+
+/// The rebinding notice sees every way a base function can be masked, and
+/// says nothing about bindings that mask nothing. Telling runs none of the
+/// user's code. Each mask is noticed at the prompt after it appears.
+#[test]
+fn the_rebinding_notice_sees_every_kind_of_mask() {
+    if !r_available() {
+        return;
+    }
+    let c = Console::spawn();
+    let mut d = Dap::connect(&c);
+    // Only instrumented code gets the notice.
+    let a = c.write_file("a.R", F_R);
+    d.req(
+        "setBreakpoints",
+        json!({"source": {"path": a}, "breakpoints": [{"line": 3, "condition": "FALSE"}]}),
+    );
+    d.req("configurationDone", json!({}));
+    let m = d.mark();
+    c.send(F_R, Some(&a));
+    d.event("breakpoint", m);
+
+    // (code, the names the notice gives; none for no notice)
+    let cases: &[(&str, &str)] = &[
+        ("x <- 1", ""),
+        ("lapply <- function(...) 1", "`lapply`"),
+        ("rm(lapply)", ""),
+        // Not functions, so R passes over them.
+        ("local <- 5", ""),
+        ("rm(local)", ""),
+        ("attach(data.frame(Filter = 1:2), name = 'df')", ""),
+        ("detach('df')", ""),
+        ("for (Reduce in 1:3) {}", ""),
+        ("rm(Reduce)", ""),
+        // The same function under its own name.
+        ("sapply <- base::sapply", ""),
+        ("rm(sapply)", ""),
+        // Bindings whose value only code can tell.
+        (
+            "makeActiveBinding('with', function() { cat('active', 'called\\n'); base::with }, globalenv())",
+            "`with`",
+        ),
+        ("base::rm(with)", ""),
+        (
+            "delayedAssign('try', { cat('promise', 'forced\\n'); base::try })",
+            "`try`",
+        ),
+        ("rm(try)", ""),
+        // Attached environments and lists.
+        (
+            "attach(list(Map = function(...) 1), name = 'mine')",
+            "`Map`",
+        ),
+        ("detach('mine')", ""),
+        // What library() attaches: promises that load from the package's
+        // database. `Vectorize` isn't watched; `Filter` is an equal copy.
+        (
+            "local({ e <- new.env(); e$Map <- function(...) 1; e$Vectorize <- e$Map; e$Filter <- base::Filter; \
+             db <- file.path(tempdir(), 'db'); tools:::makeLazyLoadDB(e, db); \
+             lazyLoad(db, attach(NULL, name = 'package:masks')) })",
+            "`Map`",
+        ),
+        ("detach('package:masks')", ""),
+        // An S4 generic whose default method is the base function, and one
+        // whose default was replaced.
+        ("methods::setGeneric('Filter')", ""),
+        ("rm(Filter)", ""),
+        (
+            "methods::setGeneric('Filter'); methods::setMethod('Filter', 'ANY', function(f, x) 1)",
+            "`Filter`",
+        ),
+        ("rm(Filter)", ""),
+        ("`if` <- function(a, b, c) 1", "`if`"),
+        ("base::rm('if')", ""),
+    ];
+    for (code, names) in cases {
+        let shown = shown_by(&c, code);
+        let notice = shown
+            .lines()
+            .find_map(|l| l.split_once("raven debugger: "))
+            .map(|(_, l)| l.split(" rebound").next().unwrap_or("").to_string())
+            .unwrap_or_default();
+        assert_eq!(notice, *names, "after {code}:\n{shown}");
+    }
+    let text = c.text();
+    assert!(!text.contains("active called"), "{text}");
+    assert!(!text.contains("promise forced"), "{text}");
+}
+
+/// The native half of the check, with a garbage collection at every
+/// allocation. `Map` is a loop variable, which the bytecode compiler can
+/// keep unboxed: reading it allocates.
+#[test]
+fn the_native_mask_check_survives_gctorture() {
+    if !r_available() {
+        return;
+    }
+    let c = Console::spawn();
+    let shown = shown_by(
+        &c,
+        r#"native <- getNativeSymbolInfo("raven_dbg_finds_base")
+names <- c("lapply", "Map", "with", "try", "no such function")
+compiler::cmpfun(function() {
+    for (Map in 1:3) {
+        gctorture(TRUE)
+        r <- .Call(native, names, environment())
+        gctorture(FALSE)
+    }
+    stopifnot(identical(Map, 3L))
+    r
+})() -> inner
+with <- function(...) 1
+delayedAssign("try", stop("forced"))
+gctorture(TRUE); outer <- .Call(native, names, globalenv()); gctorture(FALSE)
+cat("inner:", inner, "\n"); cat("outer:", outer, "\n")"#,
+    );
+    // The first prompt's check has forced base's own lazy-load promises.
+    assert!(
+        shown.contains("inner: TRUE TRUE TRUE TRUE FALSE"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("outer: TRUE TRUE FALSE FALSE FALSE"),
+        "{shown}"
+    );
+}
