@@ -9,6 +9,7 @@
 //! offline without being in scope by default.
 
 use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
 /// One base package's compile-time export floor. `datasets` map to
 /// `PackageInfo.lazy_data`; export *kind* is deliberately not tracked.
@@ -45,6 +46,13 @@ pub fn load() -> (HashSet<String>, HashSet<String>) {
         }
     }
     (exports, pkgs)
+}
+
+/// The flat always-in-scope set of [`load`], built once and shared. The
+/// language server checks against it until a package library is ready.
+pub(crate) fn attached_exports() -> &'static Arc<HashSet<String>> {
+    static EXPORTS: OnceLock<Arc<HashSet<String>>> = OnceLock::new();
+    EXPORTS.get_or_init(|| Arc::new(load().0))
 }
 
 #[cfg(test)]

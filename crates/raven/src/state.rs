@@ -1015,6 +1015,9 @@ pub struct WorldState {
     pub(crate) source_batch_warning_sent: AtomicBool,
     /// Counted publication barrier for multi-commit analysis transitions.
     pub(crate) diagnostics_coherence: Arc<DiagnosticsCoherenceGate>,
+    /// Package data startup has not loaded yet. Change it through
+    /// [`WorldState::finish_startup_load`].
+    pub(crate) startup_package_data: crate::startup_package_data::StartupPackageData,
     /// Serializes each final diagnostic eligibility check + client publish
     /// with editor-resource removal and document-close clears.
     ///
@@ -1614,6 +1617,16 @@ impl DiagnosticsCoherenceGate {
     pub(crate) fn publish_is_coherent(&self, captured_generation: u64) -> bool {
         let state = self.state.lock();
         state.active == 0 && state.generation == captured_generation
+    }
+
+    /// Refuse every publish whose snapshot was captured before now. The
+    /// refused worker computes and publishes again from the current state.
+    pub(crate) fn retire_captured_snapshots(&self) {
+        let mut state = self.state.lock();
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .expect("diagnostics coherence generation exhausted");
     }
 
     pub(crate) fn begin(self: &Arc<Self>) -> DiagnosticsCoherenceGuard {
@@ -5188,6 +5201,32 @@ impl WorldState {
         SystemFileRoutingOwnerIdentity(self.system_file_routing_owner_generation)
     }
 
+    /// Record that `load` is in state, or that startup gives up waiting for it.
+    ///
+    /// Call this under the same write lock as the commit that installs the
+    /// data. A check that ran without the data can no longer publish (its
+    /// snapshot is retired), and the documents already published without
+    /// undefined-variable findings are rechecked by
+    /// `backend::recheck_documents_as_startup_loads`.
+    pub(crate) fn finish_startup_load(&mut self, load: crate::startup_package_data::StartupLoad) {
+        use crate::startup_package_data::StartupLoad;
+
+        if !self.startup_package_data.awaits(load) {
+            return;
+        }
+        if load == StartupLoad::PackageInputs && crate::backend::sysdata_r_fallback_needed(self) {
+            self.startup_package_data.await_sysdata();
+        }
+        self.startup_package_data.finish(load);
+        self.diagnostics_coherence.retire_captured_snapshots();
+    }
+
+    /// Whether a package seed (`DESCRIPTION`, `NAMESPACE`, package R files) was
+    /// ever installed.
+    pub(crate) fn package_seed_is_installed(&self) -> bool {
+        self.package_seed_install_id != 0
+    }
+
     pub(crate) fn record_package_seed_installed(&mut self) -> PackageSeedInstalledIdentity {
         self.package_seed_install_id = NEXT_PACKAGE_SEED_INSTALL_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -7674,6 +7713,7 @@ impl WorldState {
             cross_file_file_cache: CrossFileFileCache::new(),
             diagnostics_gate: CrossFileDiagnosticsGate::new(),
             diagnostics_coherence: Arc::new(DiagnosticsCoherenceGate::default()),
+            startup_package_data: Default::default(),
             diagnostics_publish_lock: Arc::new(tokio::sync::Mutex::new(())),
             source_batch_warning_sent: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -10382,6 +10422,7 @@ impl WorldState {
             guard.armed = false;
             drop(lifecycle);
             self.bump_package_config_generation();
+            self.finish_startup_load(crate::startup_package_data::StartupLoad::Library);
             Some(adopted)
         } else {
             debug_assert!(replacement_guard.is_none());

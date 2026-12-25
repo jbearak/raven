@@ -613,13 +613,57 @@ at most one R child runs for any library build. While the startup task is in
 flight (`Backend::startup_package_build_active`) neither `didOpen` nor the
 request-path prefetch callers (`did_change`, on-demand prerequisite indexing,
 via `ensure_package_library_initialized`) wait on it: they proceed with the
-not-ready library and the build's commit republishes every open document. Because tower-lsp runs with `concurrency_level(1)`,
+not-ready library and the build's commit republishes every open document.
+Undefined-variable findings that need the library are withheld until then (see
+"Package data at startup" below). Because tower-lsp runs with `concurrency_level(1)`,
 anything awaited inside a notification handler stalls every queued request;
 awaiting the build in `initialized` (or in the first `didOpen`) cost ~20 s
 before the first references/definition response on a renv project and used to
 spawn R twice. The startup task's non-committing path keeps a libpath watcher
 that a racing `didOpen` commit already attached instead of re-swapping it,
 which would force a second full libpath rescan.
+
+#### Package data at startup
+
+Three loads decide which names a package file can use, and they finish in any
+order: the package inputs (the seed installed after the workspace scan), the
+package library (R), and the names in `R/sysdata.rda` (another R call, which
+needs the other two). Each commit republishes the open documents, so before
+`startup_package_data.rs` a check could run between two of them and report every
+name of an `import()`ed package, then withdraw them all seconds later. A slow R
+made that happen on almost every start, and a fast one on some.
+
+`WorldState::startup_package_data` records what is still missing. Building a
+diagnostics snapshot asks it whether this document's undefined-variable check
+has to wait. If so, the collector returns early and the document is remembered.
+The rest of the document's diagnostics publish as usual.
+
+- A load is finished inside the commit that installs it
+  (`WorldState::finish_startup_load`), never by a task ending. The first library
+  build often loses its commit race to the scan or the seed, and the retry or the
+  reconcile coordinator installs the library later.
+- Finishing a load advances the diagnostics coherence generation. A check that
+  was computed while withheld and has not published yet is refused and runs
+  again. Otherwise its empty result could use up the document's republish marker.
+- `backend::recheck_documents_as_startup_loads` rechecks every withheld document
+  after each load. The commit's own tickets do not suffice, because
+  `maxRevalidationsPerTrigger` caps them.
+- A document that names no package, in itself or in its source neighborhood, does
+  not wait for the library. Until a library is ready, base names come from the
+  embedded table (`package_db::embedded_base`), which `raven check` never uses
+  this way.
+- A document with `# raven: sourced-by`, or any document when backward
+  dependencies are explicit, waits for the package inputs only if the workspace
+  has some (`DESCRIPTION`, `.Rprofile`, or `tests/`).
+
+The wait always ends. With no usable R the library is built without it, at once.
+An R that hangs ends the library wait after the 30-second routing deadline. Any
+load that is still missing 60 seconds after the scan task ended
+(`STARTUP_LOAD_WAIT_LIMIT`) is given up, and the withheld documents are checked
+without it. `raven check` loads everything before it checks and is not affected.
+
+When you add a load that supplies names after startup begins, add it to
+`StartupLoad`, and test the order in which it finishes last.
 
 After commit, direct and converged-scope inherited
 packages are warmed synchronously before any diagnostic ticket starts. A
@@ -2542,7 +2586,7 @@ change list through both strict folds.
 
 2. **R-subprocess fallback** — only when the AST scan finds nothing *and* `R/sysdata.rda` actually exists (e.g. sources that commit the binary `.rda` with no `data-raw/` generating script, like r-lib/cli). Loads the file via a one-shot R subprocess (`load()` into an empty env, then `ls()`), subject to the subprocess helper's 10-second timeout. The loader first freezes the exact bytes in a temporary file, and its cache key combines their digest with the R executable identity (configured path, canonical target, and stable metadata/file identity), so neither a workspace rewrite nor an in-place R replacement can silently reuse the wrong result.
 
-   LSP startup installs the names as one detached `PreparedPackageProjection`, never as separate raw-input, derived-state, marker, and diagnostic writes. Its basis binds the exact seed/root, package raw+derived generations, package-library install/content generations, configured and active R identity, analysis config, exclusions, workspace folders, and open-document context. The R subprocess and derivation run off-lock; the frozen file observation and every authority are revalidated immediately before the atomic commit. Stale work gets three complete attempts before one lifecycle-owned delayed retry; a true seed/root successor retires the old owner. If that retry observes the same Missing/Invalid file state for one debounce, it drains without R, package, or diagnostic work instead of polling forever. A later exact `R/sysdata.rda` create/change watcher event schedules a fresh lifecycle. Commit returns the exact diagnostic candidates and optional `system.file()` routing owner, which converge through one capped finalization ledger. Startup merely schedules this work, preserving its previous non-blocking timing. Any R failure is fail-soft and cannot partially mutate package or diagnostic state.
+   LSP startup installs the names as one detached `PreparedPackageProjection`, never as separate raw-input, derived-state, marker, and diagnostic writes. Its basis binds the exact seed/root, package raw+derived generations, package-library install/content generations, configured and active R identity, analysis config, exclusions, workspace folders, and open-document context. The R subprocess and derivation run off-lock; the frozen file observation and every authority are revalidated immediately before the atomic commit. Stale work gets three complete attempts before one lifecycle-owned delayed retry; a true seed/root successor retires the old owner. If that retry observes the same Missing/Invalid file state for one debounce, it drains without R, package, or diagnostic work instead of polling forever. A later exact `R/sysdata.rda` create/change watcher event schedules a fresh lifecycle. Commit returns the exact diagnostic candidates and optional `system.file()` routing owner, which converge through one capped finalization ledger. Startup starts this work once both the package seed and a library are in, whichever comes last (`start_startup_sysdata_load`), and withholds undefined-variable findings until it ends (see "Package data at startup"). Any R failure is fail-soft and cannot partially mutate package or diagnostic state.
 
    The trigger predicate is single-sourced in `backend::sysdata_r_fallback_needed` and the fallback runs in **both** the LSP startup path (`backend.rs`) and `raven check` (`cli/check.rs::maybe_load_sysdata_fallback`), so editor and CLI agree that a package's own `R/` code can reference its sysdata objects. The CLI keeps the synchronous compatibility adapter; the detached ownership protocol is LSP-specific. The names feed only package-mode scope — a user script doing `library(cli); emojis` still flags.
 
