@@ -234,6 +234,11 @@ pub fn extract_onload_bindings(content: &str) -> BTreeSet<String> {
     let Ok(tree) = crate::parser_pool::parse_r(content) else {
         return BTreeSet::new();
     };
+    onload_bindings(&tree, content)
+}
+
+/// [`extract_onload_bindings`] over the `tree` that `content` parses into.
+pub(crate) fn onload_bindings(tree: &tree_sitter::Tree, content: &str) -> BTreeSet<String> {
     let mut symbols = BTreeSet::new();
     visit_for_onload(tree.root_node(), content, &mut symbols);
     symbols
