@@ -923,7 +923,9 @@ fn get_scope(
 /// `base` alone says nothing about the owner (issue #592): `lm` belongs to
 /// stats. A package attached on top of the default ones masks them, as in R:
 /// after `library(dplyr)`, `filter` is `dplyr::filter`, not `stats::filter`.
-/// When several attached packages export the name, the scope doesn't record
+/// Many packages depend on a default one, so their entry in the library names
+/// it as an owner (`library(MASS)` lists stats' `filter`), but it was attached
+/// before all of them and masks nothing. When several attached packages export the name, the scope doesn't record
 /// which came last, and the alphabetically first is used.
 ///
 /// The result can be the `load_all()` sentinel, which must not reach R.
@@ -942,10 +944,19 @@ pub(crate) fn package_symbol_owner(
         .cloned()
         .collect();
     attached.sort_unstable();
-    state
-        .package_library
-        .find_package_owner_for_symbol(name, &attached)
-        .unwrap_or_else(|| state.package_library.resolve_default_attached_owner(name))
+    let library = &state.package_library;
+    let masking_owner = |packages: &[String]| {
+        library
+            .find_package_owner_for_symbol(name, packages)
+            .filter(|owner| !library.base_packages().contains(owner))
+    };
+    masking_owner(&attached)
+        .or_else(|| {
+            attached
+                .iter()
+                .find_map(|package| masking_owner(std::slice::from_ref(package)))
+        })
+        .unwrap_or_else(|| library.resolve_default_attached_owner(name))
 }
 
 /// Collect all packages available at the cursor position.
