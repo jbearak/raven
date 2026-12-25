@@ -24,6 +24,7 @@ Code (authoritative for behavior):
 - Cross-file: `crates/raven/src/cross_file/` — module docs in `scope.rs`, `revalidation.rs`, `dependency.rs`, `path_resolve.rs`.
 - Indentation: `crates/raven/src/indentation/`
 - R console (`raven console`): `crates/raven/src/console/` — module doc in `mod.rs` (thread model, input state machine); `shim.c` header (the longjmp boundary: every console-initiated R call goes through it).
+- Inbound LSP messages: `crates/raven/src/message_queue.rs` — module doc (order, merging queued edits, cancelled requests, limits, end of session).
 - R debugger (`raven console --dap`): `crates/raven/src/console/dap/` — module doc in `mod.rs` (threads, stops, breakpoints), `annotate.rs` (where probes may be injected), `debug.R` (R side), `../debug.c` (natives); VS Code side in `editors/vscode/src/debugger/index.ts`. Design and review history: `docs/superpowers/specs/2026-10-29-r-debugger-design.md`.
 - Linting: `crates/raven/src/linting/` — opt-in lintr-equivalent rules in Rust, gated by `state.lint_config`. Honors `# nolint` / `# nolint start/end` and `# raven: ignore` / `# raven: ignore-next` (and their `@lsp-` aliases).
 - Packages / R subprocess: `crates/raven/src/package_library.rs`, `crates/raven/src/r_subprocess.rs` — the `r_subprocess` module doc spells out the safety invariants every R-subprocess caller must follow.
@@ -85,7 +86,7 @@ Items here have no natural code home — they span multiple systems, depend on e
 
 ### Cross-cutting code
 
-- **tower-lsp 0.20** defaults to `buffer_unordered(4)` for all messages. Without `.concurrency_level(1)`, `did_change` notifications can be processed out of order, corrupting incremental text sync.
+- **tower-lsp 0.20** defaults to `buffer_unordered(4)` for all messages, which can process `did_change` notifications out of order and corrupt incremental text sync. Ordering is owned by `crates/raven/src/message_queue.rs`, which runs handlers one at a time in the order they were read; `Server::concurrency_level` no longer provides it. Never pass a message to the `LspService` except through that queue.
 - **Module declarations**: `crates/raven/src/lib.rs` owns the entire module tree; declare new top-level modules there, never in the `main.rs` shim — re-declaring rebuilds the whole crate a second time as a separate bin-crate module tree. The shim's own top-of-file doc comment explains why.
 - **VS Code settings sync**: a new LSP-exposed setting must be wired in three places together — `editors/vscode/package.json` (schema), the shared init-options factory at `editors/vscode/src/initializationOptions.ts` (used by both runtime and tests), and `SETTINGS_MAPPING` plus any named-value tests in `editors/vscode/src/test/settings.test.ts`. After editing `package.json`, regenerate the alphabetical settings index with `bun editors/vscode/scripts/generate-settings-reference.mjs`; the drift test `tests/bun/settings-reference.test.ts` gates this on CI.
 - **`executeCommandProvider.commands`** must remain `vec![]` if the VS Code extension also registers commands manually via `vscode.commands.registerCommand` — `vscode-languageclient`'s `ExecuteCommandFeature` auto-registers each entry, causing "command already exists" crashes at startup. The server still handles `workspace/executeCommand` regardless.

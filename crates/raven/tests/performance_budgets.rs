@@ -4046,3 +4046,14 @@ fn budget_check_broken_handlers() {
     );
     assert_within_budget("check_broken_handlers", large, 5_000);
 }
+
+/// Edits that queue up behind a slow handler must cost one more pass, not one each:
+/// a pass over a 100 KB file takes about as long as three fast keystrokes.
+#[test]
+fn queued_edits_to_one_document_take_one_pass() {
+    let passes = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(raven::test_utils::edit_passes_for_backlog_for_test(200));
+    assert_eq!(passes, 1);
+}
