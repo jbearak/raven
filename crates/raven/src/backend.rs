@@ -13780,6 +13780,8 @@ fn rederive_watched_closed_batch_overlay(
         .map(|(uri, entry)| (uri.clone(), entry.contents.to_string()))
         .collect();
 
+    // With exclusion patterns set, each file's paths are resolved again here.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     for mutation in mutations {
         let crate::state::PreparedClosedMutation::Upsert(prepared) = mutation else {
             continue;
@@ -39233,6 +39235,64 @@ mod project_config_initialize_tests {
                 .is_empty(),
             "the winning transfer has no candidates in this closed-only fixture"
         );
+    }
+
+    /// The graph build reads each directory once, so it does not see a file
+    /// created after it read the directory. The watcher event for that file
+    /// rejects the build, and the retry finds it. `util.R` is stored as
+    /// `Util.R`, so only a fresh listing gives the edge its real target.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_created_during_the_graph_build_is_found_by_the_retry() {
+        use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("main.R"),
+            "source(\"other.R\")\nsource(\"util.R\")\n",
+        )
+        .unwrap();
+        fs::write(tmp.path().join("other.R"), "o <- 1\n").unwrap();
+        let uri = |name: &str| Url::from_file_path(tmp.path().join(name)).unwrap();
+        let (svc, _socket) = tower_lsp::LspService::new(Backend::new);
+        let backend = svc.inner();
+        let state = backend.state.clone();
+        state.write().await.workspace_folders = vec![Url::from_file_path(tmp.path()).unwrap()];
+        let pause = state
+            .read()
+            .await
+            .workspace_scan_pre_commit_test_pause
+            .arm(Url::parse(WORKSPACE_SCAN_PRE_COMMIT_PAUSE_URI).unwrap());
+        let task_state = state.clone();
+        let scan = tokio::spawn(async move { run_workspace_scan_transaction(&task_state).await });
+        tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait_arrived())
+            .await
+            .expect("the first build reaches its commit");
+
+        fs::write(tmp.path().join("Util.R"), "u <- 1\n").unwrap();
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: uri("Util.R"),
+                    typ: FileChangeType::CREATED,
+                }],
+            })
+            .await;
+        pause.release();
+        tokio::time::timeout(std::time::Duration::from_secs(60), scan)
+            .await
+            .expect("the scan finishes")
+            .unwrap()
+            .expect_committed();
+
+        let state = state.read().await;
+        let targets: Vec<_> = state
+            .cross_file_graph
+            .get_dependencies(&uri("main.R"))
+            .iter()
+            .map(|edge| edge.to.clone())
+            .collect();
+        assert_eq!(targets, [uri("other.R"), uri("Util.R")]);
+        assert!(state.workspace_index.contains(&uri("Util.R")));
     }
 
     /// Drive one scan intent through `lost_races` CAS rejections: each attempt
@@ -65739,6 +65799,53 @@ infixContinuationStyle = "aligned"
             vec![&child],
             "WatchedBatch reports collect-only fanout to the outer finalizer"
         );
+    }
+
+    /// Committing a batch of changed files (a branch switch) reads a directory
+    /// they share a fixed number of times, not once per file. The commit runs
+    /// under the `WorldState` write lock.
+    #[test]
+    fn a_watched_batch_reads_a_shared_directory_a_fixed_number_of_times() {
+        use crate::cross_file::path_resolve::dir_reads_for_test;
+
+        let reads = |files: usize| {
+            let tmp = TempDir::new().unwrap();
+            let uri = |i: usize| Url::from_file_path(tmp.path().join(format!("s{i}.R"))).unwrap();
+            let text = |i: usize| format!("source(\"s{}.R\")\n", (i + 1) % files);
+            for i in 0..files {
+                fs::write(tmp.path().join(format!("s{i}.R")), text(i)).unwrap();
+            }
+            let mut state = WorldState::new();
+            state.workspace_folders = vec![Url::from_directory_path(tmp.path()).unwrap()];
+            // With a pattern set, every path is also resolved to test it.
+            state.workspace_exclusions = crate::config_file::compile_workspace_exclusions(
+                &serde_json::json!({ "workspace": { "exclude": ["archive/**"] } }),
+                [tmp.path().to_path_buf()],
+            );
+            assert!(!state.workspace_exclusions.is_empty());
+            let mut mutations: Vec<_> = (0..files)
+                .map(|i| observed_test_upsert(&state, &uri(i), &text(i), Vec::new()))
+                .collect();
+            let start = dir_reads_for_test();
+            let overlay = snapshot_watched_closed_batch_overlay(&state, &mutations).unwrap();
+            rederive_watched_closed_batch_overlay(overlay, &mut mutations);
+            let rederived = dir_reads_for_test();
+            state
+                .try_commit_analysis(watched_closed_commit(mutations))
+                .expect("nothing changed since the basis");
+            let committed = dir_reads_for_test();
+            for i in 0..files {
+                assert_eq!(
+                    state.cross_file_graph.get_dependencies(&uri(i))[0].to,
+                    uri((i + 1) % files)
+                );
+            }
+            // One for the derivation and one for the exclusion test; then one
+            // for the commit.
+            [rederived - start, committed - rederived]
+        };
+        assert_eq!(reads(5), [2, 1]);
+        assert_eq!(reads(20), [2, 1]);
     }
 
     #[test]

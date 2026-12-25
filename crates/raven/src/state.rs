@@ -11126,6 +11126,10 @@ impl WorldState {
             }
             PreparedClosedMutation::Remove { .. } => true,
         });
+        // A branch switch can commit a directory's files together. Read the
+        // directory once for the batch, not once per file, since the caller
+        // holds the `WorldState` write lock.
+        let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
         for mutation in mutations {
             match mutation {
                 PreparedClosedMutation::Upsert(prepared) => {
@@ -11649,6 +11653,9 @@ impl WorldState {
             ..
         } = self;
 
+        // Files that share a directory read it once for the whole build, not
+        // once each. The loop is serial and waits on no rayon work.
+        let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
         for (uri, meta) in &mut entries {
             // Resolve system.file() sources if any are present
             if meta.sources.iter().any(|s| s.system_file.is_some()) {
@@ -13592,6 +13599,9 @@ pub(crate) fn derive_workspace_dependency_graph(
         context.max_depth,
         initial,
         |unstable| {
+            // Every file with a `# raven: sourced-by` line resolves it each
+            // round; files that share a directory read it once per round.
+            let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
             // Open files read closed parents as of the previous round, as
             // closed files read open ones, so neither half sees the other's
             // update from this round. (`raven check` opens nothing.)
@@ -13723,6 +13733,10 @@ pub(crate) fn derive_workspace_dependency_graph(
         }
     }
 
+    // Files that share a directory read it once for the whole build, not once
+    // each. Both loops below are serial and wait on no rayon work. The scope
+    // starts here, not at the top of the function, so that stays easy to see.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     let mut graph = DependencyGraph::new();
     let mut closed_uris: Vec<_> = entries.keys().cloned().collect();
     closed_uris.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -14558,6 +14572,13 @@ pub(crate) fn scan_workspace_reporting(
         .collect();
     let mut failed_source_batches = Vec::new();
 
+    // One directory-listing pass for every loop below: files that share a
+    // directory (a Shiny application directory beside thousands of other
+    // entries, say) read it once rather than once each. The loops are serial
+    // and wait on no rayon work, so the thread-local cache stays private to
+    // this scan.
+    let listings = crate::cross_file::path_resolve::DirListingScope::enter();
+
     // Second pass: iteratively enrich metadata with inherited_working_directory
     // Track only files that need enrichment to avoid O(n²) behavior
     let mut files_needing_enrichment: HashSet<Url> = entries
@@ -14626,12 +14647,6 @@ pub(crate) fn scan_workspace_reporting(
         entries.keys().cloned().map(|uri| (uri, 0)).collect();
     let mut module_seen: HashSet<Url> = entries.keys().cloned().collect();
     let mut discovered_modules = 0;
-    // One directory-listing pass for the whole loop: files that share a
-    // directory (a Shiny application directory beside thousands of other
-    // entries, say) read it once rather than once each. The loop is serial
-    // and waits on no rayon work, so the thread-local cache stays private to
-    // this scan.
-    let listings = crate::cross_file::path_resolve::DirListingScope::enter();
     while let Some((uri, depth)) = module_queue.pop_front() {
         let entry = entries.get_mut(&uri).expect("queued module was installed");
         failed_source_batches.extend(
@@ -17167,6 +17182,117 @@ tarchetypes::tar_render(nested, "nested.Rmd")
                 );
             }
         }
+    }
+
+    /// A context for [`derive_workspace_dependency_graph`] with nothing
+    /// configured beyond the workspace root.
+    fn plain_derivation_context(root: &Url) -> WorkspaceGraphDerivationContext {
+        WorkspaceGraphDerivationContext {
+            reuse_unchanged_artifacts: true,
+            workspace_root: Some(root.clone()),
+            max_depth: 20,
+            exclusions: Default::default(),
+            system_file_workspace_name: None,
+            system_file_workspace_root: None,
+            system_file_library_paths: Vec::new(),
+        }
+    }
+
+    /// Scanning a workspace and building its whole graph read a directory a
+    /// fixed number of times, however many of its files have a `source()` call
+    /// or a `# raven: sourced-by` line. One read per file made each step
+    /// quadratic in the size of the directory.
+    #[test]
+    fn whole_graph_builds_read_a_shared_directory_once() {
+        use crate::cross_file::path_resolve::dir_reads_for_test;
+
+        // Directory reads in the scan, the derivation and the build, for
+        // `files` scripts in one directory, each naming the next with `call`.
+        let reads = |files: usize, call: fn(usize) -> String| {
+            let tmp = tempfile::tempdir().unwrap();
+            let uri = |i: usize| Url::from_file_path(tmp.path().join(format!("s{i}.R"))).unwrap();
+            for i in 0..files {
+                let next = call((i + 1) % files);
+                fs::write(tmp.path().join(format!("s{i}.R")), next).unwrap();
+            }
+            let root = Url::from_directory_path(tmp.path()).unwrap();
+            let start = dir_reads_for_test();
+            let mut entries = scan_workspace(std::slice::from_ref(&root), 20);
+            let scanned = dir_reads_for_test();
+            // Half of the files are also open, which the derivation plans in
+            // a second loop.
+            let open: Vec<_> = (0..files / 2)
+                .map(|i| WorkspaceGraphOverlay {
+                    uri: uri(i),
+                    content: entries[&uri(i)].contents.clone(),
+                    chunk_kind: ChunkKind::R,
+                    metadata: Some(entries[&uri(i)].metadata.clone()),
+                    graph_roots: vec![uri(i)],
+                    excluded: false,
+                })
+                .collect();
+            let (graph, _) = derive_workspace_dependency_graph(
+                &mut entries,
+                None,
+                &open,
+                &plain_derivation_context(&root),
+                false,
+            );
+            let derived = dir_reads_for_test();
+            let mut state = WorldState::new();
+            state.workspace_folders = vec![root];
+            state.apply_workspace_index(entries);
+            let built = dir_reads_for_test();
+            for graph in [&graph, &state.cross_file_graph] {
+                for i in 0..files {
+                    assert_eq!(graph.get_dependencies(&uri(i)).len(), 1);
+                }
+            }
+            [scanned - start, derived - scanned, built - derived]
+        };
+
+        let source = |next| format!("source(\"s{next}.R\")\n");
+        assert_eq!(reads(10, source), [0, 1, 1]);
+        assert_eq!(reads(40, source), [0, 1, 1]);
+        // The scan and the derivation also resolve each directive for the
+        // directory it passes down, reading once per pass.
+        let sourced_by = |next| format!("# raven: sourced-by s{next}.R\n");
+        let few = reads(10, sourced_by);
+        assert_eq!(few[2], 1);
+        assert_eq!(reads(40, sourced_by), few);
+    }
+
+    /// The listings a whole-graph build caches end with it, so the next build
+    /// on the same thread sees a file created since.
+    #[test]
+    fn whole_graph_builds_do_not_keep_directory_listings() {
+        use crate::cross_file::path_resolve::dir_listing_scope_id;
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("main.R"), "source(\"util.R\")\n").unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let uri = |name: &str| Url::from_file_path(tmp.path().join(name)).unwrap();
+        let entries = scan_workspace(std::slice::from_ref(&root), 20);
+        // The targets both builds give `main.R`'s call.
+        let build = || {
+            let (graph, _) = derive_workspace_dependency_graph(
+                &mut entries.clone(),
+                None,
+                &[],
+                &plain_derivation_context(&root),
+                false,
+            );
+            assert_eq!(dir_listing_scope_id(), None);
+            let mut state = WorldState::new();
+            state.workspace_folders = vec![root.clone()];
+            state.apply_workspace_index(entries.clone());
+            assert_eq!(dir_listing_scope_id(), None);
+            [&graph, &state.cross_file_graph]
+                .map(|graph| graph.get_dependencies(&uri("main.R"))[0].to.clone())
+        };
+        assert_eq!(build(), [uri("util.R"), uri("util.R")]);
+        fs::write(tmp.path().join("Util.R"), "u <- 1\n").unwrap();
+        assert_eq!(build(), [uri("Util.R"), uri("Util.R")]);
     }
 
     /// A `list.files()` batch lists its directory relative to where its
