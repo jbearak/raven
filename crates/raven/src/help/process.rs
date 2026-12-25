@@ -20,10 +20,12 @@
 //! read by file name, so the R code drops that cache before each topic: a
 //! package upgraded in place shows its new help, or none, never a mix.
 //!
-//! **It must not be left behind.** Dropping it kills it, and it stops after
-//! [`IDLE_LIMIT`] without a request, because it holds about 90 MB. When Raven is
-//! killed, R reads the end of its stdin and exits; a time limit inside R ends a
-//! topic that would keep it from getting there.
+//! **It must not be left behind.** It stops after [`IDLE_LIMIT`] without a
+//! request, because it holds about 90 MB. Closing its stdin ends it
+//! ([`Running::retire`]), and so does the end of Raven, however that comes; a time
+//! limit inside R ends a topic that would keep it from getting there. That way R
+//! also removes its session directory. A killed R can't, so only one that hangs or
+//! breaks the protocol is killed, by dropping it.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -52,6 +54,10 @@ const START_LIMIT: Duration = Duration::from_secs(60);
 /// waits longer while the process is starting, because its own R would have to
 /// start too, and later.
 const BUSY_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long R may take to end by itself. An idle R needs some 20 ms, one that is
+/// still starting has to finish that first.
+const EXIT_LIMIT: Duration = Duration::from_secs(5);
 
 /// How often a waiting lookup checks whether the process was stopped.
 const STOP_CHECK: Duration = Duration::from_millis(50);
@@ -136,12 +142,22 @@ struct State {
     prestarted: bool,
 }
 
+impl State {
+    /// End the process, if there is one, the way that lets R clean up.
+    fn retire(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.retire();
+        }
+    }
+}
+
 struct Running {
     runtime: HelpRuntime,
     startup_files: Vec<FileStamp>,
     stops: u64,
     child: Child,
-    stdin: ChildStdin,
+    /// `None` once the process was told to end.
+    stdin: Option<ChildStdin>,
     replies: Receiver<(u64, Vec<u8>)>,
     ready: bool,
     requests: u64,
@@ -201,6 +217,19 @@ fn startup_files(runtime: &HelpRuntime) -> Vec<FileStamp> {
 }
 
 impl Running {
+    /// Tell R to end, and kill it if it doesn't. Returns at once: the caller can
+    /// hold the server's state lock.
+    fn retire(mut self) {
+        self.stdin = None;
+        std::thread::spawn(move || {
+            let told = Instant::now();
+            while matches!(self.child.try_wait(), Ok(None)) && told.elapsed() < EXIT_LIMIT {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Dropping `self` kills what is left.
+        });
+    }
+
     /// Start R without waiting for it.
     fn start(runtime: &HelpRuntime, stops: u64, warm_up: bool) -> std::io::Result<Self> {
         let startup_files = startup_files(runtime);
@@ -230,7 +259,7 @@ impl Running {
             startup_files,
             stops,
             child,
-            stdin,
+            stdin: Some(stdin),
             replies,
             ready: false,
             requests: 0,
@@ -268,9 +297,10 @@ impl Running {
             Some(package) => format!("{topic}\t{package}\n"),
             None => format!("{topic}\n"),
         };
-        self.stdin
+        let stdin = self.stdin.as_mut().ok_or(NoReply::Stopped)?;
+        stdin
             .write_all(request.as_bytes())
-            .and_then(|()| self.stdin.flush())
+            .and_then(|()| stdin.flush())
             .map_err(|_| NoReply::Broke)?;
         let text = self.wait_for(self.requests, deadline, shared)?;
         self.last_used = Instant::now();
@@ -369,7 +399,7 @@ impl HelpProcess {
         let stops = self.shared.stops.load(Ordering::Acquire);
         if state.running.as_ref().is_some_and(|r| r.stops != stops) {
             // Stopped while it was being started.
-            state.running = None;
+            state.retire();
             state.prestarted = false;
         }
         if !std::mem::replace(&mut state.prestarted, true) && state.running.is_none() {
@@ -402,12 +432,15 @@ impl HelpProcess {
         if self.shared.closed.load(Ordering::Acquire) {
             return Some(Vec::new());
         }
-        if state.running.as_ref().is_some_and(|running| {
-            running.stops != self.shared.stops.load(Ordering::Acquire)
-                || running.runtime != *runtime
+        if let Some(running) = &state.running {
+            if running.runtime != *runtime {
+                // Killed, because it must not outlive the trust it has.
+                state.running = None;
+            } else if running.stops != self.shared.stops.load(Ordering::Acquire)
                 || running.startup_files != startup_files(runtime)
-        }) {
-            state.running = None;
+            {
+                state.retire();
+            }
         }
         if state.running.is_none() {
             if state.broke_at.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
@@ -437,9 +470,14 @@ impl HelpProcess {
                 None
             }
             NoReply::Stopped => {
-                state.running = None;
+                let closed = self.shared.closed.load(Ordering::Acquire);
+                if closed {
+                    // Nothing would be left to kill it if the topic hangs.
+                    state.running = None;
+                }
+                state.retire();
                 state.prestarted = false;
-                self.shared.closed.load(Ordering::Acquire).then(Vec::new)
+                closed.then(Vec::new)
             }
         }
     }
@@ -450,12 +488,9 @@ impl HelpProcess {
         self.shared.stops.fetch_add(1, Ordering::AcqRel);
         if let Some(mut state) = self.shared.state.try_lock() {
             state.broke_at = None;
-            if let Some(mut running) = state.running.take() {
+            if state.running.is_some() {
+                state.retire();
                 state.prestarted = false;
-                let _ = running.child.kill();
-                // Dropping waits until the killed process is gone, and the
-                // caller can hold the server's state lock.
-                std::thread::spawn(move || drop(running));
             }
         }
     }
@@ -501,7 +536,7 @@ fn stop_when_idle(shared: &Weak<Shared>, started: Instant, limit: Duration) {
         };
         let idle = running.last_used.elapsed();
         if idle >= limit {
-            state.running = None;
+            state.retire();
             return;
         }
         wait = limit - idle;
@@ -525,8 +560,8 @@ mod tests {
     }
 
     /// A stand-in for R that speaks the protocol and logs `pid cwd first-argument`
-    /// for each start. Some topics misbehave. A one-shot lookup (`--args`)
-    /// prints `one-shot`.
+    /// for each start, and its pid when it ends by itself. Some topics misbehave.
+    /// A one-shot lookup (`--args`) prints `one-shot`.
     fn fake_r(dir: &Path) -> HelpRuntime {
         let log = dir.join("starts").display().to_string();
         let body = format!(
@@ -546,7 +581,8 @@ while IFS= read -r line; do
     noisy*) printf 'noise \001E 1\n\001H x\n\377\376\n' ;;
   esac
   printf '\n\001H %s\n%s\n\n  two lines \n\001E %s\n' $n "$line" $n
-done"#
+done
+echo "$$" >> '{log}.ended'"#
         );
         HelpRuntime::trusted(script(dir, &body))
     }
@@ -570,6 +606,20 @@ done"#
     fn ask(process: &HelpProcess, r: &HelpRuntime, topic: &str) -> Option<String> {
         let text = process.query(topic, Some("pkg"), r, LONG)?;
         Some(String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// The processes that ended without being killed.
+    fn ended(dir: &Path) -> Vec<libc::pid_t> {
+        let log = std::fs::read_to_string(dir.join("starts.ended")).unwrap_or_default();
+        log.lines().map(|line| line.parse().unwrap()).collect()
+    }
+
+    fn wait_until_gone(pid: libc::pid_t) {
+        let start = Instant::now();
+        while is_running(pid) {
+            assert!(start.elapsed() < LONG, "process {pid} must end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn answer(topic: &str) -> Option<String> {
@@ -669,7 +719,7 @@ done"#
             let expected = close.then(String::new);
             assert_eq!(lookup.join().unwrap(), expected);
             assert!(start.elapsed() < Duration::from_secs(5));
-            assert!(!is_running(starts(dir.path())[0].0));
+            wait_until_gone(starts(dir.path())[0].0);
             let after = ask(&process, &r, "mean");
             assert_eq!(
                 after,
@@ -680,6 +730,38 @@ done"#
                 }
             );
             assert_eq!(starts(dir.path()).len(), if close { 1 } else { 2 });
+        }
+    }
+
+    /// R removes its session directory only when it ends by itself. That must
+    /// also work while it is still starting, as at a library change right after
+    /// the server started.
+    #[test]
+    fn a_process_that_is_not_needed_ends_by_itself() {
+        for close in [false, true] {
+            for ready in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let r = fake_r(dir.path());
+                let process = HelpProcess::new();
+                process.prestart(&r);
+                if ready {
+                    assert_eq!(ask(&process, &r, "mean"), answer("mean"));
+                }
+                let start = Instant::now();
+                if close {
+                    process.close()
+                } else {
+                    process.stop()
+                }
+                assert!(start.elapsed() < Duration::from_millis(150));
+                while ended(dir.path()).is_empty() {
+                    assert!(start.elapsed() < LONG, "close: {close}, ready: {ready}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let pid = starts(dir.path())[0].0;
+                assert_eq!(ended(dir.path()), [pid]);
+                wait_until_gone(pid);
+            }
         }
     }
 
@@ -756,11 +838,8 @@ done"#
         let process = HelpProcess::with_idle_limit(Duration::from_millis(300));
         assert_eq!(ask(&process, &r, "mean"), answer("mean"));
         let first = starts(dir.path())[0].0;
-        let start = Instant::now();
-        while is_running(first) {
-            assert!(start.elapsed() < LONG, "an idle process must stop");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_until_gone(first);
+        assert_eq!(ended(dir.path()), [first]);
         assert_eq!(ask(&process, &r, "median"), answer("median"));
         assert_eq!(starts(dir.path()).len(), 2);
     }
