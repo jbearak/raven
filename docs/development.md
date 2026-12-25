@@ -1732,6 +1732,16 @@ The server handles one message at a time, so a request that waits for R holds up
 
 `budget_one_r_process_for_the_arguments_of_all_packages` counts R processes, and `typing_a_call_never_waits_for_r` checks that a slow R holds up neither the requests nor the state lock.
 
+### One R process renders help text
+
+`help/process.rs` keeps one R process for hover, signature help, and completion documentation. A topic takes 5 to 60 ms there, against 200 ms or more with an R process of its own. Its module doc holds the rules; the ones that cross files are:
+
+- `HelpCache` owns it. `HelpCache::get_or_fetch` asks it first and falls back to `get_help`, the one-shot lookup, whenever it can't answer. After a crash only the fallback is used for 60 seconds.
+- It is started by `HelpRuntime::command`, like the one-shot lookup, so trust, the working directory, and the startup files work the same. It is replaced when the R path, the trust, or a startup file (`.Rprofile`, `.Renviron`, `renv/activate.R`) changes, and stopped by `try_commit_library_routing` and when the workspace folders change.
+- `WorldState::prestart_help` starts it before it is needed: when the package library is committed with a document open, or when the first document opens. It holds about 90 MB and stops after 10 idle minutes; then the next lookup starts it again.
+- `shutdown` and the drop of `WorldState` close it. If the server is killed, R sees the end of its stdin and exits.
+- HTML help (`help/html.rs`) still starts R for each topic.
+
 ## Package-export databases (CI / R-free resolution)
 
 This subsystem lets Raven resolve package **export names** without an installed
@@ -2540,7 +2550,7 @@ change list through both strict folds.
 
   **R/-change revalidation closure.** In `did_change_watched_files`, when a file under `R/` changes, Raven computes the set of URIs to republish diagnostics for using **graph reachability and artifact booleans only** — no scope resolution, no `WorldState` read lock held across the walk. The closure (`extend_affected_for_load_all_revalidation`) seeds from three routes: (1) the `load_all()` **carriers** — open docs whose artifacts have `calls_dev_load_all == true` and that sit under the package root; (2) for each carrier, its forward `source()` descendants and backward `source()` ancestors; and (3) when the workspace `.Rprofile` itself attaches the sentinel, every open doc the `.Rprofile` prelude applies to, plus that doc's graph neighborhood. This respects the locking discipline that diagnostic computation must not hold the `WorldState` read lock across cross-file scope resolution (see `CLAUDE.md`).
 - **`package_namespace.rs`** — R package workspace detection (DESCRIPTION-based) and namespace model. Detects roxygen-managed packages by scanning for `#' @export` in `R/*.R` files.
-- **`help/`** — R help text and HTML rendering. `text` submodule provides Rd2txt for hover/completion; `html` submodule shells out to R's `tools::Rd2HTML` for the webview help panel. Results are cached via `HtmlHelpCache`.
+- **`help/`** — R help text and HTML rendering. `text` submodule provides Rd2txt for hover/completion; `html` submodule shells out to R's `tools::Rd2HTML` for the webview help panel. Results are cached via `HtmlHelpCache`. `process` submodule keeps one R process that renders text; see "One R process renders help text".
 - **`libpath_watcher.rs`** — Filesystem watcher for `.libPaths()` directories using the `notify` crate. Watches recursively, debounces events, diffs directory snapshots, and emits `LibpathEvent::Changed` with added/removed/touched package deltas.
 - **`qualified_resolve.rs`** — Resolves the RHS of `$` and `@` operators for go-to-definition. Collects member-assignment candidates from the defining file and cross-file scope contributors, validates via re-resolution, and tie-breaks by dependency-graph distance.
 - **`parameter_resolver.rs`** — Resolves function parameter info for completion suggestions. Extracts parameters from AST for user-defined functions; looks package functions up in `signature_cache.rs`. Never waits for R.

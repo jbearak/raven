@@ -43,6 +43,8 @@ When a hover resolves to a package export and R has a help topic for it, the fir
 
 If R hasn't rendered the help yet (a cold cache, a large package, or a name without a topic), the hover is shorter. It omits the bold link and shows the name or Raven's parsed signature with a `from {pkg}` attribution. The next hover on the same topic uses Raven's help cache and shows the full text and link.
 
+Raven keeps one R process running to render help, so a topic you haven't hovered before appears about as fast as one you have. The process takes about 90 MB, stops after 10 minutes without a new topic, and exits with the editor.
+
 Qualified calls such as `dplyr::filter` always get the bold link, even when R can't render the topic. The exception: if Raven holds a complete export set for the package and the member isn't in it, hover shows nothing. This is the same condition that raises [`namespace-member-not-found`](diagnostics.md#namespace-member-references-pkgmember). It never applies to `pkg:::name`, because internal names are real members, or when the package's metadata is incomplete or still loading.
 
 ## File location lines

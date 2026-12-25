@@ -41,7 +41,8 @@
 // 7. **R never reads Raven's stdin.** Every spawn gets a null stdin. In LSP
 //    mode stdin is the JSON-RPC stream; in `raven check` it may be a terminal
 //    or an open pipe. R reads stdin when it has no `-e` code, so an inherited
-//    stdin would block until the timeout or consume protocol bytes.
+//    stdin would block until the timeout or consume protocol bytes. The
+//    long-lived help process (`help::process`) has a private pipe instead.
 // 8. **Keep `-e` code within R's limit.** R's Unix launcher writes each space,
 //    newline, and tab as a three-byte escape, and R drops an `-e` argument
 //    longer than `R_E_ARG_LIMIT` encoded bytes with only a warning.

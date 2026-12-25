@@ -4,9 +4,12 @@
 //! - `html` — HTML rendering via R subprocess (`tools::Rd2HTML`).
 //! - `validate` — input validation for help topic names.
 //! - `runtime` — which R a lookup runs and how workspace trust starts it.
+//! - `process` — the long-lived R that renders text; `text` falls back to one R
+//!   per topic. HTML always runs one R per topic.
 
 mod cache;
 mod html;
+mod process;
 mod rewrite;
 mod runtime;
 mod sanitize;
