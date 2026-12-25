@@ -1,43 +1,34 @@
 /**
- * Tag canvas/panel "background" rects in a sanitized httpgd SVG with
- * `class="raven-bg"` so the plot viewer's "Apply VS Code theme" overlay
- * can hide them without a hand-maintained colour allowlist.
+ * Tag the background rects of a sanitized httpgd SVG, so the plot viewer's
+ * "Apply VS Code theme" overlay can hide them and let the editor background
+ * show through:
  *
- * A <rect> is tagged when EITHER:
+ *   - `raven-bg`: hide the rect.
+ *   - `raven-bg-fill`: hide its fill and keep its outline. This is a rect
+ *     filled with the page color: the box of base R's `legend()`, or a white
+ *     bar.
  *
- *   1. It is the first <rect> direct child of <svg> — httpgd's outer
- *      canvas always sits in that slot, regardless of fill.
+ * Every other rect is data (bars, tiles, `rect()`), and hiding data is the
+ * worse mistake. When in doubt, a rect is kept.
  *
- *   2. It is a <rect> direct child of a <g> AND has neither
- *      `stroke-linejoin` nor `stroke-linecap` attributes. ggplot2's
- *      element_rect (used for `panel.background`, `plot.background`,
- *      etc.) and httpgd's inner canvas rect render with no linejoin/
- *      linecap (their grid defaults match httpgd's defaults). Data
- *      rects (geom_rect / geom_bar / geom_col / geom_tile) ALWAYS
- *      carry both attributes because GeomRect's defaults
- *      (`linejoin = "mitre"`, `lineend = "butt"`) differ from
- *      httpgd's "round" / "round" defaults and are therefore emitted.
+ * The rules look at structure, not at a list of colors, which would miss
+ * every theme that isn't on it and hide data that is:
  *
- * This was verified empirically by capturing real httpgd output for
- * ggplot's `theme_gray()` scatter and bar charts (see the
- * `tests/fixtures/httpgd/ggplot-*.svg` snapshots): the inner-canvas
- * rect arrives as `stroke="#FFFFFF" fill="#FFFFFF"` (stroke matches
- * fill, not "none"), and the panel.bg rect lives alongside data bars
- * in the same `<g>`. A "stroke=none AND only-rect-in-g" rule misses
- * both. Filtering by linejoin/linecap presence catches them and
- * rejects the bars correctly.
+ *   1. The first `<rect>` child of the `<svg>` is httpgd's page.
+ *   2. ggplot2 draws data rects with mitred joins and butt ends, and
+ *      backgrounds with R's round ones. httpgd writes a join or an end only
+ *      when it isn't round, so a rect that has one is data.
+ *   3. Of the others, a rect that covers its whole clip region is a
+ *      background: a plot, panel or facet strip background, a panel border.
+ *   4. The rest are legend boxes and keys in ggplot2, but data in base R and
+ *      lattice, which draw bars with round joins. A ggplot2 plot is told
+ *      apart by its filled `plot.background`, which covers the page.
+ *   5. httpgd 3 writes no join for a rect without an outline, so there rule
+ *      2 can't tell a ggplot2 bar from a legend key. A key is drawn outside
+ *      the panels, and has the color of one of the backgrounds found so far.
  *
- * The previous mechanism was a CSS `rect[fill="#FFFFFF" i], rect[fill=
- * "#EBEBEB" i]` allowlist — brittle: every non-default ggplot theme
- * (`theme_dark()` = grey50, user-customized themes) needed a new entry,
- * and a legitimate `geom_rect()` annotation that happened to land on
- * an allowlisted colour would silently vanish. Tagging by structure
- * generalizes across themes and is colour-agnostic.
- *
- * Determinism: this function is a pure transform of the SVG text, so
- * the fetch effect's cache (keyed by `(sessionId, plotId, width, height)`)
- * can store the post-tag bytes alongside any other tagged output for
- * the same input.
+ * A rect is judged by its own attributes, its parents, the clip regions and
+ * the other rects that rule 2 leaves over, never by the shapes around it.
  */
 export function tag_background_rects(svgText: string): string {
     if (!svgText) return svgText;
@@ -55,18 +46,9 @@ export function tag_background_rects(svgText: string): string {
     const svg = container.querySelector('svg');
     if (!svg) return svgText;
 
-    // `querySelectorAll` returns a static NodeList and handles
-    // namespaced (SVG) elements consistently across browsers — safer
-    // than `getElementsByTagName` for descendant-of-SVG queries.
-    const rects = svg.querySelectorAll('rect');
-    for (const rect of rects) {
-        if (is_background_rect(rect)) {
-            // classList.add() is idempotent, handles whitespace
-            // normalization, and works uniformly on SVG and HTML
-            // elements.
-            rect.classList.add('raven-bg');
-        }
-    }
+    const page_rect = [...svg.children].find(e => e.localName === 'rect');
+    page_rect?.classList.add('raven-bg');
+    tag_rects_in_groups(svg, page_rect ? painted(page_rect, 'fill') : null);
 
     // Serialize the SVG element directly, not the wrapping <div>.
     // Reading `container.innerHTML` would re-serialize the SVG inside
@@ -76,39 +58,80 @@ export function tag_background_rects(svgText: string): string {
     return svg.outerHTML;
 }
 
-function is_background_rect(rect: Element): boolean {
-    const parent = rect.parentElement;
-    if (!parent) return false;
+type Box = { x: number; y: number; right: number; bottom: number };
 
-    if (parent.localName === 'svg') {
-        // Rule 1: tag the first <rect> direct child of <svg> regardless
-        // of fill — httpgd's outer canvas is always there. A subsequent
-        // <rect> direct child of <svg> (rare in practice) is treated
-        // as content and left alone.
-        return first_rect_child(parent) === rect;
+function tag_rects_in_groups(svg: Element, page_color: string | null): void {
+    const [, , width, height] = (svg.getAttribute('viewBox') ?? '').split(/[\s,]+/).map(Number);
+    const page: Box = { x: 0, y: 0, right: width, bottom: height };
+    const clips = new Map<string, Box | null>();
+    for (const clip of svg.querySelectorAll('clipPath')) {
+        const shape = clip.children.length === 1 ? clip.children[0] : null;
+        clips.set(`url(#${clip.id})`, shape?.localName === 'rect' ? box_of(shape) : null);
     }
 
-    if (parent.localName === 'g') {
-        // Rule 2: ggplot2 backgrounds (element_rect) and httpgd's
-        // inner canvas render WITHOUT `stroke-linejoin` / `stroke-
-        // linecap` attributes — their R-side defaults match httpgd's
-        // SVG defaults, so the attributes aren't emitted. Data rects
-        // (GeomRect / GeomBar / GeomCol / GeomTile) ALWAYS carry both
-        // attributes because GeomRect defaults to `linejoin = "mitre"`
-        // / `lineend = "butt"`, which differ from httpgd's defaults
-        // and get emitted explicitly. The presence test cleanly
-        // separates them.
-        if (rect.hasAttribute('stroke-linejoin')) return false;
-        if (rect.hasAttribute('stroke-linecap')) return false;
-        return true;
+    const undecided: { rect: Element; clip: Box }[] = [];
+    const background_colors = new Set([page_color]);
+    let is_ggplot = false;
+    for (const rect of svg.querySelectorAll('rect')) {
+        if (rect.parentElement?.localName !== 'g') continue;
+        if (own_or_group(rect, 'stroke-linejoin') !== null) continue;
+        if (own_or_group(rect, 'stroke-linecap') !== null) continue;
+        const box = box_of(rect);
+        const clip = clips.get(rect.closest('[clip-path]')?.getAttribute('clip-path') ?? '');
+        if (box && clip && !covers(box, clip)) {
+            undecided.push({ rect, clip });
+            continue;
+        }
+        // Without a readable box and clip region (httpgd always writes
+        // them), rule 2 decides alone.
+        rect.classList.add('raven-bg');
+        const fill = painted(rect, 'fill');
+        if (fill) background_colors.add(fill);
+        if (fill && box && covers(box, page)) is_ggplot = true;
     }
 
-    return false;
+    for (const { rect, clip } of undecided) {
+        const fill = painted(rect, 'fill');
+        const stroke = painted(rect, 'stroke');
+        // httpgd 3 leaves out all line properties when there is no outline.
+        const join_is_known = stroke !== null || own_or_group(rect, 'stroke-width') !== null;
+        const is_background = is_ggplot && join_is_known
+            || stroke === null && covers(clip, page) && background_colors.has(fill)
+            || stroke === page_color && fill === page_color;
+        if (is_background) {
+            rect.classList.add('raven-bg');
+        } else if (fill !== null && fill === page_color && stroke !== null) {
+            rect.classList.add('raven-bg-fill');
+        }
+    }
 }
 
-function first_rect_child(parent: Element): Element | null {
-    for (let n = parent.firstElementChild; n !== null; n = n.nextElementSibling) {
-        if (n.localName === 'rect') return n;
-    }
-    return null;
+/** An attribute of the shape, or of the group in which httpgd 3 puts shapes of the same style. */
+function own_or_group(shape: Element, name: string): string | null {
+    return shape.getAttribute(name) ?? shape.parentElement?.getAttribute(name) ?? null;
+}
+
+/**
+ * The color a shape is painted with, or null for none. httpgd leaves out the
+ * defaults: no fill, and a black outline.
+ */
+function painted(shape: Element, property: 'fill' | 'stroke'): string | null {
+    const color = own_or_group(shape, property) ?? (property === 'fill' ? 'none' : '#000000');
+    return color === 'none' ? null : color;
+}
+
+function box_of(rect: Element): Box | null {
+    const [x, y, width, height] = ['x', 'y', 'width', 'height'].map(name => {
+        const value = rect.getAttribute(name);
+        return value ? Number(value) : NaN;
+    });
+    const box = { x, y, right: x + width, bottom: y + height };
+    return Object.values(box).every(Number.isFinite) ? box : null;
+}
+
+/** Whether `outer` covers `inner`, up to rounding (httpgd writes two decimals). */
+function covers(outer: Box, inner: Box): boolean {
+    const slack = 0.1;
+    return outer.x <= inner.x + slack && outer.y <= inner.y + slack
+        && outer.right >= inner.right - slack && outer.bottom >= inner.bottom - slack;
 }
