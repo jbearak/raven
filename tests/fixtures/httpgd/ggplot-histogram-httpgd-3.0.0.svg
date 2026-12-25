@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="httpgd" width="480" height="360" viewBox="0 0 480 360">
+<defs>
+<style type='text/css'><![CDATA[
+.httpgd line,.httpgd polyline,.httpgd polygon,.httpgd path,.httpgd rect,.httpgd circle{fill:none;stroke:#000000;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:10}
+.httpgd text{white-space:pre}
+.httpgd .iw>*{stroke-width:inherit}
+.httpgd .is>*{stroke:inherit}
+.httpgd .iso>*{stroke-opacity:inherit}
+.httpgd .id>*{stroke-dasharray:inherit}
+.httpgd .ic>*{stroke-linecap:inherit}
+.httpgd .ij>*{stroke-linejoin:inherit}
+.httpgd .im>*{stroke-miterlimit:inherit}
+.httpgd .if>*{fill:inherit}
+.httpgd .ifo>*{fill-opacity:inherit}
+.httpgd .ir>*{fill-rule:inherit}
+]]></style>
+<clipPath id="c0"><rect x="0" y="0" width="480" height="360"/></clipPath>
+<clipPath id="c1"><rect x="35.71" y="5.48" width="438.81" height="322.79"/></clipPath>
+</defs>
+<rect width="480" height="360" style="stroke: none;fill: #FFFFFF;"/>
+<g clip-path="url(#c0)">
+<rect x="0" y="0" width="480" height="360" style="stroke-width: 1.07;stroke: #FFFFFF;fill: #FFFFFF;"/>
+</g><g clip-path="url(#c1)">
+<rect x="35.71" y="5.48" width="438.81" height="322.79" style="stroke: none;fill: #EBEBEB;"/>
+<g class="iw is ic" style="stroke-width: .53;stroke: #FFFFFF;stroke-linecap: butt;">
+<polyline points="35.71,272.84 474.52,272.84"/>
+<polyline points="35.71,191.33 474.52,191.33"/>
+<polyline points="35.71,109.81 474.52,109.81"/>
+<polyline points="35.71,28.3 474.52,28.3"/>
+<polyline points="90.16,328.27 90.16,5.48"/>
+<polyline points="194.77,328.27 194.77,5.48"/>
+<polyline points="299.37,328.27 299.37,5.48"/>
+<polyline points="403.97,328.27 403.97,5.48"/>
+</g>
+<g class="iw is ic" style="stroke-width: 1.07;stroke: #FFFFFF;stroke-linecap: butt;">
+<polyline points="35.71,313.59 474.52,313.59"/>
+<polyline points="35.71,232.08 474.52,232.08"/>
+<polyline points="35.71,150.57 474.52,150.57"/>
+<polyline points="35.71,69.06 474.52,69.06"/>
+<polyline points="37.86,328.27 37.86,5.48"/>
+<polyline points="142.46,328.27 142.46,5.48"/>
+<polyline points="247.07,328.27 247.07,5.48"/>
+<polyline points="351.67,328.27 351.67,5.48"/>
+<polyline points="456.27,328.27 456.27,5.48"/>
+</g>
+<g class="iw ic ij if" style="stroke-width: 1.07;stroke-linecap: butt;stroke-linejoin: miter;fill: #FFFFFF;">
+<rect x="55.65" y="280.99" width="39.89" height="32.6"/>
+<rect x="95.55" y="215.78" width="39.89" height="97.81"/>
+<rect x="135.44" y="215.78" width="39.89" height="97.81"/>
+<rect x="175.33" y="215.78" width="39.89" height="97.81"/>
+<rect x="215.22" y="85.36" width="39.89" height="228.23"/>
+<rect x="255.11" y="85.36" width="39.89" height="228.23"/>
+<rect x="295.01" y="183.18" width="39.89" height="130.42"/>
+<rect x="334.9" y="20.15" width="39.89" height="293.44"/>
+<rect x="374.79" y="280.99" width="39.89" height="32.6"/>
+<rect x="414.68" y="248.38" width="39.89" height="65.21"/>
+</g>
+</g><g clip-path="url(#c0)">
+<text xml:space="preserve" x="30.78" y="316.75" text-anchor="end" style="font-family: Helvetica, sans-serif;font-size: 8.8px;fill: #4D4D4D;" textLength="12.23px" lengthAdjust="spacingAndGlyphs">0.0</text>
+<text xml:space="preserve" x="30.78" y="235.24" text-anchor="end" style="font-family: Helvetica, sans-serif;font-size: 8.8px;fill: #4D4D4D;" textLength="12.23px" lengthAdjust="spacingAndGlyphs">2.5</text>
+<text xml:space="preserve" x="30.78" y="153.72" text-anchor="end" style="font-family: Helvetica, sans-serif;font-size: 8.8px;fill: #4D4D4D;" textLength="12.23px" lengthAdjust="spacingAndGlyphs">5.0</text>
+<text xml:space="preserve" x="30.78" y="72.21" text-anchor="end" style="font-family: Helvetica, sans-serif;font-size: 8.8px;fill: #4D4D4D;" textLength="12.23px" lengthAdjust="spacingAndGlyphs">7.5</text>
+<g class="iw is ic" style="stroke-width: 1.07;stroke: #333333;stroke-linecap: butt;">
+<polyline points="32.97,313.59 35.71,313.59"/>
+<polyline points="32.97,232.08 35.71,232.08"/>
+<polyline points="32.97,150.57 35.71,150.57"/>
+<polyline points="32.97,69.06 35.71,69.06"/>
+<polyline points="37.86,331.01 37.86,328.27"/>
+<polyline points="142.46,331.01 142.46,328.27"/>
+<polyline points="247.07,331.01 247.07,328.27"/>
+<polyline points="351.67,331.01 351.67,328.27"/>
+<polyline points="456.27,331.01 456.27,328.27"/>
+</g>
+<text xml:space="preserve" x="37.86" y="339.5" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 8.8px;fill: #4D4D4D;" textLength="7.83px" lengthAdjust="spacingAndGlyphs">-2</text>
+<text xml:space="preserve" x="142.46" y="339.5" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 8.8px;fill: #4D4D4D;" textLength="4.9px" lengthAdjust="spacingAndGlyphs">0</text>
+<text xml:space="preserve" x="247.07" y="339.5" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 8.8px;fill: #4D4D4D;" textLength="4.9px" lengthAdjust="spacingAndGlyphs">2</text>
+<text xml:space="preserve" x="351.67" y="339.5" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 8.8px;fill: #4D4D4D;" textLength="4.9px" lengthAdjust="spacingAndGlyphs">4</text>
+<text xml:space="preserve" x="456.27" y="339.5" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 8.8px;fill: #4D4D4D;" textLength="4.9px" lengthAdjust="spacingAndGlyphs">6</text>
+<text xml:space="preserve" x="255.11" y="352.09" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 11px;" textLength="5.5px" lengthAdjust="spacingAndGlyphs">y</text>
+<text xml:space="preserve" transform="translate(13.37,166.87) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 11px;" textLength="26.91px" lengthAdjust="spacingAndGlyphs">count</text>
+</g>
+</svg>

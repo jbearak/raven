@@ -839,6 +839,11 @@
         stroke: none !important;
     }
 
+    /* A rect in the page color: a legend box, or a white bar. */
+    .plot-host.apply-vscode-theme :global(svg.httpgd rect.raven-bg-fill) {
+        fill: none !important;
+    }
+
     /* httpgd leaves a property out of a shape that has the default value,
      * and sends the defaults in a `<style>` that `sanitize_svg` removes.
      * They are repeated here. Without them SVG's own defaults apply: black
