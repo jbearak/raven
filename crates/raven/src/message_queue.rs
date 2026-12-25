@@ -54,8 +54,9 @@ use tower_lsp::{ClientSocket, Server};
 
 use crate::backend::CURRENT_LSP_REQUEST_ID;
 
-/// Approximate bytes of messages the queue holds before the reader waits.
-const HELD_BYTES_LIMIT: usize = 256 * 1024 * 1024;
+/// Approximate bytes of messages the queue holds before the reader waits. Room
+/// for several hundred restored files of 100 KB, which few R files reach.
+const HELD_BYTES_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Bytes charged for a message on top of its JSON params.
 const MESSAGE_OVERHEAD: usize = 1024;

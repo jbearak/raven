@@ -249,6 +249,7 @@ impl Session {
         while !self.queue.0.messages.lock().unwrap().is_empty()
             || self.state.running.load(Ordering::SeqCst) != 0
         {
+            assert!(!self.handlers.is_finished(), "a handler panicked");
             settle().await;
         }
     }
@@ -315,10 +316,11 @@ async fn a_live_request_keeps_its_place_and_a_cancelled_one_does_not_split_edits
     session.send(open(A, 1, "."));
     settle().await; // now running, held at the gate
     session.send(prepend(A, 2, "a"));
-    let live = session.send(hover(1, A));
     session.send(prepend(A, 3, "b"));
-    let dropped = session.send(hover("two", A));
+    let live = session.send(hover(1, A));
     session.send(prepend(A, 4, "c"));
+    let dropped = session.send(hover("two", A));
+    session.send(prepend(A, 5, "d"));
     session.send(cancel(json!("two")));
 
     // Answered at once, although the first message has not finished.
@@ -327,8 +329,8 @@ async fn a_live_request_keeps_its_place_and_a_cancelled_one_does_not_split_edits
     assert_eq!(dropped.id(), &Id::from("two"));
 
     session.finish().await;
-    assert_eq!(hovered(&reply(live).await), "Some(2) a.");
-    assert_eq!(session.state.documents()[0].1, "cba.");
+    assert_eq!(hovered(&reply(live).await), "Some(3) ba.");
+    assert_eq!(session.state.documents()[0].1, "dcba.");
     let expected = ["open", "change", "hover 1", "change"];
     let log = session.state.log();
     assert_eq!(log.len(), expected.len(), "{log:?}");
@@ -814,17 +816,24 @@ struct Step {
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-    let step = (
-        0..40_u8,
-        0..3_usize,
-        any::<[prop::sample::Index; 4]>(),
-        0..4_u8,
-    )
-        .prop_map(|(action, document, picks, released)| Step {
-            action,
-            document,
-            picks,
-            released,
+    // Most steps go to one document and let no handler finish, so that long
+    // backlogs of neighbouring edits build up. Now and then the server catches up.
+    let document = (0..6_usize).prop_map(|pick| pick.saturating_sub(3));
+    let released = (0..20_u8).prop_map(|pick| match pick {
+        0..=13 => 0,
+        14..=17 => 1,
+        18 => 3,
+        _ => 30,
+    });
+    let picks = any::<[prop::sample::Index; 4]>();
+    let step =
+        (0..40_u8, document, picks, released).prop_map(|(action, document, picks, released)| {
+            Step {
+                action,
+                document,
+                picks,
+                released,
+            }
         });
     prop::collection::vec(step, 1..50)
 }
