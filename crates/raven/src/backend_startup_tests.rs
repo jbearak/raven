@@ -17,9 +17,12 @@ use_imports <- function() {
 zz_missing
 ";
 
+/// Every publish so far: the document and its messages.
+type Published = Arc<std::sync::Mutex<Vec<(Url, BTreeSet<String>)>>>;
+
 struct Startup {
     service: tower_lsp::LspService<Backend>,
-    published: Arc<std::sync::Mutex<Vec<(Url, BTreeSet<String>)>>>,
+    published: Published,
     root: tempfile::TempDir,
 }
 
@@ -39,7 +42,7 @@ impl Startup {
             write(&root.path().join("work"), name, text);
         }
         let (service, socket) = tower_lsp::LspService::new(Backend::new);
-        let published = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let published = Published::default();
         let (mut requests, mut responses) = socket.split();
         let log = Arc::clone(&published);
         tokio::spawn(async move {
@@ -267,6 +270,38 @@ async fn imports_are_not_reported_before_the_package_seed_is_in() {
         .workspace_scan_complete = true;
     startup.publish_now(&uri).await;
 
+    scan.release();
+    startup
+        .settles_on_only(&uri, "zz_missing is not defined")
+        .await;
+}
+
+/// Some editors push settings right after startup. A setting that needs a new
+/// scan supersedes the startup scan, which must not take the package seed with
+/// it: without one, every import stays unknown for the whole session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_push_that_supersedes_the_scan_keeps_the_package_seed() {
+    let startup = Startup::new(PACKAGE).await;
+    let scan = {
+        let state = startup.backend().state.read().await;
+        state
+            .workspace_scan_pre_commit_test_pause
+            .arm(Url::parse(WORKSPACE_SCAN_PRE_COMMIT_PAUSE_URI).unwrap())
+    };
+    startup.backend().initialized(InitializedParams {}).await;
+    tokio::time::timeout(BOUND, scan.wait_arrived())
+        .await
+        .expect("the startup scan is under way");
+    startup
+        .backend()
+        .did_change_configuration(DidChangeConfigurationParams {
+            settings: serde_json::json!({
+                "packages": { "watchLibraryPaths": false },
+                "crossFile": { "maxChainDepth": 19, "revalidationDebounceMs": 0 }
+            }),
+        })
+        .await;
+    let uri = startup.open("R/a.R").await;
     scan.release();
     startup
         .settles_on_only(&uri, "zz_missing is not defined")

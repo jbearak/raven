@@ -7217,6 +7217,22 @@ async fn complete_startup_without_workspace_scan(
     root: Option<std::path::PathBuf>,
     exclusions: crate::config_file::CompiledWorkspaceExclusions,
 ) {
+    install_startup_package_inputs(handles, root, exclusions, true).await;
+}
+
+/// Install the package inputs from disk, without a workspace scan of this
+/// task's own, and republish the open documents.
+///
+/// `no_scan_is_coming` also ends the wait for the workspace scan. It is false
+/// when a newer scan superseded this task's: that scan ends its own wait, but
+/// the configuration change behind it installs a package seed only for the
+/// settings that need one, so this task still installs the first.
+async fn install_startup_package_inputs(
+    handles: &PackageSeedTaskHandles,
+    root: Option<std::path::PathBuf>,
+    exclusions: crate::config_file::CompiledWorkspaceExclusions,
+    no_scan_is_coming: bool,
+) {
     let package_seed = if let Some(root) = root.as_ref() {
         Some(
             PrecomputedPackageSeed::compute_from_state(&handles.state, root, &exclusions, true)
@@ -7227,7 +7243,9 @@ async fn complete_startup_without_workspace_scan(
     };
 
     let has_root = root.is_some();
-    handles.state.write().await.workspace_scan_complete = true;
+    if no_scan_is_coming {
+        handles.state.write().await.workspace_scan_complete = true;
+    }
     let (seeded_root, mut installed) = if let (Some(root), Some(seed)) = (root, package_seed) {
         let installed =
             install_package_seed_with_retry(handles, root.clone(), exclusions, true, Some(seed))
@@ -7319,9 +7337,9 @@ async fn complete_startup_without_workspace_scan(
 /// Every load normally ends sooner. The scan task is finite, an unresponsive R
 /// ends the library wait at its 30-second routing deadline, and each R call has
 /// its own timeout. The allowance covers a first library build that lost its
-/// commit race plus a complete second one, and backs up the paths that hand a
-/// load to another owner: a package seed that keeps losing to edits, or a
-/// configuration change that supersedes the startup scan.
+/// commit race plus a complete second one, and backs up the paths that leave a
+/// load to another owner or to nobody: a package seed that keeps losing to
+/// edits, or a scan that fails.
 const STARTUP_LOAD_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How often to look for a package seed that another owner installed.
@@ -19690,6 +19708,31 @@ impl LanguageServer for Backend {
                     }
                     WorkspaceScanRunOutcome::Superseded => {
                         log::debug!("Background workspace scan superseded by a newer scan");
+                        let (root, exclusions, seeded) = {
+                            let state = state_clone.read().await;
+                            (
+                                state
+                                    .workspace_folders
+                                    .first()
+                                    .and_then(|uri| uri.to_file_path().ok()),
+                                state.workspace_exclusions.clone(),
+                                state.package_seed_is_installed(),
+                            )
+                        };
+                        if !seeded {
+                            install_startup_package_inputs(
+                                &PackageSeedTaskHandles {
+                                    state: state_clone.clone(),
+                                    client: client_clone.clone(),
+                                    traversal_truncation: traversal_truncation.clone(),
+                                    routing_tasks: scan_routing_tasks.clone(),
+                                },
+                                root,
+                                exclusions,
+                                false,
+                            )
+                            .await;
+                        }
                     }
                     WorkspaceScanRunOutcome::RetryExhausted => {
                         log::warn!(
