@@ -69,12 +69,14 @@ suite('plot viewer substrate — inline SVG (not <img>)', () => {
         );
     });
 
-    test('PlotViewerPanel HTML does not list blob: or data: in img-src', async function () {
+    test('PlotViewerPanel HTML does not list blob: or httpgd in img-src', async function () {
         // Cross-link with csp.test.ts but tied specifically to the
         // substrate change. CSP narrowing IS the contract that pins
         // the substrate: if a future change re-introduces blob: or
-        // data:, it's probably because someone reverted to <img> for
-        // the post-quit fallback, and the toggle would silently break.
+        // httpgd's address, it's probably because someone reverted to
+        // <img> for the plots or the post-quit fallback, and the toggle
+        // would silently break. (`data:` is there for the PNGs embedded
+        // in a plot's SVG.)
         this.timeout(15000);
         const ext = vscode.extensions.getExtension('jbearak.raven-r')!;
         await ext.activate();
@@ -97,7 +99,7 @@ suite('plot viewer substrate — inline SVG (not <img>)', () => {
                     return h.includes('Content-Security-Policy') ? h : null;
                 }, 5000);
                 assert.doesNotMatch(html, /img-src[^;]*\bblob:/, 'no blob: in img-src');
-                assert.doesNotMatch(html, /img-src[^;]*\bdata:/, 'no data: in img-src');
+                assert.doesNotMatch(html, /img-src[^;]*(127\.0\.0\.1|localhost|\[::1\])/, 'no httpgd address in img-src');
                 // The initial-render seed should be present.
                 assert.match(
                     html,
