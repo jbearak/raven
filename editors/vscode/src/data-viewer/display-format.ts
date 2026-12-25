@@ -177,7 +177,8 @@ export type NumberFormatOptions = {
     alignPad: boolean;
 };
 
-/** Format a finite number for display. */
+/** Format a finite number for display. Find in grid decides most numbers
+ *  without this (`find-number.ts`), so a change here needs one there. */
 export function formatNumber(x: number, o: NumberFormatOptions): string {
     if (!o.formatOn) return formatFullPrecision(x);
     const spec = o.spec;
@@ -284,7 +285,8 @@ export type FormattedTimestamp = {
  * Format an instant (`ms` since epoch plus `us` ∈ [0, 999]) in `zone`
  * with `digits` (0, 3 or 6) fixed fractional-second digits. Years print
  * as R does (`formatRYear`): astronomical numbering, so `Intl`'s BC era
- * year `y` becomes `1 − y`.
+ * year `y` becomes `1 − y`. Find in grid searches this layout without
+ * building it (`find-time.ts`), so a change here needs one there.
  */
 export function formatTimestamp(ms: number, us: number, zone: string, digits: number): FormattedTimestamp {
     const f = timestampFormatter(zone);
@@ -422,16 +424,18 @@ export type CellFormatOptions = {
 };
 
 const parsedSpecs = new Map<string, NumberFormatSpec | undefined>();
-function specFor(col: ColumnSchema | undefined): NumberFormatSpec | undefined {
+/** The recognized source format a column displays through while Format is
+ *  on, if any (doubles only). */
+export function sourceFormat(col: ColumnSchema | undefined): NumberFormatSpec | undefined {
     const fmt = col?.format;
-    if (!fmt) return undefined;
+    if (!fmt || !col.arrowType.startsWith('Float')) return undefined;
     if (!parsedSpecs.has(fmt)) parsedSpecs.set(fmt, parseDisplayFormat(fmt));
     return parsedSpecs.get(fmt);
 }
 
 /** Whether the column displays through a recognized source format. */
 export function usesSourceFormat(col: ColumnSchema): boolean {
-    return col.arrowType.startsWith('Float') && specFor(col) !== undefined;
+    return sourceFormat(col) !== undefined;
 }
 
 /** Inverse of the wire encoders, with Labels / Format applied. */
@@ -489,7 +493,7 @@ export function formatCell(
             formatOn: o.formatOn,
             digits: o.digits,
             isInteger: col?.isInteger ?? Number.isInteger(cell),
-            spec: col?.arrowType.startsWith('Float') ? specFor(col) : undefined,
+            spec: sourceFormat(col),
             alignPad: false,
         };
         const copyText = formatNumber(cell, opts);
