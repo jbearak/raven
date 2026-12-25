@@ -1621,9 +1621,48 @@ Raven prefers static parsing for package exports and uses R subprocesses selecti
 
 Key ideas:
 - Parse `NAMESPACE` exports when available (fast)
-- Detect `exportPattern()` and only then fall back to an R subprocess for accurate expansion
+- Detect `exportPattern()` and expand it from the package's own metadata files, or an R subprocess when those can't settle it (next section)
 - If R is unavailable, fall back to `INDEX` parsing (best-effort)
 - When merging `Depends` with meta-package `attached_packages`, keep a companion `HashSet` for dedupe; repeated `Vec::contains()` checks make recursive export expansion quadratic.
+
+### R's metadata files, and answers only R can give
+
+Starting R costs 0.15 s or more, and loading a package such as `raster` costs
+seconds and 500 MB. `r_metadata.rs` therefore reads what R would read:
+
+| Question | Source | When R is still asked |
+|---|---|---|
+| Datasets | `Meta/data.rds` | the file is missing or unreadable |
+| Exports of `exportPattern()` packages | `Meta/nsInfo.rds`, `R/<pkg>.rdx`, `R/sysdata.rdx` | loading may create names: an `.onLoad` hook, registered native routines, S4 metadata |
+| Exports of base, methods, tools, tcltk | the same files plus the embedded base table | the table was made from another R minor version |
+| Objects in `R/sysdata.rda` | the tags of its top-level pairlist | xz, ASCII or damaged files |
+
+A reader answers "ask R" for anything it doesn't fully understand, never
+"nothing there". `r_serialize.rs` parses the serialization format, with limits
+for hostile files in its module doc. `r_answer_cache.rs` keeps R's export answers
+on disk, stamped with the package's own files so that a reinstall makes them
+stale; its module doc covers sharing between processes and workspace trust.
+`PackageLibrary::query_exports` and `query_datasets` tie the three together.
+
+Check the readers against R after changing them, or when a new R version is out.
+This asks R about every installed package:
+
+```bash
+RAVEN_R_PARITY_ALL=1 cargo test -p raven --features test-support --lib \
+  readers_agree_with_r -- --nocapture
+```
+
+Without the variable the same test runs with the suite and compares R's own
+packages and every dataset index. Test builds don't use the user's cache unless
+`RAVEN_CACHE_DIR` is set.
+
+The decompressors are `flate2` (gzip, on `miniz_oxide`) and `bzip2` (on
+`libbz2-rs-sys`), both pure Rust and maintained. gzip is what R writes when it
+installs a package; bzip2 is `usethis::use_data()`'s default, and 12 of 16 CRAN
+packages surveyed use it for `sysdata.rda`. Two of the 16 use xz, which isn't
+worth a third dependency: R takes 0.2 s for each.
+
+### Library paths and renv
 
 Library-path discovery keeps renv activation and diagnostic provenance in one
 bounded R subprocess. For an explicit workspace containing

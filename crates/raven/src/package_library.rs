@@ -507,6 +507,56 @@ fn dedup_preserving_order(names: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// What [`PackageLibrary::query_exports`] found out.
+struct ExportAnswers {
+    exports: HashMap<String, Vec<String>>,
+    /// The packages only R could answer for, when the call to it failed.
+    failed: Option<(Vec<String>, anyhow::Error)>,
+}
+
+/// What is known about a package's exports before asking R.
+enum KnownExports {
+    Listed(Vec<String>),
+    /// Only R knows. The question is there when its answer may be remembered.
+    AskR(Option<crate::r_answer_cache::ExportsQuestion>),
+}
+
+/// Settle an installed package's exports from its files or a remembered answer.
+/// Blocking.
+fn known_exports(
+    name: &str,
+    pkg_dir: &Path,
+    r_path: &Path,
+    cache: Option<&crate::r_answer_cache::AnswerCache>,
+) -> KnownExports {
+    use crate::r_metadata::Completeness;
+
+    match crate::r_metadata::installed_exports(name, pkg_dir) {
+        Some((exports, Completeness::Complete)) => return KnownExports::Listed(exports),
+        // R's own packages: the embedded table was recorded after loading them.
+        Some((mut exports, Completeness::MayMissLoadTimeNames)) => {
+            if let Some(recorded) =
+                crate::package_db::embedded_base::exports_matching_installed(name, pkg_dir)
+            {
+                exports.extend(recorded.iter().map(|export| export.to_string()));
+                return KnownExports::Listed(exports);
+            }
+        }
+        None => {}
+    }
+    let Some(cache) = cache else {
+        return KnownExports::AskR(None);
+    };
+    let question = crate::r_answer_cache::ExportsQuestion::new(name, pkg_dir, r_path);
+    match question
+        .as_ref()
+        .and_then(|question| question.remembered_answer(cache))
+    {
+        Some(exports) => KnownExports::Listed(exports),
+        None => KnownExports::AskR(question),
+    }
+}
+
 /// Result of parsing a package's NAMESPACE and DESCRIPTION files statically.
 ///
 /// This struct separates explicit exports (from `export()` and `S3method()` directives)
@@ -598,6 +648,10 @@ struct RenvOutsideActiveOverlay {
 pub struct PackageLibrary {
     /// Library paths (from R or configuration)
     lib_paths: Vec<PathBuf>,
+    /// `lib_paths` includes every directory R itself searches, so a package in
+    /// none of them is one R can't load either. Set only by
+    /// [`Self::initialize`], from R's own report.
+    absence_is_conclusive: bool,
     /// Cached package information (lazy-loaded).
     ///
     /// Readers load immutable snapshots without taking a read lock. Writers
@@ -689,6 +743,7 @@ impl PackageLibrary {
     pub fn new_empty() -> Self {
         Self {
             lib_paths: Vec::new(),
+            absence_is_conclusive: false,
             packages: ArcSwap::from_pointee(HashMap::new()),
             packages_write: Mutex::new(()),
             combined_entries: ArcSwap::from_pointee(HashMap::new()),
@@ -719,6 +774,7 @@ impl PackageLibrary {
     pub fn with_subprocess(r_subprocess: Option<RSubprocess>) -> Self {
         Self {
             lib_paths: Vec::new(),
+            absence_is_conclusive: false,
             packages: ArcSwap::from_pointee(HashMap::new()),
             packages_write: Mutex::new(()),
             combined_entries: ArcSwap::from_pointee(HashMap::new()),
@@ -830,6 +886,7 @@ impl PackageLibrary {
     pub(crate) fn fork_cache_snapshot(&self, _lease: &PackageLibraryRoutingLease<'_>) -> Self {
         Self {
             lib_paths: self.lib_paths.clone(),
+            absence_is_conclusive: self.absence_is_conclusive,
             packages: ArcSwap::new(self.packages.load_full()),
             packages_write: Mutex::new(()),
             combined_entries: ArcSwap::new(self.combined_entries.load_full()),
@@ -1882,16 +1939,13 @@ impl PackageLibrary {
             pattern_packages.len()
         );
 
-        // Issue #429: one batched dataset enumeration call for all packages
-        // that have a `data/` dir (both static and pattern paths below use it).
-        // Each R spawn is 75-350ms, so we batch once up front.
+        // Issue #429: enumerate datasets once for all packages that have a
+        // `data/` dir (both static and pattern paths below use it). A
+        // `data/`-bearing static package is only absence-authoritative when it
+        // has an entry here (a binary `data/Rdata.rdb` exposes no object names
+        // to the static parse); otherwise it stays `Partial`.
         let mut datasets_map: HashMap<String, Vec<crate::r_subprocess::DataObject>> =
             HashMap::new();
-        // Whether the batched R dataset enumeration ran successfully this round.
-        // A `data/`-bearing static package is only absence-authoritative when its
-        // datasets were enumerated (a binary `data/Rdata.rdb` exposes no object
-        // names to the static parse); otherwise it stays `Partial`.
-        let mut datasets_batch_ok = false;
         if let Some(ref r_subprocess) = self.r_subprocess {
             // Collect names of packages with a data/ dir from both categories.
             let mut data_pkgs: Vec<String> = Vec::new();
@@ -1907,25 +1961,7 @@ impl PackageLibrary {
                     data_pkgs.push(pkg_name.clone());
                 }
             }
-            if !data_pkgs.is_empty() {
-                match r_subprocess.get_multiple_package_datasets(&data_pkgs).await {
-                    Ok(map) => {
-                        log::trace!(
-                            "Batched dataset enumeration returned {} entries for {} packages",
-                            map.values().map(|v| v.len()).sum::<usize>(),
-                            map.len()
-                        );
-                        datasets_map = map;
-                        datasets_batch_ok = true;
-                    }
-                    Err(e) => {
-                        log::trace!(
-                            "Batched dataset() enumeration failed: {} (static fallback for all)",
-                            e
-                        );
-                    }
-                }
-            }
+            datasets_map = self.query_datasets(r_subprocess, data_pkgs).await;
         }
 
         // Step 1: Load static packages immediately (no R subprocess needed).
@@ -1938,14 +1974,15 @@ impl PackageLibrary {
                 package_info_from_dir(name.clone(), &pkg_dir, exports, parse_result.depends).await;
             // `static_packages` holds only non-`exportPattern` packages, so the
             // statically-parsed EXPORT set is exhaustive. But if the package
-            // ships a `data/` dir whose datasets were not enumerated via R, its
+            // ships a `data/` dir whose datasets were not enumerated, its
             // dataset names are unknown to the static parse, so it must not be
             // absence-authoritative — stay `Partial` (datasets are positive-only).
-            info.exports_completeness = if pkg_dir.join("data").is_dir() && !datasets_batch_ok {
-                MemberCompleteness::Partial
-            } else {
-                MemberCompleteness::Complete
-            };
+            info.exports_completeness =
+                if pkg_dir.join("data").is_dir() && !datasets_map.contains_key(&name) {
+                    MemberCompleteness::Partial
+                } else {
+                    MemberCompleteness::Complete
+                };
 
             // Apply dataset enumeration if available for this package.
             apply_enumeration_from(&mut datasets_map, &name, &pkg_dir, &mut info);
@@ -1961,108 +1998,85 @@ impl PackageLibrary {
         }
         self.insert_packages_under_lease(static_infos, lease);
 
-        // Step 2: Batch R subprocess call only for pattern packages
+        // Step 2: pattern packages, from their metadata files or one R call
         if !pattern_packages.is_empty() {
             if let Some(ref r_subprocess) = self.r_subprocess {
-                log::trace!(
-                    "Batching R subprocess call for {} pattern packages",
-                    pattern_packages.len()
-                );
-
-                match r_subprocess
-                    .get_multiple_package_exports(&pattern_packages)
-                    .await
-                {
-                    Ok(exports_map) => {
-                        // Populate the per-package cache with the R subprocess results
-                        let mut pattern_infos = Vec::with_capacity(exports_map.len());
-                        for (pkg_name, exports) in exports_map {
-                            let exports_set: HashSet<String> = exports.into_iter().collect();
-                            // Depends and datasets come from the on-disk dir: the
-                            // batched R export result carries neither. Datasets
-                            // live under `data/`, not in `getNamespaceExports()`.
-                            let info = match self.find_package_directory(&pkg_name) {
-                                Some(pkg_dir) => {
-                                    let depends =
-                                        parse_description_depends(&pkg_dir.join("DESCRIPTION"))
-                                            .unwrap_or_default();
-                                    let mut i = package_info_from_dir(
-                                        pkg_name.clone(),
-                                        &pkg_dir,
-                                        exports_set,
-                                        depends,
-                                    )
-                                    .await;
-                                    // Exports came from R's getNamespaceExports —
-                                    // an exhaustive enumeration.
-                                    i.exports_completeness = MemberCompleteness::Complete;
-                                    // Apply dataset enumeration if available.
-                                    apply_enumeration_from(
-                                        &mut datasets_map,
-                                        &pkg_name,
-                                        &pkg_dir,
-                                        &mut i,
-                                    );
-                                    i
-                                }
-                                None => {
-                                    // No on-disk directory for this package. When R
-                                    // also returned no exports (the tryCatch swallowed
-                                    // the asNamespace error and produced an empty
-                                    // list), caching an empty PackageInfo would shadow
-                                    // any Tier 2/3 provider result via the cache-first
-                                    // check in get_package. So on an empty set, consult
-                                    // the ordered fallback providers first; only fall
-                                    // back to the (empty) R-derived set if none knows it.
-                                    let from_provider = if exports_set.is_empty() {
-                                        self.resolve_from_providers(&pkg_name)
-                                    } else {
-                                        None
-                                    };
-                                    from_provider.unwrap_or_else(|| {
-                                        let mut i = PackageInfo::with_details(
-                                            pkg_name.clone(),
-                                            exports_set,
-                                            Vec::new(),
-                                            Vec::new(),
-                                        );
-                                        // A non-empty R `getNamespaceExports()`
-                                        // result is authoritative → Complete; an
-                                        // empty one is a swallowed error and stays
-                                        // Unknown (never absence-authoritative).
-                                        if !i.exports.is_empty() {
-                                            i.exports_completeness = MemberCompleteness::Complete;
-                                        }
-                                        i
-                                    })
-                                }
-                            };
-                            log::trace!(
-                                "Cached {} exports + {} datasets for pattern package '{}' from R",
-                                info.exports.len(),
-                                info.lazy_data.len(),
-                                pkg_name
-                            );
-                            pattern_infos.push(info);
+                let answers = self.query_exports(r_subprocess, &pattern_packages).await;
+                // Populate the per-package cache with the results
+                let mut pattern_infos = Vec::with_capacity(answers.exports.len());
+                for (pkg_name, exports) in answers.exports {
+                    let exports_set: HashSet<String> = exports.into_iter().collect();
+                    // Depends and datasets come from the on-disk dir: the
+                    // batched R export result carries neither. Datasets
+                    // live under `data/`, not in `getNamespaceExports()`.
+                    let info = match self.find_package_directory(&pkg_name) {
+                        Some(pkg_dir) => {
+                            let depends = parse_description_depends(&pkg_dir.join("DESCRIPTION"))
+                                .unwrap_or_default();
+                            let mut i = package_info_from_dir(
+                                pkg_name.clone(),
+                                &pkg_dir,
+                                exports_set,
+                                depends,
+                            )
+                            .await;
+                            // Exhaustive, whether it came from the package's
+                            // files or from R's getNamespaceExports.
+                            i.exports_completeness = MemberCompleteness::Complete;
+                            // Apply dataset enumeration if available.
+                            apply_enumeration_from(&mut datasets_map, &pkg_name, &pkg_dir, &mut i);
+                            i
                         }
-                        self.insert_packages_under_lease(pattern_infos, lease);
-                    }
-                    Err(e) => {
-                        log::trace!(
-                            "Batch R call failed: {}, falling back to INDEX for pattern packages",
-                            e
-                        );
-
-                        // Fall back to INDEX + explicit exports for pattern
-                        // packages, preserving any dataset enumeration already
-                        // fetched into `datasets_map` (issue #429).
-                        self.prefetch_pattern_packages_via_index(
-                            &pattern_packages,
-                            &mut datasets_map,
-                            lease,
-                        )
+                        None => {
+                            // No on-disk directory for this package. When R
+                            // also returned no exports (the tryCatch swallowed
+                            // the asNamespace error and produced an empty
+                            // list), caching an empty PackageInfo would shadow
+                            // any Tier 2/3 provider result via the cache-first
+                            // check in get_package. So on an empty set, consult
+                            // the ordered fallback providers first; only fall
+                            // back to the (empty) R-derived set if none knows it.
+                            let from_provider = if exports_set.is_empty() {
+                                self.resolve_from_providers(&pkg_name)
+                            } else {
+                                None
+                            };
+                            from_provider.unwrap_or_else(|| {
+                                let mut i = PackageInfo::with_details(
+                                    pkg_name.clone(),
+                                    exports_set,
+                                    Vec::new(),
+                                    Vec::new(),
+                                );
+                                // A non-empty R `getNamespaceExports()`
+                                // result is authoritative → Complete; an
+                                // empty one is a swallowed error and stays
+                                // Unknown (never absence-authoritative).
+                                if !i.exports.is_empty() {
+                                    i.exports_completeness = MemberCompleteness::Complete;
+                                }
+                                i
+                            })
+                        }
+                    };
+                    log::trace!(
+                        "Cached {} exports + {} datasets for pattern package '{}' from R",
+                        info.exports.len(),
+                        info.lazy_data.len(),
+                        pkg_name
+                    );
+                    pattern_infos.push(info);
+                }
+                self.insert_packages_under_lease(pattern_infos, lease);
+                if let Some((unanswered, error)) = answers.failed {
+                    log::trace!(
+                        "Batch R call failed: {error}, falling back to INDEX for pattern packages"
+                    );
+                    // Fall back to INDEX + explicit exports for the packages R
+                    // was asked about, preserving any dataset enumeration already
+                    // in `datasets_map` (issue #429).
+                    self.prefetch_pattern_packages_via_index(&unanswered, &mut datasets_map, lease)
                         .await;
-                    }
                 }
             } else {
                 // No R subprocess - use INDEX fallback for pattern packages
@@ -2079,6 +2093,146 @@ impl PackageLibrary {
                 .await;
             }
         }
+    }
+
+    /// The exports of packages whose `NAMESPACE` doesn't list them all.
+    ///
+    /// R is asked only about packages whose files can't settle it
+    /// ([`crate::r_metadata`]) and whose answer isn't remembered from before
+    /// ([`crate::r_answer_cache`]). A package in none of R's library directories
+    /// gets the empty list R would return for it.
+    async fn query_exports(
+        &self,
+        r_subprocess: &RSubprocess,
+        packages: &[String],
+    ) -> ExportAnswers {
+        let located: Vec<(String, Option<PathBuf>)> = packages
+            .iter()
+            .map(|name| (name.clone(), self.find_package_directory(name)))
+            .collect();
+        let absence_is_conclusive = self.absence_is_conclusive;
+        let cache = r_subprocess.answer_cache();
+        let looked_up = {
+            let cache = cache.clone();
+            let r_path = r_subprocess.r_path().clone();
+            tokio::task::spawn_blocking(move || {
+                located
+                    .into_iter()
+                    .map(|(name, pkg_dir)| {
+                        let known = match pkg_dir {
+                            Some(dir) => known_exports(&name, &dir, &r_path, cache.as_ref()),
+                            None if absence_is_conclusive => KnownExports::Listed(Vec::new()),
+                            None => KnownExports::AskR(None),
+                        };
+                        (name, known)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_else(|error| {
+                log::error!("Reading package metadata failed: {error}");
+                packages
+                    .iter()
+                    .map(|name| (name.clone(), KnownExports::AskR(None)))
+                    .collect()
+            })
+        };
+
+        let mut answers = ExportAnswers {
+            exports: HashMap::new(),
+            failed: None,
+        };
+        let mut ask_r = Vec::new();
+        let mut questions = Vec::new();
+        for (name, known) in looked_up {
+            match known {
+                KnownExports::Listed(exports) => {
+                    answers.exports.insert(name, exports);
+                }
+                KnownExports::AskR(question) => {
+                    questions.extend(question.map(|question| (name.clone(), question)));
+                    ask_r.push(name);
+                }
+            }
+        }
+        if ask_r.is_empty() {
+            return answers;
+        }
+        log::trace!("Asking R for the exports of {} packages", ask_r.len());
+        match r_subprocess.load_packages_for_exports(&ask_r).await {
+            Ok(loaded) => {
+                if let Some(cache) = cache {
+                    let settled: Vec<_> = questions
+                        .into_iter()
+                        .filter_map(|(name, question)| {
+                            let package = loaded.get(&name)?;
+                            Some((question, package.path.clone()?, package.exports.clone()))
+                        })
+                        .collect();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for (question, path, exports) in settled {
+                            question.remember(&cache, &path, &exports);
+                        }
+                    })
+                    .await;
+                }
+                answers.exports.extend(
+                    loaded
+                        .into_iter()
+                        .map(|(name, package)| (name, package.exports)),
+                );
+            }
+            Err(error) => answers.failed = Some((ask_r, error)),
+        }
+        answers
+    }
+
+    /// The datasets of installed packages, from each package's own index
+    /// ([`crate::r_metadata::dataset_items`]) or else from R. A package that
+    /// neither could answer for has no entry.
+    async fn query_datasets(
+        &self,
+        r_subprocess: &RSubprocess,
+        packages: Vec<String>,
+    ) -> HashMap<String, Vec<crate::r_subprocess::DataObject>> {
+        if packages.is_empty() {
+            return HashMap::new();
+        }
+        let located: Vec<(String, Option<PathBuf>)> = packages
+            .iter()
+            .map(|name| (name.clone(), self.find_package_directory(name)))
+            .collect();
+        let mut datasets: HashMap<_, _> = tokio::task::spawn_blocking(move || {
+            located
+                .into_iter()
+                .filter_map(|(name, pkg_dir)| {
+                    let items = crate::r_metadata::dataset_items(&pkg_dir?)?;
+                    let objects = items
+                        .iter()
+                        .filter_map(|item| crate::r_subprocess::parse_data_item(item))
+                        .collect();
+                    Some((name, objects))
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_else(|error| {
+            log::error!("Reading dataset indexes failed: {error}");
+            HashMap::new()
+        });
+        let ask_r: Vec<String> = packages
+            .into_iter()
+            .filter(|name| !datasets.contains_key(name))
+            .collect();
+        if !ask_r.is_empty() {
+            match r_subprocess.get_multiple_package_datasets(&ask_r).await {
+                Ok(answered) => datasets.extend(answered),
+                Err(error) => {
+                    log::trace!("data() enumeration failed: {error} (static fallback)");
+                }
+            }
+        }
+        datasets
     }
 
     /// Add additional library paths (deduplicating)
@@ -2394,6 +2548,7 @@ impl PackageLibrary {
     /// discovered from R or configuration.
     pub fn set_lib_paths(&mut self, paths: Vec<PathBuf>) {
         self.lib_paths = paths;
+        self.absence_is_conclusive = false;
     }
 
     /// Set the base packages
@@ -2547,6 +2702,7 @@ impl PackageLibrary {
         if self.lib_paths.is_empty() {
             let discovery = self.get_lib_paths_with_fallback().await?;
             self.lib_paths = discovery.active;
+            self.absence_is_conclusive = discovery.searched_by_vanilla_r;
             self.renv_outside_active_overlay = discovery
                 .renv_transition
                 .and_then(|transition| {
@@ -2671,53 +2827,43 @@ impl PackageLibrary {
         // export set is the INDEX approximation (Partial) UNLESS R's
         // `getNamespaceExports()` enumerates them authoritatively in Step 4.
         let pattern_set: HashSet<String> = pattern_packages.iter().cloned().collect();
-        // Pattern packages for which R returned a non-empty authoritative export
+        // Pattern packages for which Step 4 found a non-empty authoritative export
         // set this run. Used in Step 5 to stamp `Complete` vs `Partial`.
         let mut r_resolved: HashSet<String> = HashSet::new();
 
         // Step 4: If R subprocess is available and we have pattern packages,
-        // try to get accurate exports for them
+        // try to get accurate exports for them, from their files or from R
         if !pattern_packages.is_empty()
             && let Some(ref r_subprocess) = self.r_subprocess
         {
-            log::trace!(
-                "Querying R for {} base packages with exportPattern",
-                pattern_packages.len()
-            );
-            match r_subprocess
-                .get_multiple_package_exports(&pattern_packages)
-                .await
-            {
-                Ok(exports_map) => {
-                    for (pkg_name, exports) in exports_map {
-                        // A non-empty R enumeration is authoritative; an empty
-                        // one (e.g. a swallowed asNamespace error) is not, so it
-                        // leaves the package on the Partial INDEX fallback.
-                        if !exports.is_empty() {
-                            r_resolved.insert(pkg_name.clone());
-                        }
-                        let is_attached_base = attached_base_packages.contains(&pkg_name);
-                        let pkg_exports = per_package_exports.entry(pkg_name).or_default();
-                        for export in exports {
-                            if is_attached_base {
-                                all_base_exports.insert(export.clone());
-                            }
-                            pkg_exports.insert(export);
-                        }
-                    }
+            let answers = self.query_exports(r_subprocess, &pattern_packages).await;
+            for (pkg_name, exports) in answers.exports {
+                // A non-empty enumeration is authoritative; an empty one
+                // (e.g. a swallowed asNamespace error) is not, so it leaves
+                // the package on the Partial INDEX fallback.
+                if !exports.is_empty() {
+                    r_resolved.insert(pkg_name.clone());
                 }
-                Err(e) => {
-                    if e.downcast_ref::<crate::r_subprocess::OuterDeadlineExpired>()
-                        .is_some()
-                    {
-                        return Err(e);
+                let is_attached_base = attached_base_packages.contains(&pkg_name);
+                let pkg_exports = per_package_exports.entry(pkg_name).or_default();
+                for export in exports {
+                    if is_attached_base {
+                        all_base_exports.insert(export.clone());
                     }
-                    log::trace!(
-                        "R batch query for base packages failed: {}, using INDEX fallback",
-                        e
-                    );
-                    // Continue with INDEX-based exports
+                    pkg_exports.insert(export);
                 }
+            }
+            if let Some((_, error)) = answers.failed {
+                if error
+                    .downcast_ref::<crate::r_subprocess::OuterDeadlineExpired>()
+                    .is_some()
+                {
+                    return Err(error);
+                }
+                log::trace!(
+                    "R batch query for base packages failed: {error}, using INDEX fallback"
+                );
+                // Continue with INDEX-based exports
             }
         }
 
@@ -2862,6 +3008,7 @@ impl PackageLibrary {
         Ok(crate::r_subprocess::LibraryPathDiscovery {
             active: fallback,
             renv_transition: None,
+            searched_by_vanilla_r: false,
         })
     }
     /// Get package info using tiered loading strategy
@@ -2964,24 +3111,17 @@ impl PackageLibrary {
                 );
 
                 if let Some(ref r_subprocess) = self.r_subprocess {
-                    match r_subprocess.get_package_exports(name).await {
-                        Ok(r_exports) => {
-                            log::trace!(
-                                "Got {} exports for package '{}' from R subprocess",
-                                r_exports.len(),
-                                name
-                            );
-                            (
-                                r_exports.into_iter().collect(),
-                                MemberCompleteness::Complete,
-                            )
+                    let mut answers = self.query_exports(r_subprocess, &[name.to_string()]).await;
+                    match answers.exports.remove(name) {
+                        // R reports a failed load as no exports.
+                        Some(exports) if !exports.is_empty() => {
+                            (exports.into_iter().collect(), MemberCompleteness::Complete)
                         }
-                        Err(e) => {
+                        _ => {
                             // Tier 3: R failed, fall back to INDEX + explicit exports
                             log::trace!(
-                                "R subprocess failed for package '{}': {}, using INDEX fallback",
-                                name,
-                                e
+                                "No export list for package '{name}': {:?}, using INDEX fallback",
+                                answers.failed
                             );
                             (
                                 self.load_with_index_fallback(&pkg_dir, &parse_result).await,
@@ -3018,29 +3158,20 @@ impl PackageLibrary {
             package_info_from_dir(name.to_string(), &pkg_dir, exports, parse_result.depends).await;
         info.exports_completeness = completeness;
 
-        // Issue #429: enumerate lazy-data objects via R when the package ships data/.
+        // Issue #429: enumerate lazy-data objects when the package ships data/.
         let data_dir = pkg_dir.join("data");
         let mut datasets_enumerated = false;
         if data_dir.is_dir()
             && let Some(ref r_subprocess) = self.r_subprocess
         {
-            let pkgs = vec![name.to_string()];
-            match r_subprocess.get_multiple_package_datasets(&pkgs).await {
-                Ok(mut map) => {
-                    apply_enumeration_from(&mut map, name, &pkg_dir, &mut info);
-                    datasets_enumerated = true;
-                }
-                Err(e) => {
-                    log::trace!(
-                        "data() enumeration failed for '{}': {} (static fallback)",
-                        name,
-                        e
-                    );
-                }
-            }
+            let mut map = self
+                .query_datasets(r_subprocess, vec![name.to_string()])
+                .await;
+            datasets_enumerated = map.contains_key(name);
+            apply_enumeration_from(&mut map, name, &pkg_dir, &mut info);
         }
         // A package that ships a `data/` directory whose datasets were NOT
-        // enumerated via R cannot be absence-authoritative: a binary
+        // enumerated cannot be absence-authoritative: a binary
         // `data/Rdata.rdb` without a `datalist` exposes no object names to the
         // static parse, so a real `pkg::dataset` would otherwise be wrongly
         // `Absent` (datasets are positive-only). Downgrade an otherwise-`Complete`
@@ -9949,6 +10080,158 @@ mod workspace_trust_tests {
         std::fs::write(root.path().join("renv").join("activate.R"), &write_marker).unwrap();
         std::fs::write(root.path().join(".Rprofile"), &write_marker).unwrap();
         (root, marker)
+    }
+
+    /// An R whose library holds the packages in `tests/fixtures/r_metadata`.
+    ///
+    /// The script logs every call. It knows its library path and what
+    /// `rvloads`, which creates an object while loading, exports.
+    #[cfg(unix)]
+    struct FixtureR {
+        dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl FixtureR {
+        fn new(packages: &[&str]) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let library = dir.path().join("library");
+            std::fs::create_dir(&library).unwrap();
+            for package in packages {
+                let (_keep, copy) = crate::r_metadata::tests::copy_of(package);
+                std::fs::rename(copy, library.join(package)).unwrap();
+            }
+            let script = format!(
+                r#"#!/bin/sh
+case "$*" in
+  --version) echo version >> '{dir}/calls'; echo 'R version 4.5.0' >&2 ;;
+  *MULTI_EXPORTS*) echo exports >> '{dir}/calls'
+    printf '__RAVEN_MULTI_EXPORTS__\n__PKG:rvloads__\nwritten\nmade_on_load\n'
+    printf '\n__RAVEN_PKG_PATH__:{dir}/library/rvloads\n__RAVEN_END__\n' ;;
+  *MULTI_DATASETS*) echo datasets >> '{dir}/calls'
+    printf '__RAVEN_MULTI_DATASETS__\n__RAVEN_END__\n' ;;
+  *libPaths*) echo libpaths >> '{dir}/calls'; echo '{dir}/library' ;;
+  *) echo other >> '{dir}/calls' ;;
+esac
+"#,
+                dir = dir.path().display()
+            );
+            let r = dir.path().join("R");
+            std::fs::write(&r, script).unwrap();
+            std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self { dir }
+        }
+
+        /// A package library as `raven check` or the server builds it at startup.
+        async fn library(&self, trust: WorkspaceTrust) -> PackageLibrary {
+            let r = Some(self.dir.path().join("R"));
+            let root = Some(self.dir.path().to_path_buf());
+            build_library_inner(r, &[], root, trust).await.unwrap().0
+        }
+
+        /// The questions R was asked since the last call.
+        fn calls(&self) -> Vec<String> {
+            let log = self.dir.path().join("calls");
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_file(log);
+            text.lines().map(str::to_owned).collect()
+        }
+    }
+
+    #[cfg(unix)]
+    fn names(packages: &[&str]) -> Vec<String> {
+        packages.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// The guard for this whole mechanism: R starts only for its version and its
+    /// library paths when the installed files hold every answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r_is_not_started_for_what_installed_files_say() {
+        let r = FixtureR::new(&["rvplain"]);
+        let library = r.library(WorkspaceTrust::Trusted).await;
+        library
+            .prefetch_packages(&names(&["rvplain", "rvabsent"]))
+            .await;
+
+        let package = library.get_cached_package("rvplain").await.unwrap();
+        assert_eq!(package.exports_completeness, MemberCompleteness::Complete);
+        for export in ["listed", "matched", "%op%", ".shown1", "internal_object"] {
+            assert!(package.exports.contains(export), "{export}");
+        }
+        assert!(!package.exports.contains(".hidden"));
+        let mut datasets = package.lazy_data.clone();
+        datasets.sort();
+        assert_eq!(datasets, ["first", "second", "single"]);
+        assert_eq!(package.data_aliases["pair"].len(), 2);
+
+        // A package that isn't installed exports nothing, as R would say.
+        assert!(!library.package_exists("rvabsent"));
+        let absent = library.get_cached_package("rvabsent").await.unwrap();
+        assert!(absent.exports.is_empty());
+        assert_eq!(r.calls(), ["version", "libpaths"]);
+
+        // The one-package path, used for hover and `pkg::`.
+        let library = r.library(WorkspaceTrust::Trusted).await;
+        let same = library.get_package("rvplain").await.unwrap();
+        assert_eq!(same.exports, package.exports);
+        assert_eq!(same.data_aliases["pair"].len(), 2);
+        assert_eq!(same.exports_completeness, MemberCompleteness::Complete);
+        assert_eq!(r.calls(), ["version", "libpaths"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r_is_asked_once_for_exports_that_loading_creates() {
+        let r = FixtureR::new(&["rvloads"]);
+        let _cache = crate::r_answer_cache::tests::TestCacheDir::set(&r.dir.path().join("cache"));
+        let asked = ["version", "libpaths", "exports"];
+        for (expected_calls, why) in [
+            (&asked[..], "the first run"),
+            (&asked[..2], "a later run"),
+            (&asked[..2], "and the next"),
+        ] {
+            let library = r.library(WorkspaceTrust::Trusted).await;
+            library.prefetch_packages(&names(&["rvloads"])).await;
+            let package = library.get_cached_package("rvloads").await.unwrap();
+            assert!(package.exports.contains("made_on_load"), "{why}");
+            assert_eq!(package.exports_completeness, MemberCompleteness::Complete);
+            assert_eq!(r.calls(), expected_calls, "{why}");
+        }
+        // Reinstalled: a new build time in DESCRIPTION.
+        let description = r.dir.path().join("library/rvloads/DESCRIPTION");
+        let text = std::fs::read_to_string(&description).unwrap();
+        std::fs::write(&description, format!("{text}Built: later\n")).unwrap();
+        let library = r.library(WorkspaceTrust::Trusted).await;
+        library.get_package("rvloads").await.unwrap();
+        assert_eq!(r.calls(), asked);
+    }
+
+    /// A restricted workspace neither writes the shared cache nor believes it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restricted_workspace_does_not_touch_remembered_answers() {
+        let r = FixtureR::new(&["rvplain", "rvloads"]);
+        let cache = r.dir.path().join("cache");
+        let _cache = crate::r_answer_cache::tests::TestCacheDir::set(&cache);
+        let asked = ["version", "libpaths", "exports"];
+
+        let library = r.library(WorkspaceTrust::Restricted).await;
+        library
+            .prefetch_packages(&names(&["rvplain", "rvloads"]))
+            .await;
+        assert_eq!(r.calls(), asked);
+        assert!(!cache.exists(), "a restricted workspace wrote an entry");
+
+        let library = r.library(WorkspaceTrust::Trusted).await;
+        library.prefetch_packages(&names(&["rvloads"])).await;
+        assert!(cache.exists());
+        r.calls();
+
+        let library = r.library(WorkspaceTrust::Restricted).await;
+        library.prefetch_packages(&names(&["rvloads"])).await;
+        assert_eq!(r.calls(), asked, "a restricted workspace used an entry");
     }
 
     #[cfg(unix)]

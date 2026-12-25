@@ -34,8 +34,11 @@
 //!   since both embedded and plain R can execute workspace code.
 //! - Help lookups run R with `--vanilla` in a fresh private directory, so the
 //!   workspace `.Rprofile` and `.Renviron` are not loaded (`help::HelpRuntime`).
-//! - The `R/sysdata.rda` fallback, which asks R to deserialize a workspace
+//! - The `R/sysdata.rda` fallback, which can ask R to deserialize a workspace
 //!   file, is skipped (`backend::sysdata_r_fallback_needed`).
+//!
+//! It also neither reads nor writes R's answers in the user's cache directory
+//! (`r_subprocess::RSubprocess::answer_cache`), which all workspaces share.
 //!
 //! Static analysis still parses the workspace, `.lintr`, `.Rprofile`, and
 //! `.raven/packages.json` without running them, but a restricted walk follows

@@ -907,7 +907,7 @@ Writing `pkg::member` or `pkg:::member` makes Raven load `pkg`'s metadata (expor
 
 Raven reports a missing member only when it holds a complete export list for the package. Completeness depends on the source:
 
-- **Complete**: a static NAMESPACE parse without `exportPattern()`, R's `getNamespaceExports()`, the committed package database, or the embedded base table. A missing name is conclusive, so the diagnostic fires.
+- **Complete**: a static NAMESPACE parse without `exportPattern()`, an `exportPattern()` package's installed files when they show that loading it adds nothing, R's `getNamespaceExports()`, the committed package database, or the embedded base table. A missing name is conclusive, so the diagnostic fires.
 - **Partial**: exports recovered only from the `INDEX` file, which lists documented topics rather than every export. No diagnostic, to avoid false positives.
 - **Unknown**: the package hasn't been loaded yet, or can't be resolved without R. No diagnostic. Raven never starts R to check a member, so the diagnostic appears only after background loading finishes and Raven rechecks, including in other open documents that use the same `pkg::`.
 
