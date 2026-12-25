@@ -19540,6 +19540,7 @@ impl LanguageServer for Backend {
             let mut state = self.state.write().await;
             state.retire_all_diagnostic_lifecycles();
             state.cancel_package_seed_retry();
+            state.signature_cache.close();
             let reconcile_wake = state.library_routing_reconcile_wake();
             let reconcile_wake_generation = state.library_routing_reconcile_wake_generation();
             let retired_watcher = state.drain_library_routing_tails_for_shutdown();

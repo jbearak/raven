@@ -86,6 +86,8 @@ struct Inner {
     singles: LruCache<String, SingleEntry>,
     queued_packages: Vec<String>,
     queued_functions: VecDeque<FunctionJob>,
+    /// Set by [`SignatureCache::close`]: no worker starts any more.
+    closed: bool,
     worker: Option<tokio::task::AbortHandle>,
 }
 
@@ -114,6 +116,18 @@ enum Work {
 }
 
 impl Inner {
+    /// Stop the worker, forget what it was asked for, and ignore what it still
+    /// delivers.
+    fn stop_reading(&mut self) {
+        self.generation += 1;
+        if let Some(worker) = self.worker.take() {
+            // Dropping the task kills its R process.
+            worker.abort();
+        }
+        self.queued_packages.clear();
+        self.queued_functions.clear();
+    }
+
     /// Take the next piece of work. Packages come first, because one run
     /// answers for all their functions.
     fn next_work(&mut self) -> Option<Work> {
@@ -168,6 +182,7 @@ impl SignatureCache {
                 singles: LruCache::new(cap),
                 queued_packages: Vec::new(),
                 queued_functions: VecDeque::new(),
+                closed: false,
                 worker: None,
             })),
         }
@@ -272,19 +287,21 @@ impl SignatureCache {
         packages: impl IntoIterator<Item = String>,
     ) {
         let mut inner = lock(&self.shared);
-        inner.generation += 1;
-        if let Some(worker) = inner.worker.take() {
-            // Dropping the task kills its R process.
-            worker.abort();
-        }
-        inner.queued_packages.clear();
-        inner.queued_functions.clear();
+        inner.stop_reading();
         inner.singles.clear();
         let held = std::mem::take(&mut inner.packages)
             .into_iter()
             .filter(|(_, entry)| !matches!(entry, PackageEntry::Failed(_)))
             .map(|(package, _)| package);
         self.enqueue_packages(&mut inner, library, held.chain(packages));
+    }
+
+    /// Stop the running R process and start no other: the server is shutting
+    /// down. The client can keep the process open for a while after that.
+    pub fn close(&self) {
+        let mut inner = lock(&self.shared);
+        inner.closed = true;
+        inner.stop_reading();
     }
 
     /// Queue every package that has no usable entry, default packages first.
@@ -328,6 +345,9 @@ impl SignatureCache {
     fn ensure_worker(&self, inner: &mut Inner, library: &PackageLibrary) -> bool {
         if inner.worker.as_ref().is_some_and(|w| !w.is_finished()) {
             return true;
+        }
+        if inner.closed {
+            return false;
         }
         let (Some(r), Ok(runtime)) = (
             library.r_subprocess(),
@@ -721,6 +741,22 @@ mod tests {
             log.lines().map(str::to_string).collect()
         }
 
+        fn first_pid(dir: &Path) -> libc::pid_t {
+            let runs = runs(dir);
+            runs[0].split(' ').next().unwrap().parse().unwrap()
+        }
+
+        async fn wait_until_gone(pid: libc::pid_t) {
+            for _ in 0..250 {
+                // SAFETY: signal 0 only checks whether the process exists.
+                if unsafe { libc::kill(pid, 0) } == -1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("the R process is still running");
+        }
+
         /// The point of the cache: many functions, one R process, and nobody
         /// waits for it.
         #[tokio::test]
@@ -822,12 +858,7 @@ mod tests {
             while runs(dir.path()).is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let pid: libc::pid_t = runs(dir.path())[0]
-                .split(' ')
-                .next()
-                .unwrap()
-                .parse()
-                .unwrap();
+            let pid = first_pid(dir.path());
 
             let new_dir = tempfile::tempdir().unwrap();
             let new = library(new_dir.path(), &["aa"], "*) ;;");
@@ -836,14 +867,28 @@ mod tests {
             // `aa` was in use, so it is read again without being asked for.
             assert_eq!(labels(&settle(&cache, &new, "aa", "f", false).await), ["x"]);
             assert_eq!(runs(new_dir.path()).len(), 1);
-            for _ in 0..100 {
-                // SAFETY: signal 0 only checks whether the process exists.
-                if unsafe { libc::kill(pid, 0) } == -1 {
-                    return;
-                }
+            wait_until_gone(pid).await;
+        }
+
+        /// After `shutdown` the client can take its time to close the pipe, and
+        /// no R may run on until then.
+        #[tokio::test]
+        async fn closing_stops_r_for_good() {
+            let dir = tempfile::tempdir().unwrap();
+            let library = library(dir.path(), &["aa", "bb"], "*) exec sleep 30 ;;");
+            let cache = SignatureCache::new(10);
+            cache.fetch(&library, ["aa".to_string()]);
+            while runs(dir.path()).is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            panic!("the old R process is still running");
+            let pid = first_pid(dir.path());
+            cache.close();
+            wait_until_gone(pid).await;
+            for _ in 0..3 {
+                let _ = cache.lookup(&library, "bb", "f", false);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(runs(dir.path()).len(), 1);
         }
 
         /// A restricted workspace reads arguments with the library's own R,
@@ -942,7 +987,8 @@ mod tests {
                          .onLoad <- function(...) {{\n\
                          cat(\"loading ravendemo\\n\")\n\
                          makeActiveBinding(\"live\", function() {{ file.create(\"{}\"); function(now) NULL }}, topenv())\n}}\n",
-                        forced.display()
+                        // R reads a backslash in a Windows path as an escape.
+                        forced.display().to_string().replace('\\', "/")
                     ),
                 ),
             ],

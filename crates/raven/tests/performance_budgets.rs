@@ -738,6 +738,78 @@ fn check_source_fanout(label: &str, budget_ms: u64, files: Vec<String>) -> Vec<S
     found.into_iter().map(|d| d.message).collect()
 }
 
+/// Completion and signature help used to start one R process per function, and
+/// one per keystroke for a function R could not find. However many functions
+/// are asked for, the arguments of all loaded packages now take one process.
+#[cfg(unix)]
+#[test]
+fn budget_one_r_process_for_the_arguments_of_all_packages() {
+    use raven::package_library::build_package_library_tier1_only;
+    use raven::signature_cache::{ArgumentLookup, SignatureCache};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    let packages: Vec<String> = (0..20).map(|i| format!("pkg{i}")).collect();
+    let mut answer = String::new();
+    for package in &packages {
+        std::fs::create_dir_all(lib.join(package)).unwrap();
+        let description = format!("Package: {package}\nVersion: 1.0\n");
+        std::fs::write(lib.join(package).join("DESCRIPTION"), description).unwrap();
+        answer.push_str(&format!("\u{1}P\t{package}\n"));
+        for function in 0..50 {
+            answer.push_str(&format!("\u{1}F\tf{function}\nx\t\n"));
+        }
+        answer.push_str(&format!("\u{1}E\t{package}\t\n"));
+    }
+    let (r, runs, answers) = (
+        dir.path().join("R"),
+        dir.path().join("runs"),
+        dir.path().join("answer"),
+    );
+    std::fs::write(&answers, answer).unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\necho run >> '{}'\ncat '{}'\n",
+        runs.display(),
+        answers.display()
+    );
+    std::fs::write(&r, script).unwrap();
+    std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let library = build_package_library_tier1_only(Some(r), &[lib], None, Default::default())
+            .await
+            .library;
+        let _ = std::fs::remove_file(&runs);
+        let cache = SignatureCache::new(500);
+        cache.fetch(&library, packages.iter().cloned());
+        let start = Instant::now();
+        for package in &packages {
+            for function in 0..51 {
+                // The last name doesn't exist: it must not start R either.
+                let name = format!("f{function}");
+                loop {
+                    match cache.lookup(&library, package, &name, false) {
+                        ArgumentLookup::Pending => {
+                            assert!(start.elapsed() < Duration::from_secs(30), "{package}");
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        ArgumentLookup::Found(_) => break assert!(function < 50, "{name}"),
+                        ArgumentLookup::Missing => break assert_eq!(function, 50, "{name}"),
+                    }
+                }
+            }
+        }
+    });
+    let runs = std::fs::read_to_string(&runs).unwrap();
+    assert_eq!(runs.lines().count(), 1, "R processes for 1,020 lookups");
+}
+
 #[test]
 fn budget_source_fanout_1500_missing() {
     let mut code: String = (0..1500)
@@ -4045,76 +4117,4 @@ fn budget_check_broken_handlers() {
         "{small:?} -> {large:?}"
     );
     assert_within_budget("check_broken_handlers", large, 5_000);
-}
-
-/// Completion and signature help used to start one R process per function, and
-/// one per keystroke for a function R could not find. However many functions
-/// are asked for, the arguments of all loaded packages now take one process.
-#[cfg(unix)]
-#[test]
-fn budget_one_r_process_for_the_arguments_of_all_packages() {
-    use raven::package_library::build_package_library_tier1_only;
-    use raven::signature_cache::{ArgumentLookup, SignatureCache};
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let lib = dir.path().join("lib");
-    let packages: Vec<String> = (0..20).map(|i| format!("pkg{i}")).collect();
-    let mut answer = String::new();
-    for package in &packages {
-        std::fs::create_dir_all(lib.join(package)).unwrap();
-        let description = format!("Package: {package}\nVersion: 1.0\n");
-        std::fs::write(lib.join(package).join("DESCRIPTION"), description).unwrap();
-        answer.push_str(&format!("\u{1}P\t{package}\n"));
-        for function in 0..50 {
-            answer.push_str(&format!("\u{1}F\tf{function}\nx\t\n"));
-        }
-        answer.push_str(&format!("\u{1}E\t{package}\t\n"));
-    }
-    let (r, runs, answers) = (
-        dir.path().join("R"),
-        dir.path().join("runs"),
-        dir.path().join("answer"),
-    );
-    std::fs::write(&answers, answer).unwrap();
-    let script = format!(
-        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\necho run >> '{}'\ncat '{}'\n",
-        runs.display(),
-        answers.display()
-    );
-    std::fs::write(&r, script).unwrap();
-    std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let library = build_package_library_tier1_only(Some(r), &[lib], None, Default::default())
-            .await
-            .library;
-        let _ = std::fs::remove_file(&runs);
-        let cache = SignatureCache::new(500);
-        cache.fetch(&library, packages.iter().cloned());
-        let start = Instant::now();
-        for package in &packages {
-            for function in 0..51 {
-                // The last name doesn't exist: it must not start R either.
-                let name = format!("f{function}");
-                loop {
-                    match cache.lookup(&library, package, &name, false) {
-                        ArgumentLookup::Pending => {
-                            assert!(start.elapsed() < Duration::from_secs(30), "{package}");
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                        ArgumentLookup::Found(_) => break assert!(function < 50, "{name}"),
-                        ArgumentLookup::Missing => break assert_eq!(function, 50, "{name}"),
-                    }
-                }
-            }
-        }
-    });
-    let runs = std::fs::read_to_string(&runs).unwrap();
-    assert_eq!(runs.lines().count(), 1, "R processes for 1,020 lookups");
 }
