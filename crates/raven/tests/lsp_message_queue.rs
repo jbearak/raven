@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Edits that [`Server::queue_slow_work`] sends.
+const QUEUED: i64 = 80;
+
 fn read_message(stdout: &mut BufReader<ChildStdout>) -> Option<Value> {
     let mut length = 0;
     loop {
@@ -35,6 +38,14 @@ struct Server {
     messages: Receiver<Value>,
     root: url::Url,
     _workspace: tempfile::TempDir,
+}
+
+/// A failed test must not leave its server running.
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Server {
@@ -120,12 +131,12 @@ impl Server {
     }
 
     /// Queue edits to a large file, each followed by a request that keeps it from
-    /// merging. This takes many seconds to work through.
+    /// merging, and wait for the first answer.
     fn queue_slow_work(&mut self) {
         let line = "f <- function(a, b) { if (a > b) list(a, b[[1]]) else g(a, b)$c }\n";
-        self.open("large.R", &line.repeat(4000));
+        self.open("large.R", &line.repeat(1000));
         let uri = self.uri("large.R");
-        for i in 0..80 {
+        for i in 0..QUEUED {
             let start = json!({"line": 0, "character": 0});
             let changes = json!([{"range": {"start": start, "end": start}, "text": "y;"}]);
             let document = json!({"uri": uri, "version": i + 2});
@@ -139,20 +150,22 @@ impl Server {
         self.response(100);
     }
 
-    fn assert_exits(mut self) {
-        // Well below the time the queued work takes.
-        let deadline = Instant::now() + Duration::from_secs(10);
+    /// The process ends by itself, and did not work through the queue first. This
+    /// counts answers, because how long one edit takes depends on the machine.
+    fn assert_abandons_queue(mut self) {
+        let deadline = Instant::now() + TIMEOUT;
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 break status;
             }
-            if Instant::now() > deadline {
-                self.child.kill().unwrap();
-                panic!("the server is still running");
-            }
+            assert!(Instant::now() < deadline, "the server is still running");
             std::thread::sleep(Duration::from_millis(20));
         };
         assert!(status.success(), "{status:?}");
+        // Ends when the reader thread sees the closed pipe.
+        let computed = self.messages.iter().filter(|m| m.get("result").is_some());
+        let computed = computed.count();
+        assert!(computed < QUEUED as usize / 2, "{computed} answers");
     }
 }
 
@@ -177,7 +190,7 @@ fn exit_ends_the_process_despite_queued_work_and_open_stdin() {
     let mut server = Server::start();
     server.queue_slow_work();
     server.send(&json!({"jsonrpc": "2.0", "method": "exit"}));
-    server.assert_exits();
+    server.assert_abandons_queue();
 }
 
 #[test]
@@ -185,5 +198,5 @@ fn a_disconnect_ends_the_process_despite_queued_work() {
     let mut server = Server::start();
     server.queue_slow_work();
     server.stdin = None;
-    server.assert_exits();
+    server.assert_abandons_queue();
 }
