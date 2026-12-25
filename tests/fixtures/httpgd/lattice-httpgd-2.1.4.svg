@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="httpgd" width="480.00" height="360.00" viewBox="0 0 480.00 360.00">
+<defs>
+  <style type='text/css'><![CDATA[
+    .httpgd line, .httpgd polyline, .httpgd polygon, .httpgd path, .httpgd rect, .httpgd circle {
+      fill: none;
+      stroke: #000000;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      stroke-miterlimit: 10.00;
+    }
+  ]]></style>
+<clipPath id="c0"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+<clipPath id="c1"><rect x="54.29" y="187.09" width="193.02" height="116.40"/></clipPath>
+<clipPath id="c2"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+<clipPath id="c3"><rect x="54.29" y="187.09" width="193.02" height="116.40"/></clipPath>
+<clipPath id="c4"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+<clipPath id="c5"><rect x="54.29" y="172.69" width="193.02" height="14.40"/></clipPath>
+<clipPath id="c6"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+<clipPath id="c7"><rect x="247.31" y="187.09" width="193.02" height="116.40"/></clipPath>
+<clipPath id="c8"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+<clipPath id="c9"><rect x="247.31" y="187.09" width="193.02" height="116.40"/></clipPath>
+<clipPath id="c10"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+<clipPath id="c11"><rect x="247.31" y="172.69" width="193.02" height="14.40"/></clipPath>
+<clipPath id="c12"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+<clipPath id="c13"><rect x="54.29" y="56.29" width="193.02" height="116.40"/></clipPath>
+<clipPath id="c14"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+<clipPath id="c15"><rect x="54.29" y="56.29" width="193.02" height="116.40"/></clipPath>
+<clipPath id="c16"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+<clipPath id="c17"><rect x="54.29" y="41.89" width="193.02" height="14.40"/></clipPath>
+<clipPath id="c18"><rect x="0.00" y="0.00" width="480.00" height="360.00"/></clipPath>
+</defs>
+<rect width="100%" height="100%" style="stroke: none;fill: #FFFFFF;"/>
+<g clip-path="url(#c0)">
+<rect x="0.00" y="0.00" width="480.00" height="360.00" style="stroke-width: 0.75;stroke: none;"/>
+<g><text x="247.31" y="342.00" text-anchor="middle" style="font-family: Arial;font-size: 12.00px;" textLength="12.00px" lengthAdjust="spacingAndGlyphs">wt</text></g>
+<g><text transform="translate(20.61,179.89) rotate(-90.00)" text-anchor="middle" style="font-family: Arial;font-size: 12.00px;" textLength="23.34px" lengthAdjust="spacingAndGlyphs">mpg</text></g>
+</g><g clip-path="url(#c2)">
+<line x1="54.29" y1="298.09" x2="48.62" y2="298.09" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="276.36" x2="48.62" y2="276.36" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="254.64" x2="48.62" y2="254.64" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="232.91" x2="48.62" y2="232.91" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="211.19" x2="48.62" y2="211.19" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="189.46" x2="48.62" y2="189.46" style="stroke-width: 0.75;"/>
+<g><text x="42.95" y="301.53" text-anchor="end" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">10</text></g>
+<g><text x="42.95" y="279.80" text-anchor="end" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">15</text></g>
+<g><text x="42.95" y="258.08" text-anchor="end" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">20</text></g>
+<g><text x="42.95" y="236.35" text-anchor="end" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">25</text></g>
+<g><text x="42.95" y="214.63" text-anchor="end" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">30</text></g>
+<g><text x="42.95" y="192.90" text-anchor="end" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">35</text></g>
+<line x1="87.22" y1="303.50" x2="87.22" y2="309.17" style="stroke-width: 0.75;"/>
+<line x1="130.52" y1="303.50" x2="130.52" y2="309.17" style="stroke-width: 0.75;"/>
+<line x1="173.81" y1="303.50" x2="173.81" y2="309.17" style="stroke-width: 0.75;"/>
+<line x1="217.10" y1="303.50" x2="217.10" y2="309.17" style="stroke-width: 0.75;"/>
+<g><text x="87.22" y="321.72" text-anchor="middle" style="font-family: Arial;font-size: 9.60px;" textLength="5.34px" lengthAdjust="spacingAndGlyphs">2</text></g>
+<g><text x="130.52" y="321.72" text-anchor="middle" style="font-family: Arial;font-size: 9.60px;" textLength="5.34px" lengthAdjust="spacingAndGlyphs">3</text></g>
+<g><text x="173.81" y="321.72" text-anchor="middle" style="font-family: Arial;font-size: 9.60px;" textLength="5.34px" lengthAdjust="spacingAndGlyphs">4</text></g>
+<g><text x="217.10" y="321.72" text-anchor="middle" style="font-family: Arial;font-size: 9.60px;" textLength="5.34px" lengthAdjust="spacingAndGlyphs">5</text></g>
+</g><g clip-path="url(#c3)">
+<circle cx="101.08" cy="242.47" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="138.74" cy="235.52" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="137.01" cy="242.47" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="95.88" cy="200.76" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="70.56" cy="209.45" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="80.08" cy="194.24" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="107.35" cy="248.12" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="84.41" cy="222.92" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="93.29" cy="228.57" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="66.14" cy="209.45" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="120.99" cy="248.55" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<line x1="54.29" y1="200.01" x2="236.89" y2="303.50" style="stroke-width: 0.75;stroke: #0072B2;"/>
+</g><g clip-path="url(#c4)">
+<rect x="54.29" y="187.09" width="193.02" height="116.40" style="stroke-width: 0.75;"/>
+</g><g clip-path="url(#c5)">
+<rect x="54.29" y="172.69" width="193.02" height="14.40" style="stroke-width: 0.75;stroke: #F2F2F2;fill: #F2F2F2;"/>
+<g><text x="147.46" y="184.20" style="font-family: Arial;font-size: 12.00px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">4</text></g>
+</g><g clip-path="url(#c6)">
+<rect x="54.29" y="172.69" width="193.02" height="14.40" style="stroke-width: 0.75;"/>
+</g><g clip-path="url(#c8)">
+<line x1="280.24" y1="303.50" x2="280.24" y2="309.17" style="stroke-width: 0.75;"/>
+<line x1="323.53" y1="303.50" x2="323.53" y2="309.17" style="stroke-width: 0.75;"/>
+<line x1="366.82" y1="303.50" x2="366.82" y2="309.17" style="stroke-width: 0.75;"/>
+<line x1="410.11" y1="303.50" x2="410.11" y2="309.17" style="stroke-width: 0.75;"/>
+<line x1="440.32" y1="298.09" x2="445.99" y2="298.09" style="stroke-width: 0.75;"/>
+<line x1="440.32" y1="276.36" x2="445.99" y2="276.36" style="stroke-width: 0.75;"/>
+<line x1="440.32" y1="254.64" x2="445.99" y2="254.64" style="stroke-width: 0.75;"/>
+<line x1="440.32" y1="232.91" x2="445.99" y2="232.91" style="stroke-width: 0.75;"/>
+<line x1="440.32" y1="211.19" x2="445.99" y2="211.19" style="stroke-width: 0.75;"/>
+<line x1="440.32" y1="189.46" x2="445.99" y2="189.46" style="stroke-width: 0.75;"/>
+</g><g clip-path="url(#c9)">
+<circle cx="307.08" cy="250.29" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="318.12" cy="250.29" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="332.84" cy="248.55" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="343.45" cy="262.89" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="342.58" cy="258.11" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="342.58" cy="264.20" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="313.57" cy="255.94" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<line x1="247.31" y1="233.07" x2="440.32" y2="286.93" style="stroke-width: 0.75;stroke: #0072B2;"/>
+</g><g clip-path="url(#c10)">
+<rect x="247.31" y="187.09" width="193.02" height="116.40" style="stroke-width: 0.75;"/>
+</g><g clip-path="url(#c11)">
+<rect x="247.31" y="172.69" width="193.02" height="14.40" style="stroke-width: 0.75;stroke: #F2F2F2;fill: #F2F2F2;"/>
+<g><text x="340.48" y="184.20" style="font-family: Arial;font-size: 12.00px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">6</text></g>
+</g><g clip-path="url(#c12)">
+<rect x="247.31" y="172.69" width="193.02" height="14.40" style="stroke-width: 0.75;"/>
+</g><g clip-path="url(#c14)">
+<line x1="87.22" y1="41.89" x2="87.22" y2="36.22" style="stroke-width: 0.75;"/>
+<line x1="130.52" y1="41.89" x2="130.52" y2="36.22" style="stroke-width: 0.75;"/>
+<line x1="173.81" y1="41.89" x2="173.81" y2="36.22" style="stroke-width: 0.75;"/>
+<line x1="217.10" y1="41.89" x2="217.10" y2="36.22" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="167.28" x2="48.62" y2="167.28" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="145.56" x2="48.62" y2="145.56" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="123.83" x2="48.62" y2="123.83" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="102.11" x2="48.62" y2="102.11" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="80.38" x2="48.62" y2="80.38" style="stroke-width: 0.75;"/>
+<line x1="54.29" y1="58.66" x2="48.62" y2="58.66" style="stroke-width: 0.75;"/>
+<line x1="247.31" y1="167.28" x2="252.97" y2="167.28" style="stroke-width: 0.75;"/>
+<line x1="247.31" y1="145.56" x2="252.97" y2="145.56" style="stroke-width: 0.75;"/>
+<line x1="247.31" y1="123.83" x2="252.97" y2="123.83" style="stroke-width: 0.75;"/>
+<line x1="247.31" y1="102.11" x2="252.97" y2="102.11" style="stroke-width: 0.75;"/>
+<line x1="247.31" y1="80.38" x2="252.97" y2="80.38" style="stroke-width: 0.75;"/>
+<line x1="247.31" y1="58.66" x2="252.97" y2="58.66" style="stroke-width: 0.75;"/>
+<g><text x="258.64" y="170.73" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">10</text></g>
+<g><text x="258.64" y="149.00" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">15</text></g>
+<g><text x="258.64" y="127.28" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">20</text></g>
+<g><text x="258.64" y="105.55" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">25</text></g>
+<g><text x="258.64" y="83.83" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">30</text></g>
+<g><text x="258.64" y="62.10" style="font-family: Arial;font-size: 9.60px;" textLength="10.67px" lengthAdjust="spacingAndGlyphs">35</text></g>
+</g><g clip-path="url(#c15)">
+<circle cx="149.56" cy="129.48" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="155.19" cy="148.60" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="176.84" cy="139.48" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="162.12" cy="135.57" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="164.28" cy="144.69" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="227.92" cy="165.55" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="235.45" cy="165.55" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="232.03" cy="146.86" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="153.03" cy="143.39" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="149.35" cy="144.69" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="166.88" cy="152.95" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="167.10" cy="127.31" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="137.88" cy="142.08" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<circle cx="155.19" cy="145.56" r="2.40" style="stroke-width: 0.75;stroke: #0072B2;"/>
+<line x1="54.29" y1="118.83" x2="247.31" y2="161.31" style="stroke-width: 0.75;stroke: #0072B2;"/>
+</g><g clip-path="url(#c16)">
+<rect x="54.29" y="56.29" width="193.02" height="116.40" style="stroke-width: 0.75;"/>
+</g><g clip-path="url(#c17)">
+<rect x="54.29" y="41.89" width="193.02" height="14.40" style="stroke-width: 0.75;stroke: #F2F2F2;fill: #F2F2F2;"/>
+<g><text x="147.46" y="53.40" style="font-family: Arial;font-size: 12.00px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">8</text></g>
+</g><g clip-path="url(#c18)">
+<rect x="54.29" y="41.89" width="193.02" height="14.40" style="stroke-width: 0.75;"/>
+</g>
+</svg>
