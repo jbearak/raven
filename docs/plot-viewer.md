@@ -31,6 +31,7 @@ No other R packages are required. Standard R, [arf](https://github.com/eitsupi/a
 - Run any plotting code in the R terminal Raven manages, for example `plot(1:10)` or `ggplot(...) + geom_point()`.
 - The first plot from each R session opens its own "Raven Plot Viewer" panel in the column set by `raven.plot.viewerColumn` (default: `beside`). The second session's panel is "Raven Plot Viewer 2", the third "Raven Plot Viewer 3", and so on, numbered per VS Code window. Each R terminal gets a separate viewer with its own plot history.
 - Later plots from the same session update that session's panel without taking focus from your editor.
+- While another graphics device such as `pdf()` or `png()` is open, plots go to that device. After its `dev.off()`, plots go to the viewer again.
 - If the R session ends, the last plot stays visible with an "R session ended" indicator until you close the panel.
 - When you start a new R session or reopen the panel, the next plot from the new session recreates the panel.
 
@@ -52,6 +53,7 @@ The toggle is off by default, is remembered across VS Code sessions, and applies
 
 - No viewer appears. Confirm httpgd is installed (`packageVersion("httpgd")`) and that R is running in a terminal Raven launched (the "R" entry in the terminal profile dropdown, or any of Raven's send-to-R commands). Plots from terminals you opened outside Raven don't reach the viewer.
 - R prints a message about installing or upgrading httpgd. Follow the printed `install.packages("httpgd")` instructions. Plots go to R's default graphics device until httpgd is available.
+- Plots stopped appearing after `dev.off()` or `graphics.off()`. With no other device open, `dev.off()` closes the viewer's own device, and `graphics.off()` always does. Later plots go to R's default graphics device. Start a new R terminal to use the viewer again.
 - The plot viewer doesn't activate at all. Raven's R console is probably off; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting) for when it activates and how to turn it on.
 
 ## Settings
