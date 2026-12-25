@@ -35,7 +35,7 @@ Key code entry points:
 - Help rendering: `crates/raven/src/help/` (Rd2txt, Rd2HTML)
 - Libpath watching: `crates/raven/src/libpath_watcher.rs`
 - Qualified member resolution: `crates/raven/src/qualified_resolve.rs`
-- Parameter resolution: `crates/raven/src/parameter_resolver.rs`
+- Parameter resolution: `crates/raven/src/parameter_resolver.rs`, with package functions in `crates/raven/src/signature_cache.rs`
 - Roxygen parsing: `crates/raven/src/roxygen.rs`
 - Content provider: `crates/raven/src/content_provider.rs`
 - `raven parse` (per-file statements, comments and tree as JSON Lines): `crates/raven/src/cli/parse/` — `document.rs` (envelope, error document, the UTF-16 position unit), `statements.rs` (statements and the rule that gives every comment exactly one owner), `tree.rs` (expression nodes), `resolve.rs` (name resolution: it walks the `DiagnosticsSnapshot` streaming scope `raven check`'s undefined-variable collector walks, via `DiagnosticsSnapshot::with_scope_stream`, and adds R's search order on top, from each file's package-load events). It reuses `raven graph`'s `display_path` so `path` values join the graph's `files[].path`; `crates/raven/tests/cli_parse.rs` checks that, the framing, and the exit codes against the real binary
@@ -1709,13 +1709,28 @@ Lookups:
 All R subprocess calls must:
 - validate user-controlled inputs (package names, paths)
 - use timeouts to avoid hangs
-- route through `RSubprocess::execute_r_code{,_with_timeout}` rather than spawning `R` directly
+- route through `RSubprocess::execute_r_code{,_with_timeout}` rather than spawning `R` directly, or through `RSubprocess::stream_r_code` when answers should be published while R is still running
 - give R a null stdin (the helpers do), so R never reads the terminal or the LSP's JSON-RPC stream
 - keep `-e` code short: R drops an `-e` argument longer than 9,998 bytes, counting each space, newline, and tab as three, and then reads stdin. `execute_r_code_with_timeout` rejects longer code. The batched package queries (`get_multiple_package_exports` / `get_multiple_package_datasets`) split long name lists into several calls.
 
 Each `R` spawn is CPU-heavy — loading the base packages alone is 6–11s and pins a core. A global semaphore (`r_subprocess_semaphore` in `r_subprocess.rs`, sized to the available parallelism clamped to the range 2–8) caps how many R processes run at once, so a burst of callers (a 16-way test run, or many documents warming packages at once) cannot oversubscribe every core and starve the latency-sensitive 5s `formals()` queries past their timeout. For ordinary calls the permit is taken outside the per-call timeout, so queue-wait does not consume that child-execution budget. Package-routing calls additionally carry one outer wall deadline across semaphore queueing and child execution. `get_lib_paths()` may degrade ordinary R execution or semantic failures to fallback paths, but it must propagate a typed `OuterDeadlineExpired` unchanged; caching fallback paths after an expired routing authority would let stale work look successfully initialized. If you see ordinary R-gated tests time out only under heavy machine load, suspect spawn volume, not the child timeout value.
 
 See `crates/raven/src/package_library.rs` and `crates/raven/src/r_subprocess.rs`.
+
+### Function arguments are read ahead, never on request
+
+The server handles one message at a time, so a request that waits for R holds up the next keystroke. Completion used to start one R process per function (150 to 240 ms, up to a second for ggplot2) while holding the `WorldState` read lock, and started it again for every keystroke when the lookup failed. `signature_cache.rs` replaces that:
+
+- `SignatureCache::lookup` answers from memory: `Found`, `Pending`, or `Missing`. It never waits.
+- One background worker runs at most one R process at a time. One run reads the arguments of every export of up to 40 packages and publishes each package as its output arrives. The default packages take about 0.35 CPU seconds and 150 MB, ggplot2 about 0.7. The result is kept as R's text (125 KB for the default packages) and parsed per lookup.
+- `prefetch_current_package_library` and `prefetch_packages_for_open_documents` start the reading, after the package's exports are cached. A lookup for a package nobody asked for starts it too.
+- `try_commit_library_routing` calls `SignatureCache::library_changed`, the only invalidation. It kills the running R process and reads the packages in use again. Failed lookups are remembered for 60 seconds, or until then.
+- `Pending` completions are sent with `isIncomplete`, so the editor asks again at the next keystroke.
+- Signature help waits at most `SIGNATURE_HELP_WAIT` (100 ms) for the help text. After that it shows the arguments without descriptions, and `HelpCache::fetch_in_background` finishes the lookup for the next request. Only one such lookup runs at a time, so abandoned ones can't delay a hover.
+
+`package_symbol_owner` (`parameter_resolver.rs`) finds the package to ask. Scope pools the default packages under `package:base`, so `lm` has to be mapped back to stats, and an attached package that exports the same name masks it.
+
+`budget_one_r_process_for_the_arguments_of_all_packages` counts R processes, and `typing_a_call_never_waits_for_r` checks that a slow R holds up neither the requests nor the state lock.
 
 ## Package-export databases (CI / R-free resolution)
 
@@ -2528,7 +2543,8 @@ change list through both strict folds.
 - **`help/`** — R help text and HTML rendering. `text` submodule provides Rd2txt for hover/completion; `html` submodule shells out to R's `tools::Rd2HTML` for the webview help panel. Results are cached via `HtmlHelpCache`.
 - **`libpath_watcher.rs`** — Filesystem watcher for `.libPaths()` directories using the `notify` crate. Watches recursively, debounces events, diffs directory snapshots, and emits `LibpathEvent::Changed` with added/removed/touched package deltas.
 - **`qualified_resolve.rs`** — Resolves the RHS of `$` and `@` operators for go-to-definition. Collects member-assignment candidates from the defining file and cross-file scope contributors, validates via re-resolution, and tie-breaks by dependency-graph distance.
-- **`parameter_resolver.rs`** — Resolves function parameter info for completion suggestions. Extracts parameters from AST for user-defined functions; queries R subprocess `formals()` for package functions. Uses an LRU cache for subprocess results.
+- **`parameter_resolver.rs`** — Resolves function parameter info for completion suggestions. Extracts parameters from AST for user-defined functions; looks package functions up in `signature_cache.rs`. Never waits for R.
+- **`signature_cache.rs`** — Arguments of package functions, read from R in the background. See "Function arguments are read ahead, never on request".
 - **`roxygen.rs`** — Parses roxygen2 (`#'`) and plain comment blocks above function definitions. Extracts title, description, and `@param` entries for hover and completion documentation.
 - **`content_provider.rs`** — Unified file access abstraction. Respects the "open docs are authoritative" rule: open documents are read from the document store; closed files fall through to disk/cache.
 - **`editors/vscode/src/knit/knit-output-panel.ts`** — Per-source-path webview-panel registry for the `Raven: Knit` output viewer. Keyed by `sourceUri.fsPath` (aligned with the in-flight gate in `knit-commands.ts`). Tracks a `previewColumn` static so new panels stack as tabs in a single column rather than scattering; `recomputePreviewColumn` runs on every `onDidChangeViewState` / `onDidDispose` and adopts a surviving panel's column when the recorded one empties. The companion `help/help-panel.ts` remains a singleton (one R-help context per session is the right shape for that domain). See `docs/superpowers/specs/2026-05-17-knit-panel-per-file-design.md`.

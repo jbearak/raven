@@ -109,6 +109,10 @@ read.csv(  # Offers: file, header, sep, quote, ...
 
 Typing `(` opens parameter completions automatically. Turn that off with `raven.completion.triggerOnOpenParen`.
 
+The names come from the package that defines the function. `lm` is looked up in stats, and `filter` in dplyr once `library(dplyr)` has run.
+
+Raven reads the arguments of all functions in a package at once, in the background, when a file starts to use the package. Until that is done, which takes a second or two after opening a file or adding a `library()` call, the list opens without parameter names, and the next character you type brings them in. Signature help likewise shows `lm(...)` first, or the arguments without their descriptions.
+
 ## File path completions
 
 Inside `source()` strings and path-taking directives, Raven completes file paths:

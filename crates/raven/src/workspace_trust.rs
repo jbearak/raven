@@ -29,7 +29,8 @@
 //!   the `R --version` probe, runs in a private directory from
 //!   `private_working_dir` rather than the workspace
 //!   (`package_library::build_library_inner`). This also covers freeze and
-//!   fetch with `--missing-only`.
+//!   fetch with `--missing-only`, and the background reading of function
+//!   arguments (`signature_cache`), which uses the library's own R.
 //! - `raven console` refuses to start before R discovery (`console::main`),
 //!   since both embedded and plain R can execute workspace code.
 //! - Help lookups run R with `--vanilla` in a fresh private directory, so the
