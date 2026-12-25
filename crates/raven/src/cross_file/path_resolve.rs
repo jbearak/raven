@@ -1010,7 +1010,7 @@ fn real_entry_name_unique(dir: &Path, name: &OsStr) -> Option<OsString> {
     if let Some(cached) = cached_dir_listing(dir, |listing| listing?.unique_entry_name(name)) {
         return cached;
     }
-    let entries = std::fs::read_dir(dir).ok()?;
+    let entries = read_dir_entries(dir)?;
     let mut ci_match: Option<OsString> = None;
     let mut ci_count = 0usize;
     for entry in entries.flatten() {
@@ -1159,7 +1159,7 @@ fn real_entry_name(dir: &Path, name: &OsStr) -> Option<OsString> {
     if let Some(cached) = cached_dir_listing(dir, |listing| listing?.entry_name(name)) {
         return cached;
     }
-    let entries = std::fs::read_dir(dir).ok()?;
+    let entries = read_dir_entries(dir)?;
     let mut ci_match: Option<OsString> = None;
     for entry in entries.flatten() {
         let entry_name = entry.file_name();
@@ -1176,6 +1176,26 @@ fn real_entry_name(dir: &Path, name: &OsStr) -> Option<OsString> {
         }
     }
     ci_match
+}
+
+/// Open `dir` for a case lookup, or `None` if it cannot be read. Every
+/// directory read behind path resolution goes through here, so tests can count
+/// them (`dir_reads_for_test`).
+fn read_dir_entries(dir: &Path) -> Option<std::fs::ReadDir> {
+    #[cfg(test)]
+    DIR_READS.with(|reads| reads.set(reads.get() + 1));
+    std::fs::read_dir(dir).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIR_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many times path resolution has read a directory on this thread.
+#[cfg(test)]
+pub(crate) fn dir_reads_for_test() -> usize {
+    DIR_READS.with(Cell::get)
 }
 
 /// One directory's entry names, indexed for the two lookups above.
@@ -1196,7 +1216,7 @@ impl DirListing {
             exact: HashSet::new(),
             folded: HashMap::new(),
         };
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        for entry in read_dir_entries(dir)?.flatten() {
             let name = entry.file_name();
             if let Some(utf8) = name.to_str() {
                 listing
@@ -1268,11 +1288,13 @@ thread_local! {
 /// [`dir_listing_scope_id`] so they share this lifetime (Shiny discovery
 /// reads each application directory once per scope).
 ///
-/// Besides the per-file passes above, the workspace scan holds one scope
-/// across its serial per-file loop, and `raven check` holds one while it reads
-/// what each file it opens from disk needs (its case and symlink aliases and
-/// its Shiny application directory; `PreparedDiskOpen`), so a directory shared
-/// by many files is read once per scan rather than once per file.
+/// Besides the per-file passes above, some scopes span many files, so a
+/// directory those files share is read once rather than once per file: the
+/// serial loops of the workspace scan, the whole-graph builds and a
+/// watched-file batch, and `raven check` while it reads what each file it
+/// opens from disk needs (its case and symlink aliases and its Shiny
+/// application directory; `PreparedDiskOpen`). `docs/development.md` lists
+/// them.
 #[must_use = "the cache is cleared when the scope is dropped"]
 pub(crate) struct DirListingScope {
     outermost: bool,
