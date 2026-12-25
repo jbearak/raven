@@ -33,9 +33,7 @@ fn setup() -> Setup {
     let tools = tempfile::tempdir().unwrap();
     let r = tools.path().join("R");
     std::fs::write(&r, "R 4.6").unwrap();
-    let cache = AnswerCache {
-        dir: tools.path().join("cache"),
-    };
+    let cache = AnswerCache::in_directory(&tools.path().join("cache"));
     Setup {
         _library: library,
         tools,
