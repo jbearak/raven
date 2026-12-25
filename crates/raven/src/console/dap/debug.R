@@ -728,14 +728,35 @@ base::local(envir = base::new.env(parent = base::baseenv()), {
     }, error = function(e) jobj(error = jstr(conditionMessage(e)))))
 
     # ---- breakpoints ---------------------------------------------------------
-    hit_ok <- function(cond, count) {
+    # A hit condition (`5`, `> 5`, `%10`) as an operator and a number. NULL
+    # for none, or for text that isn't one: every pass is a hit.
+    hit_test <- function(cond) {
         cond <- trimws(cond)
         m <- regmatches(cond, regexec("^(>=|<=|==|>|<|%)?\\s*([0-9]+)$", cond))[[1L]]
-        if (length(m) != 3L) return(TRUE)
-        n <- as.numeric(m[[3L]])
-        op <- if (nzchar(m[[2L]])) m[[2L]] else ">="
-        switch(op, ">=" = count >= n, "<=" = count <= n, "==" = count == n,
+        if (length(m) != 3L) return(NULL)
+        list(op = if (nzchar(m[[2L]])) m[[2L]] else ">=", n = as.numeric(m[[3L]]))
+    }
+    hit_ok <- function(test, count) {
+        n <- test$n
+        switch(test$op, ">=" = count >= n, "<=" = count <= n, "==" = count == n,
                ">" = count > n, "<" = count < n, "%" = n > 0 && count %% n == 0, TRUE)
+    }
+    # Breakpoint `id`'s condition, hit condition and log message (`info`, as
+    # `rpc("bp")` sends them), taken apart and parsed. Kept, because a probe in
+    # a loop asks at every pass; compared with `info` each time, so an edit
+    # counts at the next pass.
+    state$bp_details <- new.env(parent = emptyenv())
+    bp_details <- function(id, info) {
+        kept <- state$bp_details[[id]]
+        if (!is.null(kept) && identical(kept$info, info)) return(kept)
+        f <- c(strsplit(info, US, fixed = TRUE)[[1L]], "", "", "")[1:3]
+        # `expr` is NULL for a condition that doesn't parse, or only with a
+        # warning: the hook parses it at each pass, to report it each time.
+        d <- list(info = info, condition = f[[1L]], log = f[[3L]], hit = hit_test(f[[2L]]),
+                  expr = tryCatch(parse(text = f[[1L]], keep.source = FALSE),
+                                  error = function(e) NULL, warning = function(w) NULL))
+        state$bp_details[[id]] <- d
+        d
     }
     interpolate <- function(msg, scope) {
         m <- gregexpr("\\{[^{}]+\\}", msg)
@@ -756,10 +777,10 @@ base::local(envir = base::new.env(parent = base::baseenv()), {
         if (isTRUE(state$internal)) return(invisible(NULL))
         info <- rpc("bp", id)
         if (!nzchar(info)) return(invisible(NULL))
-        f <- strsplit(info, US, fixed = TRUE)[[1L]]
-        f <- c(f, "", "", "")[1:3]
-        if (nzchar(f[[1L]])) {
-            ok <- internal(tryCatch(isTRUE(eval(parse(text = f[[1L]], keep.source = FALSE), env)),
+        d <- bp_details(id, info)
+        if (nzchar(d$condition)) {
+            ok <- internal(tryCatch(isTRUE(eval(if (is.null(d$expr)) parse(text = d$condition, keep.source = FALSE)
+                                                else d$expr, env)),
                                     error = function(e) {
                                         rpc("log", id, paste0("Breakpoint condition failed: ", conditionMessage(e)))
                                         TRUE
@@ -767,9 +788,9 @@ base::local(envir = base::new.env(parent = base::baseenv()), {
             if (!ok) return(invisible(NULL))
         }
         count <- as.numeric(rpc("hit", id))
-        if (nzchar(f[[2L]]) && !hit_ok(f[[2L]], count)) return(invisible(NULL))
-        if (nzchar(f[[3L]])) {
-            rpc("log", id, internal(interpolate(f[[3L]], env)))
+        if (!is.null(d$hit) && !hit_ok(d$hit, count)) return(invisible(NULL))
+        if (nzchar(d$log)) {
+            rpc("log", id, internal(interpolate(d$log, env)))
             return(invisible(NULL))
         }
         verdict <- rpc("stop", id, if (isTRUE(.Call(N$rdebug, env))) "1" else "0")
