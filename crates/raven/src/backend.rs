@@ -9589,7 +9589,7 @@ fn install_package_seed(
 /// r-lib/cli). Single-sourced here so the LSP startup path and `raven check`
 /// cannot drift on when the fallback fires.
 ///
-/// Never in a restricted workspace: the fallback asks R to deserialize a
+/// Never in a restricted workspace: the fallback can ask R to deserialize a
 /// workspace file (see [`crate::workspace_trust`]).
 pub(crate) fn sysdata_r_fallback_needed(state: &WorldState) -> bool {
     if !state.workspace_trust.is_trusted() {
@@ -19638,7 +19638,13 @@ impl LanguageServer for Backend {
                 // `.Rprofile` edited, `.libPaths(new, ...)` called) are picked
                 // up. `clear_cache` alone would leave the stale libpath
                 // snapshot in place and the refresh would re-populate with the
-                // same wrong paths.
+                // same wrong paths. For the same reason, forget what R
+                // answered in earlier runs: a refresh asks it everything again.
+                let trust = self.state.read().await.workspace_trust;
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::r_answer_cache::AnswerCache::clear_for_user(trust);
+                })
+                .await;
                 let (new_lib, ready) = try_rebuild_package_library(&self.state, routing_deadline)
                     .await
                     .map_err(|_| refresh_not_committed("package build deadline"))?;

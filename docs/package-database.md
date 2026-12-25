@@ -167,7 +167,7 @@ The [`namespace-member-not-found`](diagnostics.md#namespace-member-references-pk
 
 | Export list | Comes from | Missing member reported? |
 |---|---|---|
-| **Complete** | An installed `NAMESPACE` without `exportPattern()`/`exportClassPattern()`; R's `getNamespaceExports()`; a snapshot or `names.db` record; built-in base data. A package with a `data/` directory counts only when R listed its datasets. | Yes |
+| **Complete** | An installed `NAMESPACE` without `exportPattern()`/`exportClassPattern()`; an `exportPattern()` package's installed files, when they show that loading it adds nothing; R's `getNamespaceExports()`; a snapshot or `names.db` record; built-in base data. A package with a `data/` directory counts only when its datasets were listed. | Yes |
 | **Partial** | The `INDEX` approximation (R absent for an `exportPattern()` package), or a package with `data/` whose datasets couldn't be listed without R. A binary `data/Rdata.rdb` exposes no object names, so a missing dataset can't be ruled out. | No |
 | **Unknown** | Not yet loaded, or can't be resolved without R | No |
 

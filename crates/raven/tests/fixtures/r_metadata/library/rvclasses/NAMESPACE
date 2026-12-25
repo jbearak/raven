@@ -1,0 +1,3 @@
+exportPattern("^[^.]")
+exportClasses(Shape)
+import(methods)
