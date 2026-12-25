@@ -485,7 +485,8 @@ async fn read_packages(shared: &Mutex<Inner>, r: &RSubprocess, generation: u64, 
 /// package with an empty message or R's error. Lines after `F` hold one
 /// argument each, exactly as [`RSubprocess::get_function_formals`] prints them.
 /// Anything a package prints while loading comes before its first function and
-/// is ignored.
+/// is ignored. It may not end its last line, hence the line break before the
+/// first function.
 ///
 /// R flushes stdout after every write, so each package is written in one
 /// piece. Don't assign `f[[n]]` to a variable: an argument without a default is
@@ -510,7 +511,7 @@ f <- if (is.primitive(fn)) formals(args(fn)) else formals(fn)
 paste(c("\001F\t", e, "\n", vapply(names(f), function(n) paste0(n, "\t", if (is.symbol(f[[n]]) && nchar(as.character(f[[n]])) == 0) "" else deparse(f[[n]], width.cutoff = 500)[1], "\n"), "")), collapse = "")
 }} else "" }}
 }}, error = function(e) ""), "")
-cat(paste(o, collapse = ""))
+cat(paste(c("\n", o), collapse = ""))
 ""
 }}, error = function(e) paste("failed:", gsub("[[:cntrl:]]", " ", conditionMessage(e))))
 cat("\001E\t", p, "\t", m, "\n", sep = "")
@@ -954,8 +955,8 @@ mod tests {
 
     /// The batch must say what the one-function query says, for ordinary
     /// functions, primitives, S4 generics, re-exports and odd names alike. It
-    /// must not run an active binding, and a package that fails to load must
-    /// not hide the others.
+    /// must not run an active binding, and neither a package that fails to load
+    /// nor one that prints half a line while it loads may hide the others.
     #[tokio::test]
     async fn the_batch_agrees_with_reading_functions_one_at_a_time() {
         let Some(r) = RSubprocess::new(None) else {
@@ -1005,6 +1006,19 @@ mod tests {
                 ),
             ],
         );
+        install(
+            &r,
+            &lib,
+            "ravennoisy",
+            &[
+                ("NAMESPACE", "export(f, g)\n"),
+                (
+                    "R/a.R",
+                    "f <- function(x) x\ng <- function(y) y\n\
+                     .onLoad <- function(...) cat(\"half a line\")\n",
+                ),
+            ],
+        );
         let mut library = PackageLibrary::with_subprocess(Some(r.clone()));
         library.add_library_paths(std::slice::from_ref(&lib));
         let _ = std::fs::remove_file(&forced);
@@ -1012,8 +1026,20 @@ mod tests {
         let cache = SignatureCache::new(50);
         cache.fetch(
             &library,
-            ["ravenbroken", "ravendemo", "base", "stats", "methods"].map(String::from),
+            [
+                "ravenbroken",
+                "ravennoisy",
+                "ravendemo",
+                "base",
+                "stats",
+                "methods",
+            ]
+            .map(String::from),
         );
+        for (function, argument) in [("f", "x"), ("g", "y")] {
+            let answer = settle(&cache, &library, "ravennoisy", function, false).await;
+            assert_eq!(labels(&answer), [argument]);
+        }
         let single = r.clone().with_library_paths(&[lib]);
         for (package, function) in [
             ("ravendemo", "plain"),

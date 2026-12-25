@@ -826,7 +826,8 @@ impl RSubprocess {
     ///
     /// R is killed when it prints nothing for `idle_timeout`, when `on_output`
     /// fails, and when the returned future is dropped. Everything printed until
-    /// then has been passed on. Like the other queries, a call holds a permit
+    /// then has been passed on. A killed R can't remove its session directory,
+    /// so R makes it in a directory that is removed here. Like the other queries, a call holds a permit
     /// of the global semaphore while R runs.
     pub(crate) async fn stream_r_code(
         &self,
@@ -846,8 +847,13 @@ impl RSubprocess {
             .acquire()
             .await
             .expect("R subprocess semaphore is never closed");
-        let mut child = self
-            .vanilla_command(r_code)
+        // Declared before `child`: R must be dead when its directory goes.
+        let session_parent = tempfile::Builder::new().prefix("raven-r-").tempdir().ok();
+        let mut command = self.vanilla_command(r_code);
+        if let Some(dir) = &session_parent {
+            command.env("TMPDIR", dir.path());
+        }
+        let mut child = command
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| anyhow!("Failed to spawn R subprocess: {e}"))?;
@@ -3313,6 +3319,33 @@ __RAVEN_END__
             .await
             .expect("child must not wait on stdin");
         assert_eq!(out, "done");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_r_code_leaves_no_session_directory_behind() {
+        // R makes its session directory in TMPDIR and removes it when it exits,
+        // which a killed R never does.
+        let dir = tempfile::tempdir().unwrap();
+        let r = r#"mkdir "$TMPDIR/Rtmp1"; printf '%s' "$TMPDIR"; "#;
+        let idle = std::time::Duration::from_secs(20);
+        for (body, stopped_early) in [("exec sleep 30", true), ("exit 0", false)] {
+            let sub = RSubprocess::new_for_test(fake_r(dir.path(), &format!("{r}{body}")));
+            let mut session = PathBuf::new();
+            let result = sub
+                .stream_r_code("cat(1)", idle, |output| {
+                    session = PathBuf::from(std::str::from_utf8(output)?);
+                    assert!(session.join("Rtmp1").is_dir());
+                    if stopped_early {
+                        anyhow::bail!("stop");
+                    }
+                    Ok(())
+                })
+                .await;
+            assert_eq!(result.is_err(), stopped_early, "{result:?}");
+            assert_ne!(session, PathBuf::new());
+            assert!(!session.exists(), "{session:?}");
+        }
     }
 
     #[tokio::test]

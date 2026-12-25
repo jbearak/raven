@@ -55399,6 +55399,50 @@ result <- add(1, 2)"#;
         );
     }
 
+    /// `library(MASS)` attaches stats too, so MASS' entry in the library names
+    /// stats as the owner of `filter`. It still doesn't mask dplyr's.
+    #[tokio::test]
+    async fn a_package_that_depends_on_stats_does_not_hide_dplyrs_filter() {
+        use crate::package_library::PackageInfo;
+        let mut state = state_with_default_packages().await;
+        let library = &state.package_library;
+        for name in ["MASS", "zoo"] {
+            library
+                .insert_package(PackageInfo::with_details(
+                    name.to_string(),
+                    HashSet::from([format!("only_{name}")]),
+                    vec!["stats".to_string()],
+                    Vec::new(),
+                ))
+                .await;
+        }
+        for name in ["MASS", "dplyr", "zoo"] {
+            library.get_all_exports(name).await;
+        }
+        let mass = ["MASS".to_string()];
+        assert_eq!(
+            library.find_package_owner_for_symbol("filter", &mass),
+            Some("stats".to_string()),
+            "the case this test is about"
+        );
+        for (topic, package) in [("lm", "stats"), ("filter", "dplyr"), ("filter", "stats")] {
+            state.help_cache.insert(topic, Some(package), None);
+        }
+        for (name, attach, filter) in [
+            ("a", "library(MASS)\nlibrary(dplyr)", "filter(.data, ...)"),
+            ("b", "library(dplyr)\nlibrary(MASS)", "filter(.data, ...)"),
+            ("c", "library(dplyr)\nlibrary(zoo)", "filter(.data, ...)"),
+            ("d", "library(MASS)\nlibrary(zoo)", "filter(x, filter)"),
+        ] {
+            let uri = Url::parse(&format!("file:///{name}.R")).unwrap();
+            state.open_document(uri.clone(), &format!("{attach}\nfilter()\nlm()\n"), None);
+            for (line, column, expected) in [(2, 7, filter), (3, 3, "lm(formula, data)")] {
+                let label = signature_label(&state, &uri, Position::new(line, column)).await;
+                assert_eq!(label, expected, "after {attach:?}");
+            }
+        }
+    }
+
     /// `rnorm` is documented on a page that starts with `dnorm`, whose
     /// arguments are not `rnorm`'s.
     #[tokio::test]
