@@ -1268,13 +1268,25 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
             )
         })?;
     let expected = expected_sha256(&checksums, "names.db")?;
-    let names_bytes = download_asset(&args.base_url, "names.db", MAX_ASSET_BYTES).await?;
-    verify_sha256(&names_bytes, &expected)?;
-    let installed = install_downloaded_sidecars(&dest_dir, names_bytes)?;
-    eprintln_escaped!(
-        "Installed names.db to {}",
-        installed.names_db_path.display()
-    );
+    let installed = match installed_if_current(&dest_dir, &expected) {
+        Some(installed) => {
+            eprintln_escaped!(
+                "names.db is already up to date at {}",
+                installed.names_db_path.display()
+            );
+            installed
+        }
+        None => {
+            let names_bytes = download_asset(&args.base_url, "names.db", MAX_ASSET_BYTES).await?;
+            verify_sha256(&names_bytes, &expected)?;
+            let installed = install_downloaded_sidecars(&dest_dir, names_bytes)?;
+            eprintln_escaped!(
+                "Installed names.db to {}",
+                installed.names_db_path.display()
+            );
+            installed
+        }
+    };
     eprintln_escaped!(
         "names.db source: {}; snapshot: {}; packages: {}",
         installed.names_db_provenance.source,
@@ -1282,6 +1294,24 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
         installed.names_db_provenance.package_count
     );
     Ok(())
+}
+
+/// The `names.db` already in `dest_dir`, when it is byte for byte the published
+/// one (`expected` is that file's SHA-256) and this Raven can read it, so
+/// downloading it again would change nothing. `None` for a missing, damaged,
+/// older, or unreadable file, which `update` then replaces.
+///
+/// The digest covers the bytes `open` read, so the provenance reported to the
+/// user belongs to the file that matched even if another `update` replaces it
+/// meanwhile. An interrupted write can't match either: it changes the digest.
+fn installed_if_current(dest_dir: &Path, expected: &str) -> Option<InstalledSidecars> {
+    let names_db_path = dest_dir.join("names.db");
+    let db = ShippedDb::open(&names_db_path).ok()?;
+    verify_sha256(db.bytes(), expected).ok()?;
+    Some(InstalledSidecars {
+        names_db_path,
+        names_db_provenance: db.provenance().clone(),
+    })
 }
 
 /// The file `build-names-db.yml` publishes next to `names.db`: `sha256sum`
@@ -2119,7 +2149,8 @@ pub fn print_update_help() {
         "raven packages update — download Raven's package symbol database\n\n\
          Usage: raven packages update [YYYY-MM-DD | --base-url URL] [OPTIONS]\n\n\
          Downloads names.db, Raven's broad CRAN/Bioconductor package symbol database,\n\
-         and checks it against the checksums.sha256 published next to it.\n\
+         and checks it against the checksums.sha256 published next to it. When the\n\
+         installed copy already matches, only checksums.sha256 is downloaded.\n\
          Use this in CI or local installs when R packages are not installed but Raven\n\
          should still recognize exported package symbols.\n\n\
          Options:\n  \
@@ -4027,13 +4058,22 @@ mod tests {
 
     /// Serves fixed files over HTTP; anything else is a 404.
     fn serve_assets(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        serve_assets_recorded(files).0
+    }
+
+    /// [`serve_assets`], also returning the path of each request as it arrives.
+    fn serve_assets_recorded(
+        files: Vec<(&'static str, Vec<u8>)>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let files = std::sync::Arc::new(files);
+        let (sender, requests) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let files = files.clone();
+                let sender = sender.clone();
                 std::thread::spawn(move || {
                     use std::io::{BufRead, BufReader, Write};
                     let mut request = String::new();
@@ -4041,6 +4081,7 @@ mod tests {
                         return;
                     }
                     let path = request.split_whitespace().nth(1).unwrap_or("");
+                    let _ = sender.send(path.to_owned());
                     match files.iter().find(|(p, _)| *p == path) {
                         Some((_, body)) => {
                             let _ = write!(
@@ -4060,7 +4101,7 @@ mod tests {
                 });
             }
         });
-        format!("http://127.0.0.1:{}", addr.port())
+        (format!("http://127.0.0.1:{}", addr.port()), requests)
     }
 
     fn names_db_bytes(version: &str) -> Vec<u8> {
@@ -4094,15 +4135,19 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         let existing = dest.path().join("names.db");
         std::fs::write(&existing, b"existing").unwrap();
+        let result = update_into(base_url, dest.path());
+        (result, std::fs::read(&existing).unwrap())
+    }
+
+    fn update_into(base_url: String, dest_dir: &std::path::Path) -> Result<(), String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let result = rt.block_on(super::run_update(super::UpdateArgs {
+        rt.block_on(super::run_update(super::UpdateArgs {
             base_url,
-            dest_dir: Some(dest.path().to_path_buf()),
-        }));
-        (result, std::fs::read(&existing).unwrap())
+            dest_dir: Some(dest_dir.to_path_buf()),
+        }))
     }
 
     #[test]
@@ -4115,6 +4160,77 @@ mod tests {
         let (result, installed) = update_from(base);
         result.unwrap();
         assert_eq!(installed, db);
+    }
+
+    /// Installing over nothing downloads the database once; running `update`
+    /// again asks only for the checksum and leaves the file alone.
+    #[test]
+    fn update_downloads_nothing_when_the_installed_names_db_matches() {
+        let db = names_db_bytes("1.1.4");
+        let (base, requests) = serve_assets_recorded(vec![
+            ("/names.db", db.clone()),
+            ("/checksums.sha256", sha256_line(&db)),
+        ]);
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("names.db");
+
+        update_into(base.clone(), dest.path()).unwrap();
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            ["/checksums.sha256", "/names.db"]
+        );
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        update_into(base, dest.path()).unwrap();
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            ["/checksums.sha256"]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), db);
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(after, written);
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
+
+        // What `update` prints about the file comes from the file itself.
+        let expected = super::expected_sha256(&sha256_line(&db), "names.db").unwrap();
+        let current = super::installed_if_current(dest.path(), &expected).unwrap();
+        assert_eq!(current.names_db_path, path);
+        assert_eq!(current.names_db_provenance.source, "t");
+        assert_eq!(current.names_db_provenance.snapshot_date, "2026-06-01");
+        assert_eq!(current.names_db_provenance.package_count, 1);
+    }
+
+    /// Any difference from the published file means a fresh download, however
+    /// plausible the installed file looks.
+    #[test]
+    fn update_replaces_a_damaged_or_outdated_names_db() {
+        let db = names_db_bytes("1.1.4");
+        let mut flipped = db.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let mut extended = db.clone();
+        extended.push(0);
+        for (case, installed) in [
+            ("one bit flipped", flipped),
+            ("trailing byte", extended),
+            ("truncated", db[..db.len() - 1].to_vec()),
+            ("empty", Vec::new()),
+            ("an older database", names_db_bytes("1.1.3")),
+        ] {
+            let (base, requests) = serve_assets_recorded(vec![
+                ("/names.db", db.clone()),
+                ("/checksums.sha256", sha256_line(&db)),
+            ]);
+            let dest = tempfile::tempdir().unwrap();
+            let path = dest.path().join("names.db");
+            std::fs::write(&path, installed).unwrap();
+            update_into(base, dest.path()).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), db, "{case}");
+            assert_eq!(
+                requests.try_iter().collect::<Vec<_>>(),
+                ["/checksums.sha256", "/names.db"],
+                "{case}"
+            );
+        }
     }
 
     /// A well-formed database that isn't the one the checksum names (a

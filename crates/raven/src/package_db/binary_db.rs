@@ -352,6 +352,13 @@ impl ShippedDb {
         &self.provenance
     }
 
+    /// The whole file as read at `open`. Hash these, not a second read of the
+    /// path, to be sure the digest and [`Self::provenance`] describe the same
+    /// file.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// True when the DB carries no package records. A successfully-opened but
     /// empty DB resolves nothing, so callers gating on "real package coverage"
     /// (e.g. the degraded-environment note in `cli::check`) must treat it as no

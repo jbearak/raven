@@ -1942,6 +1942,14 @@ coverage.
   in the destination directory, then rename it over the old one — and never
   truncate or rewrite `names.db` in place. Readers hold their own copy of the
   bytes, so a running server keeps its database until it reopens.
+- **Skipping an unchanged download:** `raven packages update` fetches
+  `checksums.sha256` first and stops when the installed `names.db` already has
+  that digest (`installed_if_current` in `cli/packages.rs`). It opens the file
+  once and hashes the bytes that open read, so a file replaced meanwhile can't
+  pair one version's digest with another's provenance. Anything `open` rejects
+  (missing, truncated, another format version) counts as a mismatch and takes
+  the full download and its checks. A repeat run costs one 75-byte request
+  instead of 11.4 MB.
 - **Growth bound:** append-only means the file grows monotonically, but slowly —
   at CRAN's ~2k-packages/year rate, ~1.7 MB/year, so a ~20–25 MB database stays
   under ~40 MB a decade out. Names-only storage keeps the bound comfortable; no
