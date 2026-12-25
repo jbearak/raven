@@ -59,6 +59,10 @@ const BUSY_LIMIT: Duration = Duration::from_secs(2);
 /// still starting has to finish that first.
 const EXIT_LIMIT: Duration = Duration::from_secs(5);
 
+/// The same when Raven itself is ending and has to wait for it. Enough for the
+/// topic that R is working on.
+const EXIT_LIMIT_CLOSING: Duration = Duration::from_secs(1);
+
 /// How often a waiting lookup checks whether the process was stopped.
 const STOP_CHECK: Duration = Duration::from_millis(50);
 
@@ -217,17 +221,19 @@ fn startup_files(runtime: &HelpRuntime) -> Vec<FileStamp> {
 }
 
 impl Running {
-    /// Tell R to end, and kill it if it doesn't. Returns at once: the caller can
-    /// hold the server's state lock.
-    fn retire(mut self) {
+    /// Tell R to end, and kill it if it doesn't within `limit`.
+    fn end(mut self, limit: Duration) {
         self.stdin = None;
-        std::thread::spawn(move || {
-            let told = Instant::now();
-            while matches!(self.child.try_wait(), Ok(None)) && told.elapsed() < EXIT_LIMIT {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            // Dropping `self` kills what is left.
-        });
+        let told = Instant::now();
+        while matches!(self.child.try_wait(), Ok(None)) && told.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Dropping `self` kills what is left.
+    }
+
+    /// [`Self::end`] without waiting: the caller can hold the server's state lock.
+    fn retire(self) {
+        std::thread::spawn(move || self.end(EXIT_LIMIT));
     }
 
     /// Start R without waiting for it.
@@ -471,11 +477,13 @@ impl HelpProcess {
             }
             NoReply::Stopped => {
                 let closed = self.shared.closed.load(Ordering::Acquire);
-                if closed {
-                    // Nothing would be left to kill it if the topic hangs.
-                    state.running = None;
+                match state.running.take() {
+                    // Raven waits for this thread when it exits, but not for one
+                    // that `retire` starts. R must not outlive it if the topic hangs.
+                    Some(running) if closed => running.end(EXIT_LIMIT_CLOSING),
+                    Some(running) => running.retire(),
+                    None => {}
                 }
-                state.retire();
                 state.prestarted = false;
                 closed.then(Vec::new)
             }

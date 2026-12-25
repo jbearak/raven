@@ -58573,7 +58573,8 @@ lineLength = 200
 
     /// Whichever comes last, the package library or the first document, starts
     /// the help process, so the first hover doesn't wait for R to start. Only
-    /// one runs, and a library change stops it.
+    /// one runs, and a library change stops it. The library can be committed
+    /// twice here, and then the first process ends while the second one starts.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_help_process_starts_before_the_first_hover() {
@@ -58588,7 +58589,7 @@ lineLength = 200
                 &r,
                 format!(
                     "#!/bin/sh\ncase \"$1\" in --version) echo 'R version 4.5.0' >&2; exit 0 ;; --vanilla) echo /; exit 0 ;; esac\n\
-                     echo $$ >> '{}'\nexec sleep 60\n",
+                     echo $$ >> '{}'\nexec cat\n",
                     log.display()
                 ),
             )
@@ -58599,7 +58600,7 @@ lineLength = 200
                 log.lines().map(|pid| pid.parse().unwrap()).collect()
             };
             // SAFETY: signal 0 only checks whether the process exists.
-            let is_running = |pid| unsafe { libc::kill(pid, 0) == 0 };
+            let is_running = |pid: libc::pid_t| unsafe { libc::kill(pid, 0) == 0 };
             async fn eventually(what: &str, done: impl Fn() -> bool) {
                 for _ in 0..500 {
                     if done() {
@@ -58632,13 +58633,18 @@ lineLength = 200
                 assert!(backend.ensure_package_library_initialized().await);
                 open.await;
             }
-            eventually("the help process starts", || !started().is_empty()).await;
+            let running =
+                || -> Vec<_> { started().into_iter().filter(|p| is_running(*p)).collect() };
+            eventually("the help process starts", || !running().is_empty()).await;
             backend.state.read().await.prestart_help();
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            assert_eq!(started().len(), 1, "document first: {document_first}");
-            let pid = started()[0];
+            eventually("only one runs", || running().len() == 1).await;
+            let before = running();
             backend.state.read().await.help_cache.stop_process();
-            eventually("the help process stops", || !is_running(pid)).await;
+            eventually("the help process stops", || {
+                !before.iter().any(|pid| is_running(*pid))
+            })
+            .await;
         }
     }
 
