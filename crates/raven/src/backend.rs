@@ -29,6 +29,7 @@ use tower_lsp::lsp_types::*;
 use crate::content_provider::ContentProvider;
 use crate::handlers;
 use crate::indentation;
+use crate::startup_package_data::StartupLoad;
 use crate::state::{
     AnalysisBasis, AnalysisTransferCandidate, AnalysisTransferFinalization, AnalysisTransferHandle,
     AnalysisTransferRejection, DiagnosticsCoherenceGuard, DiagnosticsTrigger, IndentationSettings,
@@ -2529,6 +2530,8 @@ impl Backend {
                 Some(self.traversal_truncation.clone()),
             ));
 
+        start_startup_sysdata_load(PackageSeedTaskHandles::from_backend(self)).await;
+
         // Only the winning build surfaces its provider-load notes.
         self.surface_load_notes(&load_notes).await;
         PackageInitAttempt::Committed {
@@ -2569,8 +2572,9 @@ impl Backend {
             }
         }
         let _clear = ClearOnExit(Arc::clone(&self.startup_package_build_active));
+        let deadline = LibraryRoutingDeadline::foreground();
         let attempt = self
-            .coordinated_package_library_initialization(LibraryRoutingDeadline::foreground())
+            .coordinated_package_library_initialization(deadline)
             .await;
         let committed = match attempt {
             Some(PackageInitAttempt::Disabled) => {
@@ -2595,6 +2599,22 @@ impl Backend {
                 false
             }
         };
+
+        if !committed && deadline.is_elapsed() {
+            // R did not answer in the whole routing deadline. The reconcile
+            // coordinator keeps trying, but findings stop waiting for it. A
+            // build that only lost its commit race does not end up here: R
+            // works, and the coordinator's retry is about to install it.
+            let mut state = self.state.write().await;
+            if !state.package_library_ready {
+                log::warn!(
+                    "R did not answer during startup; reporting undefined variables without \
+                     package data"
+                );
+                state.finish_startup_load(StartupLoad::Library);
+                state.finish_startup_load(StartupLoad::Sysdata);
+            }
+        }
 
         if !committed {
             // A didOpen initialization may have won while the startup build was
@@ -2622,9 +2642,8 @@ impl Backend {
             }
         }
 
-        // R fallback for sysdata: when the AST scan found nothing AND
-        // R/sysdata.rda exists, try loading via an R subprocess.
-        schedule_current_sysdata_fallback(PackageSeedTaskHandles::from_backend(&self)).await;
+        // Another owner may have committed the library this build lost to.
+        start_startup_sysdata_load(PackageSeedTaskHandles::from_backend(&self)).await;
     }
 
     /// Install a freshly built package library under a Replacement routing
@@ -7198,6 +7217,22 @@ async fn complete_startup_without_workspace_scan(
     root: Option<std::path::PathBuf>,
     exclusions: crate::config_file::CompiledWorkspaceExclusions,
 ) {
+    install_startup_package_inputs(handles, root, exclusions, true).await;
+}
+
+/// Install the package inputs from disk, without a workspace scan of this
+/// task's own, and republish the open documents.
+///
+/// `no_scan_is_coming` also ends the wait for the workspace scan. It is false
+/// when a newer scan superseded this task's: that scan ends its own wait, but
+/// the configuration change behind it installs a package seed only for the
+/// settings that need one, so this task still installs the first.
+async fn install_startup_package_inputs(
+    handles: &PackageSeedTaskHandles,
+    root: Option<std::path::PathBuf>,
+    exclusions: crate::config_file::CompiledWorkspaceExclusions,
+    no_scan_is_coming: bool,
+) {
     let package_seed = if let Some(root) = root.as_ref() {
         Some(
             PrecomputedPackageSeed::compute_from_state(&handles.state, root, &exclusions, true)
@@ -7207,7 +7242,10 @@ async fn complete_startup_without_workspace_scan(
         None
     };
 
-    handles.state.write().await.workspace_scan_complete = true;
+    let has_root = root.is_some();
+    if no_scan_is_coming {
+        handles.state.write().await.workspace_scan_complete = true;
+    }
     let (seeded_root, mut installed) = if let (Some(root), Some(seed)) = (root, package_seed) {
         let installed =
             install_package_seed_with_retry(handles, root.clone(), exclusions, true, Some(seed))
@@ -7229,8 +7267,13 @@ async fn complete_startup_without_workspace_scan(
         .await;
         retain_post_seed_refresh_outcome(seed, outcome);
     }
+    // Indexing can be turned off while startup scans, after the library is in.
+    warm_live_library_for_open_documents(&handles.state).await;
     let (tickets, deferred) = {
         let mut state = handles.state.write().await;
+        if !has_root || installed.is_some() {
+            state.finish_startup_load(StartupLoad::PackageInputs);
+        }
         let open_uris: Vec<_> = state.documents.keys().cloned().collect();
         let transfer_handles = installed
             .as_ref()
@@ -7278,6 +7321,7 @@ async fn complete_startup_without_workspace_scan(
     } else {
         tickets
     };
+    start_startup_sysdata_load(handles.clone()).await;
     Backend::publish_diagnostics_for_tickets_bounded(
         handles.state.clone(),
         handles.client.clone(),
@@ -7285,6 +7329,150 @@ async fn complete_startup_without_workspace_scan(
         Some(handles.traversal_truncation.clone()),
     )
     .await;
+}
+
+/// How long a check withheld at startup waits, counted from the end of the
+/// startup scan task, before it runs without the missing data.
+///
+/// Every load normally ends sooner. The scan task is finite, an unresponsive R
+/// ends the library wait at its 30-second routing deadline, and each R call has
+/// its own timeout. The allowance covers a first library build that lost its
+/// commit race plus a complete second one, and backs up the paths that leave a
+/// load to another owner or to nobody: a package seed that keeps losing to
+/// edits, or a scan that fails.
+const STARTUP_LOAD_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often to look for a package seed that another owner installed.
+const LATE_PACKAGE_SEED_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Recheck the documents whose undefined-variable check was withheld, each
+/// time startup finishes one of its loads, until all are finished (see
+/// [`crate::startup_package_data`]).
+///
+/// The commits that finish a load republish open documents too, but at most
+/// `maxRevalidationsPerTrigger` of them. A withheld document carries no
+/// undefined-variable findings at all, so every one of them needs this pass.
+/// Where both schedule the same document, the later supersedes the earlier
+/// within the debounce.
+///
+/// `scan_task` resolves when the startup scan task ends, however it ends. From
+/// then on the wait is bounded by [`STARTUP_LOAD_WAIT_LIMIT`].
+async fn recheck_documents_as_startup_loads(
+    handles: PackageSeedTaskHandles,
+    mut scan_task: tokio::sync::oneshot::Receiver<()>,
+) {
+    let released = handles.state.read().await.startup_package_data.released();
+    let shutdown = handles.routing_tasks.shutdown_token();
+    let mut give_up_at: Option<tokio::time::Instant> = None;
+    loop {
+        // Polled only once the scan task has ended.
+        let deadline = give_up_at.unwrap_or_else(tokio::time::Instant::now);
+        let wait_ended = tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = released.notified() => true,
+            _ = &mut scan_task, if give_up_at.is_none() => {
+                give_up_at = Some(tokio::time::Instant::now() + STARTUP_LOAD_WAIT_LIMIT);
+                false
+            }
+            () = tokio::time::sleep_until(deadline), if give_up_at.is_some() => {
+                log::warn!(
+                    "Startup package data is still incomplete; reporting undefined variables \
+                     without it"
+                );
+                let mut state = handles.state.write().await;
+                // Sysdata comes last: finishing the inputs can ask for it.
+                state.finish_startup_load(StartupLoad::PackageInputs);
+                state.finish_startup_load(StartupLoad::Library);
+                state.finish_startup_load(StartupLoad::Sysdata);
+                true
+            }
+            () = tokio::time::sleep(LATE_PACKAGE_SEED_POLL), if give_up_at.is_some() => {
+                // Warming the library can call R.
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep_until(deadline) => {}
+                    () = adopt_late_package_seed(&handles) => {}
+                }
+                false
+            }
+        };
+        if !wait_ended {
+            continue;
+        }
+        let (uris, finished) = {
+            let state = handles.state.read().await;
+            let uris: Vec<Url> = state
+                .startup_package_data
+                .take_withheld()
+                .into_iter()
+                .filter(|uri| state.documents.contains_key(uri))
+                .collect();
+            state
+                .diagnostics_gate
+                .mark_force_republish_many(uris.iter());
+            (uris, state.startup_package_data.is_finished())
+        };
+        handles
+            .routing_tasks
+            .spawn_child(Backend::publish_diagnostics_for_uris_bounded(
+                handles.state.clone(),
+                handles.client.clone(),
+                uris,
+                Some(handles.traversal_truncation.clone()),
+            ));
+        if finished {
+            return;
+        }
+    }
+}
+
+/// Finish the package-inputs load for a seed that the startup scan task did not
+/// install itself: the delayed seed retry, or the configuration change that
+/// superseded the scan.
+async fn adopt_late_package_seed(handles: &PackageSeedTaskHandles) {
+    {
+        let state = handles.state.read().await;
+        if !state
+            .startup_package_data
+            .awaits(StartupLoad::PackageInputs)
+            || !state.package_seed_is_installed()
+        {
+            return;
+        }
+    }
+    warm_live_library_for_open_documents(&handles.state).await;
+    handles
+        .state
+        .write()
+        .await
+        .finish_startup_load(StartupLoad::PackageInputs);
+    start_startup_sysdata_load(handles.clone()).await;
+}
+
+/// Whether the workspace has any file that becomes a package input (see
+/// [`crate::startup_package_data::StartupPackageData::begin`]).
+fn workspace_has_package_inputs(
+    root: &std::path::Path,
+    package_mode: crate::cross_file::config::PackageMode,
+) -> bool {
+    package_mode == crate::cross_file::config::PackageMode::Enabled
+        || ["DESCRIPTION", ".Rprofile", "tests"]
+            .iter()
+            .any(|name| root.join(name).exists())
+}
+
+/// Cache the exports of every package an open document can see in the live
+/// library, if there is one. A library that replaces it meanwhile was warmed
+/// for the same state by its own commit.
+async fn warm_live_library_for_open_documents(state_arc: &Arc<RwLock<WorldState>>) {
+    let library = {
+        let state = state_arc.read().await;
+        (state.cross_file_config.packages_enabled && state.package_library_ready)
+            .then(|| state.package_library.clone())
+    };
+    if let Some(library) = library {
+        prefetch_packages_for_open_documents(state_arc, &library).await;
+    }
 }
 
 /// Package-input lifecycle observed immediately before a detached seed begins
@@ -9934,6 +10122,7 @@ async fn schedule_sysdata_fallback(handles: PackageSeedTaskHandles, owner: Sysda
                     deferred_sysdata_observation_has_settled(&owner, observation)
                 })
             {
+                finish_startup_sysdata_load(&handles).await;
                 complete_sysdata_fallback_without_commit(
                     &handles,
                     &owner,
@@ -9962,6 +10151,7 @@ async fn schedule_sysdata_fallback(handles: PackageSeedTaskHandles, owner: Sysda
                     candidates,
                     routing_owner,
                 } => {
+                    finish_startup_sysdata_load(&handles).await;
                     finish_sysdata_fallback_commit(handles.clone(), candidates, routing_owner)
                         .await;
                     handles
@@ -9973,6 +10163,7 @@ async fn schedule_sysdata_fallback(handles: PackageSeedTaskHandles, owner: Sysda
                     return;
                 }
                 SysdataFallbackAttempt::NotApplicable | SysdataFallbackAttempt::Failed => {
+                    finish_startup_sysdata_load(&handles).await;
                     complete_sysdata_fallback_without_commit(
                         &handles,
                         &owner,
@@ -10012,7 +10203,33 @@ async fn schedule_current_sysdata_fallback(handles: PackageSeedTaskHandles) {
     };
     if let Some(owner) = owner {
         schedule_sysdata_fallback(handles, owner).await;
+    } else {
+        finish_startup_sysdata_load(&handles).await;
     }
+}
+
+/// Load the names in `R/sysdata.rda` through R, if startup needs them and both
+/// the package seed and a library are in. Every path that can be the last of
+/// the two calls this; one of them starts the load.
+async fn start_startup_sysdata_load(handles: PackageSeedTaskHandles) {
+    let claimed = {
+        let mut state = handles.state.write().await;
+        let library_ready = state.package_library_ready;
+        state.startup_package_data.claim_sysdata_load(library_ready)
+    };
+    if claimed {
+        schedule_current_sysdata_fallback(handles).await;
+    }
+}
+
+/// Startup stops waiting for `R/sysdata.rda`: its names are in, or there is
+/// nothing more to wait for.
+async fn finish_startup_sysdata_load(handles: &PackageSeedTaskHandles) {
+    handles
+        .state
+        .write()
+        .await
+        .finish_startup_load(StartupLoad::Sysdata);
 }
 
 #[cfg(test)]
@@ -18026,6 +18243,10 @@ struct ConfigChangeSnapshot {
 }
 
 #[cfg(test)]
+#[path = "backend_startup_tests.rs"]
+mod startup_tests;
+
+#[cfg(test)]
 #[path = "backend_discovery_tests.rs"]
 mod discovery_tests;
 
@@ -19232,12 +19453,32 @@ impl LanguageServer for Backend {
             let mut state = self.state.write().await;
             establish_package_event_translation_state(&mut state, root);
         }
+        // No document is open yet, so every check sees what startup awaits.
+        {
+            let package_mode = self.state.read().await.cross_file_config.package_mode;
+            let workspace_has_inputs = root_for_pkg_inputs
+                .as_deref()
+                .is_some_and(|root| workspace_has_package_inputs(root, package_mode));
+            let mut state = self.state.write().await;
+            let awaits_library = state.cross_file_config.packages_enabled;
+            state
+                .startup_package_data
+                .begin(awaits_library, workspace_has_inputs);
+        }
+        // Dropped when the scan below ends, however it ends.
+        let (scan_task, scan_task_ended) = tokio::sync::oneshot::channel::<()>();
+        self.routing_tasks
+            .spawn_root(recheck_documents_as_startup_loads(
+                PackageSeedTaskHandles::from_backend(self),
+                scan_task_ended,
+            ));
         let client_clone = self.client.clone();
         let traversal_truncation = self.traversal_truncation.clone();
         let routing_tasks = self.routing_tasks.clone();
         if index_workspace {
             let scan_routing_tasks = routing_tasks.clone();
             routing_tasks.spawn_root(async move {
+                let _scan_task = scan_task;
                 match run_workspace_scan_transaction(&state_clone).await {
                     WorkspaceScanRunOutcome::Committed(applied_scan) => {
                         let root_for_pkg_inputs = applied_scan.workspace_root;
@@ -19364,6 +19605,12 @@ impl LanguageServer for Backend {
                         // deliberately created no markers or workers.
                         let (tickets, deferred) = {
                             let mut state = state_clone.write().await;
+                            // The seed is in, and the live library is warm for
+                            // it: warmed just now, or by its own commit if it
+                            // landed since.
+                            if root_for_pkg_inputs.is_none() || package_seed_installed.is_some() {
+                                state.finish_startup_load(StartupLoad::PackageInputs);
+                            }
                             let mut handles = vec![applied_scan.transfer.handle];
                             if let Some(transfer) = package_seed_installed
                                 .as_ref()
@@ -19419,6 +19666,13 @@ impl LanguageServer for Backend {
                         } else {
                             tickets
                         };
+                        start_startup_sysdata_load(PackageSeedTaskHandles {
+                            state: state_clone.clone(),
+                            client: client_clone.clone(),
+                            traversal_truncation: traversal_truncation.clone(),
+                            routing_tasks: scan_routing_tasks.clone(),
+                        })
+                        .await;
                         scan_routing_tasks.spawn_child(
                             Backend::publish_diagnostics_for_tickets_bounded(
                             state_clone.clone(),
@@ -19454,6 +19708,31 @@ impl LanguageServer for Backend {
                     }
                     WorkspaceScanRunOutcome::Superseded => {
                         log::debug!("Background workspace scan superseded by a newer scan");
+                        let (root, exclusions, seeded) = {
+                            let state = state_clone.read().await;
+                            (
+                                state
+                                    .workspace_folders
+                                    .first()
+                                    .and_then(|uri| uri.to_file_path().ok()),
+                                state.workspace_exclusions.clone(),
+                                state.package_seed_is_installed(),
+                            )
+                        };
+                        if !seeded {
+                            install_startup_package_inputs(
+                                &PackageSeedTaskHandles {
+                                    state: state_clone.clone(),
+                                    client: client_clone.clone(),
+                                    traversal_truncation: traversal_truncation.clone(),
+                                    routing_tasks: scan_routing_tasks.clone(),
+                                },
+                                root,
+                                exclusions,
+                                false,
+                            )
+                            .await;
+                        }
                     }
                     WorkspaceScanRunOutcome::RetryExhausted => {
                         log::warn!(
@@ -19473,6 +19752,7 @@ impl LanguageServer for Backend {
                 workspace_exclusions,
             )
             .await;
+            drop(scan_task);
         }
 
         // Task B: build the PackageLibrary in the background. It spawns R,

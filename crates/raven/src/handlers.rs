@@ -1529,6 +1529,10 @@ pub(crate) struct DiagnosticsSnapshot {
     /// [`WorldState::alias_declarations`]: empty outside `raven check`.
     pub(crate) alias_declarations: Arc<HashMap<String, crate::nse_declarations::DeclaredPolicies>>,
     pub workspace_scan_complete: bool,
+    /// Startup has not loaded all the package data this document's
+    /// undefined-variable check needs, so the check must not run (see
+    /// [`crate::startup_package_data`]).
+    pub(crate) undefined_variables_withheld: bool,
 
     /// Short-circuit signal for cross-file NSE/func collection: `true` iff some
     /// metadata entry this query could read — this file's own `directive_meta`
@@ -2400,6 +2404,7 @@ impl DiagnosticsSnapshot {
                 package_library_ready: false,
                 alias_declarations: Arc::default(),
                 workspace_scan_complete: state.workspace_scan_complete,
+                undefined_variables_withheld: false,
                 any_nse_or_func_directives: false,
                 source_effects: Default::default(),
                 artifacts_map: HashMap::new(),
@@ -2531,9 +2536,36 @@ impl DiagnosticsSnapshot {
 
         let base_exports = if state.package_library_ready {
             state.package_library.base_exports().clone()
+        } else if state.startup_package_data.has_begun() && state.cross_file_config.packages_enabled
+        {
+            // A library is on its way, or R never answered. The table shipped
+            // with Raven knows `pi` and `mtcars` either way.
+            crate::package_db::embedded_base::attached_exports().clone()
         } else {
             empty_base_exports().clone()
         };
+
+        let scope_contribution = state.package_scope_contribution_snapshot(
+            &payload.neighborhood,
+            payload.truncation.is_truncated(),
+        );
+        let undefined_variables_withheld = state.startup_package_data.withhold(
+            uri,
+            waits_for_workspace_scan(&state.cross_file_config, &directive_meta),
+            || {
+                state.cross_file_config.packages_enabled
+                    && (scope_contribution.brings_packages_into_scope()
+                        || !doc.data_packages.is_empty()
+                        || directive_meta.names_a_package()
+                        || metadata_map.iter().any(|(neighbor, metadata)| {
+                            metadata.names_a_package()
+                                || state
+                                    .workspace_index
+                                    .get(neighbor)
+                                    .is_some_and(|entry| !entry.data_packages.is_empty())
+                        }))
+            },
+        );
 
         // Pre-compute cycle detection from the FULL graph (not trimmed) so that
         // cycles longer than max_chain_depth are still detected.
@@ -2605,6 +2637,7 @@ impl DiagnosticsSnapshot {
             package_library_ready: state.package_library_ready,
             alias_declarations: Arc::clone(&state.alias_declarations),
             workspace_scan_complete: state.workspace_scan_complete,
+            undefined_variables_withheld,
             any_nse_or_func_directives,
             source_effects: Default::default(),
             artifacts_map,
@@ -2616,10 +2649,7 @@ impl DiagnosticsSnapshot {
             file_type: doc.file_type,
             rmd_declared_params,
             parent_prefix_cache: std::cell::RefCell::new(scope::ParentPrefixCache::new()),
-            scope_contribution: state.package_scope_contribution_snapshot(
-                &payload.neighborhood,
-                payload.truncation.is_truncated(),
-            ),
+            scope_contribution,
             package_query_uri: state
                 .package_inputs
                 .workspace_root
@@ -2655,6 +2685,15 @@ impl DiagnosticsSnapshot {
     /// this helper is the single source of that rule.
     fn is_implicit_rmd_params(&self, name: &str) -> bool {
         self.rmd_declared_params && name == "params"
+    }
+
+    /// Whether the undefined-variable check is put off for now, because the
+    /// workspace scan or a startup load has yet to supply names. The check runs
+    /// and publishes again once it has.
+    fn undefined_variables_deferred(&self) -> bool {
+        self.undefined_variables_withheld
+            || (waits_for_workspace_scan(&self.cross_file_config, &self.directive_meta)
+                && !self.workspace_scan_complete)
     }
 
     fn scope_truncated(&self) -> bool {
@@ -3332,12 +3371,13 @@ fn diagnostics_from_snapshot_counting(
             snapshot.cross_file_config.condition_assignment_severity,
         ));
         // A skipped check cannot prove that its suppression was unused.
+        let skipped = truncated || snapshot.undefined_variables_deferred();
         let checkable = snapshot
             .directive_meta
             .suppression_directives
             .iter()
             .filter(|d| {
-                !truncated
+                !skipped
                     || !SCOPE_DEPENDENT_CODES
                         .iter()
                         .any(|code| d.what.covers(Some(code)))
@@ -11315,6 +11355,17 @@ fn uses_only_earlier_bindings(
     })
 }
 
+/// Whether a file's undefined-variable check waits for the workspace scan:
+/// backward dependencies are found automatically and the file names no parent
+/// with `# raven: sourced-by`.
+fn waits_for_workspace_scan(
+    config: &crate::cross_file::config::CrossFileConfig,
+    metadata: &crate::cross_file::CrossFileMetadata,
+) -> bool {
+    config.backward_dependencies == crate::cross_file::config::BackwardDependencyMode::Auto
+        && metadata.sourced_by.is_empty()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_undefined_variables_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
@@ -11327,19 +11378,14 @@ fn collect_undefined_variables_from_snapshot(
     cancel: &DiagCancelToken,
     mut suppressed_out: Option<&mut Vec<(u32, String)>>,
 ) {
-    use crate::cross_file::config::BackwardDependencyMode;
-
-    // Auto + no `# raven: sourced-by` + scan-in-progress: backward-dependency edges
-    // may not be visible yet, so any symbol could be inherited from a parent
-    // file we haven't indexed. Defer all undefined-variable diagnostics until
-    // the workspace scan completes; the post-scan force-republish will then
-    // re-run this collector with the full dep graph in place.
-    let defer_pending_workspace_scan = matches!(
-        snapshot.cross_file_config.backward_dependencies,
-        BackwardDependencyMode::Auto
-    ) && snapshot.directive_meta.sourced_by.is_empty()
-        && !snapshot.workspace_scan_complete;
-    if defer_pending_workspace_scan {
+    // Scan-in-progress: backward-dependency edges may not be visible yet, so
+    // any symbol could be inherited from a parent file we haven't indexed.
+    // Defer all undefined-variable diagnostics until the workspace scan
+    // completes; the post-scan force-republish will then re-run this collector
+    // with the full dep graph in place.
+    //
+    // Package data that startup is still loading defers them the same way.
+    if snapshot.undefined_variables_deferred() {
         return;
     }
 
