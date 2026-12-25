@@ -197,7 +197,21 @@ local({
         }
         x <- as.character(x)
         if (length(x) == 0L) return(paste0(q, q))
-        vapply(x, one, character(1L), USE.NAMES = FALSE)
+        # Whole vectors at once where that is enough, since a factor can have
+        # 100,000 levels: first texts with nothing to escape (no quote, no
+        # backslash; "[", "]" and "^" are left out only because they sit
+        # around it), then the rest of printable ASCII. useBytes: the classes
+        # are those bytes, whatever the encoding.
+        if (!anyNA(x) && !any(grepl("[^ !#-Z_-~]", x, perl = TRUE, useBytes = TRUE))) {
+            return(paste0(q, x, q))
+        }
+        ascii <- !is.na(x) & !grepl("[^ -~]", x, perl = TRUE, useBytes = TRUE)
+        out <- character(length(x))
+        esc <- gsub(bs, paste0(bs, bs), x[ascii], fixed = TRUE)
+        esc <- gsub(q, paste0(bs, q), esc, fixed = TRUE)
+        out[ascii] <- paste0(q, esc, q)
+        out[!ascii] <- vapply(x[!ascii], one, character(1L), USE.NAMES = FALSE)
+        out
     }
 
     .raven_truncate_utf8 <- function(s, max_bytes = 1024L) {
@@ -324,8 +338,8 @@ local({
     # - factor: keep as-is (arrow handles dictionary)
     # - haven_labelled: strip class, keep underlying numeric/character
     # - integer/double/logical/character/Date/POSIXct: keep
-    # - list / S4 / complex / raw / unrecognized: format() per element,
-    #   1 KiB-truncated
+    # - list / S4 / complex / raw / unrecognized: a text per element
+    #   (.raven_list_cell), 1 KiB-truncated
     .raven_encode_col <- function(col) {
         cls <- class(col)
         if (is.factor(col)) return(col)
@@ -352,12 +366,68 @@ local({
             is.character(col) || inherits(col, "Date") || inherits(col, "POSIXct")) {
             return(col)
         }
-        # Fallback: stringify with bounded length.
-        out <- vapply(col, function(v) {
-            if (is.null(v) || (length(v) == 1L && is.na(v))) return(NA_character_)
-            tryCatch(.raven_truncate_utf8(format(v))[1L], error = function(e) NA_character_)
-        }, character(1L))
+        out <- vapply(col, .raven_list_cell, character(1L))
+        # A data frame packed into one column: these are its columns, not its
+        # rows, so they say nothing about a row.
+        if (is.data.frame(col) && nrow(col) != 1L) out[] <- NA_character_
         out
+    }
+
+    # What one element of a list column shows. A single value, and anything
+    # that format() makes one text of (a formula, an sf geometry), shows that
+    # text. The rest shows its type and size as in a tibble, <int [3]> or
+    # <tibble [5 x 2]>. NULL is missing.
+    #
+    # format() is skipped where it is known to give a text per element:
+    # it takes milliseconds for a tibble, and nest() makes one per group.
+    .raven_list_cell <- function(v) {
+        if (is.null(v)) return(NA_character_)
+        one_each <- length(v) != 1L && (is.atomic(v) || is.list(v)) &&
+            (!is.object(v) ||
+             inherits(v, c("factor", "Date", "POSIXt", "difftime", "haven_labelled", "integer64")) ||
+             !.raven_has_format_method(v))
+        if (!one_each && !is.data.frame(v)) {
+            s <- tryCatch({
+                if (length(v) == 1L && isTRUE(is.na(v)[1L])) return(NA_character_)
+                format(v)
+            }, error = function(e) NULL)
+            if (is.character(s) && length(s) == 1L) return(.raven_truncate_utf8(s)[1L])
+        }
+        if (!is.object(v)) return(.raven_shape_tag(v))
+        tryCatch(.raven_truncate_utf8(.raven_shape_tag(v)), error = function(e) NA_character_)
+    }
+
+    .raven_has_format_method <- function(v) {
+        any(vapply(class(v), function(k) {
+            !is.null(utils::getS3method("format", k, optional = TRUE))
+        }, logical(1L)))
+    }
+
+    # An object's type and size as a tibble shows them in a list column. One
+    # that isn't a vector or a table (a model, a function) has no size.
+    .raven_shape_tag <- function(v) {
+        if (is.function(v)) return("<fn>")
+        type <- if (is.atomic(v) && !is.object(v)) {
+            switch(typeof(v), integer = "int", double = "dbl", character = "chr", logical = "lgl",
+                   complex = "cpl", typeof(v))
+        } else if (is.atomic(v) || inherits(v, "POSIXt")) {
+            tag <- .raven_type_tag(v)
+            substr(tag, 2L, nchar(tag) - 1L)
+        } else {
+            cls <- if (is.object(v)) c(setdiff(class(v), "AsIs"), typeof(v)) else typeof(v)
+            if (is.data.frame(v)) {
+                switch(cls[[1L]], tbl_df = "tibble", data.table = "dt", data.frame = "df", cls[[1L]])
+            } else if (is.list(v) && (cls[[1L]] == "list" || inherits(v, "list"))) {
+                if (is.null(names(v))) "list" else "named list"
+            } else {
+                return(paste0("<", cls[[1L]], ">"))
+            }
+        }
+        size <- if (is.null(dim(v))) length(v) else dim(v)
+        if (any(size >= 1000L)) {
+            size <- format(size, big.mark = ",", decimal.mark = ".", trim = TRUE, scientific = FALSE)
+        }
+        paste0("<", type, " [", paste(size, collapse = " \\u00d7 "), "]>")
     }
 
     .raven_value_labels_json <- function(col) {
@@ -365,9 +435,7 @@ local({
             lv <- levels(col)
             if (length(lv) == 0L) return("")
             # 1-based codes mapped to level strings (matches as.integer(factor))
-            entries <- vapply(seq_along(lv), function(i) {
-                paste0("\\"", as.character(i), "\\":", .raven_json_str(lv[[i]]))
-            }, character(1L))
+            entries <- paste0("\\"", seq_along(lv), "\\":", .raven_json_str(lv))
             return(paste0("{", paste(entries, collapse = ","), "}"))
         }
         # exact = TRUE so a "label" / "labelsomething" attribute can't
@@ -538,10 +606,9 @@ local({
         meta[["raven.chunk_rows"]] <- as.character(chunk_rows)
         meta[["raven.session_tz"]] <- .raven_session_tz()
         field_json <- function(fld) {
-            kv <- vapply(names(fld), function(k) {
-                paste0(.raven_json_str(k), ":", .raven_json_str(as.character(fld[[k]])))
-            }, character(1L))
-            paste0("{", paste(kv, collapse = ","), "}")
+            if (length(fld) == 0L) return("{}")
+            values <- vapply(fld, as.character, character(1L))
+            paste0("{", paste0(.raven_json_str(names(fld)), ":", .raven_json_str(values), collapse = ","), "}")
         }
         nms <- names(df)
         if (anyDuplicated(nms) > 0L || any(!nzchar(nms))) {
@@ -551,9 +618,8 @@ local({
         } else {
             keep <- which(lengths(per_field) > 0L)
             if (length(keep) > 0L) {
-                entries <- vapply(keep, function(i) {
-                    paste0(.raven_json_str(nms[[i]]), ":", field_json(per_field[[i]]))
-                }, character(1L))
+                entries <- paste0(.raven_json_str(nms[keep]), ":",
+                                  vapply(per_field[keep], field_json, character(1L)))
                 meta[["raven.fields"]] <- paste0("{", paste(entries, collapse = ","), "}")
             }
         }
@@ -716,10 +782,18 @@ local({
             if (identical(names(df)[[i]], rowname_col)) md[["raven.rowname"]] <- "true"
             extra_md[[i]] <- md
         }
-        # Pre-encode every column.
-        for (i in seq_along(df)) df[[i]] <- .raven_encode_col(df[[i]])
-
+        # Pre-encode every column, in a plain list: assigning into a grouped
+        # tibble regroups all its rows, once per column.
         nr <- nrow(df)
+        cols <- lapply(as.list(df), .raven_encode_col)
+        # Only a data frame packed into one column gives another length. The
+        # frame's own assignment recycles it or stops.
+        for (i in which(vapply(cols, NROW, integer(1L)) != nr)) {
+            df[[i]] <- cols[[i]]
+            cols[[i]] <- df[[i]]
+        }
+        df <- .raven_bare_df(cols, nr)
+
         .raven_view_seq <<- .raven_view_seq + 1L
         path <- file.path(.raven_dv_dir,
                            paste0(.raven_session_id, "-",
