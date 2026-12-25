@@ -1552,6 +1552,9 @@ pub struct WorldState {
     /// Additive lifecycle for deferred package-library routing ledgers.
     pub(crate) library_routing_retry: Arc<crate::package_state::PackageSeedRetryLifecycle>,
     pub(crate) watched_package_retry: Arc<crate::package_state::PackageSeedRetryLifecycle>,
+    /// Lets one watched-file batch run at a time and buffers the events that
+    /// arrive meanwhile.
+    pub(crate) watched_lane: Arc<crate::watched_lane::WatchedLane>,
     pub(crate) sysdata_fallback_retry: crate::package_state::PackageSeedRetryLifecycle,
 }
 
@@ -6635,8 +6638,14 @@ impl WorldState {
             self.bump_tar_source_watch_path_generation(root);
         }
 
+        self.source_batch_parents_for_events(&event_paths)
+    }
+
+    /// Every finalized parent whose source batch one of these filesystem
+    /// events may change.
+    pub(crate) fn source_batch_parents_for_events(&self, event_paths: &[PathBuf]) -> Vec<Url> {
         let mut parents = HashSet::new();
-        for event_path in &event_paths {
+        for event_path in event_paths {
             for (watch_path, owners) in &self.tar_source_parents_by_watch_path {
                 if crate::cross_file::tar_source::paths_overlap(event_path, watch_path) {
                     parents.extend(
@@ -7938,6 +7947,7 @@ impl WorldState {
             watched_package_retry: Arc::new(
                 crate::package_state::PackageSeedRetryLifecycle::default(),
             ),
+            watched_lane: Arc::default(),
             sysdata_fallback_retry: crate::package_state::PackageSeedRetryLifecycle::default(),
         }
     }

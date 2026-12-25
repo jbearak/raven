@@ -64,6 +64,7 @@ pub mod roxygen;
 pub mod selective_import;
 pub mod stan_builtins;
 pub mod utf16;
+pub(crate) mod watched_lane;
 pub mod workspace_index;
 pub mod workspace_trust;
 mod workspace_walk;
