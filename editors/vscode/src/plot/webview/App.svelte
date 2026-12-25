@@ -839,6 +839,32 @@
         stroke: none !important;
     }
 
+    /* httpgd leaves a property out of a shape that has the default value,
+     * and sends the defaults in a `<style>` that `sanitize_svg` removes.
+     * They are repeated here. Without them SVG's own defaults apply: black
+     * fills and no strokes, so `plot(1:10)` is a black box.
+     *
+     * They are set on the root, not on the shapes. A rule that matches a
+     * shape beats its `fill=`/`stroke=` attributes, while a value inherited
+     * from the root gives way to them, and to those of httpgd 3's style
+     * groups (`<g class="is" stroke="…">`). httpgd's defaults don't cover
+     * text, so text goes back to SVG's own. */
+    .plot-host :global(svg.httpgd) {
+        fill: none;
+        stroke: #000000;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        stroke-miterlimit: 10;
+    }
+
+    .plot-host :global(svg.httpgd text) {
+        stroke: none;
+    }
+
+    .plot-host :global(svg.httpgd text:not([fill])) {
+        fill: #000000;
+    }
+
     /* Toolbar toggle "on" state. Icon-only buttons need a strong
      * background-color shift to read as engaged — VS Code's canonical
      * `inputOption.activeBackground` token is intentionally subtle (a

@@ -51,14 +51,16 @@ function get_dompurify(): DOMPurify {
  *    SVG-filter element/attribute allowlists. Default profile would
  *    pass HTML elements through, which we don't want.
  *
- *  - `FORBID_TAGS`: deny five SVG-profile-permitted elements httpgd
- *    never emits but which carry real attack surface:
+ *  - `FORBID_TAGS`: deny SVG-profile-permitted elements that carry real
+ *    attack surface:
  *      - `<use>` / `<image>` / `<feImage>`: can reference external
  *        resources via href / xlink:href.
  *      - `<a>`: SVG-specific click semantics interfere with the right-
  *        click → Copy contextmenu handler on the plot host div.
  *      - `<style>`: CSS-exfiltration via `@import url(...)` — the
- *        sister channel to inline `style=` attrs.
+ *        sister channel to inline `style=` attrs. httpgd does send one:
+ *        it holds the defaults of the properties it leaves out of the
+ *        shapes. `App.svelte` sets the same defaults.
  *      - `<foreignObject>`: hosts arbitrary HTML inside SVG, far wider
  *        attack surface than SVG itself.
  *

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="httpgd" width="480" height="360" viewBox="0 0 480 360">
+<defs>
+<style type='text/css'><![CDATA[
+.httpgd line,.httpgd polyline,.httpgd polygon,.httpgd path,.httpgd rect,.httpgd circle{fill:none;stroke:#000000;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:10}
+.httpgd text{white-space:pre}
+.httpgd .iw>*{stroke-width:inherit}
+.httpgd .is>*{stroke:inherit}
+.httpgd .iso>*{stroke-opacity:inherit}
+.httpgd .id>*{stroke-dasharray:inherit}
+.httpgd .ic>*{stroke-linecap:inherit}
+.httpgd .ij>*{stroke-linejoin:inherit}
+.httpgd .im>*{stroke-miterlimit:inherit}
+.httpgd .if>*{fill:inherit}
+.httpgd .ifo>*{fill-opacity:inherit}
+.httpgd .ir>*{fill-rule:inherit}
+]]></style>
+<clipPath id="c0"><rect x="0" y="0" width="480" height="360"/></clipPath>
+<clipPath id="c1"><rect x="59.04" y="59.04" width="390.72" height="227.52"/></clipPath>
+</defs>
+<rect width="480" height="360" style="stroke: none;fill: #FFFFFF;"/>
+<g clip-path="url(#c1)">
+<polyline points="73.51,172.79 77.13,165.42 80.75,158.08 84.36,150.82 87.98,143.67 91.6,136.66 95.22,129.82 98.84,123.2 102.45,116.82 106.07,110.71 109.69,104.91 113.31,99.44 116.92,94.32 120.54,89.6 124.16,85.28 127.78,81.39 131.4,77.94 135.01,74.96 138.63,72.47 142.25,70.46 145.87,68.95 149.48,67.95 153.1,67.47 156.72,67.5 160.34,68.04 163.96,69.1 167.57,70.67 171.19,72.74 174.81,75.3 178.43,78.33 182.04,81.83 185.66,85.77 189.28,90.14 192.9,94.92 196.52,100.07 200.13,105.59 203.75,111.43 207.37,117.57 210.99,123.98 214.6,130.63 218.22,137.49 221.84,144.52 225.46,151.69 229.08,158.96 232.69,166.3 236.31,173.67 239.93,181.04 243.55,188.37 247.16,195.62 250.78,202.76 254.4,209.75 258.02,216.56 261.64,223.16 265.25,229.51 268.87,235.58 272.49,241.35 276.11,246.77 279.72,251.84 283.34,256.52 286.96,260.79 290.58,264.63 294.2,268.02 297.81,270.94 301.43,273.38 305.05,275.33 308.67,276.77 312.28,277.71 315.9,278.13 319.52,278.04 323.14,277.43 326.76,276.31 330.37,274.68 333.99,272.56 337.61,269.94 341.23,266.85 344.84,263.3 348.46,259.3 352.08,254.88 355.7,250.06 359.32,244.86 362.93,239.31 366.55,233.43 370.17,227.25 373.79,220.81 377.4,214.13 381.02,207.25 384.64,200.2 388.26,193.02 391.88,185.74 395.49,178.39 399.11,171.02 402.73,163.65 406.35,156.33 409.96,149.09 413.58,141.97 417.2,135 420.82,128.21 424.44,121.64 428.05,115.32 431.67,109.29 435.29,103.56" style="stroke-width: .75;"/>
+</g><g clip-path="url(#c0)">
+<g class="iw" style="stroke-width: .75;">
+<line x1="73.51" y1="286.56" x2="435.29" y2="286.56"/>
+<line x1="73.51" y1="286.56" x2="73.51" y2="293.76"/>
+<line x1="125.19" y1="286.56" x2="125.19" y2="293.76"/>
+<line x1="176.88" y1="286.56" x2="176.88" y2="293.76"/>
+<line x1="228.56" y1="286.56" x2="228.56" y2="293.76"/>
+<line x1="280.24" y1="286.56" x2="280.24" y2="293.76"/>
+<line x1="331.92" y1="286.56" x2="331.92" y2="293.76"/>
+<line x1="383.61" y1="286.56" x2="383.61" y2="293.76"/>
+<line x1="435.29" y1="286.56" x2="435.29" y2="293.76"/>
+</g>
+<text xml:space="preserve" x="73.51" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">0</text>
+<text xml:space="preserve" x="125.19" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">1</text>
+<text xml:space="preserve" x="176.88" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">2</text>
+<text xml:space="preserve" x="228.56" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">3</text>
+<text xml:space="preserve" x="280.24" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">4</text>
+<text xml:space="preserve" x="331.92" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">5</text>
+<text xml:space="preserve" x="383.61" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">6</text>
+<text xml:space="preserve" x="435.29" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="6.67px" lengthAdjust="spacingAndGlyphs">7</text>
+<g class="iw" style="stroke-width: .75;">
+<line x1="59.04" y1="278.16" x2="59.04" y2="67.42"/>
+<line x1="59.04" y1="278.16" x2="51.84" y2="278.16"/>
+<line x1="59.04" y1="225.47" x2="51.84" y2="225.47"/>
+<line x1="59.04" y1="172.79" x2="51.84" y2="172.79"/>
+<line x1="59.04" y1="120.1" x2="51.84" y2="120.1"/>
+<line x1="59.04" y1="67.42" x2="51.84" y2="67.42"/>
+</g>
+<text xml:space="preserve" transform="translate(41.76,278.16) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="20.68px" lengthAdjust="spacingAndGlyphs">-1.0</text>
+<text xml:space="preserve" transform="translate(41.76,225.47) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="20.68px" lengthAdjust="spacingAndGlyphs">-0.5</text>
+<text xml:space="preserve" transform="translate(41.76,172.79) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.0</text>
+<text xml:space="preserve" transform="translate(41.76,120.1) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.5</text>
+<text xml:space="preserve" transform="translate(41.76,67.42) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">1.0</text>
+<polygon points="59.04,286.56 449.76,286.56 449.76,59.04 59.04,59.04" style="stroke-width: .75;"/>
+<text xml:space="preserve" x="254.4" y="341.28" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="6px" lengthAdjust="spacingAndGlyphs">x</text>
+<text xml:space="preserve" transform="translate(12.96,172.8) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="29.33px" lengthAdjust="spacingAndGlyphs">sin(x)</text>
+</g><g clip-path="url(#c1)">
+<g class="iw" style="stroke-width: .75;">
+<polygon points="125.19,172.79 176.88,120.1 228.56,172.79"/>
+<rect x="280.24" y="120.1" width="51.68" height="105.37"/>
+</g>
+<rect x="342.26" y="120.1" width="41.35" height="105.37" style="stroke: none;fill: #BEBEBE;"/>
+<circle cx="228.56" cy="225.47" r="72" style="stroke-width: .75;"/>
+</g>
+</svg>

@@ -2855,6 +2855,7 @@ The user page calls it "loads export lists"; the original term was "warms the ex
 
 From docs/plot-viewer.md "Substrate (for the curious)" and "Color theme":
 
+- httpgd leaves out every property that has the default value in the `<style>` it sends, which DOMPurify removes. `App.svelte` sets the same defaults on the `<svg>`, where shapes inherit them and their own attributes still win. `tests/bun/plot-default-paint.test.ts` compares the result with httpgd's own stylesheet on real httpgd 2 and 3 plots.
 - The theme toggle renders the plot as inline SVG inside the webview document (not `<img src=>`) so CSS variables and selectors reach SVG nodes.
 - DOMPurify strips script tags, event handlers, external references, and inline `style="..."` attributes. Before sanitizing, safe presentation properties (fill, stroke, font, etc.) are migrated from `style="..."` to SVG presentation attributes so plot colors survive.
 - The overlay hides the canvas background with CSS; text uses `--vscode-editor-foreground` and `--vscode-editor-font-family`; non-text shape strokes use `stroke: var(--vscode-editor-foreground)`.
