@@ -69,7 +69,7 @@ describe('generate_profile_source', () => {
         // (unigd 0.x), and hgd_url() is for HTTP, which goes through proxies.
         expect(calls).toEqual([
             'httpgd::hgd_details(dev)',
-            'httpgd::hgd(host = "127.0.0.1", port = 0, token = TRUE, silent = TRUE)',
+            'httpgd::hgd(host = "127.0.0.1", port = 0, cors = TRUE, token = TRUE, silent = TRUE)',
             'unigd::ugd_id(which = dev, state = TRUE)',
         ]);
         expect(code).not.toMatch(/\burl\(/);
