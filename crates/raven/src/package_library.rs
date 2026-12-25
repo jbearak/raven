@@ -10208,6 +10208,106 @@ esac
         assert_eq!(r.calls(), asked);
     }
 
+    /// The guard for the library-path cache: once R has explained its library
+    /// paths, a start with nothing new to ask runs no R process at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_later_start_runs_no_r() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime};
+
+        // A home directory laid out like R's, with a launcher that logs its calls
+        // and reports what `r_library_paths` asks for. It doesn't spell out the
+        // library variables, since a script that sets them is never trusted.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        for directory in ["bin/exec", "etc", "library/base/R"] {
+            std::fs::create_dir_all(home.join(directory)).unwrap();
+        }
+        let (_keep, package) = crate::r_metadata::tests::copy_of("rvplain");
+        std::fs::rename(package, home.join("library/rvplain")).unwrap();
+        let launcher = format!(
+            r#"#!/bin/sh
+home='{home}'
+hex() {{ printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }}
+case "$*" in
+  --version) echo version >> '{root}/calls' ;;
+  *RAVEN_R_STARTUP*) echo libpaths >> '{root}/calls'
+    echo "$home/library"
+    echo __RAVEN_R_STARTUP__
+    echo "home $(hex "$home")"; echo "etc $(hex "$home/etc")"
+    echo "path $(hex "$home/library")"
+    for name in LIBS LIBS_USER LIBS_SITE; do echo "R_$name "; done
+    echo __RAVEN_END__ ;;
+  *) echo libpaths-only >> '{root}/calls'; echo "$home/library" ;;
+esac
+"#,
+            home = home.display(),
+            root = root.display(),
+        );
+        let settled = |file: &str, text: &str| {
+            let path = home.join(file);
+            std::fs::write(&path, text).unwrap();
+            let file = std::fs::File::options().append(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(60))
+                .unwrap();
+        };
+        settled("bin/R", &launcher);
+        settled("bin/exec/R", "");
+        settled("etc/ldpaths", "");
+        settled("etc/Renviron", "");
+        settled("library/base/R/Rprofile", "");
+        let r = home.join("bin/R");
+        std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let start = async |trust: WorkspaceTrust| -> Vec<String> {
+            let (library, _) =
+                build_library_inner(Some(r.clone()), &[], Some(project.clone()), trust)
+                    .await
+                    .unwrap();
+            assert_eq!(library.lib_paths(), [home.join("library")]);
+            library
+                .prefetch_packages(&names(&["rvplain", "rvabsent"]))
+                .await;
+            let package = library.get_cached_package("rvplain").await.unwrap();
+            assert!(package.exports.contains("matched"));
+            let log = root.join("calls");
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_file(log);
+            calls.lines().map(str::to_owned).collect()
+        };
+        let trusted = WorkspaceTrust::Trusted;
+
+        // Without a cache, as before.
+        assert_eq!(start(trusted).await, ["version", "libpaths-only"]);
+        let _cache = crate::r_answer_cache::tests::TestCacheDir::set(&root.join("cache"));
+        // A restricted workspace leaves nothing behind.
+        let restricted = WorkspaceTrust::Restricted;
+        assert_eq!(start(restricted).await, ["version", "libpaths-only"]);
+        assert_eq!(start(trusted).await, ["version", "libpaths"]);
+        assert_eq!(start(trusted).await, [""; 0]);
+        // And uses nothing.
+        assert_eq!(start(restricted).await, ["version", "libpaths-only"]);
+        // A changed startup file means asking again, once.
+        settled("etc/Renviron", "PAGER=less\n");
+        assert_eq!(start(trusted).await, ["version", "libpaths"]);
+        assert_eq!(start(trusted).await, [""; 0]);
+
+        // An renv project's paths come from its own code, every time. This fake
+        // doesn't run it, so only the question matters here.
+        std::fs::create_dir(project.join("renv")).unwrap();
+        std::fs::write(project.join("renv/activate.R"), "").unwrap();
+        for _ in 0..2 {
+            let _ = build_library_inner(Some(r.clone()), &[], Some(project.clone()), trusted).await;
+            let log = root.join("calls");
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "libpaths-only\n");
+            std::fs::remove_file(log).unwrap();
+        }
+    }
+
     /// A restricted workspace neither writes the shared cache nor believes it.
     #[cfg(unix)]
     #[tokio::test]

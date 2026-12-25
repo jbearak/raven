@@ -59,6 +59,7 @@ pub mod parameter_resolver;
 pub mod perf;
 pub mod qualified_resolve;
 mod r_answer_cache;
+mod r_library_paths;
 mod r_metadata;
 pub mod r_names;
 mod r_serialize;

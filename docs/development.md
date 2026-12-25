@@ -1644,6 +1644,13 @@ on disk, stamped with the package's own files so that a reinstall makes them
 stale; its module doc covers sharing between processes and workspace trust.
 `PackageLibrary::query_exports` and `query_datasets` tie the three together.
 
+`.libPaths()` is the one question no file answers. `r_library_paths.rs` remembers
+it in the same cache, on Unix, after R has reported what it computed the paths
+from and Raven has reproduced the result. Its module doc lists the inputs and how
+a change to each is noticed. A valid entry also stands in for the `R --version`
+probe, so a warm start runs no R. To see which questions still reach R, run with
+`RAVEN_PERF=1 RUST_LOG=info` and look for `R subprocess call`.
+
 Check the readers against R after changing them, or when a new R version is out.
 This asks R about every installed package:
 
