@@ -79,7 +79,7 @@ These apply to the Apply VS Code theme toggle:
 
 ### How the theme toggle reaches the plot
 
-The panel shows each plot as SVG embedded in the page rather than as an image, which lets the theme's colors and fonts reach individual plot elements. Before display, the SVG is sanitized with [DOMPurify](https://github.com/cure53/DOMPurify): scripts, event handlers, external references, and inline `style` attributes are removed. Presentation properties such as fill, stroke, and font are kept, so plot colors survive sanitizing.
+The panel shows each plot as SVG embedded in the page rather than as an image, which lets the theme's colors and fonts reach individual plot elements. Before display, the SVG is sanitized with [DOMPurify](https://github.com/cure53/DOMPurify): scripts, event handlers, external references, and inline `style` attributes are removed. Presentation properties such as fill, stroke, and font are kept, so plot colors survive sanitizing. Raster images, as drawn by `rasterImage()` or ggplot2's `geom_raster()`, are kept too: they are PNG data inside the plot. The viewer never loads an image from a web address.
 
 ## See also
 

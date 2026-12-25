@@ -10,7 +10,7 @@ import { csp_sources_for_external_base } from '../../plot/csp';
  * Confirms the local-host invariant the unit tests can't reach: that
  * `vscode.env.asExternalUri` leaves loopback URIs on a loopback authority,
  * and that the resulting CSP includes loopback origins so the webview can
- * fetch images, list plots, and open the WebSocket without "Refused to
+ * fetch plots, list them, and open the WebSocket without "Refused to
  * connect/load" violations.
  */
 suite('plot viewer CSP — local host', () => {
@@ -92,14 +92,12 @@ suite('plot viewer CSP — local host', () => {
             const cspMatch = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/);
             assert.ok(cspMatch, 'CSP meta tag should be present');
             const csp = cspMatch![1];
-            assert.match(csp, /img-src[^;]*http:\/\/127\.0\.0\.1:\*/, 'img-src allows loopback http');
-            // After the inline-SVG substrate switch, the webview no
-            // longer creates blob URLs (the post-quit "Showing last
-            // plot" fallback reads from the in-memory svgCache, not
-            // from a Blob URL <img src>). CSP `img-src` must NOT carry
-            // `blob:` anymore — narrowing the attack surface.
-            assert.doesNotMatch(csp, /img-src[^;]*\bblob:/, 'img-src no longer allows blob URLs');
-            assert.doesNotMatch(csp, /img-src[^;]*\bdata:/, 'img-src no longer allows data URLs');
+            // The only images are the PNGs embedded in a plot's SVG.
+            // Nothing may load one from httpgd's address, and the webview
+            // creates no blob URLs.
+            assert.match(csp, /img-src[^;]* data:(;|$)/, 'img-src allows embedded images');
+            assert.doesNotMatch(csp, /img-src[^;]*(127\.0\.0\.1|localhost|\[::1\])/, 'img-src allows no loopback address');
+            assert.doesNotMatch(csp, /img-src[^;]*\bblob:/, 'img-src allows no blob URLs');
             // Script CSP retains its nonce gate — verified explicitly
             // here so a future relaxation of `script-src` would have
             // to update this test in the same commit.

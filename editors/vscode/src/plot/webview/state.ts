@@ -52,6 +52,12 @@ export type ViewerAction =
 export const SVG_CACHE_CAP = 50;
 
 /**
+ * Bound on the characters in the cache. A plot with a photo in it can have
+ * tens of millions, so counting plots isn't enough.
+ */
+export const SVG_CACHE_MAX_CHARS = 64_000_000;
+
+/**
  * Cache key shape — single source of truth so the fetch effect, the
  * reducer dispatch, and the selector all agree. Including width/height
  * means resize triggers a refetch (httpgd bakes those into the SVG at
@@ -79,16 +85,20 @@ export function initial_state(): ViewerState {
     };
 }
 
+/** Drop the oldest entries over either bound. The newest always stays, whatever its size. */
 function evict_oldest(cache: SvelteMap<string, SvgEntry>): SvelteMap<string, SvgEntry> {
-    // We re-create the iterator each pass (`cache.keys().next()`) rather
+    let chars = 0;
+    for (const entry of cache.values()) chars += entry.svgText.length;
+    // We re-create the iterator each pass (`cache.entries().next()`) rather
     // than hoisting one outside the loop. Map iteration with concurrent
     // `delete` is defined to skip deleted entries on the next `next()`,
     // but the per-pass form is clearer about intent and doesn't lean on
     // that subtlety. Do not refactor.
-    while (cache.size > SVG_CACHE_CAP) {
-        const oldest = cache.keys().next().value;
+    while (cache.size > SVG_CACHE_CAP || (chars > SVG_CACHE_MAX_CHARS && cache.size > 1)) {
+        const oldest = cache.entries().next().value;
         if (oldest === undefined) break;
-        cache.delete(oldest);
+        chars -= oldest[1].svgText.length;
+        cache.delete(oldest[0]);
     }
     return cache;
 }

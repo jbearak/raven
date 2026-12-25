@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="httpgd" width="480" height="360" viewBox="0 0 480 360">
+<defs>
+<style type='text/css'><![CDATA[
+.httpgd line,.httpgd polyline,.httpgd polygon,.httpgd path,.httpgd rect,.httpgd circle{fill:none;stroke:#000000;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:10}
+.httpgd text{white-space:pre}
+.httpgd .iw>*{stroke-width:inherit}
+.httpgd .is>*{stroke:inherit}
+.httpgd .iso>*{stroke-opacity:inherit}
+.httpgd .id>*{stroke-dasharray:inherit}
+.httpgd .ic>*{stroke-linecap:inherit}
+.httpgd .ij>*{stroke-linejoin:inherit}
+.httpgd .im>*{stroke-miterlimit:inherit}
+.httpgd .if>*{fill:inherit}
+.httpgd .ifo>*{fill-opacity:inherit}
+.httpgd .ir>*{fill-rule:inherit}
+]]></style>
+<clipPath id="c0"><rect x="0" y="0" width="480" height="360"/></clipPath>
+<clipPath id="c1"><rect x="59.04" y="59.04" width="336.72" height="227.52"/></clipPath>
+</defs>
+<rect width="480" height="360" style="stroke: none;fill: #FFFFFF;"/>
+<g clip-path="url(#c1)">
+<g class="iw" style="stroke-width: .75;">
+<circle cx="71.51" cy="278.13" r="2.7"/>
+<circle cx="383.29" cy="67.47" r="2.7"/>
+</g>
+</g><g clip-path="url(#c0)">
+<g class="iw" style="stroke-width: .75;">
+<line x1="71.51" y1="286.56" x2="383.29" y2="286.56"/>
+<line x1="71.51" y1="286.56" x2="71.51" y2="293.76"/>
+<line x1="133.87" y1="286.56" x2="133.87" y2="293.76"/>
+<line x1="196.22" y1="286.56" x2="196.22" y2="293.76"/>
+<line x1="258.58" y1="286.56" x2="258.58" y2="293.76"/>
+<line x1="320.93" y1="286.56" x2="320.93" y2="293.76"/>
+<line x1="383.29" y1="286.56" x2="383.29" y2="293.76"/>
+</g>
+<text xml:space="preserve" x="71.51" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.0</text>
+<text xml:space="preserve" x="133.87" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.2</text>
+<text xml:space="preserve" x="196.22" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.4</text>
+<text xml:space="preserve" x="258.58" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.6</text>
+<text xml:space="preserve" x="320.93" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.8</text>
+<text xml:space="preserve" x="383.29" y="312.48" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">1.0</text>
+<g class="iw" style="stroke-width: .75;">
+<line x1="59.04" y1="278.13" x2="59.04" y2="67.47"/>
+<line x1="59.04" y1="278.13" x2="51.84" y2="278.13"/>
+<line x1="59.04" y1="236" x2="51.84" y2="236"/>
+<line x1="59.04" y1="193.87" x2="51.84" y2="193.87"/>
+<line x1="59.04" y1="151.73" x2="51.84" y2="151.73"/>
+<line x1="59.04" y1="109.6" x2="51.84" y2="109.6"/>
+<line x1="59.04" y1="67.47" x2="51.84" y2="67.47"/>
+</g>
+<text xml:space="preserve" transform="translate(41.76,278.13) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.0</text>
+<text xml:space="preserve" transform="translate(41.76,236) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.2</text>
+<text xml:space="preserve" transform="translate(41.76,193.87) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.4</text>
+<text xml:space="preserve" transform="translate(41.76,151.73) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.6</text>
+<text xml:space="preserve" transform="translate(41.76,109.6) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0.8</text>
+<text xml:space="preserve" transform="translate(41.76,67.47) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">1.0</text>
+<polygon points="59.04,286.56 395.76,286.56 395.76,59.04 59.04,59.04" style="stroke-width: .75;"/>
+<text xml:space="preserve" x="227.4" y="341.28" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0:1</text>
+<text xml:space="preserve" transform="translate(12.96,172.8) rotate(-90)" text-anchor="middle" style="font-family: Helvetica, sans-serif;font-size: 12px;" textLength="16.68px" lengthAdjust="spacingAndGlyphs">0:1</text>
+</g><g clip-path="url(#c1)">
+<image x="133.87" y="109.6" width="187.07" height="126.4" preserveAspectRatio="none" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAF0lEQVQImQXBAQEAAACCIKb33EBEU5EOR88IecSEbIYAAAAASUVORK5CYII="/>
+</g>
+</svg>

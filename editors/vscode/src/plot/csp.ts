@@ -5,7 +5,7 @@
  * On a local host the mapping returns the loopback URL unchanged and the
  * loopback fallbacks already cover it. On remote hosts (SSH, WSL, Codespaces)
  * the mapping returns a tunnel origin like `https://abc-1234.<…>` which must
- * be allow-listed explicitly or the webview's `<img>`, `fetch`, and
+ * be allow-listed explicitly or the webview's `fetch` and
  * `WebSocket` requests will be blocked by CSP and the viewer stays empty.
  *
  * Pure: no `vscode` dependency, so it can be unit-tested under Bun.
