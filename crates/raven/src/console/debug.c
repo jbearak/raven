@@ -15,7 +15,8 @@
  * name), so symbols are resolved here directly rather than threaded through
  * shim.c's table. Required symbols missing at
  * init disable the debugger (the console itself still runs); optional ones
- * (R 4.6's binding API) fall back to older accessors.
+ * fall back to older accessors (R 4.6's binding API, R 4.5's `R_ParentEnv`)
+ * or to R code (the frame walk of `dbg_finds_base`).
  */
 
 #ifdef _WIN32
@@ -40,6 +41,8 @@ typedef ptrdiff_t R_xlen_t;
 #define CLOSXP 3
 #define ENVSXP 4
 #define PROMSXP 5
+#define SPECIALSXP 7
+#define BUILTINSXP 8
 #define LGLSXP 10
 #define INTSXP 13
 #define REALSXP 14
@@ -95,6 +98,10 @@ static struct {
     /* Optional (R >= 4.6). */
     int (*R_GetBindingType)(SEXP sym, SEXP env);
     SEXP (*R_DelayedBindingExpression)(SEXP sym, SEXP env);
+    /* Optional: `R_ParentEnv` (R >= 4.5), else `ENCLOS`. */
+    SEXP (*parent_env)(SEXP env);
+    SEXP *R_BaseEnv;
+    SEXP *R_EmptyEnv;
     SEXP *R_GlobalEnv;
     SEXP *R_NilValue;
     SEXP *R_UnboundValue;
@@ -306,6 +313,83 @@ static SEXP dbg_same(SEXP a, SEXP b) {
     return r.Rf_ScalarLogical(a == b ? 1 : 0);
 }
 
+/*
+ * A database attached with `attach(<UserDefinedDatabase>)`: even asking
+ * whether it has a name calls the package that made it.
+ */
+static int is_user_database(SEXP env) {
+    SEXP cls = r.Rf_getAttrib(env, r.Rf_install("class"));
+    if (r.TYPEOF(cls) != STRSXP) return 0;
+    for (int i = 0; i < r.Rf_length(cls); i++) {
+        if (!strcmp(r.R_CHAR(r.STRING_ELT(cls, i)), "UserDefinedDatabase")) return 1;
+    }
+    return 0;
+}
+
+/*
+ * The value of a binding `env` is known to have, or NULL when reading it
+ * would run code: an active binding, or a promise nothing has forced yet.
+ */
+static SEXP settled_value(SEXP env, SEXP sym) {
+    if (r.R_BindingIsActive(sym, env)) return NULL;
+    SEXP v = r.Rf_findVarInFrame(env, sym);
+    if (r.TYPEOF(v) == PROMSXP) {
+        v = r.PRVALUE(v);
+        if (v == *r.R_UnboundValue) return NULL;
+    }
+    return v;
+}
+
+static int is_function(SEXP v) {
+    int t = r.TYPEOF(v);
+    return t == CLOSXP || t == BUILTINSXP || t == SPECIALSXP;
+}
+
+/*
+ * Whether R, looking for a function `sym` from `env`, certainly finds the
+ * base environment's own: walk the frames as R does, passing over bindings
+ * that aren't functions.
+ */
+static int finds_base_function(SEXP sym, SEXP env) {
+    SEXP base = *r.R_BaseEnv;
+    for (SEXP s = env; s != base; s = r.parent_env(s)) {
+        if (s == *r.R_EmptyEnv || is_user_database(s)) return 0;
+        if (!r.R_existsVarInFrame(s, sym)) continue;
+        SEXP v = settled_value(s, sym);
+        if (!v) return 0;
+        if (is_function(v)) return v == settled_value(base, sym);
+    }
+    SEXP v = settled_value(base, sym);
+    return v && is_function(v);
+}
+
+/*
+ * .Call(finds_base, names, env): for each name, TRUE when a function call
+ * from `env` certainly reaches base R's own function. FALSE means only that
+ * R code must look closer: another function is in the way, telling would run
+ * code (see `settled_value` and `is_user_database`), or this R lacks a
+ * symbol the walk needs.
+ *
+ * The debugger asks this about about 30 names at every top-level prompt, so
+ * it must stay cheap however many packages are attached; the same walk in
+ * R code was nearly all of the debugger's cost per prompt.
+ *
+ * Runs no R code, forces nothing and calls no active binding. Reading a loop
+ * variable the bytecode compiler keeps unboxed allocates its box, which R
+ * stores in the binding, so a value read here stays reachable from `env`.
+ */
+static SEXP dbg_finds_base(SEXP names, SEXP env) {
+    int n = r.TYPEOF(names) == STRSXP ? r.Rf_length(names) : 0;
+    int can_walk = r.parent_env && r.R_BaseEnv && r.R_EmptyEnv && r.TYPEOF(env) == ENVSXP;
+    SEXP out = r.Rf_protect(r.Rf_allocVector(LGLSXP, n));
+    int *found = r.INTEGER(out); /* INTEGER() reads logical vectors too. */
+    for (int i = 0; i < n; i++) {
+        found[i] = can_walk && finds_base_function(r.Rf_install(r.R_CHAR(r.STRING_ELT(names, i))), env);
+    }
+    r.Rf_unprotect(1);
+    return out;
+}
+
 static const R_CallMethodDef call_methods[] = {
     {"raven_dbg_rpc", (void *)dbg_rpc, 3},
     {"raven_dbg_binding", (void *)dbg_binding, 2},
@@ -317,6 +401,7 @@ static const R_CallMethodDef call_methods[] = {
     {"raven_dbg_set_rdebug", (void *)dbg_set_rdebug, 2},
     {"raven_dbg_base_bind", (void *)dbg_base_bind, 2},
     {"raven_dbg_same", (void *)dbg_same, 2},
+    {"raven_dbg_finds_base", (void *)dbg_finds_base, 2},
     {NULL, NULL, 0},
 };
 
@@ -378,6 +463,10 @@ int raven_dbg_init(char *err, int errlen) {
     OPT(DATAPTR_OR_NULL, "DATAPTR_OR_NULL");
     OPT(R_GetBindingType, "R_GetBindingType");
     OPT(R_DelayedBindingExpression, "R_DelayedBindingExpression");
+    OPT(parent_env, "R_ParentEnv");
+    if (!r.parent_env) OPT(parent_env, "ENCLOS");
+    OPT(R_BaseEnv, "R_BaseEnv");
+    OPT(R_EmptyEnv, "R_EmptyEnv");
     if (!r.R_ToplevelExec(toplevel_register, NULL)) {
         missing = "R_registerRoutines (failed)";
         goto fail;
