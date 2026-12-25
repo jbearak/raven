@@ -19,7 +19,6 @@ import {
     buildDocumentIndentUnitsPayload,
     clearIneligibleDiagnostics,
     diagnosticResourceUris,
-    forgetResolvedEditorOptions,
     getUpdatedGlobalLanguageConfig,
     invalidateResolvedEditorOptions,
     isIndentUnitDocument,
@@ -32,6 +31,7 @@ import {
     serverDocumentSelector,
 } from './extensionHelpers';
 import { registerRunningStateReconciliation } from './client-state';
+import { registerEditorStateSync } from './editor-state-sync';
 import {
     shouldTriggerDirectivePathSuggest,
     shouldTriggerNestedPathSuggest,
@@ -614,32 +614,11 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
     // resolved activation flips.
     registerActivationReactivity(context, r_console_resolved);
 
-    // Register activity and tab-ownership listeners. A hidden text model can
-    // be opened by another extension without appearing in visible editors, so
-    // tab changes are the authoritative diagnostic-ownership signal.
-    context.subscriptions.push(
-        vscode.window.onDidChangeActiveTextEditor(() => {
-            sendActivityNotification();
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.window.onDidChangeVisibleTextEditors((editors) => {
-            sendActivityNotification();
-            // A document can be opened first as a hidden text model. Initial
-            // TextEditor creation does not guarantee an options-change event,
-            // so visibility is the first reliable point at which
-            // detectIndentation/status-bar-resolved values can be observed.
-            if (editors.some((editor) => isIndentUnitDocument(editor.document))) {
-                sendDocumentIndentUnitsNotification();
-            }
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.window.tabGroups.onDidChangeTabs(() => {
-            sendActivityNotification();
-        })
+    // Register activity, tab-ownership and indent-unit listeners.
+    const indentUnits = registerEditorStateSync(
+        context,
+        sendDocumentIndentUnitsNotification,
+        sendActivityNotification,
     );
 
     // Register configuration change listener
@@ -711,7 +690,7 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
                 detectIndentationUris.size > 0 ||
                 formatOnTypeUris.size > 0
             ) {
-                sendDocumentIndentUnitsNotification();
+                indentUnits.run_now();
             }
         })
     );
@@ -741,31 +720,6 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
             client.sendNotification('workspace/didChangeConfiguration', {
                 settings: getInitializationOptions(),
             });
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.workspace.onDidOpenTextDocument((doc) => {
-            if (isIndentUnitDocument(doc)) {
-                sendDocumentIndentUnitsNotification();
-            }
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.workspace.onDidCloseTextDocument((doc) => {
-            if (isIndentUnitDocument(doc)) {
-                forgetResolvedEditorOptions(doc.uri.toString());
-                sendDocumentIndentUnitsNotification();
-            }
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.window.onDidChangeTextEditorOptions((event) => {
-            if (isIndentUnitDocument(event.textEditor.document)) {
-                sendDocumentIndentUnitsNotification();
-            }
         })
     );
 

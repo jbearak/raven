@@ -2431,6 +2431,18 @@ Maintain these boundaries:
   that old serde consumers ignore wholesale. This prevents a custom old
   server from treating the lower-priority fixed client unit as a per-document
   override of a project `indentationUnit`.
+- Each indent-unit payload covers every open document, so its cost grows with
+  their number. Replace All and multi-file refactors open and close one hidden
+  document per file, so `editor-state-sync.ts` merges those events
+  (`burst-throttle.ts`) instead of sending per event. Only hidden documents may
+  wait. The server must have a document's unit before it may publish
+  diagnostics for it: documents with a tab or a visible editor are sent at
+  once, and a waiting payload goes out before any
+  `raven/activeDocumentsChanged`. A time limit alone is not enough. A lint that
+  started with the placeholder unit can publish after the real unit arrives and
+  use up the force-republish marker, so the corrected result is refused and the
+  wrong one stays until the next edit. New per-open or per-close work in the
+  extension should not scale with the number of open documents.
 - `IndentKind` tags preserve each column's provenance: neutral `Block`,
   argument `ArgumentBlock`/`OpenerAligned`, and infix
   `InfixBlock`/`ChainStart`. This lets an axis-level `off` return no answer

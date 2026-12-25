@@ -144,6 +144,25 @@ describe('raven.editorHasChunks', () => {
         for (const d of ctx.subscriptions) d.dispose();
     });
 
+    test('opening other documents does not scan the active one', () => {
+        // Replace All opens every file it edits; a large active file must not
+        // be scanned once per file.
+        const active = doc('# %%\nx <- 1\n', 'r', '/w/active.R');
+        window_mock.activeTextEditor = { document: active };
+        const ctx = { subscriptions: [] as Array<{ dispose(): void }> };
+        const first = open_listeners.length;
+        register_chunk_navigation(ctx as never);
+        const read = active.getText;
+        let reads = 0;
+        active.getText = () => { reads++; return read(); };
+        const mine = open_listeners.slice(first);
+        for (const l of mine) l(doc('y <- 1\n', 'r', '/w/other.R'));
+        expect(reads).toBe(0);
+        for (const l of mine) l(active);
+        expect(reads).toBeGreaterThan(0);
+        for (const d of ctx.subscriptions) d.dispose();
+    });
+
     test('never reads a document in a language the keys ignore', () => {
         const log = doc('%% not a cell\n', 'log', '/w/big.log');
         log.getText = () => { throw new Error('read'); };
