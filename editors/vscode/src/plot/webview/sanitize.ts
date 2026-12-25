@@ -150,27 +150,32 @@ function escape_attr_value(value: string): string {
  * quote can never terminate the match early.
  */
 function migrate_inline_styles_to_attributes(svgText: string): string {
-    const convert = (declarations: string): string => {
-        const attrs: string[] = [];
-        for (const decl of declarations.split(';')) {
-            const colon = decl.indexOf(':');
-            if (colon < 0) continue;
-            const prop = decl.slice(0, colon).trim().toLowerCase();
-            const value = decl.slice(colon + 1).trim();
-            if (!prop || !value) continue;
-            if (!SAFE_STYLE_PROPS.has(prop)) continue;
-            if (UNSAFE_VALUE_RE.test(value)) continue;
-            attrs.push(`${prop}="${escape_attr_value(value)}"`);
-        }
-        return attrs.length === 0 ? '' : ' ' + attrs.join(' ');
-    };
     // Two passes because a single character-class regex can't express
     // "this quote OR that quote, but not the other one inside" — splitting
     // by quote lets the inner-quote case (font-family: "Arial" inside
     // `style='...'`) match cleanly.
     return svgText
-        .replace(/\sstyle="([^"]*)"/gi, (_m, decls) => convert(decls))
-        .replace(/\sstyle='([^']*)'/gi, (_m, decls) => convert(decls));
+        .replace(/\sstyle="([^"]*)"/gi, (_m, decls) => style_declarations_to_attributes(decls))
+        .replace(/\sstyle='([^']*)'/gi, (_m, decls) => style_declarations_to_attributes(decls));
+}
+
+/**
+ * The attributes, each with a leading space, that replace one `style=` value.
+ * `prepare-svg.ts` uses it too, so that both of its paths agree.
+ */
+export function style_declarations_to_attributes(declarations: string): string {
+    const attrs: string[] = [];
+    for (const decl of declarations.split(';')) {
+        const colon = decl.indexOf(':');
+        if (colon < 0) continue;
+        const prop = decl.slice(0, colon).trim().toLowerCase();
+        const value = decl.slice(colon + 1).trim();
+        if (!prop || !value) continue;
+        if (!SAFE_STYLE_PROPS.has(prop)) continue;
+        if (UNSAFE_VALUE_RE.test(value)) continue;
+        attrs.push(`${prop}="${escape_attr_value(value)}"`);
+    }
+    return attrs.length === 0 ? '' : ' ' + attrs.join(' ');
 }
 
 export function sanitize_svg(text: string): string {
