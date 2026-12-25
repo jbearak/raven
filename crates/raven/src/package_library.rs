@@ -10240,7 +10240,8 @@ case "$*" in
     echo "path $(hex "$home/library")"
     for name in LIBS LIBS_USER LIBS_SITE; do echo "R_$name "; done
     echo __RAVEN_END__ ;;
-  *) echo libpaths-only >> '{root}/calls'; echo "$home/library" ;;
+  *.libPaths*) echo libpaths-only >> '{root}/calls'; echo "$home/library" ;;
+  *) echo other >> '{root}/calls' ;;
 esac
 "#,
             home = home.display(),
@@ -10297,13 +10298,17 @@ esac
         assert_eq!(start(trusted).await, [""; 0]);
 
         // An renv project's paths come from its own code, every time. This fake
-        // doesn't run it, so only the question matters here.
+        // doesn't run it, so only the question matters here. Without an answer
+        // the usual places are searched, and where those hold no R, as on CI,
+        // other questions follow.
         std::fs::create_dir(project.join("renv")).unwrap();
         std::fs::write(project.join("renv/activate.R"), "").unwrap();
         for _ in 0..2 {
             let _ = build_library_inner(Some(r.clone()), &[], Some(project.clone()), trusted).await;
             let log = root.join("calls");
-            assert_eq!(std::fs::read_to_string(&log).unwrap(), "libpaths-only\n");
+            let calls = std::fs::read_to_string(&log).unwrap();
+            let calls: Vec<_> = calls.lines().filter(|call| *call != "other").collect();
+            assert_eq!(calls, ["libpaths-only"]);
             std::fs::remove_file(log).unwrap();
         }
     }
