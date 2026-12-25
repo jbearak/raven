@@ -84,6 +84,7 @@ Raven's console runs the same R you get by typing `R` in a terminal: the one on 
 - Emacs-style key bindings by default; set `raven.console.editMode` to `vi` for vi-style bindings. [Console key bindings](console-key-bindings.md) explains the two styles and lists their keys.
 - `Ctrl+C` clears the line you're editing, or interrupts R while it runs. At a `+` continuation line it abandons the unfinished expression, and at a `readline()` or `menu()` prompt it interrupts the code that asked, as in plain R. `Ctrl+D` on an empty line quits.
 - `options(width)` follows the terminal width as you resize it, unless you set `width` yourself.
+- On macOS and Linux, closing the terminal ends the console, whatever R is doing, as it ends plain R. If you started it from bash or zsh, you can let a long calculation finish: press `Ctrl+Z`, then type `bg` and `disown` before you close the terminal. The console ends once the calculation is done.
 
 ### Completion
 

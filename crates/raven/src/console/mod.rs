@@ -10,8 +10,8 @@
 //!
 //! # Thread and safety model
 //!
-//! * Only the main thread touches R. The socket thread (`ipc`) and the
-//!   output flusher never do.
+//! * Only the main thread touches R. The socket thread (`ipc`), the output
+//!   flusher, and the hang-up watcher (`sys`) never do.
 //! * A `fork()` child of R (`parallel::mclapply` workers) has only the main
 //!   thread. Its console output bypasses every lock and buffer shared with
 //!   the threads it lost and goes straight to the terminal (`output`).
@@ -419,6 +419,7 @@ unsafe fn init_r(
 
 unsafe fn start_r(lib: &'static libr::LibR, opts: Options) -> i32 {
     sys::init(lib);
+    sys::watch_for_hangup();
     output::init(opts.color, output::Headers::default());
 
     let break_flag = Arc::new(AtomicBool::new(false));
@@ -507,13 +508,22 @@ unsafe fn start_r(lib: &'static libr::LibR, opts: Options) -> i32 {
         if dap::has_work() {
             dap::service();
         }
-        if ACCEPTING.load(Ordering::Relaxed)
-            && ipc_for_idle.as_ref().is_some_and(ipc::Server::has_pending)
+        if sys::hung_up()
+            || ACCEPTING.load(Ordering::Relaxed)
+                && ipc_for_idle.as_ref().is_some_and(ipc::Server::has_pending)
         {
             flag_for_idle.store(true, Ordering::Relaxed);
         }
     }));
-    let plain = editor::build_plain(Box::new(event_pump()), dap::input_abort_signal());
+    let mut pump = event_pump();
+    let abort = dap::input_abort_signal();
+    let idle = move || {
+        pump();
+        if sys::hung_up() {
+            abort.store(true, Ordering::SeqCst);
+        }
+    };
+    let plain = editor::build_plain(Box::new(idle), dap::input_abort_signal());
     with_state(|s| {
         s.editor = Some(ed);
         s.plain_editor = Some(plain);
@@ -1185,6 +1195,9 @@ fn read_new_input(prompt: &str, kind: PromptKind, cap: usize, depth: u32) -> Opt
 }
 
 fn read_new_input_from(prompt: &str, kind: PromptKind, cap: usize, depth: u32) -> Option<String> {
+    if sys::hung_up() {
+        return None;
+    }
     // `readline()`, `menu()`, `scan()`: a plain line, as R's own console
     // reads it — no history, completion, or pairing.
     if kind == PromptKind::Other {
@@ -1296,6 +1309,7 @@ fn edit_loop(ed: &mut Reedline, prompt: &str, kind: PromptKind, cap: usize) -> O
             }
             Ok(Signal::CtrlC) => continue,
             Ok(Signal::CtrlD) => return None,
+            Ok(Signal::ExternalBreak(_)) if sys::hung_up() => return None,
             Ok(Signal::ExternalBreak(buf)) => {
                 // Code sent while stopped on an error ends the stop (see
                 // above); the resume below feeds the Continue.
@@ -1454,6 +1468,7 @@ fn plain_edit(ed: &mut Reedline, prompt: &str) -> Option<String> {
                 return Some("\n".into());
             }
             Ok(Signal::CtrlD) => return None,
+            Ok(Signal::ExternalBreak(_)) if sys::hung_up() => return None,
             // Only the debugger's Stop breaks this editor: end the program
             // waiting here, as Ctrl-C would. The break keeps the half-typed
             // answer in the editor; drop it so the next read starts empty.
