@@ -117,8 +117,9 @@ export function toDisplayPositions(sourceRows: Uint32Array, perm: Uint32Array | 
     return out;
 }
 
-/** Entries kept in a per-value memo. */
-const MEMO_MAX = 100_000;
+/** Formatted dates remembered per column: the few that repeat, such as
+ *  `9999-12-31` for "no end date", not a column of distinct ones. */
+const MEMO_MAX = 1000;
 /** Formatted cells between two looks at the cancel flag. */
 const PAUSE_CELLS = 1024;
 
@@ -373,7 +374,6 @@ function timestampScan(search: Search, col: ColumnSchema, test: CellTester): Col
         const digits = col.subsecondDigits ?? subsecondDigitsOf(Math.floor(micros / 1000), micros % 1000);
         return time.test(utc + shift, micros, digits);
     };
-    // Instants that are formatted repeat: `9999-12-31` for "no end date".
     const formatted = new Map<bigint, boolean>();
     return (child, rows, n) => {
         const data = child.data[0];
