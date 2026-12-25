@@ -13741,7 +13741,9 @@ fn snapshot_watched_closed_batch_overlay(
         entries,
         open_overlays,
         context: WorkspaceGraphDerivationContext {
-            reuse_unchanged_artifacts: false,
+            // Only the batch's own artifacts are read back, and
+            // `resync_file_from_disk` computed each from its own metadata.
+            reuse_unchanged_artifacts: true,
             workspace_root: state.workspace_folders.first().cloned(),
             max_depth: state.cross_file_config.max_chain_depth,
             exclusions: state.workspace_exclusions.clone(),
@@ -13755,6 +13757,13 @@ fn snapshot_watched_closed_batch_overlay(
 }
 
 /// Re-derive every watched candidate against the same all-member overlay.
+///
+/// The whole workspace settles, because any file can pass a working directory
+/// on, but only the candidates are read back: no graph is built, and a
+/// candidate carries the text of just the parents its backward directives
+/// name, which is all the commit's `DependencyGraph::update_file` asks for.
+/// Giving each candidate every other candidate's text is quadratic in the
+/// batch, and a 1,000-file branch switch then needs gigabytes.
 fn rederive_watched_closed_batch_overlay(
     mut overlay: WatchedClosedBatchOverlay,
     mutations: &mut [crate::state::PreparedClosedMutation],
@@ -13766,19 +13775,34 @@ fn rederive_watched_closed_batch_overlay(
             crate::state::PreparedClosedMutation::Remove { uri, .. } => uri.clone(),
         })
         .collect();
-    let (_, open_metadata) = derive_workspace_dependency_graph(
+    let open_metadata = crate::state::settle_workspace_metadata(
         &mut overlay.entries,
-        None,
         &overlay.open_overlays,
         &overlay.context,
         false,
     );
-    let peer_content: HashMap<_, _> = overlay
-        .entries
-        .iter()
-        .filter(|(uri, _)| targets.contains(*uri))
-        .map(|(uri, entry)| (uri.clone(), entry.contents.to_string()))
-        .collect();
+    let refresh_parent_content =
+        |uri: &Url,
+         metadata: &crate::cross_file::CrossFileMetadata,
+         parent_content: &mut std::collections::HashMap<Url, String>| {
+            let (fresh, named) = collect_backward_parent_content_with(
+                uri,
+                overlay.context.workspace_root.as_ref(),
+                metadata,
+                |parent| {
+                    targets
+                        .contains(parent)
+                        .then(|| overlay.entries.get(parent))
+                        .flatten()
+                        .map(|entry| entry.contents.to_string())
+                },
+            );
+            // A named parent the batch removes has no text any more.
+            for parent in named.iter().filter(|parent| targets.contains(*parent)) {
+                parent_content.remove(parent);
+            }
+            parent_content.extend(fresh);
+        };
 
     for mutation in mutations {
         let crate::state::PreparedClosedMutation::Upsert(prepared) = mutation else {
@@ -13797,15 +13821,11 @@ fn rederive_watched_closed_batch_overlay(
             )
             .into_owned(),
         );
-        for target in &targets {
-            if let Some(content) = peer_content.get(target) {
-                prepared
-                    .parent_content
-                    .insert(target.clone(), content.clone());
-            } else {
-                prepared.parent_content.remove(target);
-            }
-        }
+        refresh_parent_content(
+            &prepared.uri,
+            &prepared.graph_metadata,
+            &mut prepared.parent_content,
+        );
         for projection in &mut prepared.additional_graph {
             if let Some(metadata) = open_metadata.get(&projection.uri) {
                 projection.metadata = Arc::new(
@@ -13818,15 +13838,11 @@ fn rederive_watched_closed_batch_overlay(
                     .into_owned(),
                 );
             }
-            for target in &targets {
-                if let Some(content) = peer_content.get(target) {
-                    projection
-                        .parent_content
-                        .insert(target.clone(), content.clone());
-                } else {
-                    projection.parent_content.remove(target);
-                }
-            }
+            refresh_parent_content(
+                &projection.uri,
+                &projection.metadata,
+                &mut projection.parent_content,
+            );
         }
         prepared.wd_children.extend(
             crate::cross_file::revalidation::detect_parent_wd_change_affected_children(
@@ -65668,6 +65684,156 @@ infixContinuationStyle = "aligned"
                 .as_deref(),
             Some("/workspace/old"),
             "removed peer parent must not lend its pre-batch working directory"
+        );
+    }
+
+    /// A batch reads back only its own files, so re-deriving one changed file
+    /// must not build other files' edges or recompute their artifacts.
+    #[test]
+    fn watched_overlay_does_no_per_file_work_for_unchanged_files() {
+        let mut state = WorldState::new();
+        let root = Url::parse("file:///workspace/").unwrap();
+        state.workspace_folders = vec![root.clone()];
+        let record = |uri: &Url, text: &str| {
+            let (mut entry, snapshot, content) = analyzed_test_record(text);
+            let tree = crate::parser_pool::parse_r(text).unwrap();
+            entry.artifacts = Arc::new(crate::cross_file::scope::compute_artifacts_with_metadata(
+                uri,
+                &tree,
+                text,
+                Some(entry.metadata.as_ref()),
+            ));
+            entry.tree = Some(tree);
+            (entry, snapshot, content)
+        };
+        for i in 0..20 {
+            let uri = root.join(&format!("s{i}.R")).unwrap();
+            let (entry, _, _) = record(&uri, &format!("source(\"s{}.R\")\nv{i} <- 1\n", i + 1));
+            state.workspace_index.insert(uri, entry);
+        }
+        let changed = root.join("s3.R").unwrap();
+        let text = "source(\"s4.R\")\nnew_v3 <- 1\n";
+        let (entry, snapshot, content) = record(&changed, text);
+        let metadata = entry.metadata.clone();
+        let mut mutations = vec![crate::state::PreparedClosedMutation::Upsert(Box::new(
+            crate::state::PreparedClosedAnalysis::new(
+                state.capture_closed_removal_analysis_basis(&changed),
+                changed.clone(),
+                entry,
+                snapshot,
+                content,
+                metadata,
+                Some(root),
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ))];
+
+        let plans = || crate::cross_file::dependency::plan::EDGE_PLAN_COUNT.with(|c| c.get());
+        let artifacts = || crate::cross_file::scope::ARTIFACT_COMPUTE_COUNT.with(|c| c.get());
+        let (plans_before, artifacts_before) = (plans(), artifacts());
+        let overlay = snapshot_watched_closed_batch_overlay(&state, &mutations).unwrap();
+        rederive_watched_closed_batch_overlay(overlay, &mut mutations);
+        assert_eq!(plans() - plans_before, 0, "no graph is read back");
+        assert_eq!(
+            artifacts() - artifacts_before,
+            0,
+            "nothing changed metadata"
+        );
+
+        state
+            .try_commit_analysis(watched_closed_commit(mutations))
+            .expect("the re-derived file commits");
+        let committed = state.workspace_index.get_artifacts(&changed).unwrap();
+        assert!(
+            committed
+                .exported_interface
+                .keys()
+                .any(|name| &**name == "new_v3")
+        );
+        assert_eq!(state.cross_file_graph.get_dependencies(&changed).len(), 1);
+    }
+
+    /// A record carries the text of the batch's files only where a backward
+    /// directive names one. Every other pairing would make a large batch's
+    /// memory quadratic.
+    #[test]
+    fn watched_overlay_copies_only_the_parents_a_directive_names() {
+        let mut state = WorldState::new();
+        let root = Url::parse("file:///workspace/").unwrap();
+        state.workspace_folders = vec![root.clone()];
+        let uri = |name: &str| root.join(name).unwrap();
+        for name in ["parent.R", "gone.R"] {
+            let (entry, _, _) = analyzed_test_record("old <- 1\n");
+            state.workspace_index.insert(uri(name), entry);
+        }
+        let child_text = "# raven: sourced-by parent.R\n# raven: sourced-by gone.R\nchild <- 1\n";
+        let mut mutations = vec![
+            observed_test_upsert(
+                &state,
+                &uri("child.R"),
+                child_text,
+                vec![uri("parent.R"), uri("gone.R")],
+            ),
+            observed_test_upsert(
+                &state,
+                &uri("parent.R"),
+                "one <- 1\nsource(\"child.R\")\n",
+                Vec::new(),
+            ),
+            crate::state::PreparedClosedMutation::Remove {
+                basis: Box::new(state.capture_closed_removal_analysis_basis(&uri("gone.R"))),
+                uri: uri("gone.R"),
+            },
+        ];
+        for i in 0..5 {
+            mutations.push(observed_test_upsert(
+                &state,
+                &uri(&format!("other{i}.R")),
+                "other <- 1\n",
+                Vec::new(),
+            ));
+        }
+        // What the child's own resync read before the batch was assembled.
+        let crate::state::PreparedClosedMutation::Upsert(child) = &mut mutations[0] else {
+            unreachable!()
+        };
+        child.parent_content = HashMap::from([
+            (uri("parent.R"), "old <- 1\n".to_string()),
+            (uri("gone.R"), "old <- 1\n".to_string()),
+        ]);
+
+        let overlay = snapshot_watched_closed_batch_overlay(&state, &mutations).unwrap();
+        rederive_watched_closed_batch_overlay(overlay, &mut mutations);
+        for mutation in &mutations {
+            let crate::state::PreparedClosedMutation::Upsert(prepared) = mutation else {
+                continue;
+            };
+            let expected = if prepared.uri == uri("child.R") {
+                HashMap::from([(
+                    uri("parent.R"),
+                    "one <- 1\nsource(\"child.R\")\n".to_string(),
+                )])
+            } else {
+                HashMap::new()
+            };
+            assert_eq!(prepared.parent_content, expected, "{}", prepared.uri);
+        }
+
+        state
+            .try_commit_analysis(watched_closed_commit(mutations))
+            .expect("the batch commits");
+        let call_line = state
+            .cross_file_graph
+            .get_dependencies(&uri("parent.R"))
+            .iter()
+            .find(|edge| edge.to == uri("child.R"))
+            .and_then(|edge| edge.call_site_line);
+        assert_eq!(
+            call_line,
+            Some(1),
+            "the call site comes from the parent's new text"
         );
     }
 

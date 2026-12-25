@@ -2501,6 +2501,13 @@ thread_local! {
     pub(crate) static FORWARD_CHILD_COMPUTE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+// Test-only counter of artifact computations on this thread, so a test can
+// prove that a derivation left files alone rather than time it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ARTIFACT_COMPUTE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 fn bump_forward_child_compute_count() {
     FORWARD_CHILD_COMPUTE_COUNT.with(|c| c.set(c.get() + 1));
@@ -3376,6 +3383,8 @@ pub fn compute_artifacts_with_metadata(
     content: &str,
     metadata: Option<&super::types::CrossFileMetadata>,
 ) -> ScopeArtifacts {
+    #[cfg(test)]
+    ARTIFACT_COMPUTE_COUNT.with(|count| count.set(count.get() + 1));
     let mut artifacts = ScopeArtifacts::default();
     let root = tree.root_node();
     let line_index = LineIndex::new(content);
