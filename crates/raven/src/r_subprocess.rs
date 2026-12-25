@@ -15,6 +15,8 @@
 //    R process must not block the LSP indefinitely. Routing through
 //    `execute_r_code{,_with_timeout}` satisfies both this and the global
 //    concurrency bound below; do not spawn `R` directly past those helpers.
+//    `stream_r_code` does the same for a query that publishes answers while R
+//    is still running; its timeout bounds each silence instead of the run.
 // 3. **Go through `execute_r_code`/`execute_r_code_with_timeout`** rather than
 //    spawning `R` by hand. They hold a global semaphore (see
 //    `r_subprocess_semaphore`) that caps how many R processes run at once.
@@ -138,6 +140,8 @@ pub struct RSubprocess {
     r_path: PathBuf,
     /// Working directory for R subprocess
     working_dir: Option<PathBuf>,
+    /// `R_LIBS` for the child, set by [`Self::with_library_paths`].
+    r_libs: Option<std::ffi::OsString>,
     /// Owner of the private working directory a restricted workspace's R runs
     /// in (see [`crate::workspace_trust`]). Held so the directory outlives
     /// every clone of this subprocess; `Some` also forbids renv activation.
@@ -214,6 +218,7 @@ impl RSubprocess {
         Self {
             r_path,
             working_dir: None,
+            r_libs: None,
             private_dir: None,
         }
     }
@@ -251,6 +256,7 @@ impl RSubprocess {
             Self {
                 r_path,
                 working_dir: None,
+                r_libs: None,
                 private_dir: None,
             }
         })
@@ -280,6 +286,7 @@ impl RSubprocess {
         Ok(path.map(|r_path| Self {
             r_path,
             working_dir: None,
+            r_libs: None,
             private_dir: None,
         }))
     }
@@ -299,6 +306,21 @@ impl RSubprocess {
     ) -> Self {
         self.working_dir = Some(dir.path().to_path_buf());
         self.private_dir = Some(dir);
+        self
+    }
+
+    /// Search `paths` for packages, in order, before R's own library.
+    ///
+    /// Every query here runs `R --vanilla`, which activates no project
+    /// library. Pass [`PackageLibrary::lib_paths`] so that a query that loads
+    /// packages finds the ones installed only in the project's renv library.
+    /// Paths that can't be joined into one variable are left out, as before.
+    ///
+    /// [`PackageLibrary::lib_paths`]: crate::package_library::PackageLibrary::lib_paths
+    pub(crate) fn with_library_paths(mut self, paths: &[PathBuf]) -> Self {
+        self.r_libs = std::env::join_paths(paths)
+            .ok()
+            .filter(|libs| !libs.is_empty());
         self
     }
 
@@ -726,17 +748,8 @@ impl RSubprocess {
                 .expect("R subprocess semaphore is never closed")
         };
 
-        let mut cmd = Command::new(&self.r_path);
-        cmd.args(["--vanilla", "--slave", "-e", r_code]);
-
-        if let Some(wd) = &self.working_dir {
-            cmd.current_dir(wd);
-        }
-
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+        let mut cmd = self.vanilla_command(r_code);
+        cmd.stderr(std::process::Stdio::piped());
 
         let now = tokio::time::Instant::now();
         let per_call_deadline = now + timeout;
@@ -789,6 +802,80 @@ impl RSubprocess {
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         Ok(stdout)
+    }
+
+    /// The command every query runs: `R --vanilla` in this subprocess's working
+    /// directory, with piped stdout and no stdin. Dropping the child kills it.
+    fn vanilla_command(&self, r_code: &str) -> Command {
+        let mut cmd = Command::new(&self.r_path);
+        cmd.args(["--vanilla", "--slave", "-e", r_code]);
+        if let Some(wd) = &self.working_dir {
+            cmd.current_dir(wd);
+        }
+        if let Some(libs) = &self.r_libs {
+            cmd.env("R_LIBS", libs);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    /// Run `r_code` and pass its stdout to `on_output` as it arrives, for a long
+    /// query whose first answers are useful before the last one.
+    ///
+    /// R is killed when it prints nothing for `idle_timeout`, when `on_output`
+    /// fails, and when the returned future is dropped. Everything printed until
+    /// then has been passed on. Like the other queries, a call holds a permit
+    /// of the global semaphore while R runs.
+    pub(crate) async fn stream_r_code(
+        &self,
+        r_code: &str,
+        idle_timeout: std::time::Duration,
+        mut on_output: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let encoded_len = encoded_e_arg_len(r_code);
+        if encoded_len > R_E_ARG_LIMIT {
+            return Err(anyhow!(
+                "R code is too long for `R -e` ({encoded_len} encoded bytes, limit {R_E_ARG_LIMIT})"
+            ));
+        }
+        let _permit = r_subprocess_semaphore()
+            .acquire()
+            .await
+            .expect("R subprocess semaphore is never closed");
+        let mut child = self
+            .vanilla_command(r_code)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow!("Failed to spawn R subprocess: {e}"))?;
+        crate::perf::increment_r_subprocess_calls();
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("R subprocess has no stdout"))?;
+        let mut buffer = vec![0; 64 * 1024];
+        let idle = |_| anyhow!("R subprocess printed nothing for {idle_timeout:?}");
+        loop {
+            let read = tokio::time::timeout(idle_timeout, stdout.read(&mut buffer))
+                .await
+                .map_err(idle)?
+                .map_err(|e| anyhow!("Failed to read from R subprocess: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            on_output(&buffer[..read])?;
+        }
+        let status = tokio::time::timeout(idle_timeout, child.wait())
+            .await
+            .map_err(idle)??;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(anyhow!("R subprocess failed with status {status}"))
+        }
     }
 
     /// Returns the R library search paths known to the R installation or a platform-specific fallback.
@@ -1210,10 +1297,13 @@ fn encoded_e_arg_len(code: &str) -> usize {
 /// [`PACKAGE_BATCH_CODE_BUDGET`] encoded bytes. Order is preserved. A name too
 /// long to fit even alone gets a batch of its own; that batch still runs
 /// unless its code exceeds [`R_E_ARG_LIMIT`], which
-/// `execute_r_code_with_timeout` rejects. The one caller validates the names
+/// `execute_r_code_with_timeout` rejects. Both callers validate the names
 /// first, and [`MAX_PACKAGE_NAME_LEN`] keeps a valid name far below the
 /// budget, so in practice every batch holds many names.
-fn package_name_batches(packages: &[String], build_code: fn(&str) -> String) -> Vec<&[String]> {
+pub(crate) fn package_name_batches(
+    packages: &[String],
+    build_code: fn(&str) -> String,
+) -> Vec<&[String]> {
     let budget = PACKAGE_BATCH_CODE_BUDGET.saturating_sub(encoded_e_arg_len(&build_code("")));
     let mut batches = Vec::new();
     let mut start = 0;
@@ -1290,7 +1380,7 @@ fn validate_package_names(packages: &[String]) -> Result<()> {
 /// ([`is_valid_package_name`]) and build the quoted, comma-joined body for an
 /// R `c(...)` vector. Single source for the validate-then-interpolate idiom the
 /// `r_subprocess` module doc requires of every caller that names packages.
-fn validate_and_join_package_names(packages: &[String]) -> Result<String> {
+pub(crate) fn validate_and_join_package_names(packages: &[String]) -> Result<String> {
     validate_package_names(packages)?;
     Ok(packages
         .iter()
@@ -1638,7 +1728,7 @@ pub(crate) fn is_valid_package_name(name: &str) -> bool {
 /// so we only check the character set, not the starting character.
 ///
 /// This validation prevents malicious input from being interpolated into R code.
-fn is_valid_r_identifier(name: &str) -> bool {
+pub(crate) fn is_valid_r_identifier(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -1661,7 +1751,7 @@ fn is_valid_r_identifier(name: &str) -> bool {
 /// the deparsed default value.
 ///
 /// The `...` parameter is detected by name and sets `is_dots = true`.
-fn parse_formals_output(output: &str) -> Vec<ParameterInfo> {
+pub(crate) fn parse_formals_output(output: &str) -> Vec<ParameterInfo> {
     output
         .lines()
         .filter_map(|line| {
@@ -2527,6 +2617,7 @@ mod tests {
         let subprocess = RSubprocess {
             r_path: missing,
             working_dir: None,
+            r_libs: None,
             private_dir: None,
         };
 
@@ -2543,6 +2634,7 @@ mod tests {
         let subprocess = RSubprocess {
             r_path: missing,
             working_dir: None,
+            r_libs: None,
             private_dir: None,
         };
         let deadline = tokio::time::Instant::now() - std::time::Duration::from_millis(1);

@@ -3,21 +3,20 @@
 //
 // Resolves function parameter information for completion suggestions.
 // Supports user-defined functions (AST extraction), cross-file scope,
-// and package functions (R subprocess formals() queries with caching).
+// and package functions (arguments read from R in the background, see
+// `signature_cache`).
 //
 
 use std::collections::HashSet;
-use std::fmt;
-use std::num::NonZeroUsize;
-use std::sync::RwLock;
 
-use lru::LruCache;
 use tree_sitter::Node;
 use url::Url;
 
 use crate::content_provider::ContentProvider;
 use crate::cross_file::SymbolKind;
 use crate::cross_file::scope::ScopeAtPosition;
+use crate::signature_cache::ArgumentLookup;
+pub use crate::signature_cache::SignatureCache;
 use crate::state::WorldState;
 
 // ---------------------------------------------------------------------------
@@ -68,59 +67,6 @@ pub struct FunctionSignature {
     pub parameters: Vec<ParameterInfo>,
     /// Where this signature was obtained from
     pub source: SignatureSource,
-}
-
-// ---------------------------------------------------------------------------
-// Signature cache
-// ---------------------------------------------------------------------------
-
-/// Thread-safe LRU cache for **package** function signatures (the expensive
-/// `formals()` results fetched via the R subprocess).
-///
-/// Cache key format: `"package::function"` (e.g., `"dplyr::filter"`). User-defined
-/// signatures are intentionally *not* cached: they resolve from the current file's
-/// AST and the position-aware cross-file scope, both of which depend on the cursor
-/// position. A position-insensitive `uri#name` cache returned stale signatures when
-/// a file redefined a function (hovering a later `f(b = ...)` reused the earlier
-/// `f`'s formals), so that path was removed — user resolution now always runs
-/// position-aware, matching how hover/completion/go-to-definition resolve scope.
-///
-/// Uses `RwLock` with `peek()` for reads (no LRU promotion under read lock)
-/// and `push()` for writes under write lock, consistent with existing Raven
-/// cache patterns.
-pub struct SignatureCache {
-    /// Package function signatures ("package::function" -> signature)
-    package_signatures: RwLock<LruCache<String, FunctionSignature>>,
-}
-
-// LruCache doesn't derive Debug; implement manually using finish_non_exhaustive()
-impl fmt::Debug for SignatureCache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SignatureCache").finish_non_exhaustive()
-    }
-}
-
-impl SignatureCache {
-    /// Create a new package-signature cache with the given capacity.
-    pub fn new(max_package: usize) -> Self {
-        let pkg_cap = NonZeroUsize::new(max_package).unwrap_or(NonZeroUsize::new(500).unwrap());
-        Self {
-            package_signatures: RwLock::new(LruCache::new(pkg_cap)),
-        }
-    }
-
-    /// Look up a package function signature (read-only, no LRU promotion).
-    pub fn get_package(&self, key: &str) -> Option<FunctionSignature> {
-        let cache = self.package_signatures.read().ok()?;
-        cache.peek(key).cloned()
-    }
-
-    /// Insert a package function signature (promotes/evicts under write lock).
-    pub fn insert_package(&self, key: String, sig: FunctionSignature) {
-        if let Ok(mut cache) = self.package_signatures.write() {
-            cache.push(key, sig);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -404,23 +350,31 @@ pub fn resolve_user_only(
     resolve_from_cross_file(state, function_name, current_uri, position)
 }
 
+/// Why [`resolve`] has no signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unresolved {
+    /// R is reading this function's arguments in the background. Ask again.
+    Pending,
+    /// Not a function Raven knows the arguments of.
+    Unknown,
+}
+
 /// Resolve function parameters with multi-phase resolution.
 ///
 /// Resolution priority:
-/// 1. **Package cache**: For namespace-qualified calls, check the package cache
-/// 2. **Local AST**: Search the current file for the nearest in-scope function
+/// 1. **Local AST**: Search the current file for the nearest in-scope function
 ///    definition before the cursor position (works for untitled/unsaved docs)
-/// 3. **Cross-file scope**: Search sourced files for function definitions
-/// 4. **Package**: Determine which package exports the function using the scope
+/// 2. **Cross-file scope**: Search sourced files for function definitions
+/// 3. **Package**: Determine which package defines the function using the scope
 ///    resolver's position-aware `loaded_packages` + `inherited_packages`, then
-///    query R subprocess for its formals
+///    look its arguments up in `cache`
 ///
-/// Phases 2-3 (the user-defined path, for unqualified names) are delegated to
-/// [`resolve_user_only`]; phases 1 and 4 are the package path unique to this
-/// entry point.
+/// Phases 1-2 (the user-defined path) are delegated to [`resolve_user_only`]
+/// and skipped for namespace-qualified calls such as `dplyr::filter`.
 ///
-/// This function is synchronous and may block on R subprocess for package
-/// functions. The backend wraps it in `spawn_blocking`.
+/// Never waits for R, so it is safe under the `WorldState` lock: arguments that
+/// `cache` doesn't hold yet are fetched in the background and reported as
+/// [`Unresolved::Pending`].
 pub fn resolve(
     state: &WorldState,
     cache: &SignatureCache,
@@ -429,145 +383,67 @@ pub fn resolve(
     is_internal: bool,
     current_uri: &Url,
     position: tower_lsp::lsp_types::Position,
-) -> Option<FunctionSignature> {
-    // --- Phase 1: Package cache (namespace-qualified calls) ---
-
-    // For namespace-qualified calls (e.g., dplyr::filter), check package cache
-    if let Some(ns) = namespace {
-        let cache_key = format!("{}::{}", ns, function_name);
-        if let Some(sig) = cache.get_package(&cache_key) {
-            return Some(sig);
+) -> Result<FunctionSignature, Unresolved> {
+    let look_up = |package: &str, exported_name: &str| {
+        // A load_all() internal resolves to the synthetic sentinel package,
+        // which is not installed and must never be sent to the R subprocess.
+        if crate::package_library::is_load_all_sentinel(package) {
+            return Err(Unresolved::Unknown);
         }
+        match cache.lookup(&state.package_library, package, exported_name, is_internal) {
+            ArgumentLookup::Found(mut signature) => {
+                // Keep the local alias of a renamed import.
+                signature.name = function_name.to_string();
+                Ok(signature)
+            }
+            ArgumentLookup::Pending => Err(Unresolved::Pending),
+            ArgumentLookup::Missing => Err(Unresolved::Unknown),
+        }
+    };
+
+    let lookup_key = crate::handlers::unquote_backtick_name(function_name).unwrap_or(function_name);
+
+    // Namespace-qualified calls (e.g., dplyr::filter) need no scope.
+    if let Some(namespace) = namespace {
+        return look_up(namespace, lookup_key);
     }
 
-    // --- Phases 2 & 3: Local / cross-file (only for unqualified calls) ---
-    // Namespace-qualified calls (e.g., dplyr::filter) skip user-defined lookup
-    // and go straight to package resolution.
-    if namespace.is_none()
-        && let Some(sig) = resolve_user_only(state, function_name, current_uri, position)
-    {
-        return Some(sig);
+    // --- Phases 1 & 2: Local / cross-file ---
+    if let Some(sig) = resolve_user_only(state, function_name, current_uri, position) {
+        return Ok(sig);
     }
 
-    // --- Phase 4: Package resolution ---
-    // For unqualified names, check package cache with all possible package keys
-    // before attempting R subprocess
+    // --- Phase 3: Package resolution ---
     let scope = get_scope(state, current_uri, position);
-    let all_packages = collect_packages_at_position(state, &scope);
-
-    // If namespace is specified, we already checked the cache above.
-    // For unqualified names, try to find which package exports this function.
-    let resolved_package_member = if let Some(ns) = namespace {
-        Some((ns.to_string(), function_name.to_string()))
-    } else {
-        let lookup_key =
-            crate::handlers::unquote_backtick_name(function_name).unwrap_or(function_name);
-        let selective_package = scope
-            .symbols
-            .get(function_name)
-            .or_else(|| scope.symbols.get(lookup_key))
-            .and_then(|symbol| {
-                let package = crate::cross_file::scope::package_name_from_uri(&symbol.source_uri)?;
-                let exported =
-                    crate::cross_file::scope::package_export_from_uri(&symbol.source_uri)
-                        .map_or_else(|| function_name.to_string(), |name| name.into_owned());
-                Some((package.to_string(), exported))
-            });
-        selective_package.or_else(|| {
+    let package_symbol = scope
+        .symbols
+        .get(function_name)
+        .or_else(|| scope.symbols.get(lookup_key))
+        .and_then(|symbol| {
+            let package = crate::cross_file::scope::package_name_from_uri(&symbol.source_uri)?;
+            let exported = crate::cross_file::scope::package_export_from_uri(&symbol.source_uri)
+                .map_or_else(|| lookup_key.to_string(), |name| name.into_owned());
+            Some((
+                package_symbol_owner(state, &scope, package, &exported),
+                exported,
+            ))
+        });
+    let (package, exported) = package_symbol
+        .or_else(|| {
             // Resolve the true owner package (issue #407) so formals come from
             // the package that actually defines the function (e.g. `dplyr` for
             // a `mutate` made visible through `library(tidyverse)`, not the
             // aggregate that merely made it visible.
-            let pkg_list: Vec<String> = all_packages.to_vec();
             state
                 .package_library
-                .find_package_owner_for_symbol(function_name, &pkg_list)
-                .map(|package| (package, function_name.to_string()))
+                .find_package_owner_for_symbol(
+                    lookup_key,
+                    &collect_packages_at_position(state, &scope),
+                )
+                .map(|package| (package, lookup_key.to_string()))
         })
-    };
-
-    if let Some((pkg_name, exported_name)) = resolved_package_member {
-        // A load_all() internal resolves to the synthetic sentinel package,
-        // which is not installed and must never be sent to the R subprocess.
-        if crate::package_library::is_load_all_sentinel(&pkg_name) {
-            return None;
-        }
-        let cache_key = format!("{}::{}", pkg_name, exported_name);
-        if let Some(mut sig) = cache.get_package(&cache_key) {
-            sig.name = function_name.to_string();
-            return Some(sig);
-        }
-
-        // R subprocess integration with graceful degradation (Requirement 11.1, 11.2, 11.3)
-        // Query the source/exported member while preserving the local alias in
-        // the returned signature.
-        if let Some(r_subprocess) = state.package_library.r_subprocess() {
-            let handle = match tokio::runtime::Handle::try_current() {
-                Ok(h) => h,
-                Err(_) => {
-                    log::trace!(
-                        "No tokio runtime available for R subprocess query; skipping package function {}::{}",
-                        pkg_name,
-                        exported_name
-                    );
-                    return None;
-                }
-            };
-
-            let formals_result = handle.block_on(r_subprocess.get_function_formals(
-                &exported_name,
-                Some(&pkg_name),
-                !is_internal,
-            ));
-
-            match formals_result {
-                Ok(params) => {
-                    let cached_signature = FunctionSignature {
-                        name: exported_name.clone(),
-                        parameters: params,
-                        source: SignatureSource::RSubprocess {
-                            package: Some(pkg_name.clone()),
-                        },
-                    };
-                    cache.insert_package(cache_key, cached_signature.clone());
-                    let mut signature = cached_signature;
-                    signature.name = function_name.to_string();
-                    log::trace!(
-                        "Resolved package function {}::{} via R subprocess ({} params)",
-                        pkg_name,
-                        exported_name,
-                        signature.parameters.len()
-                    );
-                    return Some(signature);
-                }
-                Err(e) => {
-                    if e.to_string().contains("timeout") || e.to_string().contains("timed out") {
-                        log::warn!(
-                            "R subprocess timeout querying formals for {}::{}: {}",
-                            pkg_name,
-                            exported_name,
-                            e
-                        );
-                    } else {
-                        log::trace!(
-                            "Failed to get formals for {}::{} from R subprocess: {}",
-                            pkg_name,
-                            exported_name,
-                            e
-                        );
-                    }
-                }
-            }
-        } else {
-            log::trace!(
-                "No R subprocess available; cannot query formals for {}::{}",
-                pkg_name,
-                exported_name
-            );
-        }
-    }
-
-    None
+        .ok_or(Unresolved::Unknown)?;
+    look_up(&package, &exported)
 }
 
 /// Retrieve document text and parsed AST from any available document source.
@@ -1041,6 +917,37 @@ fn get_scope(
     )
 }
 
+/// The package that defines `name`, for a scope symbol that points at `package`.
+///
+/// Scope seeds the exports of every default package under `package:base`, so
+/// `base` alone says nothing about the owner (issue #592): `lm` belongs to
+/// stats. A package attached on top of the default ones masks them, as in R:
+/// after `library(dplyr)`, `filter` is `dplyr::filter`, not `stats::filter`.
+/// When several attached packages export the name, the scope doesn't record
+/// which came last, and the alphabetically first is used.
+///
+/// The result can be the `load_all()` sentinel, which must not reach R.
+pub(crate) fn package_symbol_owner(
+    state: &WorldState,
+    scope: &ScopeAtPosition,
+    package: &str,
+    name: &str,
+) -> String {
+    if package != "base" {
+        return package.to_string();
+    }
+    let mut attached: Vec<String> = scope
+        .loaded_packages
+        .union(&scope.inherited_packages)
+        .cloned()
+        .collect();
+    attached.sort_unstable();
+    state
+        .package_library
+        .find_package_owner_for_symbol(name, &attached)
+        .unwrap_or_else(|| state.package_library.resolve_default_attached_owner(name))
+}
+
 /// Collect all packages available at the cursor position.
 ///
 /// Combines base packages, inherited packages, and loaded packages from the
@@ -1131,55 +1038,6 @@ mod tests {
             .set_language(&language.into())
             .expect("Error loading R grammar");
         parser.parse(code, None).expect("Error parsing R code")
-    }
-
-    // -- SignatureCache tests --
-
-    #[test]
-    fn test_cache_new_default_capacities() {
-        let cache = SignatureCache::new(500);
-        assert!(cache.get_package("nonexistent").is_none());
-    }
-
-    #[test]
-    fn test_cache_insert_and_get_package() {
-        let cache = SignatureCache::new(10);
-        let sig = FunctionSignature {
-            name: "filter".to_string(),
-            parameters: vec![ParameterInfo {
-                name: ".data".to_string(),
-                default_value: None,
-                is_dots: false,
-            }],
-            source: SignatureSource::RSubprocess {
-                package: Some("dplyr".to_string()),
-            },
-        };
-        cache.insert_package("dplyr::filter".to_string(), sig.clone());
-        let cached = cache.get_package("dplyr::filter");
-        assert!(cached.is_some());
-        assert_eq!(cached.unwrap().name, "filter");
-    }
-
-    #[test]
-    fn test_cache_lru_eviction() {
-        // Create a cache with capacity 2
-        let cache = SignatureCache::new(2);
-
-        for i in 0..3 {
-            let sig = FunctionSignature {
-                name: format!("func_{}", i),
-                parameters: vec![],
-                source: SignatureSource::RSubprocess { package: None },
-            };
-            cache.insert_package(format!("pkg::func_{}", i), sig);
-        }
-
-        // The first entry should have been evicted
-        assert!(cache.get_package("pkg::func_0").is_none());
-        // The last two should still be present
-        assert!(cache.get_package("pkg::func_1").is_some());
-        assert!(cache.get_package("pkg::func_2").is_some());
     }
 
     // -- extract_from_ast tests --

@@ -10285,6 +10285,19 @@ impl WorldState {
 
         basis.library.retire(lease);
         self.package_library = library;
+        // Every change of the installed packages commits here, so argument
+        // lists read from the old library can't outlive it. Packages that were
+        // in use are read again; the rest is for documents already open.
+        let mut packages = Vec::new();
+        if ready && self.documents.keys().next().is_some() {
+            packages.extend(self.package_library.base_packages().iter().cloned());
+            let warmed = warm_basis
+                .iter()
+                .flat_map(|basis| &basis.successfully_warmed);
+            packages.extend(warmed.cloned());
+        }
+        self.signature_cache
+            .library_changed(&self.package_library, packages);
         self.package_library_install_id = prospective.install_id;
         self.package_library_content_generation = prospective.content_generation;
         self.system_file_routing_owner_generation = prospective.routing_owner.0;

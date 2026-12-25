@@ -21340,9 +21340,8 @@ impl LanguageServer for Backend {
     /// ```
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         // Clone Arc<RwLock<WorldState>> and params for the blocking closure.
-        // Run in spawn_blocking since parameter resolution may call R subprocess
-        // (blocking I/O via get_function_formals). This follows the same pattern
-        // used by completion_resolve() to avoid blocking the async runtime.
+        // Run in spawn_blocking: path completion lists directories, and scope
+        // resolution is slow in large projects. Nothing here waits for R.
         let state = self.state.clone();
         let uri = params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
@@ -23588,7 +23587,10 @@ impl Backend {
         });
         packages.sort_unstable();
         packages.dedup();
-        if !packages.is_empty() {
+        if packages.is_empty() {
+            let library = self.state.read().await.package_library.clone();
+            fetch_package_arguments(&self.state, &library, &[]).await;
+        } else {
             let _ = prefetch_current_package_library(&self.state, &packages).await;
         }
     }
@@ -25780,6 +25782,7 @@ async fn prefetch_current_package_library(
             continue;
         }
         if Arc::ptr_eq(&state_arc.read().await.package_library, &library) {
+            fetch_package_arguments(state_arc, &library, packages).await;
             return true;
         }
         tokio::task::yield_now().await;
@@ -25787,11 +25790,36 @@ async fn prefetch_current_package_library(
     false
 }
 
+/// Have R read the arguments of every function that `packages` and the default
+/// packages export, in the background, so that completion and signature help
+/// find them ready (see `signature_cache`). Cheap when they were read before.
+async fn fetch_package_arguments(
+    state_arc: &Arc<RwLock<WorldState>>,
+    library: &Arc<crate::package_library::PackageLibrary>,
+    packages: &[String],
+) {
+    // Names are half typed most of the time, and asking R about a package that
+    // isn't installed starts a process for nothing. This reads the disk, so it
+    // runs before the lock is taken.
+    let installed: Vec<String> = packages
+        .iter()
+        .filter(|package| library.package_exists(package))
+        .cloned()
+        .collect();
+    let state = state_arc.read().await;
+    if Arc::ptr_eq(&state.package_library, library) {
+        let base = library.base_packages().iter().cloned();
+        state.signature_cache.fetch(library, base.chain(installed));
+    }
+}
+
 pub(crate) async fn prefetch_packages_for_open_documents(
     state_arc: &Arc<RwLock<WorldState>>,
     pkg_lib: &Arc<crate::package_library::PackageLibrary>,
 ) {
     let _ = prefetch_packages_for_open_documents_into(state_arc, pkg_lib, true).await;
+    // The default packages, for documents that load no package.
+    fetch_package_arguments(state_arc, pkg_lib, &[]).await;
 }
 
 async fn prefetch_packages_for_open_documents_into(
@@ -58533,6 +58561,103 @@ lineLength = 200
             hover.await.unwrap().is_none(),
             "no help text means no hover"
         );
+    }
+
+    /// Typing `f(` while R reads the package's arguments: completion and
+    /// signature help answer without them and hold no state lock, and the next
+    /// request gets them. No second R starts for the arguments.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn typing_a_call_never_waits_for_r() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        use tower_lsp::lsp_types::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, slow_r) = (dir.path().join("runs"), dir.path().join("R"));
+        let package = dir.path().join("lib/slowpkg");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("DESCRIPTION"),
+            "Package: slowpkg\nVersion: 1.0\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("NAMESPACE"), "export(f)\n").unwrap();
+        // Help lookups (`--slave` first) fail at once and are not counted.
+        std::fs::write(
+            &slow_r,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --vanilla ] || exit 1\necho run >> '{}'\nsleep 2\n\
+                 printf '\\001P\\tslowpkg\\n\\001F\\tf\\nx\\t\\nsize\\t1\\n\\001E\\tslowpkg\\t\\n'\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_r, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (svc, _socket) = tower_lsp::LspService::new(Backend::new);
+        let backend = svc.inner();
+        let uri = Url::parse("untitled:slow-arguments").unwrap();
+        {
+            let r = crate::r_subprocess::RSubprocess::new_for_test(slow_r.clone());
+            let mut library = crate::package_library::PackageLibrary::with_subprocess(Some(r));
+            library.add_library_paths(&[dir.path().join("lib")]);
+            let mut state = backend.state.write().await;
+            state.cross_file_config.packages_r_path = Some(slow_r);
+            state.package_library = Arc::new(library);
+            state.package_library_ready = true;
+            state.open_document(uri.clone(), "slowpkg::f()\n", None);
+        }
+        let at = TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri },
+            position: Position::new(0, 11),
+        };
+        let complete = || async {
+            let params = CompletionParams {
+                text_document_position: at.clone(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: None,
+            };
+            let (items, again) = match backend.completion(params).await.unwrap().unwrap() {
+                CompletionResponse::Array(items) => (items, false),
+                CompletionResponse::List(list) => (list.items, list.is_incomplete),
+            };
+            let is_argument = |i: &CompletionItem| i.detail.as_deref() == Some("parameter");
+            let arguments = items.into_iter().filter(is_argument).map(|i| i.label);
+            (arguments.collect::<Vec<_>>(), again)
+        };
+
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(complete().await, (Vec::new(), true));
+        }
+        backend
+            .signature_help(SignatureHelpParams {
+                context: None,
+                text_document_position_params: at.clone(),
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .expect("a call always has a signature");
+        drop(backend.state.write().await);
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            start.elapsed()
+        );
+
+        while complete().await.1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "still incomplete"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(complete().await.0, ["x", "size"]);
+        let runs = std::fs::read_to_string(runs).unwrap();
+        assert_eq!(runs.lines().count(), 1, "one R run reads the whole package");
     }
 
     /// Shiny runs helpers with the app directory as the working directory, so

@@ -62,6 +62,7 @@ pub mod r_names;
 pub mod r_subprocess;
 pub mod roxygen;
 pub mod selective_import;
+pub mod signature_cache;
 pub mod stan_builtins;
 pub mod utf16;
 pub mod workspace_index;

@@ -28675,10 +28675,19 @@ pub fn completion(
             crate::completion_context::detect_function_call_context(tree, &text, position);
         if let Some(ctx) = call_context {
             let token = get_token_at_cursor(&text, position);
-            let param_items =
+            let (param_items, pending) =
                 get_parameter_completions(state, uri, &ctx, &token, position, insert_context);
             // Prepend parameter items so they appear first in the list
             items.splice(0..0, param_items);
+            if pending {
+                // R is reading the arguments. Answer without them, and have the
+                // editor ask again at the next keystroke instead of reusing
+                // this list.
+                return Some(CompletionResponse::List(CompletionList {
+                    is_incomplete: true,
+                    items,
+                }));
+            }
         }
     }
 
@@ -28745,6 +28754,9 @@ fn get_token_at_cursor(text: &str, position: Position) -> String {
 /// After an opening backtick (`` f(`my|`) ``) the name is inserted bare, so the
 /// backticks aren't doubled.
 ///
+/// The second value says that R is still reading the function's arguments, so
+/// the same request can answer more in a moment.
+///
 /// Requirements: 2.2, 2.3, 2.6, 5.1-5.7, 6.1-6.6
 fn get_parameter_completions(
     state: &WorldState,
@@ -28753,7 +28765,9 @@ fn get_parameter_completions(
     token: &str,
     position: Position,
     insert_context: SymbolInsertContext,
-) -> Vec<CompletionItem> {
+) -> (Vec<CompletionItem>, bool) {
+    use crate::parameter_resolver::Unresolved;
+
     let function_name = call.function_name.as_str();
     let signature = match crate::parameter_resolver::resolve(
         state,
@@ -28764,8 +28778,8 @@ fn get_parameter_completions(
         uri,
         position,
     ) {
-        Some(sig) => sig,
-        None => return Vec::new(),
+        Ok(sig) => sig,
+        Err(unresolved) => return (Vec::new(), unresolved == Unresolved::Pending),
     };
 
     let parameters = &signature.parameters;
@@ -28775,7 +28789,7 @@ fn get_parameter_completions(
 
     let token_lower = token.to_lowercase();
 
-    parameters
+    let items = parameters
         .iter()
         .enumerate()
         .filter(|(_, p)| {
@@ -28822,7 +28836,8 @@ fn get_parameter_completions(
             insert.apply(&mut item);
             Some(item)
         })
-        .collect()
+        .collect();
+    (items, false)
 }
 
 /// The name a parameter's spelling holds, or `None` when the spelling isn't
@@ -30652,106 +30667,95 @@ fn detect_active_parameter(call_node: Node, cursor_point: Point) -> Option<u32> 
     Some(comma_count)
 }
 
-/// Attempt to build rich signature help for a package function.
+/// How long signature help waits for a function's help text.
 ///
-/// Fetches help text from cache, extracts signature and description,
-/// gets parameter documentation, and builds SignatureInformation.
-///
-/// # Arguments
-/// * `help_cache` - Reference to HelpCache
-/// * `function_name` - Name of the function
-/// * `package_name` - Name of the package
-///
-/// # Returns
-/// Some(SignatureInformation) if successful, None if help unavailable
-async fn try_build_package_signature(
+/// Signature help is requested while the user types, and the next keystroke is
+/// not handled before the answer. Without the help text the answer still has
+/// the arguments, only not their descriptions, and the editor asks again at the
+/// next keystroke, when the lookup that goes on in the background is done.
+/// Starting R alone takes 130 ms or more, so a longer wait would rarely help.
+pub(crate) const SIGNATURE_HELP_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The help text of a package function and its argument descriptions, or `None`
+/// when R has none or needs longer than [`SIGNATURE_HELP_WAIT`]. Only the
+/// request that starts a lookup waits for it, so a slow lookup costs one wait
+/// and not one per keystroke.
+async fn package_help_for_signature(
     help_cache: &crate::help::HelpCache,
+    topic: &str,
+    package: &str,
+    help_r: &crate::help::HelpRuntime,
+) -> Option<(String, HashMap<String, String>)> {
+    let text = match help_cache.get(topic, Some(package)) {
+        Some(cached) => cached?,
+        None => {
+            let lookup = help_cache.fetch_in_background(topic, package, help_r)?;
+            tokio::time::timeout(SIGNATURE_HELP_WAIT, lookup)
+                .await
+                .ok()?
+                .ok()??
+        }
+    };
+    // Parsed here rather than through `HelpCache::get_arguments`, which would
+    // start R again if the text has been evicted meanwhile.
+    let arguments = crate::help::extract_arguments_from_help(&text);
+    Some((text, arguments))
+}
+
+/// Build signature help for a package function from its help text, its actual
+/// arguments, or both. `None` when neither is known.
+///
+/// The help page's own usage line comes first. A page can document several
+/// functions, so the first line on it may belong to another one (`dnorm` for
+/// `rnorm`): that line is used only when neither the function's own line nor
+/// its arguments are known.
+fn build_package_signature(
     display_name: &str,
-    topic_name: &str,
-    package_name: &str,
-    help_r: crate::help::HelpRuntime,
+    topic: &str,
+    package: &str,
+    help: Option<(String, HashMap<String, String>)>,
+    arguments: Option<Vec<crate::parameter_resolver::ParameterInfo>>,
 ) -> Option<SignatureInformation> {
-    // Fetch help text from cache (may block on R subprocess). Bound the
-    // whole await with `HELP_LOOKUP_TIMEOUT` so a runaway subprocess can't
-    // freeze signature help — see the constant's docs for why this is on
-    // top of the inner subprocess timeout.
-    let help_task = tokio::task::spawn_blocking({
-        let cache = help_cache.clone();
-        let func = topic_name.to_string();
-        let pkg = package_name.to_string();
-        let help_r_clone = help_r.clone();
-        move || cache.get_or_fetch(&func, Some(&pkg), &help_r_clone)
-    });
-    let help_text = tokio::time::timeout(HELP_LOOKUP_TIMEOUT, help_task)
-        .await
-        .ok()
-        .and_then(|join| join.ok())
-        .flatten()?;
-
-    // Extract signature from help text
-    let signature_str = crate::help::extract_signature_from_help(&help_text);
-
-    // Extract description from help text
-    let description = crate::help::extract_description_from_help(&help_text);
-
-    // Get parameter documentation. Same timeout protection as above.
-    let args_task = tokio::task::spawn_blocking({
-        let cache = help_cache.clone();
-        let func = topic_name.to_string();
-        let pkg = package_name.to_string();
-        move || cache.get_arguments(&func, Some(&pkg), &help_r)
-    });
-    let param_docs = tokio::time::timeout(HELP_LOOKUP_TIMEOUT, args_task)
-        .await
-        .ok()
-        .and_then(|join| join.ok())?;
-
-    // If we have a signature, parse it to extract parameters
-    if let Some(sig_str) = signature_str {
-        // Extract parameters from the signature string
-        // The signature is in the form "function_name(param1, param2 = default, ...)"
-        // We need to parse this to build ParameterInformation for each parameter
-        let params = parse_signature_params(&sig_str);
-
-        // Build parameter information with documentation
-        let parameters: Vec<ParameterInformation> = params
-            .iter()
-            .map(|param| {
-                let param_doc = param_docs
-                    .as_ref()
-                    .and_then(|docs| docs.get(&param.name))
-                    .map(|s| s.as_str());
-                build_parameter_information(param, param_doc)
-            })
-            .collect();
-
-        // Build the signature label
-        let label = format_signature_label(display_name, &params);
-
-        // Build documentation
-        let documentation = description.map(|desc| {
-            Documentation::MarkupContent(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: desc,
-            })
-        });
-
+    let markdown = |value: String| {
+        Documentation::MarkupContent(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value,
+        })
+    };
+    let attribution = || markdown(format!("from {}", markdown_code_span(package)));
+    let (params, descriptions, documentation) = match help {
+        Some((text, descriptions)) => {
+            let params = crate::help::extract_usage_of(&text, topic)
+                .map(|usage| parse_signature_params(&usage))
+                .or(arguments)
+                .or_else(|| {
+                    crate::help::extract_signature_from_help(&text)
+                        .map(|usage| parse_signature_params(&usage))
+                });
+            let description = crate::help::extract_description_from_help(&text).map(markdown);
+            (params, descriptions, description)
+        }
+        None => (Some(arguments?), HashMap::new(), Some(attribution())),
+    };
+    let Some(params) = params else {
+        // Fallback: function name with package attribution
         return Some(SignatureInformation {
-            label,
-            documentation,
-            parameters: Some(parameters),
+            label: format!("{}(...)", display_name),
+            documentation: Some(attribution()),
+            parameters: None,
             active_parameter: None,
         });
-    }
-
-    // Fallback: function name with package attribution
+    };
+    let parameters = params
+        .iter()
+        .map(|param| {
+            build_parameter_information(param, descriptions.get(&param.name).map(String::as_str))
+        })
+        .collect();
     Some(SignatureInformation {
-        label: format!("{}(...)", display_name),
-        documentation: Some(Documentation::MarkupContent(MarkupContent {
-            kind: MarkupKind::Markdown,
-            value: format!("from {}", markdown_code_span(package_name)),
-        })),
-        parameters: None,
+        label: format_signature_label(display_name, &params),
+        documentation,
+        parameters: Some(parameters),
         active_parameter: None,
     })
 }
@@ -30808,16 +30812,8 @@ fn try_build_user_signature(
     uri: &Url,
     position: Position,
 ) -> Option<SignatureInformation> {
-    // Use Parameter_Resolver::resolve() to get function signature
-    let signature = crate::parameter_resolver::resolve(
-        state,
-        &state.signature_cache,
-        function_name,
-        None,  // namespace - None for user functions
-        false, // is_internal
-        uri,
-        position,
-    )?;
+    let signature =
+        crate::parameter_resolver::resolve_user_only(state, function_name, uri, position)?;
 
     // Extract parameters from FunctionSignature
     let params = &signature.parameters;
@@ -30883,7 +30879,9 @@ enum SignatureResolution {
         display_name: String,
         topic_name: String,
         package_name: String,
-        /// Pre-built fallback used when async package lookup returns `None`.
+        /// The function's arguments, when they are already known.
+        arguments: Option<Vec<crate::parameter_resolver::ParameterInfo>>,
+        /// Pre-built fallback used when nothing is known about the function yet.
         fallback: SignatureInformation,
         /// Resolved R executable path for spawning the help subprocess.
         help_r: crate::help::HelpRuntime,
@@ -31057,19 +31055,51 @@ pub fn prepare_signature_help(
     // Falls back to "R" (PATH lookup) when no explicit path is configured.
     let help_r = state.help_runtime();
 
+    let package_resolution = |topic: String, package: String| {
+        if crate::package_library::is_load_all_sentinel(&package) {
+            // load_all() internal: no installed help, and the raw sentinel must
+            // never reach the R subprocess. Resolve to a ready fallback
+            // signature attributed to the dev package, skipping the help path.
+            return SignatureResolution::Ready(build_load_all_signature(
+                func_name, &scope, uri, state,
+            ));
+        }
+        let arguments =
+            match state
+                .signature_cache
+                .lookup(&state.package_library, &package, &topic, false)
+            {
+                crate::signature_cache::ArgumentLookup::Found(signature) => {
+                    Some(signature.parameters)
+                }
+                crate::signature_cache::ArgumentLookup::Pending
+                | crate::signature_cache::ArgumentLookup::Missing => None,
+            };
+        let fallback = SignatureInformation {
+            documentation: Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!("from {}", markdown_code_span(&package)),
+            })),
+            ..build_fallback_signature(func_name, &scope, uri, state)
+        };
+        SignatureResolution::Package {
+            help_cache: state.help_cache.clone(),
+            display_name: func_name.to_string(),
+            topic_name: topic,
+            package_name: package,
+            arguments,
+            fallback,
+            help_r: help_r.clone(),
+        }
+    };
+
     // Determine resolution strategy
     let resolution = if let Some(symbol) = scope.symbols.get(func_name) {
         if let Some(pkg) = crate::cross_file::scope::package_name_from_uri(&symbol.source_uri) {
             let topic = crate::cross_file::scope::package_export_from_uri(&symbol.source_uri)
                 .map_or_else(|| func_name.to_string(), |topic| topic.into_owned());
-            SignatureResolution::Package {
-                help_cache: state.help_cache.clone(),
-                display_name: func_name.to_string(),
-                topic_name: topic,
-                package_name: pkg.to_string(),
-                fallback: build_fallback_signature(func_name, &scope, uri, state),
-                help_r: help_r.clone(),
-            }
+            let owner = crate::parameter_resolver::package_symbol_owner(state, &scope, pkg, &topic);
+            package_resolution(topic, owner)
         } else {
             resolve_user_or_fallback(state, func_name, uri, position, &scope)
         }
@@ -31085,21 +31115,7 @@ pub fn prepare_signature_help(
             .package_library
             .find_package_owner_for_symbol(func_name, &all_packages)
         {
-            if crate::package_library::is_load_all_sentinel(&pkg_name) {
-                // load_all() internal: no installed help, and the raw sentinel
-                // must never reach the R subprocess. Resolve to a ready fallback
-                // signature attributed to the dev package, skipping the help path.
-                SignatureResolution::Ready(build_load_all_signature(func_name, &scope, uri, state))
-            } else {
-                SignatureResolution::Package {
-                    help_cache: state.help_cache.clone(),
-                    display_name: func_name.to_string(),
-                    topic_name: func_name.to_string(),
-                    package_name: pkg_name,
-                    fallback: build_fallback_signature(func_name, &scope, uri, state),
-                    help_r,
-                }
-            }
+            package_resolution(func_name.to_string(), pkg_name)
         } else {
             resolve_user_or_fallback(state, func_name, uri, position, &scope)
         }
@@ -31127,18 +31143,14 @@ pub async fn resolve_signature_help(ctx: SignatureHelpContext) -> Option<Signatu
             display_name,
             topic_name,
             package_name,
+            arguments,
             fallback,
             help_r,
         } => {
-            let sig = try_build_package_signature(
-                &help_cache,
-                &display_name,
-                &topic_name,
-                &package_name,
-                help_r,
-            )
-            .await;
-            sig.unwrap_or(fallback)
+            let help =
+                package_help_for_signature(&help_cache, &topic_name, &package_name, &help_r).await;
+            build_package_signature(&display_name, &topic_name, &package_name, help, arguments)
+                .unwrap_or(fallback)
         }
         SignatureResolution::Ready(sig) => sig,
     };
@@ -55290,6 +55302,159 @@ result <- add(1, 2)"#;
 
         // Active parameter should be 0 (first parameter)
         assert_eq!(sig_help.active_parameter, Some(0));
+    }
+
+    /// A state whose library has base, stats, and dplyr. Scope pools the
+    /// default packages under `package:base`, as in a real session.
+    async fn state_with_default_packages() -> WorldState {
+        use crate::package_library::{PackageInfo, PackageLibrary};
+        let packages = [
+            ("base", vec!["sum"]),
+            ("stats", vec!["lm", "filter", "rnorm"]),
+            ("dplyr", vec!["filter"]),
+        ];
+        let names = |exports: &[&str]| {
+            exports
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<HashSet<_>>()
+        };
+        let mut library = PackageLibrary::new_empty();
+        library.set_base_packages(names(&["base", "stats"]));
+        library.set_base_exports(names(&["sum", "lm", "filter", "rnorm"]));
+        for (package, exports) in packages {
+            library
+                .insert_package(PackageInfo::new(package.to_string(), names(&exports)))
+                .await;
+        }
+        library.recompute_default_attached_owners();
+        let mut state = WorldState::new();
+        state.cross_file_config.packages_enabled = true;
+        state.package_library_ready = true;
+        state.package_library = std::sync::Arc::new(library);
+        for (key, arguments) in [
+            ("stats::lm", "lm(formula, data)"),
+            ("stats::filter", "filter(x, filter)"),
+            ("dplyr::filter", "filter(.data, ...)"),
+            ("stats::rnorm", "rnorm(n, mean = 0)"),
+        ] {
+            let (package, name) = key.split_once("::").unwrap();
+            state.signature_cache.insert_package(
+                key.to_string(),
+                crate::parameter_resolver::FunctionSignature {
+                    name: name.to_string(),
+                    parameters: parse_signature_params(arguments),
+                    source: crate::parameter_resolver::SignatureSource::RSubprocess {
+                        package: Some(package.to_string()),
+                    },
+                },
+            );
+        }
+        state
+    }
+
+    async fn signature_label(state: &WorldState, uri: &Url, position: Position) -> String {
+        let context = prepare_signature_help(state, uri, position).unwrap();
+        let help = resolve_signature_help(context).await.unwrap();
+        help.signatures.into_iter().next().unwrap().label
+    }
+
+    /// `lm` is stats', and after `library(dplyr)` `filter` is dplyr's. Asking R
+    /// for `base::lm` finds nothing, so these calls got no arguments at all.
+    #[tokio::test]
+    async fn calls_get_the_arguments_of_the_package_that_defines_the_function() {
+        let mut state = state_with_default_packages().await;
+        let code = "lm()\nfilter()\nlibrary(dplyr)\nfilter()\n`filter`()\n";
+        let uri = Url::parse("file:///owner.R").unwrap();
+        state.open_document(uri.clone(), code, None);
+        for (line, column, expected) in [
+            (0, 3, ["formula", "data"]),
+            (1, 7, ["x", "filter"]),
+            (3, 7, [".data", "..."]),
+            (4, 9, [".data", "..."]),
+        ] {
+            let position = Position::new(line, column);
+            let response = super::completion(&state, &uri, position, None);
+            let Some(CompletionResponse::Array(items)) = response else {
+                panic!("known arguments make a complete list: {response:?}");
+            };
+            let arguments: Vec<&str> = items
+                .iter()
+                .filter(|item| item.detail.as_deref() == Some("parameter"))
+                .map(|item| item.label.as_str())
+                .collect();
+            assert_eq!(arguments, expected, "line {line}");
+        }
+        // Without a help page, signature help shows the same arguments.
+        for (topic, package) in [("lm", "stats"), ("filter", "dplyr")] {
+            state.help_cache.insert(topic, Some(package), None);
+        }
+        assert_eq!(
+            signature_label(&state, &uri, Position::new(0, 3)).await,
+            "lm(formula, data)"
+        );
+        assert_eq!(
+            signature_label(&state, &uri, Position::new(3, 7)).await,
+            "filter(.data, ...)"
+        );
+    }
+
+    /// `rnorm` is documented on a page that starts with `dnorm`, whose
+    /// arguments are not `rnorm`'s.
+    #[tokio::test]
+    async fn a_shared_help_page_shows_the_called_functions_own_arguments() {
+        let mut state = state_with_default_packages().await;
+        let uri = Url::parse("file:///shared.R").unwrap();
+        state.open_document(uri.clone(), "rnorm()\n", None);
+        let page = |usage: &str| {
+            let arguments = "Arguments:\n\n       n: number of observations.\n";
+            Some(format!(
+                "The Normal Distribution\n\nUsage:\n\n{usage}\n{arguments}"
+            ))
+        };
+        let shared =
+            page("     dnorm(x, mean = 0, sd = 1)\n     rnorm(n, mean = 0,\n       sd = 1)\n");
+        state.help_cache.insert("rnorm", Some("stats"), shared);
+        let position = Position::new(0, 6);
+        assert_eq!(
+            signature_label(&state, &uri, position).await,
+            "rnorm(n, mean = 0, sd = 1)"
+        );
+        // A page that doesn't list the function leaves R's own argument list.
+        let other = page("     dnorm(x, mean = 0, sd = 1)\n");
+        state.help_cache.insert("rnorm", Some("stats"), other);
+        let context = prepare_signature_help(&state, &uri, position).unwrap();
+        let help = resolve_signature_help(context).await.unwrap();
+        assert_eq!(help.signatures[0].label, "rnorm(n, mean = 0)");
+        let first = &help.signatures[0].parameters.as_ref().unwrap()[0];
+        assert!(format!("{:?}", first.documentation).contains("number of observations"));
+    }
+
+    /// Names masked by a `load_all()` package belong to the synthetic sentinel
+    /// package, which must never reach R or the user.
+    #[tokio::test]
+    async fn a_default_name_masked_by_load_all_asks_no_package() {
+        use crate::package_library::{LOAD_ALL_SENTINEL, LocalDevPackage};
+        let mut state = state_with_default_packages().await;
+        state
+            .package_library
+            .set_local_dev_overlay(Some(std::sync::Arc::new(LocalDevPackage {
+                symbols: HashSet::from(["filter".to_string()]),
+            })));
+        let uri = Url::parse("file:///dev.R").unwrap();
+        state.open_document(uri.clone(), "filter()\n", None);
+        let mut scope = scope::ScopeAtPosition::default();
+        scope.loaded_packages.insert(LOAD_ALL_SENTINEL.to_string());
+        let owner =
+            crate::parameter_resolver::package_symbol_owner(&state, &scope, "base", "filter");
+        assert_eq!(owner, LOAD_ALL_SENTINEL);
+        let lookup = state
+            .signature_cache
+            .lookup(&state.package_library, &owner, "filter", false);
+        assert!(matches!(
+            lookup,
+            crate::signature_cache::ArgumentLookup::Missing
+        ));
     }
 
     /// Test signature_help with undefined function call

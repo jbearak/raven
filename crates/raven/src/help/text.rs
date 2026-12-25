@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
@@ -29,6 +29,9 @@ struct CachedHelp {
 
 /// Type alias to reduce complexity of the nested generics in `HelpCache.arguments`.
 type ArgumentsCache = LruCache<String, Option<HashMap<String, String>>>;
+
+/// A running lookup: the first caller fills it, the others wait for it.
+type SharedLookup = Arc<OnceLock<Option<String>>>;
 
 /// Bounded cache for help content. Uses LRU eviction to prevent unbounded
 /// memory growth in long-running LSP sessions.
@@ -53,6 +56,12 @@ pub struct HelpCache {
     /// Uses the same composite key format as `inner`. `None` values represent
     /// negative cache entries (no arguments found or no help available).
     arguments: Arc<RwLock<ArgumentsCache>>,
+    /// Lookups that are running, so callers that miss on the same key share one
+    /// R process. [`Self::drain`] forgets running lookups, and a forgotten
+    /// lookup doesn't store its result.
+    in_flight: Arc<Mutex<HashMap<String, SharedLookup>>>,
+    /// Whether [`Self::fetch_in_background`] has a lookup running.
+    background_busy: Arc<AtomicBool>,
     negative_ttl: Duration,
 }
 
@@ -66,6 +75,10 @@ fn cache_key(topic: &str, package: Option<&str>) -> String {
         Some(pkg) => format!("{pkg}\0{topic}"),
         None => topic.to_string(),
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl HelpCache {
@@ -125,6 +138,7 @@ impl HelpCache {
     ///
     /// On cache hit, returns the cached content. On cache miss, calls `get_help()`
     /// to spawn an R subprocess, caches the result (including negative), and returns it.
+    /// Concurrent misses on one key share that call.
     ///
     /// **Note:** This method blocks on R subprocess I/O. Callers on an async
     /// runtime should use `tokio::task::spawn_blocking`.
@@ -137,9 +151,50 @@ impl HelpCache {
         if let Some(cached) = self.get(topic, package) {
             return cached;
         }
-        let result = get_help(topic, package, runtime);
-        self.insert(topic, package, result.clone());
+        let key = cache_key(topic, package);
+        let flight = Arc::clone(lock(&self.in_flight).entry(key.clone()).or_default());
+        let result = flight
+            .get_or_init(|| get_help(topic, package, runtime))
+            .clone();
+        // Insert under the lock that `drain` takes first: the text is either
+        // stored before the drain clears the cache or not stored at all.
+        let mut in_flight = lock(&self.in_flight);
+        if in_flight.get(&key).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+            self.insert(topic, package, result.clone());
+            in_flight.remove(&key);
+        }
         result
+    }
+
+    /// Start [`Self::get_or_fetch`] on a blocking thread, for a caller that may
+    /// stop waiting before the text is there. The lookup then goes on and fills
+    /// the cache.
+    ///
+    /// Only one such lookup runs at a time. `None` means another one is still
+    /// running: the caller should answer without help text and ask again later,
+    /// so that abandoned lookups can't pile up in front of a hover.
+    pub(crate) fn fetch_in_background(
+        &self,
+        topic: &str,
+        package: &str,
+        runtime: &super::HelpRuntime,
+    ) -> Option<tokio::task::JoinHandle<Option<String>>> {
+        struct Busy(Arc<AtomicBool>);
+        impl Drop for Busy {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        if self.background_busy.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let busy = Busy(Arc::clone(&self.background_busy));
+        let (cache, runtime) = (self.clone(), runtime.clone());
+        let (topic, package) = (topic.to_string(), package.to_string());
+        Some(tokio::task::spawn_blocking(move || {
+            let _busy = busy;
+            cache.get_or_fetch(&topic, Some(&package), &runtime)
+        }))
     }
 
     /// Returns structured argument documentation for a function, using the cache
@@ -177,8 +232,12 @@ impl HelpCache {
         let map = extract_arguments_from_help(&help_text);
         let args = if map.is_empty() { None } else { Some(map) };
 
-        // Cache the parsed result (including None for "no Arguments section" cases)
-        if let Ok(mut guard) = self.arguments.write() {
+        // Cache the parsed result (including None for "no Arguments section"
+        // cases), unless `drain` dropped the text it came from meanwhile.
+        let _ordered_with_drain = lock(&self.in_flight);
+        if self.get(topic, package) == Some(Some(help_text))
+            && let Ok(mut guard) = self.arguments.write()
+        {
             guard.push(key, args.clone());
         }
 
@@ -190,6 +249,7 @@ impl HelpCache {
     /// Called when libpath changes invalidate the help corpus (package install,
     /// uninstall, or upgrade).
     pub fn drain(&self) {
+        lock(&self.in_flight).clear();
         if let Ok(mut guard) = self.inner.write() {
             guard.clear();
         }
@@ -208,6 +268,8 @@ impl HelpCache {
         Self {
             inner: Arc::new(RwLock::new(LruCache::new(cap))),
             arguments: Arc::new(RwLock::new(LruCache::new(cap))),
+            in_flight: Arc::default(),
+            background_busy: Arc::default(),
             negative_ttl,
         }
     }
@@ -552,6 +614,58 @@ pub fn extract_signature_from_help(help_text: &str) -> Option<String> {
     let signature = signature_lines.join("\n");
 
     Some(signature)
+}
+
+/// The usage entry of `function` itself, for a page that documents several
+/// functions: `rnorm(n, mean = 0, sd = 1)` on the page that starts with `dnorm`.
+///
+/// `None` when the "Usage:" section has no `function(...)` entry, as for an S3
+/// method, which is listed under its generic's name.
+///
+/// # Examples
+///
+/// ```
+/// use raven::help::extract_usage_of;
+///
+/// let help = "Usage:\n\n     dnorm(x, mean = 0)\n     rnorm(n, mean = 0)\n\nArguments:\n";
+/// assert_eq!(extract_usage_of(help, "rnorm").as_deref(), Some("rnorm(n, mean = 0)"));
+/// assert_eq!(extract_usage_of(help, "norm"), None);
+/// ```
+pub fn extract_usage_of(help_text: &str, function: &str) -> Option<String> {
+    let mut lines = help_text
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "Usage:")
+        .skip(1)
+        .take_while(|line| !line.ends_with(':') || line.contains('('));
+    // Balanced outside quotes: defaults can hold `c(1, 2)` or `")"`.
+    let mut depth = 0i32;
+    let mut quote = None;
+    let mut usage = Vec::new();
+    let mut line = lines.find(|line| {
+        line.strip_prefix(function)
+            .is_some_and(|rest| rest.starts_with('('))
+    })?;
+    loop {
+        let mut escaped = false;
+        for ch in line.chars() {
+            match (quote, ch) {
+                _ if escaped => escaped = false,
+                (Some(_), '\\') => escaped = true,
+                (Some(open), _) if ch == open => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'' | '`') => quote = Some(ch),
+                (None, '(') => depth += 1,
+                (None, ')') => depth -= 1,
+                (None, _) => {}
+            }
+        }
+        usage.push(line);
+        if depth <= 0 {
+            return Some(usage.join("\n"));
+        }
+        line = lines.next()?;
+    }
 }
 
 /// Retrieves the function signature for a topic within a package.
@@ -1761,6 +1875,107 @@ Value:
             "expected ESRCH; got errno {:?}",
             errno
         );
+    }
+
+    #[test]
+    fn usage_of_a_function_is_its_own_entry() {
+        let page = "Usage:\n\n     read.table(file, header = FALSE, sep = \"\")\n     \n     \
+                    read.csv(file, header = TRUE, quote = \")\",\n              \
+                    fill = c(TRUE), comment.char = \"\", ...)\n     \n     \
+                    ## S3 method for class 'x'\n     print(x, ...)\n     cut.off(\n\nArguments:\n\n    \
+                    later(x)\n";
+        let usage = |function| extract_usage_of(page, function);
+        assert_eq!(
+            usage("read.csv").unwrap(),
+            "read.csv(file, header = TRUE, quote = \")\",\nfill = c(TRUE), comment.char = \"\", ...)"
+        );
+        assert_eq!(usage("print").unwrap(), "print(x, ...)");
+        // The first entry is the one `extract_signature_from_help` finds.
+        assert_eq!(usage("read.table"), extract_signature_from_help(page));
+        for absent in ["read", "table", "print.x", "cut.off", "later", ""] {
+            assert_eq!(usage(absent), None, "{absent}");
+        }
+    }
+
+    /// A stand-in for R that logs each topic it is asked for and answers with
+    /// it, after two seconds for the topic `slow`.
+    #[cfg(unix)]
+    fn topic_logging_r(dir: &std::path::Path) -> crate::help::HelpRuntime {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("R");
+        let log = dir.join("topics");
+        // Arguments: --slave --no-save --no-restore -e CODE --args TOPIC PACKAGE
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$7\" >> '{}'\nif [ \"$7\" = slow ]; then sleep 2; fi\necho \"help for $7\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::help::HelpRuntime::trusted(script)
+    }
+
+    #[cfg(unix)]
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    /// Signature help abandons slow lookups. They must not pile up, and must
+    /// not make a hover wait.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_lookup_delays_no_other_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = topic_logging_r(dir.path());
+        let cache = HelpCache::new();
+        let abandoned = cache.fetch_in_background("slow", "pkg", &r);
+        drop(abandoned.expect("nothing else is running"));
+        assert!(cache.fetch_in_background("other", "pkg", &r).is_none());
+        let hover = {
+            let (cache, r) = (cache.clone(), r.clone());
+            tokio::task::spawn_blocking(move || cache.get_or_fetch("hovered", Some("pkg"), &r))
+        };
+        assert_eq!(hover.await.unwrap().unwrap().trim(), "help for hovered");
+        assert!(cache.get("slow", Some("pkg")).is_none(), "the hover waited");
+        wait_until("the abandoned lookup is stored", || {
+            cache.get("slow", Some("pkg")).is_some()
+        })
+        .await;
+        wait_until("another background lookup may start", || {
+            cache.fetch_in_background("other", "pkg", &r).is_some()
+        })
+        .await;
+    }
+
+    /// Two callers that miss on one topic share an R process, and a library
+    /// change makes the text they were waiting for worthless.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_lookup_per_topic_and_none_outlives_a_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = topic_logging_r(dir.path());
+        let cache = HelpCache::new();
+        let background = cache.fetch_in_background("slow", "pkg", &r).unwrap();
+        let topics = || std::fs::read_to_string(dir.path().join("topics")).unwrap_or_default();
+        wait_until("R runs", || !topics().is_empty()).await;
+        let second = {
+            let (cache, r) = (cache.clone(), r.clone());
+            tokio::task::spawn_blocking(move || cache.get_or_fetch("slow", Some("pkg"), &r))
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cache.drain();
+        assert!(background.await.unwrap().is_some());
+        assert!(second.await.unwrap().is_some());
+        assert_eq!(topics().lines().count(), 1, "{:?}", topics());
+        assert!(cache.get("slow", Some("pkg")).is_none());
     }
 
     #[test]

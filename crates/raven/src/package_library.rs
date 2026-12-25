@@ -2368,7 +2368,7 @@ impl PackageLibrary {
     /// resolution of any cross-package collision. Called at the end of
     /// [`Self::initialize`] once `packages` is fully populated. First-writer-wins
     /// via `entry().or_insert`.
-    fn recompute_default_attached_owners(&mut self) {
+    pub(crate) fn recompute_default_attached_owners(&mut self) {
         let cache = self.packages.load();
         let mut ordered: Vec<String> = self.base_packages.iter().cloned().collect();
         ordered.sort_by(|a, b| match (a.as_str() == "base", b.as_str() == "base") {
