@@ -3526,6 +3526,34 @@ fn a_breakpoint_set_while_busy_binds_before_a_queued_source() {
     c.expect("r an 2");
 }
 
+/// A Debug Console expression can change a function while the console's
+/// completion menu is open; the next key shows its new arguments.
+#[test]
+fn argument_completion_follows_a_debug_console_expression() {
+    if !r_available() {
+        return;
+    }
+    let mut c = Console::spawn();
+    let mut d = Dap::connect(&c);
+    d.req("configurationDone", json!({}));
+    // Completion loads `tools` the first time, and a newly loaded namespace
+    // alone would make it look arguments up again.
+    let evaluate =
+        |d: &mut Dap, code: &str| d.req("evaluate", json!({"expression": code, "context": "repl"}));
+    let r = evaluate(
+        &mut d,
+        "loadNamespace('tools'); f <- function(red, green) 1",
+    );
+    assert_eq!(r["success"], true, "{r}");
+    c.type_keys("f(");
+    std::thread::sleep(Duration::from_millis(300));
+    c.type_keys("\t");
+    c.expect("green=");
+    evaluate(&mut d, "f <- function(red, green, gold) 1");
+    c.type_keys("g");
+    c.expect("gold=");
+}
+
 #[test]
 fn a_virtual_source_keeps_its_text_for_the_session() {
     if !r_available() {
