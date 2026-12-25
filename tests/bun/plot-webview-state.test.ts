@@ -4,8 +4,11 @@ import {
     bg_for_fetch,
     initial_state,
     pick_current_svg,
+    plot_status_text,
     reduce,
+    refetch_delay_ms,
     svg_cache_key,
+    svg_size,
 } from '../../editors/vscode/src/plot/webview/state';
 import type { SvgEntry, ViewerState } from '../../editors/vscode/src/plot/webview/state';
 
@@ -65,6 +68,18 @@ describe('webview state reducer — base behavior', () => {
         let s = viewing_state();
         s = reduce(s, { type: 'SET_PLOT_IDS', plotIds: [] });
         expect(s.phase).toBe('empty');
+    });
+
+    test('SET_PLOT_IDS keeps the position only when httpgd says nothing changed', () => {
+        const ids = ['p1', 'p2', 'p3'];
+        let s = reduce(viewing_state(SESSION, ids), { type: 'SET_PLOT_IDS', plotIds: ids, upid: 4 });
+        s = reduce(s, { type: 'GO_PREV' });
+        expect(reduce(s, { type: 'SET_PLOT_IDS', plotIds: ids, upid: 4 })).toBe(s);
+        for (const action of [
+            { plotIds: ids, upid: 5 },                       // points() on the newest plot
+            { plotIds: ids },                                // httpgd sent no upid
+            { plotIds: ['p1', 'p2', 'p4'], upid: 4 },
+        ]) expect(reduce(s, { type: 'SET_PLOT_IDS', ...action }).currentIndex).toBe(2);
     });
 
     test('GO_PREV / GO_NEXT clamp', () => {
@@ -168,6 +183,22 @@ describe('webview state reducer — base behavior', () => {
         const next = reduce(s, {
             type: 'SET_ACTIVE_SESSION',
             activeSession: { ...SESSION, sessionId: 'different' },
+            sessionEnded: false,
+        });
+        expect(next.svgCache.size).toBe(0);
+    });
+
+    test('SET_ACTIVE_SESSION with a new httpgd device in the same session DROPS svgCache', () => {
+        // The new device numbers its plots from 0 again.
+        let s = viewing_state();
+        s = reduce(s, {
+            type: 'SET_SVG_CACHE_ENTRY',
+            cacheKey: svg_cache_key('s', 'p1', DIM.width, DIM.height),
+            entry: entry('<svg/>', SESSION.upid),
+        });
+        const next = reduce(s, {
+            type: 'SET_ACTIVE_SESSION',
+            activeSession: { ...SESSION, httpgdBaseUrl: 'http://127.0.0.1:54321' },
             sessionEnded: false,
         });
         expect(next.svgCache.size).toBe(0);
@@ -395,10 +426,12 @@ describe('pick_current_svg — live session', () => {
             cacheKey: key,
             entry: entry('<svg>hi</svg>', SESSION.upid),
         });
-        expect(pick_current_svg(s, DIM)?.svgText).toBe('<svg>hi</svg>');
+        expect(pick_current_svg(s, DIM)).toEqual({
+            entry: entry('<svg>hi</svg>', SESSION.upid), scaled: false, outdated: false,
+        });
     });
 
-    test('returns null on upid mismatch (live)', () => {
+    test('flags the copy as outdated on upid mismatch (live)', () => {
         let s = viewing_state();
         const key = svg_cache_key('s', 'p1', DIM.width, DIM.height);
         s = reduce(s, {
@@ -406,10 +439,12 @@ describe('pick_current_svg — live session', () => {
             cacheKey: key,
             entry: entry('<svg>stale</svg>', SESSION.upid + 1),
         });
-        expect(pick_current_svg(s, DIM)).toBeNull();
+        expect(pick_current_svg(s, DIM)).toEqual({
+            entry: entry('<svg>stale</svg>', SESSION.upid + 1), scaled: false, outdated: true,
+        });
     });
 
-    test('returns null on dimension mismatch (live)', () => {
+    test('flags the copy as scaled on dimension mismatch (live)', () => {
         let s = viewing_state();
         // Insert under one size, look up at another.
         const key = svg_cache_key('s', 'p1', 100, 100);
@@ -418,7 +453,54 @@ describe('pick_current_svg — live session', () => {
             cacheKey: key,
             entry: entry('<svg/>', SESSION.upid),
         });
-        expect(pick_current_svg(s, { width: 200, height: 200 })).toBeNull();
+        expect(pick_current_svg(s, { width: 200, height: 200 })).toEqual({
+            entry: entry('<svg/>', SESSION.upid), scaled: true, outdated: false,
+        });
+        // Both at once: outdated is the one the viewer must mark.
+        s = reduce(s, {
+            type: 'SET_ACTIVE_SESSION',
+            activeSession: { ...SESSION, upid: SESSION.upid + 1 },
+            sessionEnded: false,
+        });
+        expect(pick_current_svg(s, { width: 200, height: 200 }))
+            .toMatchObject({ scaled: true, outdated: true });
+    });
+});
+
+describe('plot_status_text', () => {
+    const at = (scaled: boolean, outdated: boolean) => ({ entry: entry('<svg/>', 1), scaled, outdated });
+
+    test('a finished plot has no note; an outdated one always says it is older', () => {
+        expect(plot_status_text(at(false, false), false)).toBeNull();
+        expect(plot_status_text(at(false, false), true)).toBeNull();
+        expect(plot_status_text(at(true, false), false)).toStartWith('Scaled copy');
+        for (const scaled of [false, true]) {
+            for (const failing of [false, true]) {
+                expect(plot_status_text(at(scaled, true), failing)).toStartWith('Older copy');
+            }
+        }
+    });
+});
+
+describe('svg_size', () => {
+    test('reads the size httpgd drew at, rounded to the pixels it is asked in', () => {
+        const root = '<svg xmlns="http://www.w3.org/2000/svg" class="httpgd" width="700.00" height="600.00" viewBox="0 0 700.00 600.00">';
+        expect(svg_size(root)).toEqual({ width: 700, height: 600 });
+        expect(svg_size(`${root}<rect width="1.00" height="2.00"/>`)).toEqual({ width: 700, height: 600 });
+    });
+
+    test('is null when the root element does not say', () => {
+        for (const text of [
+            '', 'busy', '<svg/>', '<svg width="100%" height="100%">', '<svg width="0" height="0">',
+            '<svg class="httpgd"><rect width="1.00" height="2.00"/></svg>',
+        ]) expect(svg_size(text)).toBeNull();
+    });
+});
+
+describe('refetch_delay_ms', () => {
+    test('doubles from half a second and stays at 30 seconds, however long it goes on', () => {
+        expect([0, 1, 2, 3, 4, 5, 6, 7, 5000].map(refetch_delay_ms))
+            .toEqual([500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
     });
 });
 
@@ -432,7 +514,7 @@ describe('pick_current_svg — post-quit', () => {
             entry: entry('<svg>post</svg>', SESSION.upid),
         });
         s = reduce(s, { type: 'SESSION_ENDED' });
-        expect(pick_current_svg(s, DIM)?.svgText).toBe('<svg>post</svg>');
+        expect(pick_current_svg(s, DIM)?.entry.svgText).toBe('<svg>post</svg>');
     });
 
     test('tolerates upid mismatch (httpgd is dead — bytes are best-we-have)', () => {
@@ -444,7 +526,23 @@ describe('pick_current_svg — post-quit', () => {
             entry: entry('<svg>old-upid</svg>', SESSION.upid + 99),
         });
         s = reduce(s, { type: 'SESSION_ENDED' });
-        expect(pick_current_svg(s, DIM)?.svgText).toBe('<svg>old-upid</svg>');
+        expect(pick_current_svg(s, DIM)?.entry.svgText).toBe('<svg>old-upid</svg>');
+    });
+
+    test('flags a change that never arrived only for the newest plot', () => {
+        // Later plots move upid on too, so an older plot's old upid is normal.
+        let s = viewing_state({ ...SESSION, upid: 9 }, ['p1', 'p2']);
+        for (const id of ['p1', 'p2']) {
+            s = reduce(s, {
+                type: 'SET_SVG_CACHE_ENTRY',
+                cacheKey: svg_cache_key('s', id, DIM.width, DIM.height),
+                entry: entry(`<svg>${id}</svg>`, 8),
+            });
+        }
+        s = reduce(s, { type: 'SESSION_ENDED' });
+        expect(pick_current_svg(s, DIM)?.outdated).toBe(true);
+        s = reduce(s, { type: 'GO_PREV' });
+        expect(pick_current_svg(s, DIM)?.outdated).toBe(false);
     });
 
     test('REVERSE-walks the cache and returns the most-recently inserted matching entry', () => {
@@ -471,7 +569,7 @@ describe('pick_current_svg — post-quit', () => {
         // Look up p1 at a different size — live-dim miss; the reverse
         // walk should return the 100x100 p1 entry (the only one).
         const result = pick_current_svg(s, { width: 999, height: 999 });
-        expect(result?.svgText).toBe('<svg>oldest</svg>');
+        expect(result?.entry.svgText).toBe('<svg>oldest</svg>');
     });
 
     test('post-quit reverse walk: when two different sizes for the same plot survive (forced via direct cache build), the most-recent wins', () => {
@@ -484,7 +582,7 @@ describe('pick_current_svg — post-quit', () => {
         s.svgCache.set(svg_cache_key('s', 'p1', 200, 200), entry('<svg>second</svg>', SESSION.upid));
         const s2 = reduce(s, { type: 'SESSION_ENDED' });
         const result = pick_current_svg(s2, { width: 999, height: 999 });
-        expect(result?.svgText).toBe('<svg>second</svg>');
+        expect(result?.entry.svgText).toBe('<svg>second</svg>');
     });
 
     test('returns null when nothing matches', () => {
@@ -520,15 +618,15 @@ describe('pick_current_svg — post-quit', () => {
         s = reduce(s, { type: 'SESSION_ENDED' });
         // currentIndex starts at the most-recently-inserted plot id (p3).
         expect(s.currentIndex).toBe(2);
-        expect(pick_current_svg(s, DIM)?.svgText).toBe('<svg>p3</svg>');
+        expect(pick_current_svg(s, DIM)?.entry.svgText).toBe('<svg>p3</svg>');
         s = reduce(s, { type: 'GO_PREV' });
-        expect(pick_current_svg(s, DIM)?.svgText).toBe('<svg>p2</svg>');
+        expect(pick_current_svg(s, DIM)?.entry.svgText).toBe('<svg>p2</svg>');
         s = reduce(s, { type: 'GO_PREV' });
-        expect(pick_current_svg(s, DIM)?.svgText).toBe('<svg>p1</svg>');
+        expect(pick_current_svg(s, DIM)?.entry.svgText).toBe('<svg>p1</svg>');
         s = reduce(s, { type: 'GO_NEXT' });
-        expect(pick_current_svg(s, DIM)?.svgText).toBe('<svg>p2</svg>');
+        expect(pick_current_svg(s, DIM)?.entry.svgText).toBe('<svg>p2</svg>');
         s = reduce(s, { type: 'GO_NEXT' });
-        expect(pick_current_svg(s, DIM)?.svgText).toBe('<svg>p3</svg>');
+        expect(pick_current_svg(s, DIM)?.entry.svgText).toBe('<svg>p3</svg>');
     });
 
     test('regression guard: post-quit branch is reached via SET_ACTIVE_SESSION { sessionEnded: true } (v5 fix)', () => {
@@ -557,7 +655,7 @@ describe('pick_current_svg — post-quit', () => {
         expect(s.sessionEnded).toBe(true);
         // The selector MUST take the post-quit branch and tolerate the
         // upid mismatch.
-        expect(pick_current_svg(s, DIM)?.svgText).toBe('<svg>pre-quit</svg>');
+        expect(pick_current_svg(s, DIM)?.entry.svgText).toBe('<svg>pre-quit</svg>');
     });
 });
 

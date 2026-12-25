@@ -2858,6 +2858,9 @@ From docs/plot-viewer.md "Substrate (for the curious)" and "Color theme":
 - The theme toggle renders the plot as inline SVG inside the webview document (not `<img src=>`) so CSS variables and selectors reach SVG nodes.
 - DOMPurify strips script tags, event handlers, external references, and inline `style="..."` attributes. Before sanitizing, safe presentation properties (fill, stroke, font, etc.) are migrated from `style="..."` to SVG presentation attributes so plot colors survive.
 - The overlay hides the canvas background with CSS; text uses `--vscode-editor-foreground` and `--vscode-editor-font-family`; non-text shape strokes use `stroke: var(--vscode-editor-foreground)`.
+- httpgd redraws a new size on R's main thread, so a fetch at a new size takes as long as R is busy. `pick_current_svg` in `state.ts` therefore returns the cached copy of another size (`scaled`) or an earlier `upid` (`outdated`) along with that flag, and `App.svelte` marks it. `upid` counts changes to any plot in the session, so `outdated` means "may have changed". httpgd 2 stops sending the rest of its replies while one request waits for R, so a new plot can't appear before the redraw does.
+- The panel keeps asking until it has the finished plot (`settle_fetch` in `App.svelte`): after a dropped connection, and after a reply drawn at the wrong size, which is what httpgd 3 sends while R is busy (`svg_size` in `state.ts`).
+- httpgd 2 announces a state change for every redraw at a new size. The plot list then has the same ids and `upid` as before, and the reducer ignores it; moving to the newest plot would take you off the one you went back to.
 - The toggle state persists globally via VS Code's `Memento`. The three right-side toolbar controls carry `aria-label`s; history/remove buttons use `title` text.
 
 ### Data viewer internals

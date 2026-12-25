@@ -42,6 +42,11 @@ The toolbar has previous and next buttons for history, a button that removes the
 
 Hover any icon for a tooltip. The three right-side controls also have accessible labels for screen readers; the history and remove buttons rely on their tooltip text. Right-clicking a plot copies it to the clipboard as PNG.
 
+R redraws a plot when you resize the panel or go back to a plot you last saw at another size. If R is busy, the redraw waits until R is free. Meanwhile the panel shows the copy Raven already has, with a label:
+
+- "Scaled copy" is the right plot, scaled to fit the panel.
+- "Older copy" may lack your latest change, for example `points()`. It is also dimmed. If R exits before the change arrives, the "R session ended" indicator says so.
+
 ## Color theme
 
 The toolbar's Apply VS Code theme button recolors the live plot to match your editor theme. When on, the plot's canvas background is hidden so the editor background shows through, axis labels and tick text use the editor's foreground color, and the strokes of other shapes (axes, gridlines, and the outlines of shapes such as bars) use the same foreground color. When off, plots render with their R-supplied colors on a white canvas, which matches what `plot()` and `ggplot()` produce in any other R environment.

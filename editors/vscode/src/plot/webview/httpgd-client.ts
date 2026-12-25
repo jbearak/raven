@@ -51,11 +51,17 @@ export function remove_url(base: string, token: string, id: string): string {
     return u.toString();
 }
 
+export type PlotList = {
+    ids: string[];
+    /** httpgd's update id for this list; undefined if it sent none. */
+    upid: number | undefined;
+};
+
 // Live client used in the webview. Subscribes to httpgd's WebSocket and
 // resolves a callback with the latest plot list when state changes.
 export type HttpgdClient = {
     subscribe: (onChange: () => void) => void;
-    fetchPlotIds: () => Promise<string[]>;
+    fetchPlotIds: () => Promise<PlotList>;
     remove: (id: string) => Promise<void>;
     close: () => void;
 };
@@ -79,8 +85,11 @@ export function create_httpgd_client(base: string, token: string): HttpgdClient 
         async fetchPlotIds() {
             const r = await fetch(plots_list_url(base, token));
             if (!r.ok) throw new Error(`httpgd /plots ${r.status}`);
-            const body = await r.json() as { plots?: { id: string }[] };
-            return (body.plots ?? []).map(p => p.id);
+            const body = await r.json() as {
+                plots?: { id: string }[];
+                state?: { upid?: number };
+            };
+            return { ids: (body.plots ?? []).map(p => p.id), upid: body.state?.upid };
         },
         async remove(id: string) {
             const r = await fetch(remove_url(base, token, id));

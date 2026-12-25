@@ -8,7 +8,8 @@ export type Phase = 'loading' | 'empty' | 'viewing' | 'disconnected';
  * webview's svgCache keyed by `${sessionId}:${plotId}:${width}:${height}`
  * — see `svg_cache_key`. The `upid` field distinguishes in-place updates
  * of the same plotId (e.g. `points()` after `plot()`); a cache entry
- * whose upid doesn't match the live session's upid is considered stale.
+ * whose upid doesn't match the live session's upid is refetched, and until
+ * then shown only as an outdated copy (see `pick_current_svg`).
  */
 export type SvgEntry = {
     svgText: string;
@@ -19,6 +20,8 @@ export type ViewerState = {
     phase: Phase;
     activeSession: ActiveSessionInfo | null;
     plotIds: string[];
+    /** httpgd's upid when it sent `plotIds`; null before the first list. */
+    plotIdsUpid: number | null;
     currentIndex: number;
     sessionEnded: boolean;
     /** Mirrors host globalState (`raven.plot.applyVSCodeTheme`); toggled by the
@@ -42,7 +45,7 @@ export type ViewerState = {
 
 export type ViewerAction =
     | { type: 'SET_ACTIVE_SESSION'; activeSession: ActiveSessionInfo | null; sessionEnded: boolean }
-    | { type: 'SET_PLOT_IDS'; plotIds: string[] }
+    | { type: 'SET_PLOT_IDS'; plotIds: string[]; upid?: number }
     | { type: 'GO_PREV' }
     | { type: 'GO_NEXT' }
     | { type: 'SESSION_ENDED' }
@@ -67,11 +70,38 @@ export function svg_cache_key(
     return `${sessionId}:${plotId}:${width}:${height}`;
 }
 
+/**
+ * The size an httpgd SVG was drawn at, from its root element, or null.
+ *
+ * It isn't always the size asked for: while R is busy, httpgd 3 answers with
+ * the plot at the size it was last drawn. Caching that under the requested
+ * size would pass it off as the finished redraw, and it would never be
+ * fetched again.
+ */
+export function svg_size(svgText: string): { width: number; height: number } | null {
+    const m = /^\s*<svg\b[^>]*?\swidth="([\d.]+)"\s+height="([\d.]+)"/.exec(svgText.slice(0, 1024));
+    if (!m) return null;
+    const width = Math.round(Number(m[1]));
+    const height = Math.round(Number(m[2]));
+    return width > 0 && height > 0 ? { width, height } : null;
+}
+
+/**
+ * How long to wait before asking for a plot again, after `attempts` fetches
+ * in a row that didn't bring the version the panel needs. It never gives up
+ * (a forwarded port can be gone for minutes), so the delay is capped, not the
+ * number of attempts.
+ */
+export function refetch_delay_ms(attempts: number): number {
+    return Math.min(30_000, 500 * 2 ** Math.min(attempts, 6));
+}
+
 export function initial_state(): ViewerState {
     return {
         phase: 'loading',
         activeSession: null,
         plotIds: [],
+        plotIdsUpid: null,
         currentIndex: 0,
         sessionEnded: false,
         themeApplied: false,
@@ -113,16 +143,20 @@ function purge_other_sizes(cache: SvelteMap<string, SvgEntry>, newCacheKey: stri
     }
 }
 
+/** Whether both sessions draw on the same httpgd device. */
+function same_device(a: ActiveSessionInfo | null, b: ActiveSessionInfo | null): boolean {
+    return a !== null && b !== null
+        && a.sessionId === b.sessionId
+        && a.httpgdBaseUrl === b.httpgdBaseUrl
+        && a.httpgdToken === b.httpgdToken;
+}
+
 function active_session_equal(
     a: ActiveSessionInfo | null,
     b: ActiveSessionInfo | null,
 ): boolean {
     if (a === b) return true;
-    if (a === null || b === null) return false;
-    return a.sessionId === b.sessionId
-        && a.httpgdBaseUrl === b.httpgdBaseUrl
-        && a.httpgdToken === b.httpgdToken
-        && a.upid === b.upid;
+    return same_device(a, b) && a?.upid === b?.upid;
 }
 
 /**
@@ -138,11 +172,7 @@ function only_upid_changed(
     a: ActiveSessionInfo | null,
     b: ActiveSessionInfo | null,
 ): boolean {
-    if (a === null || b === null) return false;
-    return a.sessionId === b.sessionId
-        && a.httpgdBaseUrl === b.httpgdBaseUrl
-        && a.httpgdToken === b.httpgdToken
-        && a.upid !== b.upid;
+    return same_device(a, b) && a?.upid !== b?.upid;
 }
 
 export function reduce(state: ViewerState, action: ViewerAction): ViewerState {
@@ -191,15 +221,14 @@ export function reduce(state: ViewerState, action: ViewerAction): ViewerState {
             // we ever loop back) and evicts dead-session bytes that
             // would otherwise linger until FIFO eviction at cap 50.
             // When `action.activeSession` is null (disconnect), drop
-            // everything — there's nothing valid to keep.
+            // everything — there's nothing valid to keep. The same goes
+            // for a new httpgd device in the same session: it numbers its
+            // plots from 0 again, so an old entry would be another plot.
             const newSessionId = action.activeSession?.sessionId;
             let svgCache = state.svgCache;
-            if (
-                state.svgCache.size > 0
-                && (newSessionId === undefined || newSessionId !== state.activeSession?.sessionId)
-            ) {
+            if (state.svgCache.size > 0 && !same_device(state.activeSession, action.activeSession)) {
                 const nextCache = new SvelteMap<string, SvgEntry>();
-                if (newSessionId !== undefined) {
+                if (newSessionId !== undefined && newSessionId !== state.activeSession?.sessionId) {
                     const keep = `${newSessionId}:`;
                     for (const [k, v] of state.svgCache) {
                         if (k.startsWith(keep)) nextCache.set(k, v);
@@ -213,6 +242,7 @@ export function reduce(state: ViewerState, action: ViewerAction): ViewerState {
                 sessionEnded: false,
                 phase,
                 plotIds: [],
+                plotIdsUpid: null,
                 currentIndex: 0,
                 svgCache,
             };
@@ -228,10 +258,25 @@ export function reduce(state: ViewerState, action: ViewerAction): ViewerState {
             // we'd just lose history for those plots rather than
             // corrupt the cache for others.
             const plotIds = action.plotIds.filter(id => !id.includes(':'));
+            const plotIdsUpid = action.upid ?? null;
+            // httpgd 2 announces a state change for every redraw at a new
+            // size, though no plot changed (same ids, same upid). Moving to
+            // the newest plot then would take the user off the older plot
+            // they just resized or went back to, as soon as R redraws it.
+            if (
+                state.phase === 'viewing'
+                && plotIdsUpid !== null
+                && plotIdsUpid === state.plotIdsUpid
+                && plotIds.length === state.plotIds.length
+                && plotIds.every((id, i) => id === state.plotIds[i])
+            ) {
+                return state;
+            }
             if (plotIds.length === 0) {
                 return {
                     ...state,
                     plotIds: [],
+                    plotIdsUpid,
                     currentIndex: 0,
                     phase: state.activeSession ? 'empty' : state.phase,
                 };
@@ -239,6 +284,7 @@ export function reduce(state: ViewerState, action: ViewerAction): ViewerState {
             return {
                 ...state,
                 plotIds,
+                plotIdsUpid,
                 currentIndex: plotIds.length - 1,
                 phase: 'viewing',
             };
@@ -297,57 +343,87 @@ export function reduce(state: ViewerState, action: ViewerAction): ViewerState {
     }
 }
 
+/** What the viewer shows for the current plot. */
+export type ShownPlot = {
+    entry: SvgEntry;
+    /** Drawn at another size than the panel's, so shown scaled to fit. */
+    scaled: boolean;
+    /** Fetched before the session's latest plot change, which it may lack. */
+    outdated: boolean;
+};
+
 /**
- * Resolve the SvgEntry to render for the current `(plotId, dimensions)`.
+ * Resolve what to render for the current `(plotId, dimensions)`: the cached
+ * copy of that plot, and whether it is the finished one.
  *
- * Live session: requires the cached entry's upid to match
- * `state.activeSession.upid`. A mismatch means the entry is from an
- * earlier in-place plot update (or a different session entirely) and is
- * stale.
+ * Live session: the fetch effect refetches when the size or the upid differs,
+ * and httpgd draws a new size on R's main thread, so while R is computing that
+ * fetch waits until R is idle. Showing nothing meanwhile would hide the plot
+ * for as long as R is busy, so an unfinished copy is returned and flagged:
+ *  - `scaled` alone: the right plot, drawn for another size.
+ *  - `outdated`: `upid` moved on. upid counts changes to any plot of the
+ *    session, so this one may or may not have changed; the viewer must mark it
+ *    as an older copy and never pass it off as current.
  *
- * Post-quit (`state.sessionEnded === true`): tolerates upid mismatch
- * since httpgd is dead and the cached bytes are the best we have.
- * Also tolerates dimension drift — the user may resize the panel after
- * R quits, and we can't refetch; pick the most-recently-inserted entry
- * matching the `(sessionId, plotId)` prefix as a fallback.
+ * Post-quit (`state.sessionEnded === true`): httpgd is dead and the cached
+ * bytes are the best we have. `upid` having moved on means a change never
+ * arrived only for the newest plot, the one R was drawing on. For an older one
+ * it just means that later plots followed, so it isn't flagged.
  *
  * Branching on `state.sessionEnded` (not `state.activeSession`) is
  * load-bearing: `SET_ACTIVE_SESSION { sessionEnded: true }` PRESERVES
- * `activeSession` (see the reducer), so a check like
- * `if (state.activeSession)` would still run the live branch post-quit
- * and reject every cached entry the moment a `points()` call bumped
- * upid just before R died.
+ * `activeSession` (see the reducer).
  */
 export function pick_current_svg(
     state: ViewerState,
     dimensions: { width: number; height: number },
-): SvgEntry | null {
+): ShownPlot | null {
     if (state.plotIds.length === 0) return null;
     const id = state.plotIds[state.currentIndex];
-    const sessionId = state.activeSession?.sessionId;
-    if (!sessionId) return null;
-    const cacheKey = svg_cache_key(sessionId, id, dimensions.width, dimensions.height);
-    if (state.sessionEnded) {
-        // Try the live-dimension cache key first; on miss, walk the cache
-        // in REVERSE insertion order so the most-recently-inserted entry
-        // for this plotId wins.
-        const live = state.svgCache.get(cacheKey);
-        if (live) return live;
-        const prefix = `${sessionId}:${id}:`;
-        const entries = Array.from(state.svgCache.entries());
-        for (let i = entries.length - 1; i >= 0; i--) {
-            const [key, entry] = entries[i];
-            if (key.startsWith(prefix)) return entry;
-        }
-        return null;
+    const session = state.activeSession;
+    if (!session) return null;
+    const exact = state.svgCache.get(
+        svg_cache_key(session.sessionId, id, dimensions.width, dimensions.height),
+    );
+    const entry = exact ?? newest_entry_of(state.svgCache, `${session.sessionId}:${id}:`);
+    if (!entry) return null;        // never fetched
+    return {
+        entry,
+        scaled: !exact,
+        outdated: entry.upid !== session.upid
+            && (!state.sessionEnded || state.currentIndex === state.plotIds.length - 1),
+    };
+}
+
+/** The most recently inserted entry whose key starts with `prefix`. */
+function newest_entry_of(
+    cache: SvelteMap<string, SvgEntry>,
+    prefix: string,
+): SvgEntry | undefined {
+    const entries = Array.from(cache.entries());
+    for (let i = entries.length - 1; i >= 0; i--) {
+        const [key, entry] = entries[i];
+        if (key.startsWith(prefix)) return entry;
     }
-    const entry = state.svgCache.get(cacheKey);
-    if (!entry) return null;        // waiting for fetch
-    // Optional chaining instead of `state.activeSession!.upid`: a future
-    // reducer change that sets `activeSession = null` without flipping
-    // `sessionEnded = true` would otherwise crash here.
-    if (entry.upid !== state.activeSession?.upid) return null;  // stale
-    return entry;
+    return undefined;
+}
+
+/**
+ * The note shown over a live plot that isn't the finished one, or null.
+ * `failing` means that the last fetches for it failed.
+ */
+export function plot_status_text(shown: ShownPlot, failing: boolean): string | null {
+    if (shown.outdated) {
+        return failing
+            ? "Older copy. Couldn't update this plot, retrying…"
+            : 'Older copy, updating…';
+    }
+    if (shown.scaled) {
+        return failing
+            ? "Scaled copy. Couldn't redraw this plot, retrying…"
+            : 'Scaled copy, redrawing…';
+    }
+    return null;
 }
 
 /**

@@ -206,6 +206,31 @@ main {
     opacity: 0.95;
 }
 
+/* Says that the plot under it is an older or scaled copy. In a corner, where
+ * it covers neither the title nor the axis labels. */
+.plot-status {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    max-width: calc(100% - 32px);
+    padding: 3px 10px;
+    background: var(--vscode-editorWidget-background);
+    color: var(--vscode-editorWidget-foreground, var(--vscode-editor-foreground));
+    border: 1px solid var(--vscode-contrastBorder, var(--vscode-widget-border, var(--vscode-panel-border)));
+    border-radius: 3px;
+    font-size: 0.85em;
+    pointer-events: none;
+    animation: raven-plot-status 150ms ease-out backwards;
+}
+
+.plot-status.delayed {
+    animation-delay: 500ms;
+}
+
+@keyframes raven-plot-status {
+    from { opacity: 0; }
+}
+
 .placeholder {
     opacity: 0.7;
     padding: 16px;
