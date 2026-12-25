@@ -10,10 +10,31 @@
 //!   reaches the console as a console control event while R runs (outside
 //!   the line editor's raw mode), and the handler installed by [`init`] sets
 //!   the same flag — Rterm does the same.
+//!
+//! # When the terminal goes away (Unix)
+//!
+//! crossterm's reader retries a read that reports end of file at full speed
+//! and never returns, so a console waiting at its prompt when the terminal
+//! closes has to be ended from outside the editor (issue #917).
+//! [`watch_for_hangup`] starts a thread that sleeps until then:
+//!
+//! 1. If the terminal does not control the console, no SIGHUP is coming, so
+//!    the thread sends the one a controlling terminal would. If it does, the
+//!    kernel and the shell have already decided who gets one, and a console
+//!    they spare (`bg`, `disown`) must go on.
+//! 2. If the console still runs a second later, its input is over:
+//!    [`hung_up`] turns true, and R gets end of input at its next prompt and
+//!    ends normally, as plain R does. An editor that is waiting is released.
 
 #[cfg(unix)]
 mod imp {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use crate::console::{RWait, r_wait};
 
     struct MainThread(libc::pthread_t);
     // SAFETY: pthread_t is an opaque thread id; it is only passed to
@@ -37,6 +58,151 @@ mod imp {
         }
     }
 
+    /// The terminal is gone and nothing ended the console: its input is over.
+    static HUNG_UP: AtomicBool = AtomicBool::new(false);
+
+    /// How long a SIGHUP may take to arrive (a shell passes its own on to its
+    /// jobs) before the console ends its input instead.
+    const HANGUP_GRACE: Duration = Duration::from_secs(1);
+
+    pub fn hung_up() -> bool {
+        HUNG_UP.load(Ordering::SeqCst)
+    }
+
+    /// End the console when its terminal goes away (see the module doc).
+    /// Call on the R thread, while stdin is still the terminal.
+    pub fn watch_for_hangup() {
+        // A duplicate, so R code that closes or redirects stdin neither ends
+        // the watch nor passes for a hang-up.
+        // SAFETY: fcntl on stdin; the new descriptor is owned here.
+        let tty = unsafe {
+            match libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) {
+                fd if fd < 0 => return,
+                fd => OwnedFd::from_raw_fd(fd),
+            }
+        };
+        // SAFETY: a query. It fails unless this is the controlling terminal.
+        let controlling = unsafe { libc::tcgetpgrp(0) } != -1;
+        let _ = std::thread::Builder::new()
+            .name("raven-console-hangup".into())
+            .spawn(move || {
+                if !wait_for_hangup(&tty) {
+                    return;
+                }
+                if !controlling {
+                    // To the whole process group, as from the kernel, so that
+                    // forked workers end too; but only to a group of our own,
+                    // never to that of the program that started the console.
+                    // SAFETY: plain queries, and signals to our own processes.
+                    unsafe {
+                        let me = libc::getpid();
+                        let group = if libc::getpgrp() == me { 0 } else { me };
+                        libc::kill(group, libc::SIGHUP);
+                    }
+                }
+                std::thread::sleep(HANGUP_GRACE);
+                end_input();
+            });
+    }
+
+    /// Block until the terminal is gone; false if that can't be watched. The
+    /// kernel's word alone doesn't count, because a session ends on it: a
+    /// write of no bytes, which a live terminal accepts, must fail as well.
+    fn wait_for_hangup(tty: &OwnedFd) -> bool {
+        if !wait_for_report(tty) {
+            return false;
+        }
+        // SAFETY: writes no bytes.
+        while unsafe { libc::write(tty.as_raw_fd(), [0u8; 0].as_ptr().cast(), 0) } == 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    }
+
+    /// Block until the kernel reports a hang-up; false on an error. kqueue,
+    /// because closing a macOS terminal doesn't wake a `poll` that asks only
+    /// for that. `EV_CLEAR`: input nobody has read yet wakes it once.
+    #[cfg(target_os = "macos")]
+    fn wait_for_report(tty: &OwnedFd) -> bool {
+        let watch = libc::kevent {
+            ident: tty.as_raw_fd() as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let mut event = watch;
+        let null = std::ptr::null();
+        // SAFETY: a kqueue of our own; every pointer is to one valid event or
+        // goes with a count of zero.
+        unsafe {
+            let kq = libc::kqueue();
+            if kq < 0 {
+                return false;
+            }
+            // Closes it on the way out.
+            let _kq = OwnedFd::from_raw_fd(kq);
+            if libc::kevent(kq, &watch, 1, std::ptr::null_mut(), 0, null) < 0 {
+                return false;
+            }
+            loop {
+                let n = libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, null);
+                if n > 0 && event.flags & libc::EV_EOF != 0 {
+                    return true;
+                }
+                if n < 0 && Error::last_os_error().kind() != ErrorKind::Interrupted {
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Block until the kernel reports a hang-up; false on an error. No events
+    /// are asked for, so input doesn't wake it.
+    #[cfg(not(target_os = "macos"))]
+    fn wait_for_report(tty: &OwnedFd) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: tty.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: one valid pollfd.
+            let n = unsafe { libc::poll(&mut pfd, 1, -1) };
+            if n > 0 {
+                return pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0;
+            }
+            if n < 0 && Error::last_os_error().kind() != ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+
+    /// The console outlived its terminal: SIGHUP is ignored (`nohup`), or was
+    /// not meant for it. End its input.
+    fn end_input() {
+        // Before asking what R does: a prompt it reaches from here on sees
+        // the flag (`read_new_input` records the wait first, then looks).
+        HUNG_UP.store(true, Ordering::SeqCst);
+        if r_wait() == RWait::Evaluating {
+            return;
+        }
+        // The editor may be inside crossterm's loop, which ends only when a
+        // read says there is nothing yet. An empty pipe says that. Its write
+        // end stays open for good: closing it would mean end of file again.
+        let mut fds = [0; 2];
+        // SAFETY: pipe fills the two descriptors the next calls use.
+        unsafe {
+            if libc::pipe(fds.as_mut_ptr()) == 0 {
+                libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK);
+                libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+                libc::dup2(fds[0], 0);
+                libc::close(fds[0]);
+            }
+        }
+    }
+
     pub fn stdin_and_stdout_are_terminals() -> bool {
         // SAFETY: isatty only inspects the descriptor.
         unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 }
@@ -50,7 +216,6 @@ mod imp {
 
     pub fn read_line(mut idle: Option<&mut dyn FnMut() -> Option<String>>) -> super::Line {
         use super::Line;
-        use std::io::{Error, ErrorKind};
         // Read with libc so that Ctrl-C (EINTR) interrupts instead of
         // retrying.
         let mut line = Vec::new();
@@ -59,6 +224,9 @@ mod imp {
             if line.is_empty()
                 && let Some(idle) = idle.as_mut()
             {
+                if hung_up() {
+                    return Line::Eof;
+                }
                 if let Some(text) = idle() {
                     return Line::Text(text);
                 }
@@ -128,6 +296,13 @@ mod imp {
             return 1;
         }
         0
+    }
+
+    /// Nothing to watch: Windows ends a console's processes with it.
+    pub fn watch_for_hangup() {}
+
+    pub fn hung_up() -> bool {
+        false
     }
 
     pub fn interrupt_r() {
@@ -276,4 +451,6 @@ pub enum Line {
 /// instead.
 pub use imp::read_line;
 
-pub use imp::{init, interrupt_r, prepare_terminal, stdin_and_stdout_are_terminals};
+pub use imp::{
+    hung_up, init, interrupt_r, prepare_terminal, stdin_and_stdout_are_terminals, watch_for_hangup,
+};
