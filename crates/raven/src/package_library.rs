@@ -570,6 +570,42 @@ enum CachedCompletionEntry {
     },
 }
 
+/// The packages a library had already warmed at one moment.
+///
+/// A package is warm when it has a combined entry, which is also what
+/// [`PackageLibrary::prefetch_packages`] checks, so prefetching a warm package
+/// does nothing. A package that is not installed gets an empty entry and is
+/// warm too.
+///
+/// Holding the set from before some work started answers "did that work see
+/// this package's data?", which the live cache cannot: another task may have
+/// filled it in since. The answer stays true for as long as the library is
+/// installed, because an installed library only gains entries. Invalidation
+/// edits an unpublished copy ([`PackageLibrary::fork_cache_snapshot`]) that
+/// then replaces it.
+pub(crate) struct WarmPackages {
+    library: Arc<PackageLibrary>,
+    entries: Arc<CombinedCache>,
+}
+
+impl WarmPackages {
+    pub(crate) fn capture(library: &Arc<PackageLibrary>) -> Self {
+        Self {
+            library: Arc::clone(library),
+            entries: library.combined_entries.load_full(),
+        }
+    }
+
+    /// Whether `library` is the one this set was captured from.
+    pub(crate) fn describes(&self, library: &Arc<PackageLibrary>) -> bool {
+        Arc::ptr_eq(&self.library, library)
+    }
+
+    pub(crate) fn contains(&self, package: &str) -> bool {
+        self.entries.contains_key(package)
+    }
+}
+
 /// Packages visible in vanilla R but removed by this workspace's active renv
 /// library, with positive-only explicit export evidence for cascade
 /// suppression. Paths are deliberately discarded after construction so this
@@ -7060,6 +7096,37 @@ pub(crate) mod tests {
         assert_eq!(cache_contents(&prefetched), cache_contents(&warmed));
         assert_eq!(prefetched.combined_entries.load().len(), 7);
         assert!(prefetched.is_symbol_from_loaded_packages("g", &["prov0".to_string()]));
+    }
+
+    /// The set is as of its capture: a package another task loads later must
+    /// still count as cold, because work that started in between did not see it.
+    #[tokio::test]
+    async fn warm_packages_describe_the_moment_of_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        write_static_pkg(temp.path(), "early", "f", &[]);
+        write_static_pkg(temp.path(), "late", "g", &[]);
+        let mut lib = PackageLibrary::with_subprocess(None);
+        lib.set_lib_paths(vec![temp.path().to_path_buf()]);
+        let lib = Arc::new(lib);
+        assert!(
+            lib.prefetch_packages(&["early".to_string(), "missing".to_string()])
+                .await
+        );
+
+        let before = WarmPackages::capture(&lib);
+        assert!(lib.prefetch_packages(&["late".to_string()]).await);
+
+        assert!(before.contains("early"));
+        assert!(
+            before.contains("missing"),
+            "a package that is not installed has nothing left to load"
+        );
+        assert!(!before.contains("late"));
+        assert!(WarmPackages::capture(&lib).contains("late"));
+
+        assert!(before.describes(&lib));
+        let replacement = Arc::new(lib.fork_cache_snapshot(&lib.routing_lease().await));
+        assert!(!before.describes(&replacement));
     }
 
     /// A prefetch cancelled while computing its combined entries leaves the
