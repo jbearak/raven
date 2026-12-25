@@ -4,7 +4,7 @@
 // Skipped when R or the arrow package is unavailable.
 import { describe, expect, test } from 'bun:test';
 import { spawn } from 'bun';
-import { mkdirSync, mkdtempSync, readdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ArrowSliceReader } from '../../editors/vscode/src/data-viewer/arrow-reader';
@@ -13,6 +13,7 @@ import {
     generate_profile_source,
     write_profile_file,
 } from '../../editors/vscode/src/plot/r-bootstrap-profile';
+import { rng } from './_helpers/arrow-fixture-writer';
 
 const R_BIN = process.env.RAVEN_TEST_R_BIN ?? 'R';
 
@@ -404,5 +405,198 @@ describe('View() writer (real R)', () => {
         expect(reader.schema.columns.map(c => [c.name, c.typeTag])).toEqual([['id', '<int>'], ['', '<dbl>'], ['y', '<chr>']]);
         expect((await reader.getCellText(2, 1, 100)).text).toBe('30');
         await reader.close();
+    }, 60_000);
+});
+
+// The writer quotes whole vectors of labels at once, encodes a frame's
+// columns in a plain list, and describes most list cells without format().
+// These tests hold the plain rules it must agree with, on random data:
+//   RAVEN_VIEW_SEED=7 bun test ./tests/bun/data-viewer-writer-r.test.ts
+const SEED = Number(process.env.RAVEN_VIEW_SEED ?? 1);
+
+/** Runs R code that is too long for a command line. */
+function runScript(code: string): ReturnType<typeof runR> {
+    const path = join(mkdtempSync(join(tmpdir(), 'raven-dv-script-')), 'script.R');
+    writeFileSync(path, code);
+    return runR(`source(${JSON.stringify(path)})`);
+}
+
+/** A JSON string as View() must write it: ASCII only, one character at a
+ *  time. */
+function quoted(text: string): string {
+    const short: Record<string, string> = { '"': '\\"', '\\': '\\\\', '\b': '\\b', '\t': '\\t', '\n': '\\n', '\f': '\\f', '\r': '\\r' };
+    let out = '"';
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        out += short[text[i]] ?? (code >= 32 && code < 127 ? text[i] : `\\u${code.toString(16).padStart(4, '0')}`);
+    }
+    return `${out}"`;
+}
+
+const jsonMap = (entries: [string, string][]): string => `{${entries.map(([k, v]) => `${quoted(k)}:${v}`).join(',')}}`;
+
+describe('View() writer against the plain rules (real R)', () => {
+    test.skipIf(!HAS_ARROW)('names, labels and factor levels are quoted character by character', async () => {
+        const g = rng(SEED);
+        const pieces = [...'ab Z09~!#[]^_`{}|:,', '"', '\\', '\\"', '\n', '\t', '\r', '\f', '\b', '\u0001', '\u007f', 'é', 'ÿ', '你', '😀', '\u2028', '\ufeff', 'NA'];
+        const text = (): string => Array.from({ length: Math.floor(g() * 6) }, () => pieces[Math.floor((g() < 0.6 ? 0.4 : 1) * g() * pieces.length)]).join('');
+        const texts = (n: number): string[] => {
+            const out = new Set<string>();
+            while (out.size < n) out.add(text());
+            return [...out];
+        };
+        // One in five of the texts Latin-1 can hold is marked as that.
+        const inR = (t: string): string => {
+            const utf8 = t === '' ? '""' : `intToUtf8(c(${[...t].map(c => c.codePointAt(0)).join(',')}))`;
+            return /^[\x01-\x7e\xa1-\xff]*$/.test(t) && g() < 0.2 ? `iconv(${utf8}, "UTF-8", "latin1")` : utf8;
+        };
+        const vector = (ts: string[]): string => `c(${ts.map(inR).join(',\n')})`;
+        const levels = texts(300), plain = Array.from({ length: 200 }, (_, i) => `id-${i}`), labels = texts(40);
+        const names = texts(5).map((t, i) => `${t}${i}`), label = `${text()}x`;
+        const r = await runScript([
+            `df <- data.frame(a = factor(1:3, levels = 1:300), b = factor(1:3, levels = 1:200), c = c(1, 2.5, 3), d = 1:3, e = 1:3)`,
+            `levels(df$a) <- ${vector(levels)}`,
+            `levels(df$b) <- sprintf("id-%d", 0:199)`,
+            `attr(df$c, "labels") <- setNames(seq(0.5, by = 0.5, length.out = 40), ${vector(labels)})`,
+            `attr(df$d, "label") <- ${inR(label)}`,
+            `names(df) <- ${vector(names)}`,
+            'View(df)',
+            // The same names twice, so that metadata goes by position.
+            `names(df)[5] <- names(df)[1]`,
+            'View(df)',
+        ].join('\n'));
+        expect(r.stderr).not.toContain('Error');
+        const byCode = (ls: string[]): string => jsonMap(ls.map((l, i) => [String(i + 1), quoted(l)]));
+        const factor: [string, string][] = [['raven.original_class', quoted('factor')], ['raven.type_tag', quoted('<fct>')]];
+        const integer: [string, string][] = [['raven.original_class', quoted('integer')], ['raven.type_tag', quoted('<int>')]];
+        const fields = [
+            jsonMap([['raven.value_labels', quoted(byCode(levels))], ...factor]),
+            jsonMap([['raven.value_labels', quoted(byCode(plain))], ...factor]),
+            jsonMap([
+                ['raven.value_labels', quoted(jsonMap(labels.map((l, i) => [String((i + 1) / 2), quoted(l)])))],
+                ['raven.original_class', quoted('numeric')], ['raven.type_tag', quoted('<dbl+lbl>')],
+            ]),
+            jsonMap([['raven.variable_label', quoted(label)], ...integer]),
+            jsonMap(integer),
+        ];
+        const [byName, byPosition] = await Promise.all(r.files.sort().map(f => ArrowSliceReader.open(f)));
+        expect(schemaMd(byName).get('raven.fields')).toBe(jsonMap(names.map((n, i) => [n, fields[i]])));
+        expect(schemaMd(byPosition).get('raven.fields_by_position')).toBe(`[${fields.join(',')}]`);
+        expect(byName.schema.columns.map(c => c.name)).toEqual(names);
+        await Promise.all([byName.close(), byPosition.close()]);
+    }, 60_000);
+
+    test.skipIf(!HAS_ARROW)('50,000 factor levels are not quoted one by one', async () => {
+        // Quoting a text by itself calls utf8ToInt().
+        const r = await runR([
+            'n <- 50000L; quoted <- 0L',
+            'trace("utf8ToInt", quote(assign("quoted", quoted + 1L, globalenv())), print = FALSE, where = baseenv())',
+            'View(data.frame(id = factor(sprintf("id-%05d", seq_len(n)))))',
+            'cat("QUOTED=", quoted, ";\\n", sep = "")',
+            'View(data.frame(id = factor("\\u00e9")))',
+            'cat("ACCENTED=", quoted, ";\\n", sep = "")',
+        ].join('\n'));
+        expect(r.stdout).toContain('QUOTED=0;');
+        // The count works: an accented level is quoted by itself.
+        expect(r.stdout).toMatch(/ACCENTED=[1-9]/);
+        expect(r.files).toHaveLength(2);
+    }, 60_000);
+
+    test.skipIf(!HAS_ARROW)('a class with a slow [[<- gives the same file, without calling it', async () => {
+        // dplyr's [[<- on a grouped tibble regroups every row.
+        const r = await runR([
+            `set.seed(${SEED}); n <- 3000L; pick <- function(x) sample(x, n, TRUE)`,
+            'df <- data.frame(d = pick(c(rnorm(50), NA, NaN, Inf)), i = pick(c(1:9, NA)), s = pick(c("a", "\\u00e9", NA)), l = pick(c(TRUE, NA)),',
+            '  f = factor(pick(c("u", "v", NA))), day = as.Date("2024-01-01") + pick(0:99), at = as.POSIXct("2024-01-01", tz = "UTC") + pick(0:99) / 4,',
+            '  took = as.difftime(pick(1:9), units = "hours"))',
+            'df$cp <- complex(real = pick(1:3), imaginary = 1)',
+            'df$l2 <- lapply(pick(0:2), seq_len)',
+            'attr(df$i, "labels") <- c(One = 1L); attr(df$i, "label") <- "Count"; attr(df$d, "format.stata") <- "%9.2f"',
+            'assigned <- 0L',
+            '`[[<-.slow` <- function(x, i, value) { assigned <<- assigned + 1L; NextMethod() }',
+            'View(df)',
+            'class(df) <- c("slow", "data.frame"); View(df)',
+            'cat("ASSIGNED=", assigned, ";\\n", sep = "")',
+        ].join('\n'));
+        expect(r.stdout).toContain('ASSIGNED=0;');
+        expect(r.files).toHaveLength(2);
+        const [plain, slow] = r.files.sort().map(f => readFileSync(f));
+        expect(plain.length).toBeGreaterThan(100_000);
+        expect(slow.equals(plain)).toBe(true);
+    }, 60_000);
+
+    test.skipIf(!HAS_ARROW)('a list cell shows its value, or its type and size as a tibble does', async () => {
+        const cells: [string, string | null][] = [
+            // One value, or one text, shows itself.
+            ['1.5', '1.5'], ['"a"', 'a'], ['TRUE', 'TRUE'], ['c(name = 2L)', '2'], ['as.Date("2024-01-02")', '2024-01-02'], ['factor("u")', 'u'],
+            ['y ~ x', 'y ~ x'], ['quote(f(x))', 'f(x)'], ['list(1:2)', '1, 2'], ['1i', '0+1i'], ['strrep("z", 3000)', `${'z'.repeat(256)}…`],
+            ['structure(1:2, class = "one_text")', 'one text'],
+            // Missing.
+            ['NULL', null], ['NA', null], ['NA_character_', null], ['list(NA)', null],
+            // More than one value. These showed NA.
+            ['1:3', '<int [3]>'], ['c(1.5, NA)', '<dbl [2]>'], ['c("a", "b")', '<chr [2]>'], ['c(NA, NA)', '<lgl [2]>'], ['character()', '<chr [0]>'],
+            ['c(1i, 2i)', '<cpl [2]>'], ['as.raw(1:2)', '<raw [2]>'], ['seq_len(1234)', '<int [1,234]>'], ['matrix(1:6, 2)', '<int [2 × 3]>'],
+            ['factor(c("u", "v"))', '<fct [2]>'], ['factor(c("u", "v"), ordered = TRUE)', '<ord [2]>'], ['as.Date("2024-01-01") + 0:1', '<date [2]>'],
+            ['as.POSIXct(0:1, tz = "UTC")', '<dttm [2]>'], ['as.POSIXlt(as.POSIXct(0:1, tz = "UTC"))', '<dttm [2]>'],
+            ['as.difftime(1:2, units = "mins")', '<drtn mins [2]>'], ['structure(c(1, 2), labels = c(A = 1), class = "haven_labelled")', '<dbl+lbl [2]>'],
+            ['list()', '<list [0]>'], ['list(1, "a")', '<list [2]>'], ['list(a = 1, b = 2)', '<named list [2]>'], ['I(list(1, 2))', '<list [2]>'], ['I(1:3)', '<int [3]>'],
+            ['data.frame(x = 1:2, y = 1)', '<df [2 × 2]>'], ['data.frame()', '<df [0 × 0]>'],
+            ['structure(data.frame(x = 1:2, y = 1), class = c("tbl_df", "tbl", "data.frame"))', '<tibble [2 × 2]>'],
+            // With these in a list column View() stopped with an error.
+            ['data.frame(x = 1:3)', '<df [3 × 1]>'], ['data.frame(x = 1)', '<df [1 × 1]>'],
+            // No size.
+            ['lm(mpg ~ wt, mtcars)', '<lm>'], ['function(x) {\nx + 1\n}', '<fn>'], ['quote({ a; b })', '<language>'],
+            ['structure(1:2, class = "no_text")', '<int [2]>'],
+        ];
+        const r = await runR([
+            'format.one_text <- function(x, ...) "one text"; format.no_text <- function(x, ...) stop("no")',
+            // A comma for decimals must not reach the sizes.
+            'options(OutDec = ",")',
+            `cells <- list(${cells.map(c => c[0]).join(', ')})`,
+            'df <- data.frame(i = seq_along(cells)); df$cell <- cells; options(OutDec = ".")',
+            'View(df); options(OutDec = ","); View(df)',
+            // Its columns are not its rows.
+            'df <- data.frame(i = 1:4); df$packed <- data.frame(a = 1:4, b = 1:4); View(df)',
+        ].join('\n'));
+        expect(r.stderr).not.toContain('big.mark');
+        const files = r.files.sort();
+        expect(files).toHaveLength(3);
+        const column = async (file: string): Promise<(string | null)[]> => {
+            const reader = await ArrowSliceReader.open(file);
+            const texts = await Promise.all(Array.from({ length: reader.nrow }, async (_, i) => (await reader.getCellText(i, 1, 2000)).text));
+            await reader.close();
+            return texts;
+        };
+        const shown = await column(files[0]);
+        expect(cells.map(([code], i) => [code, shown[i]])).toEqual(cells);
+        expect((await column(files[1])).filter(t => t?.startsWith('<'))).toEqual(cells.map(c => c[1]).filter(t => t?.startsWith('<')) as string[]);
+        expect(await column(files[2])).toEqual([null, null, null, null]);
+    }, 60_000);
+
+    test.skipIf(!HAS_ARROW)('random list cells agree with format(), which is not asked about data frames', async () => {
+        const r = await runR([
+            `set.seed(${SEED}); n <- 600L`,
+            'kinds <- list(int = function(k) sample(9L, k, TRUE), dbl = function(k) round(rnorm(k), 3), chr = function(k) sample(c("a", "\\u00e9", ""), k, TRUE),',
+            '  lgl = function(k) sample(c(TRUE, FALSE, NA), k, TRUE), fct = function(k) factor(sample(c("u", "v"), k, TRUE)),',
+            '  date = function(k) as.Date("2024-01-01") + sample(99L, k, TRUE), list = function(k) as.list(sample(9L, k, TRUE)),',
+            '  df = function(k) data.frame(a = seq_len(k), b = seq_len(k)), own_df = function(k) structure(data.frame(a = seq_len(k)), class = c("own_df", "data.frame")))',
+            'kind <- sample(names(kinds), n, TRUE)',
+            'cells <- lapply(kind, function(k) kinds[[k]](sample(0:4, 1L)))',
+            // The plain rule: one text shows itself, the rest its type and size.
+            'plain <- mapply(function(v, k) {',
+            '  if (!is.data.frame(v)) { if (length(v) == 1L && is.na(v)) return(NA_character_); s <- format(v); if (length(s) == 1L) return(unname(s)) }',
+            '  paste0("<", k, " [", paste(if (is.null(dim(v))) length(v) else dim(v), collapse = " \\u00d7 "), "]>")',
+            '}, cells, kind)',
+            'df <- data.frame(plain = plain); df$cell <- cells',
+            'formatted <- 0L; format.data.frame <- format.own_df <- function(x, ...) { formatted <<- formatted + 1L; "text" }',
+            'View(df); cat("FORMATTED=", formatted, ";\\n", sep = "")',
+        ].join('\n'));
+        expect(r.stdout).toContain('FORMATTED=0;');
+        const reader = await ArrowSliceReader.open(r.files[0]);
+        const { rows } = await reader.getRows({ start: 0, end: 600, columns: [0, 1], viewportGeneration: 1 });
+        await reader.close();
+        expect(rows.length).toBe(600);
+        expect(rows.map(row => row[1])).toEqual(rows.map(row => row[0]));
+        expect(new Set(rows.map(row => String(row[0]).replace(/\d+/g, ''))).size).toBeGreaterThan(9);
     }, 60_000);
 });
