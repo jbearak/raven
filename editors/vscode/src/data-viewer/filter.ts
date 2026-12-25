@@ -38,20 +38,24 @@
  * Performance:
  *   - Row mask is a `Uint8Array(nrow)`; final compaction to
  *     `Uint32Array` is O(nrow).
- *   - Per-entry column reads stream through the reader's batch loader
- *     (same iterator the sort engine uses), reading only that column.
- *   - String predicates are evaluated once per distinct value, not once
- *     per row: once per dictionary entry for factor columns, and through
- *     a bounded memo for plain string columns (see
- *     {@link stringAcceptor}). Case-insensitive matching therefore folds
- *     each distinct value once.
+ *   - An entry reads its column once, a record batch at a time (same
+ *     iterator the sort engine uses), and keeps nothing but the mask.
+ *     This file turns a predicate into a {@link ColumnTest}; `filter-scan.ts`
+ *     applies it to the batch's typed arrays, and `filter-text.ts` to the
+ *     bytes of a string column.
+ *   - A factor's predicate is evaluated once per level. A string column's is
+ *     answered from its bytes where possible, else once per distinct value.
  */
 
 import type { ArrowSliceReader, ColumnSchema } from './arrow-reader';
 import type { FilterEntry, FilterPredicate, FilterState } from './messages';
 import { iterateBatches } from './batch-iter';
-import { throwIfAborted, yieldToEventLoop } from './abort';
+import { throwIfAborted } from './abort';
 import { zonedTimeToMs } from './display-format';
+import { ColumnScan } from './filter-scan';
+import type { ColumnTest, NumberTest } from './filter-scan';
+import { canRuleOut, isCaseless, utf8Needle } from './filter-text';
+import type { TextMatch } from './filter-text';
 
 export type FilterContext = {
     labelsOn: boolean;
@@ -65,31 +69,26 @@ export async function computeFilteredIndices(
     ctx: FilterContext,
     opts?: { signal?: AbortSignal },
 ): Promise<Uint32Array | undefined> {
-    const signal = opts?.signal;
     const active = state.entries.filter(e => e.enabled);
     if (active.length === 0) return undefined;
 
-    const nrow = reader.nrow;
-    const mask = new Uint8Array(nrow);
-    mask.fill(1);
-
+    let mask: Uint8Array | undefined;
     for (const e of active) {
-        throwIfAborted(signal);
-        await applyEntry(reader, e, ctx, mask, signal);
+        const pass = await computeEntryMask(reader, e, ctx, opts);
+        if (!mask) mask = pass;
+        else for (let i = 0; i < mask.length; i++) mask[i] &= pass[i];
         if (allZero(mask)) break;
     }
-    // Yield once more before the synchronous compaction tail so a Cancel
-    // queued during the final entry's mask scan is delivered and honored here,
-    // leaving the data unfiltered rather than publishing compacted indices.
-    if (signal) await yieldToEventLoop();
-    throwIfAborted(signal);
-    return compact(mask);
+    return compact(mask!);
 }
 
 /**
  * The pass mask of one entry over every row (1 ⇔ the row passes). The
  * scan worker caches these per entry, so editing one entry of a filter
  * recombines masks instead of re-evaluating the others (F3).
+ *
+ * An abort is noticed between batches, and between the text blocks of a
+ * batch.
  */
 export async function computeEntryMask(
     reader: ArrowSliceReader,
@@ -97,9 +96,24 @@ export async function computeEntryMask(
     ctx: FilterContext,
     opts?: { signal?: AbortSignal },
 ): Promise<Uint8Array> {
+    const { columnIndex, predicate } = entry;
+    const signal = opts?.signal;
+    const schema = reader.schema.columns[columnIndex];
+    if (!schema) {
+        throw new Error(`computeFilteredIndices: unknown columnIndex ${columnIndex}`);
+    }
+    // isEmpty / isNotEmpty target missingness itself, so includeMissing
+    // never applies to them: missing rows always pass isEmpty and always
+    // fail isNotEmpty. All other predicates use the entry's flag.
+    const missing = predicate.kind === 'isEmpty'
+        || (predicate.kind !== 'isNotEmpty' && entry.includeMissing) ? 1 : 0;
+    const scan = new ColumnScan(
+        reader, columnIndex, testFor(schema, predicate, ctx), missing, () => throwIfAborted(signal),
+    );
     const mask = new Uint8Array(reader.nrow);
-    mask.fill(1);
-    await applyEntry(reader, entry, ctx, mask, opts?.signal);
+    for await (const { batch, start, length } of iterateBatches(reader, [columnIndex], signal)) {
+        scan.scan(batch.getChildAt(columnIndex), length, mask.subarray(start, start + length));
+    }
     return mask;
 }
 
@@ -108,283 +122,219 @@ export function maskToIndices(mask: Uint8Array): Uint32Array {
     return compact(mask);
 }
 
-async function applyEntry(
-    reader: ArrowSliceReader,
-    entry: FilterEntry,
-    ctx: FilterContext,
-    mask: Uint8Array,
-    signal?: AbortSignal,
-): Promise<void> {
-    const schema = reader.schema.columns[entry.columnIndex];
-    if (!schema) {
-        throw new Error(`computeFilteredIndices: unknown columnIndex ${entry.columnIndex}`);
-    }
-    const p = entry.predicate;
-    const accept = await acceptorFor(reader, entry.columnIndex, schema, p, ctx, signal);
-    // isEmpty / isNotEmpty target missingness itself, so includeMissing
-    // never applies to them: missing rows always pass isEmpty and always
-    // fail isNotEmpty. All other predicates use the entry's flag.
-    const include = p.kind === 'isEmpty'
-        ? true
-        : p.kind === 'isNotEmpty' ? false : entry.includeMissing;
-    const missing = await missingMaskFor(reader, entry.columnIndex, schema, signal);
-
-    // Yield once more before the synchronous mask scan so a Cancel queued
-    // during the acceptor/missing-mask reads is delivered and observed here,
-    // leaving the data unfiltered rather than publishing filtered indices.
-    // Only the cancellable restore passes a signal; throwIfAborted(undefined)
-    // is a no-op on the interactive path.
-    if (signal) await yieldToEventLoop();
-    throwIfAborted(signal);
-    for (let i = 0; i < mask.length; i++) {
-        if (mask[i] === 0) continue;
-        if (missing[i]) {
-            mask[i] = include ? 1 : 0;
-            continue;
+/** What `predicate` asks of a present value of this column. Missing rows
+ *  never reach it. */
+function testFor(schema: ColumnSchema, predicate: FilterPredicate, ctx: FilterContext): ColumnTest {
+    switch (predicate.kind) {
+        case 'isEmpty': return everyValue(false);
+        case 'isNotEmpty': return everyValue(true);
+        case 'bool': return { value: v => !!v === !!predicate.value };
+        case 'numCompare':
+        case 'numBetween':
+        case 'numNotBetween':
+            return isInt64Type(schema.arrowType) ? int64Test(predicate) : numberTest(predicate);
+        case 'strCompare':
+        case 'strContains':
+        case 'strStartsWith':
+        case 'strEndsWith':
+            return stringTest(predicate);
+        case 'strRegex': {
+            // NB: the pattern is user-supplied and runs synchronously, once
+            // per distinct value. One that backtracks without end (e.g.
+            // `(a+)+$`) on a large frame can hold the scan worker; canceling
+            // the filter then restarts the worker (`terminateOnCancel` in
+            // `worker-engine.ts`).
+            let rx: RegExp;
+            try {
+                rx = new RegExp(predicate.pattern, predicate.caseSensitive ? '' : 'i');
+            } catch {
+                // Invalid pattern: the chip should already be marked
+                // invalid by the webview, but we may still be invoked
+                // (e.g. on restore from persistence after a code
+                // change). Treat as no-match without throwing.
+                return everyValue(false);
+            }
+            return { value: v => rx.test(String(v)) };
         }
-        mask[i] = accept(i) ? 1 : 0;
+        case 'dateCompare':
+        case 'dateBetween':
+        case 'dateNotBetween':
+            return dateTest(predicate, schema);
+        case 'setIn':
+        case 'setNotIn':
+            return setTest(predicate, schema, ctx);
+        default: {
+            const _exhaustive: never = predicate;
+            throw new Error(`filter: unhandled predicate ${(_exhaustive as { kind: string }).kind}`);
+        }
     }
-    throwIfAborted(signal);
 }
 
-/** Returns a fn `(rowIndex) => boolean` whose domain is **non-missing**
- *  rows (missing-row handling is enforced by the outer loop). Built
- *  once per entry; per-row evaluation is O(1) lookup. */
-async function acceptorFor(
-    reader: ArrowSliceReader,
-    columnIndex: number,
-    schema: ColumnSchema,
-    predicate: FilterEntry['predicate'],
-    ctx: FilterContext,
-    signal?: AbortSignal,
-): Promise<(row: number) => boolean> {
-    if (predicate.kind === 'isEmpty') return () => false;
-    if (predicate.kind === 'isNotEmpty') return () => true;
+/** Keep every present value, or none. */
+function everyValue(keep: boolean): ColumnTest {
+    return {
+        value: () => keep,
+        numbers: { keep, lo: -Infinity, hi: Infinity, loOpen: false, hiOpen: false },
+        // Every text starts with the empty one.
+        text: { match: { where: 'start', needles: [new Uint8Array(0)], fold: false, keep } },
+    };
+}
 
-    if (predicate.kind === 'bool') {
-        const values = await loadBool(reader, columnIndex, signal);
-        const want = predicate.value ? 1 : 0;
-        return (i) => values[i] === want;
+type CompareOp = Extract<FilterPredicate, { kind: 'numCompare' }>['op'];
+type Interval = { lo: number; hi: number; loOpen: boolean; hiOpen: boolean };
+
+/** `x op v` as an interval; `!=` is outside the one of `=`. */
+function compareRange(op: CompareOp, v: number): ColumnTest {
+    const all: Interval = { lo: -Infinity, hi: Infinity, loOpen: false, hiOpen: false };
+    switch (op) {
+        case '=': return rangeTest({ ...all, lo: v, hi: v }, true);
+        case '!=': return rangeTest({ ...all, lo: v, hi: v }, false, true);
+        case '<': return rangeTest({ ...all, hi: v, hiOpen: true }, true);
+        case '<=': return rangeTest({ ...all, hi: v }, true);
+        case '>': return rangeTest({ ...all, lo: v, loOpen: true }, true);
+        case '>=': return rangeTest({ ...all, lo: v }, true);
+    }
+}
+
+/**
+ * Keep the numbers inside `range`, or (`keep` false) outside it. `nan` is the
+ * answer for text that isn't a number, on a column that isn't numeric: every
+ * comparison with NaN fails but `!=`.
+ */
+function rangeTest(range: Interval, keep: boolean, nan = false): ColumnTest {
+    const { lo, hi, loOpen, hiOpen } = range;
+    return {
+        value: v => {
+            const x = Number(v);
+            if (Number.isNaN(x)) return nan;
+            return ((loOpen ? x > lo : x >= lo) && (hiOpen ? x < hi : x <= hi)) === keep;
+        },
+        numbers: { ...range, keep },
+    };
+}
+
+function numberTest(p: Extract<FilterPredicate, { kind: 'numCompare' | 'numBetween' | 'numNotBetween' }>): ColumnTest {
+    // A bound that isn't a number (a `null` from a lossy transport)
+    // matches nothing; comparing with it would coerce it to 0.
+    if (p.kind === 'numCompare') {
+        const v = numBoundValue(p.value);
+        return v === undefined ? everyValue(false) : compareRange(p.op, v);
+    }
+    const lo = numBoundValue(p.lo), hi = numBoundValue(p.hi);
+    if (lo === undefined || hi === undefined) return everyValue(false);
+    const between = p.kind === 'numBetween';
+    const hiIncl = between ? p.upperInclusive ?? p.inclusive : p.inclusive;
+    return rangeTest({ lo, hi, loOpen: !p.inclusive, hiOpen: !hiIncl }, between);
+}
+
+/** Exact: the column's integers against the bound's real value. As
+ *  doubles, every integer past 2^53 rounds to a neighbour and `= 2^53`
+ *  would keep 2^53 + 1 too. */
+function int64Test(p: Extract<FilterPredicate, { kind: 'numCompare' | 'numBetween' | 'numNotBetween' }>): ColumnTest {
+    const intervals = int64Intervals(p);
+    if (intervals.length === 0) return everyValue(false);
+    const inA = intervalTest(intervals[0]);
+    if (intervals.length === 1) return { value: inA };
+    const inB = intervalTest(intervals[1]);
+    return { value: v => inA(v) || inB(v) };
+}
+
+/** Both sides in milliseconds since the epoch, which is what apache-arrow's
+ *  `get` returns for every Date and Timestamp column, whatever the stored
+ *  unit (fractional below a millisecond). */
+function dateTest(
+    p: Extract<FilterPredicate, { kind: 'dateCompare' | 'dateBetween' | 'dateNotBetween' }>, schema: ColumnSchema,
+): ColumnTest {
+    // Unparseable ISO -> no-match, mirroring the invalid-regex fallback.
+    // Without this `!=` would keep every row, since `x !== NaN` is always
+    // true. One unparseable bound of two matches nothing either, as in the
+    // code Copy as R code writes.
+    if (p.kind === 'dateCompare') {
+        const v = dateBoundMs(p.value, schema);
+        return Number.isFinite(v) ? compareRange(p.op, v) : everyValue(false);
+    }
+    const lo = dateBoundMs(p.lo, schema), hi = dateBoundMs(p.hi, schema);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return everyValue(false);
+    return rangeTest({ lo, hi, loOpen: !p.inclusive, hiOpen: !p.inclusive }, p.kind === 'dateBetween');
+}
+
+const MATCH_WHERE = {
+    strCompare: 'whole', strContains: 'anywhere', strStartsWith: 'start', strEndsWith: 'end',
+} as const satisfies Record<string, TextMatch['where']>;
+
+function stringTest(
+    p: Extract<FilterPredicate, { kind: 'strCompare' | 'strContains' | 'strStartsWith' | 'strEndsWith' }>,
+): ColumnTest {
+    const fold = !p.caseSensitive && !isCaseless(p.value);
+    const folded = (x: string): string => (fold ? x.toLowerCase() : x);
+    const needle = folded(p.value);
+    const keep = p.kind === 'strCompare' ? p.op === '=' : p.kind === 'strContains' ? !p.negate : true;
+    const value = (v: any): boolean => {
+        const hay = folded(String(v));
+        switch (p.kind) {
+            case 'strCompare': return (hay === needle) === keep;
+            case 'strContains': return hay.includes(needle) === keep;
+            case 'strStartsWith': return hay.startsWith(needle);
+            case 'strEndsWith': return hay.endsWith(needle);
+        }
+    };
+    const bytes = utf8Needle(needle);
+    // Ignoring case, only an ASCII needle can be looked for in the bytes.
+    if (bytes && (!fold || bytes.length === needle.length)) {
+        return { value, text: { match: { where: MATCH_WHERE[p.kind], needles: [bytes], fold, keep } } };
+    }
+    return { value, text: fold && canRuleOut(needle) ? { unless: { needle, keep: !keep } } : undefined };
+}
+
+function setTest(
+    p: Extract<FilterPredicate, { kind: 'setIn' | 'setNotIn' }>, schema: ColumnSchema, ctx: FilterContext,
+): ColumnTest {
+    const keep = p.kind === 'setIn';
+    const wanted = new Set(p.values.map(String));
+    const t = schema.arrowType;
+    if (t.startsWith('Dictionary')) {
+        return ctx.labelsOn
+            ? { value: level => wanted.has(level) === keep }
+            : { value: (_level, code) => wanted.has(String(code)) === keep };
     }
 
-    if (predicate.kind === 'numCompare' || predicate.kind === 'numBetween' || predicate.kind === 'numNotBetween') {
-        if (isInt64Type(schema.arrowType)) {
-            // Exact: the column's integers against the bound's real value.
-            // As doubles, every integer past 2^53 rounds to a neighbour
-            // and `= 2^53` would keep 2^53 + 1 too.
-            const intervals = int64Intervals(predicate);
-            if (intervals.length === 0) return () => false;
-            const values = await loadInt64(reader, columnIndex, signal);
-            const [a, b] = intervals;
-            const inA = intervalTest(a);
-            if (!b) return (i) => inA(values[i]);
-            const inB = intervalTest(b);
-            return (i) => inA(values[i]) || inB(values[i]);
-        }
-        // A bound that isn't a number (a `null` from a lossy transport)
-        // matches nothing; comparing with it would coerce it to 0.
-        const bounds = predicate.kind === 'numCompare'
-            ? [numBoundValue(predicate.value)]
-            : [numBoundValue(predicate.lo), numBoundValue(predicate.hi)];
-        if (bounds.some(b => b === undefined)) return () => false;
-        const values = await loadNumeric(reader, columnIndex, signal);
-        if (predicate.kind === 'numCompare') {
-            const v = bounds[0]!;
-            switch (predicate.op) {
-                case '=': return (i) => values[i] === v;
-                case '!=': return (i) => values[i] !== v;
-                case '<': return (i) => values[i] < v;
-                case '<=': return (i) => values[i] <= v;
-                case '>': return (i) => values[i] > v;
-                case '>=': return (i) => values[i] >= v;
-            }
-        }
-        const lo = bounds[0]!, hi = bounds[1]!, incl = predicate.inclusive;
-        if (predicate.kind === 'numBetween') {
-            const hiIncl = predicate.upperInclusive ?? incl;
-            if (hiIncl !== incl) {
-                return incl
-                    ? (i) => values[i] >= lo && values[i] < hi
-                    : (i) => values[i] > lo && values[i] <= hi;
-            }
-            return incl
-                ? (i) => values[i] >= lo && values[i] <= hi
-                : (i) => values[i] > lo && values[i] < hi;
-        }
-        return incl
-            ? (i) => values[i] < lo || values[i] > hi
-            : (i) => values[i] <= lo || values[i] >= hi;
+    const labels = schema.valueLabels;
+    // Labelled NUMERIC column: always match the underlying numeric code,
+    // regardless of the Labels toggle. The popover stores codes (numbers)
+    // for these columns; labels are display-only. This makes the filter
+    // toggle-independent (flipping Labels never invalidates it).
+    const isNumericLabelled = !!labels
+        && (t.startsWith('Int') || t.startsWith('Uint') || t.startsWith('Float'));
+    if (isInt64Type(t)) {
+        // Int64/UInt64, labelled or not: exact, on the integer each
+        // value names (Value Counts counts on the bigint and sends
+        // values a double can't hold as text; a value edited to
+        // `007` is 7, as in the code Copy as R code writes). bit64's
+        // range limits labelled codes, as before; an unlabelled column
+        // matches any value the file holds (an unsigned one past 2^63).
+        const integers = new Set(p.values
+            .map(v => (isNumericLabelled && int64SetKey(v) === undefined ? undefined : setValueInteger(v)))
+            .filter(v => v !== undefined));
+        return { value: v => integers.has(v) === keep };
     }
-
-    if (predicate.kind === 'strCompare'
-        || predicate.kind === 'strContains'
-        || predicate.kind === 'strStartsWith'
-        || predicate.kind === 'strEndsWith'
-        || predicate.kind === 'strRegex') {
-        const cs = predicate.caseSensitive;
-        const fold = (x: string): string => (cs ? x : x.toLowerCase());
-        let test: (hay: string) => boolean;
-        switch (predicate.kind) {
-            case 'strCompare': {
-                const needle = fold(predicate.value);
-                const eq = predicate.op === '=';
-                test = (hay) => (fold(hay) === needle) === eq;
-                break;
-            }
-            case 'strContains': {
-                const needle = fold(predicate.value);
-                const neg = predicate.negate;
-                test = (hay) => fold(hay).includes(needle) !== neg;
-                break;
-            }
-            case 'strStartsWith': {
-                const needle = fold(predicate.value);
-                test = (hay) => fold(hay).startsWith(needle);
-                break;
-            }
-            case 'strEndsWith': {
-                const needle = fold(predicate.value);
-                test = (hay) => fold(hay).endsWith(needle);
-                break;
-            }
-            case 'strRegex': {
-                // NB: the compiled pattern is user-supplied and `r.test` runs
-                // synchronously on the extension-host event loop, once per
-                // distinct value. A catastrophic-backtracking pattern (e.g.
-                // `(a+)+$`) on a large frame can stall the host. This is user-
-                // self-inflicted and the webview validates syntax (not ReDoS)
-                // before applying; a hard guard would require a worker. If we
-                // ever see this in practice, move filter compute off-thread.
-                let rx: RegExp | null = null;
-                try {
-                    rx = new RegExp(predicate.pattern, cs ? '' : 'i');
-                } catch {
-                    // Invalid pattern: the chip should already be marked
-                    // invalid by the webview, but we may still be invoked
-                    // (e.g. on restore from persistence after a code
-                    // change). Treat as no-match without throwing.
-                    rx = null;
-                }
-                if (!rx) return () => false;
-                const r = rx;
-                test = (hay) => r.test(hay);
-                break;
-            }
-        }
-        return stringAcceptor(reader, columnIndex, schema, test, signal);
+    if (isNumericLabelled) {
+        const codes = new Set(p.values.filter(isNumberLike).map(Number));
+        return { value: v => codes.has(Number(v)) === keep, numbers: { oneOf: [...codes], keep } };
     }
-
-    if (predicate.kind === 'dateCompare'
-        || predicate.kind === 'dateBetween'
-        || predicate.kind === 'dateNotBetween') {
-        // Both sides in milliseconds since the epoch, which is what
-        // apache-arrow's `child.get(r)` returns for every Date and
-        // Timestamp column, whatever the stored unit: Date32<DAY> stores
-        // days and a microsecond Timestamp stores bigint microseconds,
-        // but `get` gives ms for both (fractional below a millisecond).
-        const values = await loadNumeric(reader, columnIndex, signal);
-        const bound = (iso: string): number => dateBoundMs(iso, schema);
-        switch (predicate.kind) {
-            case 'dateCompare': {
-                const v = bound(predicate.value);
-                // Unparseable ISO -> no-match, mirroring the invalid-regex
-                // fallback. Without this guard `!=` would keep every row,
-                // since `x !== NaN` is always true.
-                if (!Number.isFinite(v)) return () => false;
-                switch (predicate.op) {
-                    case '=': return (i) => values[i] === v;
-                    case '!=': return (i) => values[i] !== v;
-                    case '<': return (i) => values[i] < v;
-                    case '<=': return (i) => values[i] <= v;
-                    case '>': return (i) => values[i] > v;
-                    case '>=': return (i) => values[i] >= v;
-                }
-            }
-            case 'dateBetween': {
-                const lo = bound(predicate.lo), hi = bound(predicate.hi);
-                if (!Number.isFinite(lo) || !Number.isFinite(hi)) return () => false;
-                return predicate.inclusive
-                    ? (i) => values[i] >= lo && values[i] <= hi
-                    : (i) => values[i] > lo && values[i] < hi;
-            }
-            case 'dateNotBetween': {
-                // One unparseable bound matches nothing, as in the code
-                // Copy as R code writes; `||` would keep the rows on the
-                // readable bound's side.
-                const lo = bound(predicate.lo), hi = bound(predicate.hi);
-                if (!Number.isFinite(lo) || !Number.isFinite(hi)) return () => false;
-                return predicate.inclusive
-                    ? (i) => values[i] < lo || values[i] > hi
-                    : (i) => values[i] <= lo || values[i] >= hi;
-            }
-        }
+    if (labels && ctx.labelsOn) {
+        return { value: v => wanted.has(labels[String(v)] ?? String(v)) === keep };
     }
-
-    if (predicate.kind === 'setIn' || predicate.kind === 'setNotIn') {
-        const wantStr = new Set(predicate.values.map(String));
-        const isFactor = schema.arrowType.startsWith('Dictionary');
-        const hasValueLabels = !!schema.valueLabels;
-
-        if (isFactor) {
-            const codes = await loadFactorCodes(reader, columnIndex, signal);
-            if (ctx.labelsOn) {
-                const labels: string[] = Array.isArray(schema.dictionary)
-                    ? schema.dictionary
-                    : await dictFromGetLabels(reader, columnIndex, codes, signal);
-                return predicate.kind === 'setIn'
-                    ? (i) => wantStr.has(labels[codes[i]])
-                    : (i) => !wantStr.has(labels[codes[i]]);
-            }
-            return predicate.kind === 'setIn'
-                ? (i) => wantStr.has(String(codes[i]))
-                : (i) => !wantStr.has(String(codes[i]));
-        }
-
-        // Labelled NUMERIC column: always match the underlying numeric code,
-        // regardless of the Labels toggle. The popover stores codes (numbers)
-        // for these columns; labels are display-only. This makes the filter
-        // toggle-independent (flipping Labels never invalidates it).
-        const t = schema.arrowType;
-        const isNumericLabelled = !isFactor && hasValueLabels
-            && (t.startsWith('Int') || t.startsWith('Uint') || t.startsWith('Float'));
-        if (isInt64Type(t)) {
-            // Int64/UInt64, labelled or not: exact, on the integer each
-            // value names (Value Counts counts on the bigint and sends
-            // values a double can't hold as text; a value edited to
-            // `007` is 7, as in the code Copy as R code writes). bit64's
-            // range limits labelled codes, as before; an unlabelled column
-            // matches any value the file holds (an unsigned one past 2^63).
-            const want = new Set(predicate.values
-                .map(v => (isNumericLabelled ? int64SetKey(v) : setValueInteger(v)?.toString()))
-                .filter(k => k !== undefined));
-            const values = await loadString(reader, columnIndex, signal);
-            return predicate.kind === 'setIn'
-                ? (i) => want.has(values[i])
-                : (i) => !want.has(values[i]);
-        }
-        if (isNumericLabelled) {
-            const want = new Set(predicate.values.filter(isNumberLike).map(Number));
-            const values = await loadNumeric(reader, columnIndex, signal);
-            return predicate.kind === 'setIn'
-                ? (i) => want.has(values[i])
-                : (i) => !want.has(values[i]);
-        }
-
-        if (hasValueLabels && ctx.labelsOn) {
-            const displayed = await loadValueLabelled(reader, columnIndex, schema, signal);
-            return predicate.kind === 'setIn'
-                ? (i) => wantStr.has(displayed[i])
-                : (i) => !wantStr.has(displayed[i]);
-        }
-
-        const values = await loadString(reader, columnIndex, signal);
-        return predicate.kind === 'setIn'
-            ? (i) => wantStr.has(values[i])
-            : (i) => !wantStr.has(values[i]);
-    }
-
-    const _exhaustive: never = predicate;
-    throw new Error(`filter: unhandled predicate ${(_exhaustive as { kind: string }).kind}`);
+    // A number matches the list entry that spells it, so an entry spelled any
+    // other way (`1.0`) matches none.
+    const oneOf = [...wanted].filter(s => String(Number(s)) === s).map(Number);
+    // An entry that has no bytes to look for may still be a text's.
+    const needles = [...wanted].map(utf8Needle);
+    return {
+        value: v => wanted.has(String(v)) === keep,
+        numbers: { oneOf, keep },
+        text: needles.every(n => n !== undefined)
+            ? { match: { where: 'whole', needles, fold: false, keep } } : undefined,
+    };
 }
 
 /**
@@ -562,186 +512,6 @@ const INT64_MAX = (1n << 63n) - 1n;
 export function isNumberLike(v: unknown): v is number | string {
     if (typeof v === 'number') return true;
     return typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v));
-}
-
-/** Memo bound for {@link stringAcceptor} on non-dictionary columns. Past
- *  it, values are tested directly (a high-cardinality column gains
- *  nothing from memoizing). */
-const STRING_MEMO_MAX = 100_000;
-
-/**
- * Row acceptor for a string predicate `test`, evaluating `test` once per
- * distinct value rather than once per row:
- *   - dictionary (factor) columns: once per dictionary entry, against the
- *     dictionary strings the reader loaded at open, then a code lookup;
- *   - other columns: through a memo of up to {@link STRING_MEMO_MAX}
- *     distinct values.
- * Missing rows never reach the acceptor (the caller's mask loop handles
- * them), so null codes and empty placeholders are irrelevant.
- */
-async function stringAcceptor(
-    reader: ArrowSliceReader,
-    columnIndex: number,
-    schema: ColumnSchema,
-    test: (hay: string) => boolean,
-    signal?: AbortSignal,
-): Promise<(row: number) => boolean> {
-    const dict = schema.arrowType.startsWith('Dictionary')
-        ? reader.dictionaryVector(columnIndex)
-        : undefined;
-    if (dict) {
-        const pass = new Uint8Array(dict.length);
-        for (let d = 0; d < dict.length; d++) {
-            const v = dict.get(d);
-            pass[d] = v !== null && v !== undefined && test(String(v)) ? 1 : 0;
-        }
-        const codes = await loadFactorCodes(reader, columnIndex, signal);
-        return (i) => pass[codes[i]] === 1;
-    }
-    const values = await loadString(reader, columnIndex, signal);
-    const memo = new Map<string, boolean>();
-    return (i) => {
-        const v = values[i];
-        let hit = memo.get(v);
-        if (hit === undefined) {
-            hit = test(v);
-            if (memo.size < STRING_MEMO_MAX) memo.set(v, hit);
-        }
-        return hit;
-    };
-}
-
-async function missingMaskFor(
-    reader: ArrowSliceReader,
-    columnIndex: number,
-    schema: ColumnSchema,
-    signal?: AbortSignal,
-): Promise<Uint8Array> {
-    const nrow = reader.nrow;
-    const m = new Uint8Array(nrow);
-    const isFloat = schema.arrowType.startsWith('Float');
-    for await (const { batch, start, length } of iterateBatches(reader, [columnIndex], signal)) {
-        const child = batch.getChildAt(columnIndex);
-        for (let r = 0; r < length; r++) {
-            const v = child.get(r);
-            if (v === null || v === undefined) m[start + r] = 1;
-            else if (isFloat && typeof v === 'number' && Number.isNaN(v)) m[start + r] = 1;
-        }
-    }
-    return m;
-}
-
-async function loadBool(reader: ArrowSliceReader, columnIndex: number, signal?: AbortSignal): Promise<Uint8Array> {
-    const nrow = reader.nrow;
-    const values = new Uint8Array(nrow);
-    for await (const { batch, start, length } of iterateBatches(reader, [columnIndex], signal)) {
-        const child = batch.getChildAt(columnIndex);
-        for (let r = 0; r < length; r++) {
-            const v = child.get(r);
-            if (v === null || v === undefined) continue;
-            values[start + r] = v ? 1 : 0;
-        }
-    }
-    return values;
-}
-
-async function loadNumeric(reader: ArrowSliceReader, columnIndex: number, signal?: AbortSignal): Promise<Float64Array> {
-    const nrow = reader.nrow;
-    const out = new Float64Array(nrow);
-    for await (const { batch, start, length } of iterateBatches(reader, [columnIndex], signal)) {
-        const child = batch.getChildAt(columnIndex);
-        for (let r = 0; r < length; r++) {
-            const v = child.get(r);
-            if (v === null || v === undefined) continue;
-            // bigint values (an Int64 / Uint64 set or date path) coerce
-            // to Number. Numeric predicates on Int64 /
-            // Uint64 columns don't come here: they compare the exact
-            // integers (`loadInt64`).
-            out[start + r] = typeof v === 'bigint' ? Number(v) : (v as number);
-        }
-    }
-    return out;
-}
-
-/** An Int64 / Uint64 column's exact values (0n at missing rows, which
- *  the caller's missing mask handles). */
-async function loadInt64(
-    reader: ArrowSliceReader, columnIndex: number, signal?: AbortSignal,
-): Promise<BigInt64Array | BigUint64Array> {
-    const unsigned = reader.schema.columns[columnIndex].arrowType.startsWith('U');
-    const out = unsigned ? new BigUint64Array(reader.nrow) : new BigInt64Array(reader.nrow);
-    for await (const { batch, start, length } of iterateBatches(reader, [columnIndex], signal)) {
-        const child = batch.getChildAt(columnIndex);
-        for (let r = 0; r < length; r++) {
-            const v = child.get(r);
-            if (v === null || v === undefined) continue;
-            out[start + r] = typeof v === 'bigint' ? v : BigInt(v as number);
-        }
-    }
-    return out;
-}
-
-async function loadString(reader: ArrowSliceReader, columnIndex: number, signal?: AbortSignal): Promise<string[]> {
-    const nrow = reader.nrow;
-    const out: string[] = new Array(nrow).fill('');
-    for await (const { batch, start, length } of iterateBatches(reader, [columnIndex], signal)) {
-        const child = batch.getChildAt(columnIndex);
-        for (let r = 0; r < length; r++) {
-            const v = child.get(r);
-            if (v !== null && v !== undefined) out[start + r] = String(v);
-        }
-    }
-    return out;
-}
-
-async function loadFactorCodes(reader: ArrowSliceReader, columnIndex: number, signal?: AbortSignal): Promise<Int32Array> {
-    const nrow = reader.nrow;
-    const codes = new Int32Array(nrow);
-    for await (const { batch, start, length } of iterateBatches(reader, [columnIndex], signal)) {
-        const child = batch.getChildAt(columnIndex);
-        const data = child.data[0];
-        for (let r = 0; r < length; r++) codes[start + r] = data.values[r] as number;
-    }
-    return codes;
-}
-
-async function dictFromGetLabels(
-    reader: ArrowSliceReader,
-    columnIndex: number,
-    codes: Int32Array,
-    signal?: AbortSignal,
-): Promise<string[]> {
-    const seen = new Set<number>();
-    for (let i = 0; i < codes.length; i++) seen.add(codes[i]);
-    const labels = await reader.getLabels(columnIndex, [...seen]);
-    // getLabels is an extra async hop after the cancellable column load;
-    // check the signal so a Cancel during it is observed promptly.
-    throwIfAborted(signal);
-    const max = [...seen].reduce((a, b) => Math.max(a, b), -1);
-    const out: string[] = new Array(max + 1).fill('');
-    for (const [k, v] of Object.entries(labels)) out[Number(k)] = v;
-    return out;
-}
-
-async function loadValueLabelled(
-    reader: ArrowSliceReader,
-    columnIndex: number,
-    schema: ColumnSchema,
-    signal?: AbortSignal,
-): Promise<string[]> {
-    const nrow = reader.nrow;
-    const out: string[] = new Array(nrow).fill('');
-    const labels = schema.valueLabels ?? {};
-    for await (const { batch, start, length } of iterateBatches(reader, [columnIndex], signal)) {
-        const child = batch.getChildAt(columnIndex);
-        for (let r = 0; r < length; r++) {
-            const v = child.get(r);
-            if (v === null || v === undefined) continue;
-            const key = typeof v === 'bigint' ? v.toString() : String(v);
-            out[start + r] = labels[key] ?? key;
-        }
-    }
-    return out;
 }
 
 function allZero(m: Uint8Array): boolean {
