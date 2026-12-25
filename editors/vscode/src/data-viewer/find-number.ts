@@ -183,14 +183,15 @@ function isPlainDecimals(spec: NumberFormatSpec): spec is Extract<NumberFormatSp
         && spec.prefix === '' && spec.suffix === '' && spec.negative === 'minus';
 }
 
-/** Whether a finite number of the column could show `needle` (lower-cased):
- *  every character of it is one `formatNumber` prints there. False means
- *  no value needs a look. */
+/** Whether a finite number of the column could show `needle` (lower-cased).
+ *  False means no value needs a look: the needle has a character or an
+ *  arrangement `formatNumber` never prints there. */
 export function numberCanShow(col: ColumnSchema, formatOn: boolean, needle: string): boolean {
+    if (!col.arrowType.startsWith('Float')) return /^-?[0-9]*$/.test(needle);
     const spec = formatOn ? sourceFormat(col) : undefined;
-    const chars = !col.arrowType.startsWith('Float') ? '0123456789-' : spec?.kind === 'fixed'
-        ? `0123456789-.e+,()${spec.prefix}${spec.suffix}`.toLowerCase()
-        : '0123456789-.e+';
+    // Any piece of `-1.23e-10`, its exponent included.
+    if (spec?.kind !== 'fixed') return /^[-+]?[0-9]*\.?[0-9]*(e[-+]?[0-9]*)?$/.test(needle);
+    const chars = `0123456789-.e+,()${spec.prefix}${spec.suffix}`.toLowerCase();
     for (const c of needle) if (!chars.includes(c)) return false;
     return true;
 }
