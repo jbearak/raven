@@ -10,6 +10,7 @@
     import type { ViewerState, SvgEntry } from './state';
     import {
         create_httpgd_client,
+        fetch_svg_text,
         plot_url,
     } from './httpgd-client';
     import type { HttpgdClient } from './httpgd-client';
@@ -18,9 +19,8 @@
         SaveFormat,
     } from '../messages';
     import { isExtensionToWebviewMessage } from '../messages';
-    import { sanitize_svg } from './sanitize';
+    import { prepare_svg } from './prepare-svg';
     import { compute_share_popover_position } from './share-popover-position';
-    import { tag_background_rects } from './tag-backgrounds';
 
     // Inlined codicon SVGs (from @vscode/codicons 0.0.45, MIT). Kept
     // inline (rather than importing the font) so we don't add a runtime
@@ -599,8 +599,7 @@
             }
         };
 
-        void fetch(url, { signal: controller.signal })
-            .then(r => (r.ok ? r.text() : null))
+        void fetch_svg_text(url, controller.signal)
             .then(text => {
                 if (!text || controller.signal.aborted) return;
                 // Bail if the session disconnected while in flight — a
@@ -619,16 +618,15 @@
                 // in the reducer handles same-bytes naturally).
                 const existing = state.svgCache.get(cacheKey);
                 if (existing && existing.upid >= capturedUpid) return;
-                const sanitized = sanitize_svg(text);
-                if (!sanitized) return;
-                // Heuristic structural tagging of canvas/panel
-                // background rects (see ./tag-backgrounds for the
-                // rules). The overlay CSS targets `rect.raven-bg` so
-                // we get colour-agnostic background hiding without a
-                // hand-maintained allowlist. The tagger is a pure
-                // function of the SVG text, so caching the post-tag
-                // bytes is sound.
-                const tagged = tag_background_rects(sanitized);
+                // Sanitizing, then heuristic structural tagging of
+                // canvas/panel background rects (see ./tag-backgrounds
+                // for the rules). The overlay CSS targets
+                // `rect.raven-bg` so we get colour-agnostic background
+                // hiding without a hand-maintained allowlist. Both are
+                // pure functions of the SVG text, so caching the
+                // result is sound.
+                const tagged = prepare_svg(text);
+                if (!tagged) return;
                 dispatch({
                     type: 'SET_SVG_CACHE_ENTRY',
                     cacheKey,
