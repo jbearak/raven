@@ -13468,20 +13468,23 @@ fn reresolve_import_scripts_after_wd_change(
     );
 }
 
-/// Derive a deterministic complete graph from closed entries plus open overlays.
+/// Settle the metadata of every closed entry and open overlay against each
+/// other (inherited working directories, source batches, import scripts) and
+/// return the open files' metadata; the closed files' is updated in `entries`,
+/// along with the artifacts computed from it.
+///
+/// This is the first half of [`derive_workspace_dependency_graph`], on its own
+/// for a caller that needs no graph: a watched batch reads back only its own
+/// files, and building every file's edges was most of its cost.
 ///
 /// This function may resolve filesystem paths and therefore must run off any
 /// shared `WorldState` lock.
-pub(crate) fn derive_workspace_dependency_graph(
+pub(crate) fn settle_workspace_metadata(
     entries: &mut HashMap<Url, crate::workspace_index::IndexEntry>,
-    graph_roots: Option<&HashSet<Url>>,
     open_overlays: &[WorkspaceGraphOverlay],
     context: &WorkspaceGraphDerivationContext,
     refresh_open_source_batches: bool,
-) -> (
-    DependencyGraph,
-    HashMap<Url, Arc<crate::cross_file::CrossFileMetadata>>,
-) {
+) -> HashMap<Url, Arc<crate::cross_file::CrossFileMetadata>> {
     let workspace_root = context.workspace_root.as_ref();
     // What each entry's incoming artifacts were computed from (see
     // `reuse_unchanged_artifacts`), before anything below rewrites it.
@@ -13710,6 +13713,26 @@ pub(crate) fn derive_workspace_dependency_graph(
             workspace_root,
         );
     }
+    open_metadata
+}
+
+/// Derive a deterministic complete graph from closed entries plus open overlays.
+///
+/// This function may resolve filesystem paths and therefore must run off any
+/// shared `WorldState` lock.
+pub(crate) fn derive_workspace_dependency_graph(
+    entries: &mut HashMap<Url, crate::workspace_index::IndexEntry>,
+    graph_roots: Option<&HashSet<Url>>,
+    open_overlays: &[WorkspaceGraphOverlay],
+    context: &WorkspaceGraphDerivationContext,
+    refresh_open_source_batches: bool,
+) -> (
+    DependencyGraph,
+    HashMap<Url, Arc<crate::cross_file::CrossFileMetadata>>,
+) {
+    let workspace_root = context.workspace_root.as_ref();
+    let open_metadata =
+        settle_workspace_metadata(entries, open_overlays, context, refresh_open_source_batches);
 
     let mut content: HashMap<Url, String> = entries
         .iter()

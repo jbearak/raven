@@ -452,10 +452,16 @@ before the first mutation, then applies the group with one pin recomputation and
 one deduplicated, activity-capped fanout reservation. Before commit, peer
 upserts/removals are overlaid on every Complete artifact resident (using the
 full payload when resident and an empty-content projection after full-payload
-eviction) and passed through the same bounded deterministic graph-derivation
-fixpoint as workspace scans. Thus a changed child never commits metadata
-derived from the pre-batch version of a parent changed or removed in the same
-watcher group. Authority rejection permits one fresh reread/rederive retry.
+eviction) and passed through the same bounded deterministic metadata fixpoint
+as workspace scans (`settle_workspace_metadata`, the first half of
+`derive_workspace_dependency_graph`). Thus a changed child never commits
+metadata derived from the pre-batch version of a parent changed or removed in
+the same watcher group. The batch reads back only its own files, so this pass
+builds no graph and recomputes no other file's artifacts. In a 1,000-script
+project those two steps were 98% of the cost of one outside save. Each prepared
+file carries the text of only the parents its backward directives name. Giving
+every file every other changed file's text took 6.8 GB for 1,000 changed files.
+Authority rejection permits one fresh reread/rederive retry.
 
 Open-buffer edits, metadata refreshes, and `didOpen` installation use the same
 `WorldState::try_commit_analysis` boundary. Their basis includes the exact
