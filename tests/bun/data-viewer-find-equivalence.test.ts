@@ -498,9 +498,31 @@ describe('find does little work', () => {
         });
     });
 
-    test('it decodes text by the block, not by the row', async () => {
+    test('it lower-cases text by the block, not by the row', async () => {
         await open(path, async reader => {
-            expect(await calls(TextDecoder.prototype, 'decode', () => search(reader, 'N517', [5]))).toBeLessThan(nrow / 50);
+            expect(await calls(String.prototype, 'toLowerCase', () => search(reader, 'N517', [5]))).toBeLessThan(nrow / 50);
+        });
+    });
+
+    test('a text block stays small however long its rows are', async () => {
+        const wide = join(DIR, 'wide.arrow');
+        writeArrowFixture(wide, { nrow: 40, chunkRows: 40, columns: [{ name: 's', kind: 'chr', gen: i => `${i}${'y'.repeat(100_000)}` }] });
+        await open(wide, async reader => {
+            let longest = 0;
+            const original = Buffer.prototype.toString;
+            Buffer.prototype.toString = function (...args: any[]) {
+                longest = Math.max(longest, this.length);
+                return (original as any).apply(this, args);
+            };
+            try {
+                await search(reader, 'needle', [0]);
+                await search(reader, 'né', [0]);
+            } finally {
+                Buffer.prototype.toString = original;
+            }
+            // V8 has a longest string, and a batch of long texts can pass it.
+            expect(longest).toBeGreaterThan(0);
+            expect(longest).toBeLessThan(400_000);
         });
     });
 

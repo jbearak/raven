@@ -363,9 +363,9 @@ function timestampScan(search: Search, col: ColumnSchema, test: CellTester): Col
     /** Whether the instant shows the query; undefined to format it. */
     const quick = (us: number): boolean | undefined => {
         if (!canShow) return Math.abs(us) < MAX_DAY * 86_400e6 ? false : undefined;
-        // Past 2^53 µs (year 2255) the double isn't exact.
-        if (Math.abs(us) >= 2 ** 53) return undefined;
         const utc = Math.floor(us / 1e6);
+        // Undefined well before 2^53 µs (year 2255), where `us` stops being
+        // exact.
         const shift = clock.shift(utc);
         if (shift === undefined) return undefined;
         if (!time) return false;
