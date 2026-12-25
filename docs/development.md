@@ -378,6 +378,19 @@ The workspace walk retains its hidden/vendor pruning and symlink-cycle policy.
 Package scanners retain their own traversal domains and prune ignored trees
 before capturing file contents.
 
+The file walk and the `.gitignore` pass take a regular file's type from the
+directory listing (`workspace_walk::is_listed_file`) and call `stat` only on
+links, directories, files the walk collects, names without an extension, and
+the first entry of each folder. Data files can outnumber scripts by a thousand
+to one, and on a network drive each `stat` is a round trip: with 60,000 CSV
+files beside 200 scripts, `raven check .` made 181,233 `stat` calls before this
+rule and 1,152 after. The first entry shows that the folder can be searched, not
+only listed. Names without an extension are examined because Linux's SMB client,
+with the `mfsymlinks` mount option, lists a link to a directory as a regular
+file. A link there whose name has an extension (`data.v2`) isn't followed.
+`budget_workspace_scan_stats_do_not_grow_with_data_files` in
+`tests/performance_budgets.rs` counts the calls.
+
 `begin_discovery_refresh` and `install_discovery_refresh` fence workspace scans,
 analysis/close/watch candidates, and package seeds. Package seed targets compare
 the exact snapshot revision too, so retrying with an old policy cannot acquire
