@@ -114,6 +114,14 @@ describe('large documents', () => {
         expect(dense(httpgd_document(marks.join('\n')))).not.toBeNull();
     });
 
+    test('text that looks like a placeholder is refused, without searching for another', () => {
+        // Growing the placeholder until it was unique took 4 s for this.
+        const text = httpgd_document(`${POINTS(1200)}\nraven-marks${'-'.repeat(160_000)}`);
+        const start = performance.now();
+        expect(prepare_dense_svg(text)).toBeNull();
+        expect(performance.now() - start).toBeLessThan(1000);
+    });
+
     test('a line of 200,000 points in one element', () => {
         const points = Array.from({ length: 200_000 }, (_, i) => `${i % 900}.25,${i % 600}.50`).join(' ');
         const line = `<polyline points="${points}" style="stroke-width: 0.75;"/>`;

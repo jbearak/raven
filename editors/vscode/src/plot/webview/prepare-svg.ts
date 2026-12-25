@@ -23,6 +23,8 @@ const DENSE_MIN_LINES = 1000;
 const DENSE_MIN_RUN = 2;
 /** httpgd writes about ten kinds of marks; a document with more isn't its. */
 const MAX_MARK_KINDS = 64;
+/** Holds the place of marks that were taken out. httpgd never writes it. */
+const MARKER = 'raven-marks';
 /** httpgd nests four deep. HTML parsers change the tree at depth 512. */
 const MAX_DEPTH = 64;
 
@@ -90,10 +92,9 @@ const STRAY_STYLE_RE = /\sstyle="[\s/>]/i;
 export function prepare_dense_svg(text: string, min_run = DENSE_MIN_RUN): string | null {
     const head = HEAD_RE.exec(text);
     if (!head) return null;
+    if (text.includes(MARKER)) return null;
     const lines = text.slice(head[0].length).split('\n');
-    let marker = 'raven-marks';
-    while (text.includes(marker)) marker += '-';
-    const placeholder = `<g class="${marker}"></g>`;
+    const placeholder = `<g class="${MARKER}"></g>`;
 
     const styles = new Map<string, { attributes: string; names: string } | null>();
     const kinds = new Map<string, boolean>();
