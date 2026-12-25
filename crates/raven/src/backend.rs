@@ -1998,6 +1998,9 @@ impl Drop for OpenTarSourceCoordinatorGuard {
 #[derive(Debug, Clone)]
 enum OpenTarSourceRefreshOutcome {
     Committed(Vec<crate::state::AnalysisRevalidationTicket>),
+    /// The parent was closed, so there is nothing left to refresh.
+    Closed,
+    /// Shutdown, or a refresh that could not be done.
     Cancelled,
 }
 
@@ -2043,10 +2046,10 @@ impl OpenTarSourceRefreshCompletions {
         }
     }
 
-    fn cancel_uri(&self, uri: &Url) {
+    fn close_uri(&self, uri: &Url) {
         let waiters = self.waiters.lock().unwrap().remove(uri);
         for (_, sender) in waiters.into_iter().flatten() {
-            let _ = sender.send(OpenTarSourceRefreshOutcome::Cancelled);
+            let _ = sender.send(OpenTarSourceRefreshOutcome::Closed);
         }
     }
 }
@@ -18902,7 +18905,7 @@ async fn did_close_transactional(backend: &Backend, uri: &Url) {
     let (mut intent, test_captures) = {
         let mut state = backend.state.write().await;
         state.open_tar_source_refreshes.cancel(uri);
-        backend.open_tar_source_refresh_completions.cancel_uri(uri);
+        backend.open_tar_source_refresh_completions.close_uri(uri);
         #[cfg(test)]
         let test_captures = DidCloseTestCaptures {
             final_handoff: state.did_close_final_handoff_test_capture.claim(),
@@ -23487,6 +23490,12 @@ impl Backend {
         Some(receipt)
     }
 
+    /// Refresh the open source-batch parents of a committed watched batch.
+    ///
+    /// `None` when one of them could not be refreshed, which makes the caller
+    /// give up the diagnostics of the whole batch. A parent that was closed
+    /// meanwhile is no reason for that: the batch's other files are committed,
+    /// and nothing would publish their diagnostics later.
     async fn finish_open_source_batch_post_commit(
         &self,
         parents: Vec<Url>,
@@ -23513,6 +23522,7 @@ impl Backend {
                 OpenTarSourceRefreshOutcome::Committed(refresh_tickets) => {
                     tickets.extend(refresh_tickets);
                 }
+                OpenTarSourceRefreshOutcome::Closed => {}
                 OpenTarSourceRefreshOutcome::Cancelled => committed = false,
             }
         }
@@ -23584,7 +23594,7 @@ impl Backend {
                     self.open_tar_source_refresh_completions.complete_through(
                         uri,
                         generation,
-                        OpenTarSourceRefreshOutcome::Cancelled,
+                        OpenTarSourceRefreshOutcome::Closed,
                     );
                     continue;
                 };
@@ -52336,6 +52346,124 @@ mod project_config_initialize_tests {
             write(tmp.path(), "open.R", "x <- 1\n");
             let (svc, _) = open_in_quiescent_workspace(&tmp, "open.R", "r", "x <- 1\n").await;
             (svc, tmp)
+        }
+
+        type Published = Arc<std::sync::Mutex<HashMap<Url, Vec<String>>>>;
+
+        /// A scanned script project whose client keeps the messages of the
+        /// last diagnostics that were published for each file.
+        async fn recorded(root: &Path) -> (tower_lsp::LspService<Backend>, Published) {
+            use futures_util::StreamExt;
+            use tower::{Service, ServiceExt};
+
+            let (mut svc, mut socket) = tower_lsp::LspService::new(Backend::new);
+            let published = Published::default();
+            let client = published.clone();
+            tokio::spawn(async move {
+                while let Some(message) = socket.next().await {
+                    if message.method() == "textDocument/publishDiagnostics" {
+                        let params: tower_lsp::lsp_types::PublishDiagnosticsParams =
+                            serde_json::from_value(message.params().unwrap().clone()).unwrap();
+                        let found = params.diagnostics.into_iter().map(|d| d.message).collect();
+                        client.lock().unwrap().insert(params.uri, found);
+                    }
+                }
+            });
+            let params = InitializeParams {
+                workspace_folders: Some(vec![WorkspaceFolder {
+                    uri: Url::from_file_path(root).unwrap(),
+                    name: "w".to_string(),
+                }]),
+                initialization_options: Some(serde_json::json!({
+                    "crossFile": { "revalidationDebounceMs": 0 },
+                    "packages": { "enabled": false },
+                })),
+                ..Default::default()
+            };
+            let initialize = tower_lsp::jsonrpc::Request::build("initialize")
+                .id(1)
+                .params(serde_json::to_value(params).unwrap())
+                .finish();
+            svc.ready().await.unwrap().call(initialize).await.unwrap();
+            run_workspace_scan_transaction(&svc.inner().state)
+                .await
+                .expect_committed();
+            (svc, published)
+        }
+
+        async fn eventually_published(published: &Published, uri: &Url, expected: &[&str]) {
+            let last = || published.lock().unwrap().get(uri).cloned();
+            let start = std::time::Instant::now();
+            while last().is_none_or(|found| found != expected) {
+                assert!(
+                    start.elapsed() < LIMIT,
+                    "{uri}: {:?}, not {expected:?}",
+                    last()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// A buffered batch refreshes the source-batch parents that are open by
+        /// the time it runs. Closing such a parent during its refresh must not
+        /// cost the other open files their diagnostics: neither the ones the
+        /// batch changed, nor the ones that waited for it to finish.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn closing_a_source_batch_parent_keeps_the_diagnostics_of_other_files() {
+            for close in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                let root = root.as_path();
+                fs::create_dir(root.join("R")).unwrap();
+                let parent = "targets::tar_source(\"R\")\n";
+                let main = "source(\"util.R\")\nprint(u_new)\n";
+                for (name, text) in [
+                    ("R/m.R", "m_old <- 1\n"),
+                    ("a.R", "a <- 1\n"),
+                    ("util.R", "u_old <- 1\n"),
+                    ("_targets.R", parent),
+                    ("main.R", main),
+                    ("typed.R", "x <- 1\n"),
+                ] {
+                    write(root, name, text);
+                }
+                let (svc, published) = recorded(root).await;
+                let backend = svc.inner();
+                let [main_uri, typed, parent_uri] =
+                    ["main.R", "typed.R", "_targets.R"].map(|name| uri(root, name));
+                open_doc(backend, &main_uri, "r", 1, main).await;
+                open_doc(backend, &typed, "r", 1, "x <- 1\n").await;
+                eventually_published(&published, &main_uri, &["u_new is not defined"]).await;
+                eventually_published(&published, &typed, &[]).await;
+
+                let pause = pause_next_commit(backend).await;
+                write(root, "a.R", "a <- 2\n");
+                changed(backend, root, &["a.R"]).await;
+                arrived(&pause).await;
+                // Buffered, since the parent isn't open yet.
+                write(root, "R/m.R", "m_new <- 1\n");
+                write(root, "util.R", "u_new <- 1\n");
+                changed(backend, root, &["R/m.R", "util.R"]).await;
+                open_doc(backend, &parent_uri, "r", 1, parent).await;
+                let refresh = backend
+                    .state
+                    .read()
+                    .await
+                    .open_tar_source_refresh_pre_commit_test_pause
+                    .arm(parent_uri.clone());
+                pause.release();
+                tokio::time::timeout(LIMIT, refresh.wait_arrived())
+                    .await
+                    .expect("the batch refreshes the parent");
+                change_doc(backend, &typed, 2, "print(zz_typed)\n").await;
+                if close {
+                    close_doc(backend, &parent_uri).await;
+                }
+                refresh.release();
+                settle(backend).await;
+                eventually_published(&published, &main_uri, &[]).await;
+                eventually_published(&published, &typed, &["zz_typed is not defined"]).await;
+            }
         }
 
         /// The notifications that arrive while a batch runs are one more
