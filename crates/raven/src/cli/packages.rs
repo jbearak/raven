@@ -12,6 +12,8 @@
 //! / `--runiverse-bioc` accept that file, or a legacy per-package JSON directory).
 //! `--runiverse-{cran,bioc}-min` carry the `/api/ls` floor that gates coverage.
 
+mod runiverse_host;
+
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +30,7 @@ use crate::package_db::renv_lock::read_renv_lock_package_names;
 use crate::package_db::runiverse::ingest_runiverse_path;
 use crate::r_subprocess::is_valid_package_name;
 use crate::workspace_trust::WorkspaceTrust;
+use runiverse_host::{FetchLimits, HostAnswer, RuniverseHost};
 
 const DEFAULT_NAMES_DB_RELEASE_BASE: &str =
     "https://github.com/jbearak/raven/releases/download/names-db";
@@ -547,8 +550,16 @@ fn write_repo_db_file_atomic(path: &std::path::Path, db: &RepoDb) -> Result<(), 
 
 /// Fetch package metadata from r-universe, following transitive dependencies.
 pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), String> {
+    run_fetch_with(args, trust, FetchLimits::default()).await
+}
+
+async fn run_fetch_with(
+    args: FetchArgs,
+    trust: WorkspaceTrust,
+    limits: FetchLimits,
+) -> Result<(), String> {
     use crate::package_db::renv_lock::read_renv_lock_package_versions;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashSet};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let root = resolve_packages_workspace(args.workspace.as_deref())?;
@@ -615,12 +626,17 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
     let mut found_names: HashSet<String> = HashSet::new();
     let mut fetched_records: Vec<PackageRecord> = Vec::new();
     let mut found_count: usize = 0;
-    let mut transport_count: usize = 0;
-    let mut sample_transport: Option<String> = None;
+    // Packages no host could be asked about properly, and why.
+    let mut failed: BTreeMap<String, String> = BTreeMap::new();
+    let hosts: std::sync::Arc<[RuniverseHost]> = args
+        .base_urls
+        .iter()
+        .map(|base| RuniverseHost::new(base, limits))
+        .collect();
     let mut queue = to_fetch;
 
     while !queue.is_empty() {
-        let results = fetch_packages_wave(std::mem::take(&mut queue), &args.base_urls).await;
+        let results = fetch_packages_wave(std::mem::take(&mut queue), &hosts).await;
         let mut next_queue: Vec<String> = Vec::new();
         for (name, outcome) in results {
             match outcome {
@@ -641,10 +657,7 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
                 }
                 PackageFetchOutcome::NotFound => {}
                 PackageFetchOutcome::Transport(msg) => {
-                    transport_count += 1;
-                    if sample_transport.is_none() {
-                        sample_transport = Some(msg);
-                    }
+                    failed.insert(name, msg);
                 }
             }
         }
@@ -652,8 +665,9 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
     }
 
     // Step 9: hard error when infrastructure failure prevented any successful fetch.
-    if found_count == 0 && transport_count > 0 {
-        let sample = sample_transport.unwrap_or_default();
+    if found_count == 0
+        && let Some(sample) = failed.values().next()
+    {
         return Err(format!(
             "could not reach any r-universe host (network down or curl missing): {sample}. \
              Install the packages and use `raven packages freeze` for an offline, version-exact \
@@ -674,10 +688,10 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
         .cloned()
         .collect();
     resolved_nowhere.sort();
-    for p in &resolved_nowhere {
+    for p in resolved_nowhere.iter().filter(|p| !failed.contains_key(*p)) {
         eprintln_escaped!(
             "warning: package '{p}' could not be resolved from r-universe; it may be \
-             GitHub-only, internal, not yet on r-universe, a typo, or the host was unreachable"
+             GitHub-only, internal, not yet on r-universe, or a typo"
         );
     }
 
@@ -715,7 +729,21 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
         eprintln_escaped!("Wrote {} packages to {}", db.packages.len(), out.display());
     }
 
-    // Step 13: fail-on-missing exit
+    // Step 13: name what a network failure left out, last so it isn't missed.
+    // Not an error by itself: the file is still useful, a rerun adds the rest,
+    // and `--fail-on-missing` is there for jobs that want to stop.
+    if let Some(reason) = failed.values().next() {
+        eprintln_escaped!(
+            "warning: {} package(s) could not be downloaded from r-universe and are missing from \
+             {}: {}. Raven may report their functions as undefined; run `raven packages fetch` \
+             again to add them. ({reason})",
+            failed.len(),
+            out.display(),
+            failed.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    // Step 14: fail-on-missing exit
     if args.fail_on_missing && !resolved_nowhere.is_empty() {
         return Err(format!(
             "{} package(s) could not be resolved from r-universe; failing because \
@@ -1418,40 +1446,43 @@ fn curl_url_config(url: &str) -> String {
     format!("url = \"{escaped}\"\n")
 }
 
-/// Run curl with the shared arg list. Both `download_asset_blocking` and
-/// `fetch_one_package_blocking` use this to avoid arg-list drift.
-fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> {
+/// curl with the options every download shares, waiting to read `url` from its
+/// standard input ([`send_curl_config`]), which keeps mirror credentials out of
+/// its process arguments.
+fn curl_command(url: &str, max_bytes: u64) -> std::io::Result<Command> {
     let protocols = curl_protocols(url).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "only http:// and https:// URLs are supported",
         )
     })?;
-    // Keep mirror credentials out of curl's process arguments.
-    let child = Command::new("curl")
-        .args([
-            "--globoff",
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--proto",
-            protocols,
-            "--proto-redir",
-            protocols,
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "300",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut curl = Command::new("curl");
+    curl.args([
+        "--globoff",
+        "--location",
+        "--silent",
+        "--show-error",
+        "--proto",
+        protocols,
+        "--proto-redir",
+        protocols,
+        "--connect-timeout",
+        "20",
+        "--max-time",
+        "300",
+        "--max-filesize",
+        &max_bytes.to_string(),
+        "--config",
+        "-",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    Ok(curl)
+}
+
+fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> {
+    let child = curl_command(url, max_bytes)?.arg("--fail").spawn()?;
     send_curl_config(child, url)
 }
 
@@ -1513,68 +1544,32 @@ enum PackageFetchOutcome {
     /// Task 3. Only a true not-found qualifies; a 5xx is a transient outage and
     /// is treated as `Transport` so it can't silently drop a real package.
     NotFound,
-    /// curl could not run, could not reach any base (spawn failure / DNS /
-    /// connection refused / timeout), or every base returned a *server* error
-    /// (5xx) — i.e. an infrastructure failure, surfaced so the command can
-    /// report it rather than silently dropping the package. Carries a message.
+    /// curl could not run, or a base could not be reached or kept failing after
+    /// the retries [`RuniverseHost`] makes — i.e. an infrastructure failure,
+    /// surfaced so the command can report it rather than silently dropping the
+    /// package. Carries a message.
     Transport(String),
 }
 
-/// Whether a curl `--fail` HTTP error (exit 22) is a genuine "not found".
-///
-/// curl with `--show-error` emits `curl: (22) The requested URL returned error:
-/// NNN ...` on stderr. A 404/410 means the package is not served by this host
-/// (soft `NotFound`); any other status — notably a 5xx during an r-universe
-/// outage — must escalate to `Transport` so a transient failure can't silently
-/// write a database that drops a real package. When the status can't be parsed
-/// we conservatively return `false` (treat as `Transport`, the loud direction).
-fn curl_http_error_is_not_found(stderr: &str) -> bool {
-    stderr
-        .split("returned error:")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|code| code.parse::<u16>().ok())
-        .is_some_and(|code| code == 404 || code == 410)
-}
-
-/// Fetch one package's r-universe JSON, trying each `{base}/api/packages/{pkg}`
-/// in order (CRAN then Bioc). Returns Found on the first base that serves a
-/// parseable record; NotFound when every base returned a genuine HTTP not-found
-/// (404/410); Transport when curl could not reach any base, or a base failed
-/// with a non-not-found error (5xx, parse failure, spawn failure).
-fn fetch_one_package_blocking(pkg: &str, base_urls: &[String]) -> PackageFetchOutcome {
+/// Fetch one package's r-universe JSON, asking each host in order (CRAN then
+/// Bioc). Returns Found on the first host that serves a parseable record;
+/// NotFound when every host returned a genuine HTTP not-found (404/410);
+/// Transport when any host failed for another reason (unreachable, 5xx, parse
+/// failure, curl missing).
+fn fetch_one_package_blocking(pkg: &str, hosts: &[RuniverseHost]) -> PackageFetchOutcome {
     use crate::package_db::runiverse::parse_runiverse_json;
 
     let mut saw_http_not_found = false;
     let mut last_error: Option<String> = None;
 
-    for base in base_urls {
-        let url = format!("{}/api/packages/{}", base.trim_end_matches('/'), pkg);
-        match run_curl(&url, MAX_ASSET_BYTES) {
-            Err(e) => {
-                last_error = Some(format!("failed to run curl for {}: {e}", redact_url(&url)));
-            }
-            Ok(output) if output.status.success() => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                match parse_runiverse_json(&text) {
-                    Ok(rec) => return PackageFetchOutcome::Found(rec),
-                    Err(e) => {
-                        last_error = Some(format!("parse error for {}: {e}", redact_url(&url)));
-                    }
-                }
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if output.status.code() == Some(22) && curl_http_error_is_not_found(&stderr) {
-                    saw_http_not_found = true;
-                } else {
-                    last_error = Some(curl_failure_message(
-                        &url,
-                        &output.status.to_string(),
-                        stderr.trim(),
-                    ));
-                }
-            }
+    for host in hosts {
+        match host.ask(pkg) {
+            HostAnswer::Record(text) => match parse_runiverse_json(&text) {
+                Ok(rec) => return PackageFetchOutcome::Found(rec),
+                Err(e) => last_error = Some(format!("parse error for {pkg} from {host}: {e}")),
+            },
+            HostAnswer::NotFound => saw_http_not_found = true,
+            HostAnswer::Failed(reason) => last_error = Some(reason),
         }
     }
 
@@ -1599,25 +1594,28 @@ const MAX_CONCURRENT_FETCHES: usize = 8;
 /// outcome (order not guaranteed).
 async fn fetch_packages_wave(
     names: Vec<String>,
-    base_urls: &[String],
+    hosts: &std::sync::Arc<[RuniverseHost]>,
 ) -> Vec<(String, PackageFetchOutcome)> {
     use std::sync::Arc;
     use tokio::sync::Semaphore;
     use tokio::task::JoinSet;
 
+    for host in hosts.iter() {
+        host.start_round();
+    }
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
-    let urls: Arc<Vec<String>> = Arc::new(base_urls.to_vec());
     let mut set = JoinSet::new();
 
     for name in names {
         let sem = Arc::clone(&sem);
-        let urls = Arc::clone(&urls);
+        let hosts = Arc::clone(hosts);
         set.spawn(async move {
             let _permit = sem.acquire().await.unwrap();
             let n = name.clone();
-            let result = tokio::task::spawn_blocking(move || fetch_one_package_blocking(&n, &urls))
-                .await
-                .unwrap();
+            let result =
+                tokio::task::spawn_blocking(move || fetch_one_package_blocking(&n, &hosts))
+                    .await
+                    .unwrap();
             (name, result)
         });
     }
@@ -2173,6 +2171,7 @@ pub fn print_validate_shipped_db_help() {
 
 #[cfg(test)]
 mod tests {
+    use super::runiverse_host::tests::QUICK;
     use crate::package_db::binary_db::{ShippedDb, ShippedDbProvenance, write_shipped_db};
     use crate::package_db::json_db::{
         REPO_DB_SCHEMA_VERSION, RepoDb, RepoDbProvenance, read_repo_db_file, write_repo_db_file,
@@ -2834,9 +2833,9 @@ mod tests {
 
     #[test]
     fn fetch_error_redacts_mirror_credentials() {
-        let bases = ["ftp://alice:S3CRET@example.invalid".to_string()];
+        let hosts = hosts(&["ftp://alice:S3CRET@example.invalid".to_string()]);
         let super::PackageFetchOutcome::Transport(err) =
-            super::fetch_one_package_blocking("dplyr", &bases)
+            super::fetch_one_package_blocking("dplyr", &hosts)
         else {
             panic!("expected an unsupported protocol error");
         };
@@ -3230,11 +3229,18 @@ mod tests {
         );
     }
 
+    fn hosts(base_urls: &[String]) -> std::sync::Arc<[super::RuniverseHost]> {
+        base_urls
+            .iter()
+            .map(|base| super::RuniverseHost::new(base, QUICK))
+            .collect()
+    }
+
     #[test]
     fn fetch_one_package_found() {
         let server = TestServer::start(false);
-        let bases = vec![server.base_url()];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[server.base_url()]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         match result {
             super::PackageFetchOutcome::Found(rec) => {
                 assert_eq!(rec.name, "dplyr");
@@ -3263,8 +3269,8 @@ mod tests {
     fn fetch_one_package_cran_miss_bioc_fallback() {
         let server_404 = TestServer::start(true);
         let server_ok = TestServer::start(false);
-        let bases = vec![server_404.base_url(), server_ok.base_url()];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[server_404.base_url(), server_ok.base_url()]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         match result {
             super::PackageFetchOutcome::Found(rec) => {
                 assert_eq!(rec.name, "dplyr");
@@ -3277,8 +3283,8 @@ mod tests {
     #[test]
     fn fetch_one_package_not_found_on_all_bases() {
         let server = TestServer::start(false);
-        let bases = vec![server.base_url()];
-        let result = super::fetch_one_package_blocking("nonexistent_pkg_xyz", &bases);
+        let hosts = hosts(&[server.base_url()]);
+        let result = super::fetch_one_package_blocking("nonexistent_pkg_xyz", &hosts);
         assert!(
             matches!(result, super::PackageFetchOutcome::NotFound),
             "expected NotFound, got {result:?}"
@@ -3291,34 +3297,12 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let bases = vec![format!("http://127.0.0.1:{}", addr.port())];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[format!("http://127.0.0.1:{}", addr.port())]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         assert!(
             matches!(result, super::PackageFetchOutcome::Transport(_)),
             "expected Transport, got {result:?}"
         );
-    }
-
-    #[test]
-    fn curl_http_error_distinguishes_not_found_from_server_error() {
-        // curl --fail emits "curl: (22) The requested URL returned error: NNN".
-        // Only 404/410 are a genuine not-found (soft); a 5xx outage must NOT be.
-        assert!(super::curl_http_error_is_not_found(
-            "curl: (22) The requested URL returned error: 404"
-        ));
-        assert!(super::curl_http_error_is_not_found(
-            "curl: (22) The requested URL returned error: 410 Gone"
-        ));
-        assert!(!super::curl_http_error_is_not_found(
-            "curl: (22) The requested URL returned error: 500"
-        ));
-        assert!(!super::curl_http_error_is_not_found(
-            "curl: (22) The requested URL returned error: 503 Service Unavailable"
-        ));
-        // Unparseable stderr conservatively returns false (treated as Transport).
-        assert!(!super::curl_http_error_is_not_found(
-            "curl: (22) something odd"
-        ));
     }
 
     #[test]
@@ -3327,8 +3311,8 @@ mod tests {
         // it must be Transport (hard) so run_fetch can refuse rather than write
         // a database that silently drops the package.
         let server = TestServer::start_mode(ServerMode::ServerError);
-        let bases = vec![server.base_url()];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[server.base_url()]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         assert!(
             matches!(result, super::PackageFetchOutcome::Transport(_)),
             "expected Transport for a 5xx, got {result:?}"
@@ -3343,8 +3327,8 @@ mod tests {
         // could silently drop a real package.
         let outage = TestServer::start_mode(ServerMode::ServerError);
         let not_found = TestServer::start_mode(ServerMode::NotFound);
-        let bases = vec![outage.base_url(), not_found.base_url()];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[outage.base_url(), not_found.base_url()]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         assert!(
             matches!(result, super::PackageFetchOutcome::Transport(_)),
             "expected Transport when one base 5xx'd, got {result:?}"
@@ -3354,13 +3338,13 @@ mod tests {
     #[tokio::test]
     async fn fetch_packages_wave_fetches_all() {
         let server = TestServer::start(false);
-        let bases = vec![server.base_url()];
+        let hosts = hosts(&[server.base_url()]);
         let names = vec![
             "dplyr".to_string(),
             "ggplot2".to_string(),
             "bogus_nonexistent".to_string(),
         ];
-        let results = super::fetch_packages_wave(names, &bases).await;
+        let results = super::fetch_packages_wave(names, &hosts).await;
         let map: std::collections::HashMap<&str, &super::PackageFetchOutcome> =
             results.iter().map(|(n, o)| (n.as_str(), o)).collect();
 
@@ -3901,7 +3885,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![format!("http://127.0.0.1:{}", addr.port())],
         };
-        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
+        let result = super::run_fetch_with(args, WorkspaceTrust::Trusted, QUICK).await;
         assert!(
             result.is_err(),
             "expected hard error on total transport failure"
@@ -3931,7 +3915,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
+        let result = super::run_fetch_with(args, WorkspaceTrust::Trusted, QUICK).await;
         assert!(
             result.is_err(),
             "expected hard error when no records were fetched and any request hit transport failure"
@@ -3961,7 +3945,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
+        let result = super::run_fetch_with(args, WorkspaceTrust::Trusted, QUICK).await;
         assert!(result.is_err(), "expected hard error on a 5xx outage");
         assert!(
             !root.join(".raven/packages.json").exists(),
