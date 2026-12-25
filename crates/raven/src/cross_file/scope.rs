@@ -29,6 +29,8 @@ mod contributions;
 pub mod r6;
 use contributions::ScopeContributions;
 pub(crate) use contributions::{rprofile_prelude_applies, test_helper_sources_for_symbol};
+mod visited;
+use visited::Visited;
 mod evaluation;
 pub(super) use evaluation::event_effect_position;
 use evaluation::{
@@ -2510,6 +2512,27 @@ fn bump_forward_child_compute_count() {
 #[inline(always)]
 fn bump_forward_child_compute_count() {}
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static ENTRIES_COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Entries this thread's scope resolutions copied between frames since the last
+/// call.
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_entries_copied() -> u64 {
+    ENTRIES_COPIED.replace(0)
+}
+
+/// See `take_entries_copied`. Counts nothing in a build without test support.
+#[inline(always)]
+fn note_entries_copied(entries: usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    ENTRIES_COPIED.set(ENTRIES_COPIED.get() + entries as u64);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = entries;
+}
+
 /// At EOF only definitions from this timeline can reach a forward caller.
 /// Function frames are inactive and the forward merge drops inherited names.
 fn definitions_only(events: &[ScopeEvent]) -> bool {
@@ -2531,7 +2554,7 @@ fn definitions_only(events: &[ScopeEvent]) -> bool {
 fn forward_child_cycle_fingerprint(
     graph: &super::dependency::DependencyGraph,
     child_uri: &Url,
-    visited: &HashMap<Url, (u32, u32)>,
+    visited: &Visited,
 ) -> Option<u64> {
     if !graph.contains_cycle() {
         return Some(0);
@@ -2540,10 +2563,8 @@ fn forward_child_cycle_fingerprint(
     if graph.scope_cyclic_files().contains(child_uri) || visited.contains_key(child_uri) {
         return None;
     }
-    let mut positions: Vec<_> = visited.iter().collect();
-    positions.sort_unstable();
     let mut hash = DefaultHasher::new();
-    positions.hash(&mut hash);
+    visited.sorted().hash(&mut hash);
     Some(hash.finish())
 }
 
@@ -8000,7 +8021,7 @@ where
         }
     }
 
-    let mut visited = HashMap::new();
+    let mut visited = Visited::default();
 
     // Build initial PathContext for the root file
     let meta = get_metadata(uri);
@@ -8362,7 +8383,7 @@ where
         if let Some(arc) = prefix_cache.entries.get(&(uri.clone(), inside)).cloned() {
             arc
         } else {
-            let mut visited = HashMap::new();
+            let mut visited = Visited::default();
             // Position-invariant seed: the cache slot `(uri, inside)` is
             // shared with `compute_or_get_cached_prefix` (the streaming
             // entry point), which seeds at `(MAX, MAX)` because the
@@ -8412,7 +8433,7 @@ where
 
     // Hand the precomputed prefix to the recursive function so STEP 1 is
     // skipped at depth 0; STEP 2 runs as usual.
-    let mut visited = HashMap::new();
+    let mut visited = Visited::default();
     let empty_packages = HashSet::new();
     scope_at_position_with_graph_recursive(
         uri,
@@ -8590,7 +8611,7 @@ fn parent_prefix_at<F, G>(
     workspace_root: Option<&Url>,
     max_depth: usize,
     current_depth: usize,
-    visited: &mut HashMap<Url, (u32, u32)>,
+    visited: &mut Visited,
     base_exports: &HashSet<String>,
     hoist_globals: bool,
     backward_dep_mode: super::config::BackwardDependencyMode,
@@ -8860,7 +8881,7 @@ where
         let batch_visited_base = if edge.tar_source_ordinal.is_some() {
             visited.clone()
         } else {
-            HashMap::new()
+            Visited::default()
         };
         let mut parent_scope = scope_at_position_with_graph_recursive(
             &edge.from,
@@ -9442,7 +9463,7 @@ fn tar_member_inputs<F, G>(
     get_artifacts: &F,
     get_metadata: &G,
     graph: &super::dependency::DependencyGraph,
-    ancestor_visited: &HashMap<Url, (u32, u32)>,
+    ancestor_visited: &Visited,
     rolling_named_search_path: &NamedSearchPath,
 ) -> TarMemberInputs
 where
@@ -9473,7 +9494,7 @@ fn classify_tar_member_inputs<F, G>(
     get_artifacts: &F,
     get_metadata: &G,
     graph: &super::dependency::DependencyGraph,
-    ancestor_visited: &HashMap<Url, (u32, u32)>,
+    ancestor_visited: &Visited,
     rolling_named_search_path: &NamedSearchPath,
 ) -> TarMemberInputs
 where
@@ -9559,7 +9580,7 @@ fn resolve_tar_batch_contribution<F, G>(
     parent_path_ctx: Option<&super::path_resolve::PathContext>,
     max_depth: usize,
     current_depth: usize,
-    ancestor_visited: &HashMap<Url, (u32, u32)>,
+    ancestor_visited: &Visited,
     base_exports: &HashSet<String>,
     hoist_globals: bool,
     backward_dep_mode: super::config::BackwardDependencyMode,
@@ -9769,7 +9790,7 @@ where
             // the map only at its own revisit guard, so an empty map is
             // equivalent and spares a clone per member.
             let mut member_visited = if inputs == TarMemberInputs::Shared {
-                HashMap::new()
+                Visited::default()
             } else {
                 ancestor_visited.clone()
             };
@@ -10010,7 +10031,7 @@ fn scope_at_position_with_graph_recursive<F, G>(
     path_ctx: Option<super::path_resolve::PathContext>,
     max_depth: usize,
     current_depth: usize,
-    visited: &mut HashMap<Url, (u32, u32)>,
+    visited: &mut Visited,
     inherited_packages: &HashSet<String>,
     inherited_attached_packages: &HashSet<String>,
     // A real forward invocation supplies the caller's exact attachment state.
@@ -11798,7 +11819,7 @@ where
     resolution_depth: usize,
     /// Ancestor path inherited by a nested attachment projection. This keeps
     /// its child source resolution inside the owning invocation's cycle guard.
-    resolution_visited: HashMap<Url, (u32, u32)>,
+    resolution_visited: Visited,
     base_exports: &'a HashSet<String>,
     hoist_globals: bool,
     backward_dep_mode: super::config::BackwardDependencyMode,
@@ -12157,7 +12178,7 @@ where
             workspace_root,
             max_depth,
             resolution_depth: 0,
-            resolution_visited: HashMap::new(),
+            resolution_visited: Visited::default(),
             base_exports,
             hoist_globals,
             backward_dep_mode,
@@ -12202,7 +12223,7 @@ where
         prefix_cache: &'a std::cell::RefCell<ParentPrefixCache>,
         data_alias_provider: Option<&'a DataAliasProvider<'a>>,
         resolution_depth: usize,
-        visited: &HashMap<Url, (u32, u32)>,
+        visited: &Visited,
         attached_packages: &HashSet<String>,
         forward_child_memo: &std::cell::RefCell<ForwardChildMemo>,
     ) -> Option<Self> {
@@ -13465,7 +13486,7 @@ where
         // Revisits reused from the query would skip `get_artifacts` above, and
         // with it the record of a missing file.
         let creator_memo = ForwardChildMemo::isolated_with_own_revisits(&self.forward_child_memo);
-        let mut prefix_visited = HashMap::from([(uri.clone(), (u32::MAX, u32::MAX))]);
+        let mut prefix_visited = Visited::from((uri.clone(), (u32::MAX, u32::MAX)));
         let prefix = Arc::new(parent_prefix_at(
             uri,
             true,
@@ -13503,7 +13524,7 @@ where
             path_ctx,
             self.max_depth,
             0,
-            &mut HashMap::new(),
+            &mut Visited::default(),
             &HashSet::new(),
             &HashSet::new(),
             false,
@@ -14393,7 +14414,7 @@ where
     // Compute outside the borrow so `parent_prefix_at`'s recursive
     // `scope_at_position_with_graph_recursive` call doesn't transitively
     // try to re-enter the cache.
-    let mut visited = HashMap::new();
+    let mut visited = Visited::default();
     // Seed the visited map with the queried URI at `(MAX, MAX)` so the
     // STEP 1 walk doesn't revisit the queried URI on its own backward
     // edges. Both this streaming entry point and `scope_at_position_with_
@@ -40549,15 +40570,13 @@ mod package_contribution_tests {
         }
         let get_artifacts = |uri: &Url| artifacts.get(uri).cloned();
         let get_metadata = |uri: &Url| metadata.get(uri).cloned();
-        let parent_visited: HashMap<Url, (u32, u32)> = [(parent_uri.clone(), (u32::MAX, u32::MAX))]
-            .into_iter()
-            .collect();
+        let parent_visited = Visited::from((parent_uri.clone(), (u32::MAX, u32::MAX)));
         let mut revisit_visited = parent_visited.clone();
         for name in ["045.R", "09.R"] {
             let uri = Url::from_file_path(root.join("R").join(name)).unwrap();
             revisit_visited.insert(uri, (0, 0));
         }
-        let resolve = |visited: &HashMap<Url, (u32, u32)>| {
+        let resolve = |visited: &Visited| {
             let memo = std::cell::RefCell::new(ForwardChildMemo::default());
             resolve_tar_batch_contribution(
                 &parent_uri,
