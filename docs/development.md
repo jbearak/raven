@@ -2859,6 +2859,9 @@ From docs/plot-viewer.md "Substrate (for the curious)" and "Color theme":
 - DOMPurify strips script tags, event handlers, external references, and inline `style="..."` attributes. Before sanitizing, safe presentation properties (fill, stroke, font, etc.) are migrated from `style="..."` to SVG presentation attributes so plot colors survive.
 - The overlay hides the canvas background with CSS; text uses `--vscode-editor-foreground` and `--vscode-editor-font-family`; non-text shape strokes use `stroke: var(--vscode-editor-foreground)`.
 - The toggle state persists globally via VS Code's `Memento`. The three right-side toolbar controls carry `aria-label`s; history/remove buttons use `title` text.
+- Plot events come from a task callback in the bootstrap profile (`.raven_init_httpgd` in `editors/vscode/src/plot/r-bootstrap-profile.ts`) that runs after every top-level command. It reads the page and update counters in process with `unigd::ugd_id(state = TRUE)`, only while unigd's device is current, and POSTs `/plot-available` when they change. Its comments list the calls that must not come back: `hgd_url()` and `hgd_details()` crash R in httpgd 2.x when another device is current, `ugd_state()` can return freed memory before unigd 1.0, and an HTTP request to httpgd goes through `http_proxy`.
+- `tests/bun/plot-bootstrap-r-integration.test.ts` runs the real profile in R: against httpgd when it is installed, and against stub httpgd and unigd packages wherever R is.
+- All VS Code windows share one profile file, so it is checked at every R terminal launch: a window still running an older extension version may have put its own back.
 
 ### Data viewer internals
 

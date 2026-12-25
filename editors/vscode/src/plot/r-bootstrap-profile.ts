@@ -35,12 +35,14 @@ export function build_terminal_env(inputs: BuildEnvInputs): RavenPlotEnv {
     };
 }
 
+/** Writes the profile, unless it already has this content, and returns its path. */
 export async function write_profile_file(
     global_storage_dir: string,
     content: string,
 ): Promise<string> {
     await fs.mkdir(global_storage_dir, { recursive: true });
     const profile_path = path.join(global_storage_dir, RAVEN_PROFILE_FILENAME);
+    if (await fs.readFile(profile_path, 'utf8').catch(() => null) === content) return profile_path;
     const tmp_path = `${profile_path}.tmp.${process.pid}`;
     await fs.writeFile(tmp_path, content, { encoding: 'utf8' });
     try {
@@ -56,8 +58,10 @@ export async function write_profile_file(
  * Returns the static R source code Raven writes to its bootstrap profile.
  *
  * Content depends only on the extension version, so concurrent regeneration is
- * idempotent. Per-session state (port/token/session id) is read at runtime
- * from environment variables, not embedded here.
+ * idempotent within a version. Callers write it at every launch, because a
+ * window on another version may have written its own. Per-session state
+ * (port/token/session id) is read at runtime from environment variables, not
+ * embedded here.
  */
 export function generate_profile_source(): string {
     return `# Raven bootstrap profile. Do not edit; regenerated each terminal launch.
@@ -849,17 +853,43 @@ local({
         vapply(x, one, character(1L), USE.NAMES = FALSE)
     }
 
+    # The current device when it is unigd's (the device httpgd draws on), else
+    # NULL. Before httpgd 3.0, hgd_details() and hgd_url() read any device as
+    # if it were unigd's, so calling them while pdf(), png() or another device
+    # is current crashes R and the user loses the workspace. Every httpgd or
+    # unigd call here that takes a device must pass the one this returns.
+    .raven_unigd_device <- function() {
+        dev <- grDevices::dev.cur()
+        if (identical(names(dev), "unigd")) dev else NULL
+    }
+
+    # httpgd's connection details for the current device, or NULL when it has
+    # no httpgd server (another kind of device, or a plain unigd::ugd()).
+    .raven_httpgd_details <- function() {
+        dev <- .raven_unigd_device()
+        if (is.null(dev)) return(NULL)
+        tryCatch(httpgd::hgd_details(dev), error = function(e) NULL)
+    }
+
     # 2. Start httpgd device, post session-ready, and register the
     #    plot-available callback. Factored out so it can be called both at
     #    startup and by the retry callback after install.packages("httpgd").
     .raven_init_httpgd <- function() {
+        # Every unigd release so far has ugd_id(). Without it there is no safe
+        # way to see new plots, so leave plots on R's default device.
+        if (is.null(tryCatch(unigd::ugd_id, error = function(e) NULL))) {
+            .raven_log("R plots won't show in VS Code: the installed unigd package has no ugd_id()")
+            return(invisible(NULL))
+        }
+
         tryCatch({
             httpgd::hgd(host = "127.0.0.1", port = 0, token = TRUE, silent = TRUE)
         }, error = function(e) {
             .raven_log(paste0("could not start httpgd: ", conditionMessage(e)))
         })
 
-        .raven_details <- tryCatch(httpgd::hgd_details(), error = function(e) NULL)
+        # If hgd() failed, a device opened by the user's profile can be current.
+        .raven_details <- .raven_httpgd_details()
         if (is.null(.raven_details)) {
             .raven_log("httpgd_details() unavailable; aborting plot bridge")
             return(invisible(NULL))
@@ -878,36 +908,38 @@ local({
             "}"
         ))
 
-        # 4. addTaskCallback to push plot-available on state changes.
-        #    The hgd state function was removed in httpgd 2.0; query the /state
-        #    HTTP endpoint via httpgd::hgd_url(endpoint = "state") instead.
+        # 4. addTaskCallback to push plot-available on state changes. It runs
+        #    after every top-level command, so it must be cheap and must never
+        #    crash R:
+        #    - It reads the counters in process. A GET of httpgd's /state goes
+        #      through http_proxy even for 127.0.0.1: an unreachable proxy held
+        #      each command for 60 s, and a reachable one saw httpgd's token.
+        #    - It calls ugd_id(state = TRUE), not ugd_state(). The counters are
+        #      the same, but before unigd 1.0 ugd_state() also returns a string
+        #      the garbage collector may already have freed.
+        #    - It looks up unigd:: on every call. A saved function would point
+        #      at unmapped native code once the user unloads the package.
         .raven_state <- list(hsize = -1L, upid = -1L)
         addTaskCallback(function(...) {
             tryCatch({
-                state_url <- httpgd::hgd_url(endpoint = "state")
-                body <- tryCatch({
-                    con <- url(state_url, open = "r")
-                    on.exit(close(con), add = TRUE)
-                    paste(readLines(con, warn = FALSE), collapse = "")
-                }, error = function(e) "")
-                hsize_match <- regmatches(body, regexpr('"hsize"\\\\s*:\\\\s*-?\\\\d+', body))
-                upid_match  <- regmatches(body, regexpr('"upid"\\\\s*:\\\\s*-?\\\\d+',  body))
-                if (length(hsize_match) == 1L && length(upid_match) == 1L) {
-                    hsize <- as.integer(sub('.*:\\\\s*', '', hsize_match))
-                    upid  <- as.integer(sub('.*:\\\\s*', '', upid_match))
-                    if (!is.na(hsize) && !is.na(upid) &&
-                        (hsize != .raven_state$hsize || upid != .raven_state$upid)) {
-                        .raven_state$hsize <<- hsize
-                        .raven_state$upid  <<- upid
-                        if (hsize > 0L) {
-                            .raven_post("/plot-available", paste0(
-                                "{",
-                                "\\"sessionId\\":", .raven_json_str(.raven_session_id), ",",
-                                "\\"hsize\\":", hsize, ",",
-                                "\\"upid\\":", upid,
-                                "}"
-                            ))
-                        }
+                dev <- .raven_unigd_device()
+                state <- if (!is.null(dev)) unigd::ugd_id(which = dev, state = TRUE)$state
+                hsize <- as.integer(state$hsize)
+                upid  <- as.integer(state$upid)
+                if (length(hsize) == 1L && length(upid) == 1L &&
+                    !is.na(hsize) && !is.na(upid) &&
+                    (hsize != .raven_state$hsize || upid != .raven_state$upid) &&
+                    !is.null(.raven_httpgd_details())) {
+                    .raven_state$hsize <<- hsize
+                    .raven_state$upid  <<- upid
+                    if (hsize > 0L) {
+                        .raven_post("/plot-available", paste0(
+                            "{",
+                            "\\"sessionId\\":", .raven_json_str(.raven_session_id), ",",
+                            "\\"hsize\\":", hsize, ",",
+                            "\\"upid\\":", upid,
+                            "}"
+                        ))
                     }
                 }
             }, error = function(e) {
