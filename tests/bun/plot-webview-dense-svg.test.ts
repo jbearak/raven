@@ -102,7 +102,7 @@ describe('large documents', () => {
         const rects = Array(50).fill('<rect x="1.00" y="2.00" width="3.00" height="4.00" style="fill: #FFFFFF;"/>').join('\n');
         expect(prepare_dense_svg(httpgd_document(rects))).toBeNull();
         const both = dense(httpgd_document(`${rects}\n${POINTS(50)}`));
-        expect(both?.match(/<rect [^>]*class="raven-bg"/g)).toHaveLength(51);
+        expect(both?.match(/<rect [^>]*class="raven-bg/g)).toHaveLength(51);
     });
 
     test('more kinds of marks than httpgd has', () => {

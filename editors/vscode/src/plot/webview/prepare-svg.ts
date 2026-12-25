@@ -73,7 +73,9 @@ const STRAY_STYLE_RE = /\sstyle="[\s/>]/i;
  *     start of every mark's line the HTML parser is between tags, inside a
  *     `<g>`, and the mark leaves it there, just as the empty `<g>` does.
  *  2. DOMPurify and the tagger judge each such element by itself, its
- *     attributes and its parent. Taking out other elements changes nothing.
+ *     attributes and its parent. The tagger may also look at the page, the
+ *     clip regions and other rects that it might tag, and by 3 those all stay
+ *     in. Taking out other elements changes nothing.
  *  3. What becomes of a mark depends on its KIND (element name and attribute
  *     names, in order), not on the values: they are made of characters that
  *     no parser, DOMPurify check or serializer treats specially (no colon,
