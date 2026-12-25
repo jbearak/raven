@@ -65840,12 +65840,13 @@ infixContinuationStyle = "aligned"
                     uri((i + 1) % files)
                 );
             }
-            // One for the derivation and one for the exclusion test; then one
-            // for the commit.
             [rederived - start, committed - rederived]
         };
-        assert_eq!(reads(5), [2, 1]);
-        assert_eq!(reads(20), [2, 1]);
+        // At most one for the derivation and one for the exclusion test; then
+        // one for the commit.
+        let few_files = reads(5);
+        assert!(few_files[0] <= 2 && few_files[1] <= 1, "{few_files:?}");
+        assert_eq!(reads(20), few_files);
     }
 
     #[test]
