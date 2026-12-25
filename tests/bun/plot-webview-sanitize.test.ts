@@ -113,10 +113,11 @@ describe('sanitize_svg — malicious content is stripped', () => {
         expect(out).not.toContain('evil');
     });
 
-    test('<image href="//evil/track"> is stripped (FORBID_TAGS: image)', () => {
+    test('the address of <image href="//evil/track"> is stripped', () => {
+        // Only embedded PNGs stay: see plot-embedded-images.test.ts.
         const input = '<svg><image href="//evil/track" /><rect /></svg>';
         const out = sanitize_svg(input);
-        expect(out).not.toContain('<image');
+        expect(out).not.toContain('href');
         expect(out).not.toContain('evil');
     });
 

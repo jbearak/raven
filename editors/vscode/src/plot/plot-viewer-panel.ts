@@ -38,14 +38,11 @@ function build_html(
     const loopbackHttp = 'http://127.0.0.1:* http://localhost:* http://[::1]:*';
     const loopbackWs = 'ws://127.0.0.1:* ws://localhost:* ws://[::1]:*';
     const external = csp_sources_for_external_base(externalBaseUrl);
-    // After the inline-SVG substrate switch, the webview no longer
-    // creates blob URLs or uses `<img src=data:...>`. The `img-src`
-    // directive drops both `blob:` and `data:` to narrow the attack
-    // surface. `connect-src` still allows loopback HTTP for the SVG
-    // fetch — the SVG text comes through `connect-src`, not `img-src`,
-    // because `fetch()` is governed by `connect-src` regardless of
-    // payload type.
-    const imgSrc = `${webview.cspSource} ${loopbackHttp} ${external.http}`.trim();
+    // The only images are the PNGs embedded in a plot's SVG, which need
+    // `data:` (`sanitize_svg` lets no other image through). No web address
+    // is listed, not even httpgd's: plots, and the PNG for Copy, come by
+    // `fetch()`, which `connect-src` governs whatever the payload is.
+    const imgSrc = `${webview.cspSource} data:`;
     const connectSrc = `${loopbackHttp} ${loopbackWs} ${external.http} ${external.ws}`
         .replace(/\s+/g, ' ')
         .trim();

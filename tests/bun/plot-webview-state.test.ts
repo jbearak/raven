@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import {
     SVG_CACHE_CAP,
+    SVG_CACHE_MAX_CHARS,
     bg_for_fetch,
     initial_state,
     pick_current_svg,
@@ -271,6 +272,22 @@ describe('SET_SVG_CACHE_ENTRY reducer', () => {
         expect(s.svgCache.has('s:p4:800:600')).toBe(false);
         expect(s.svgCache.has('s:p5:800:600')).toBe(true);
         expect(s.svgCache.has(`s:p${SVG_CACHE_CAP + 4}:800:600`)).toBe(true);
+    });
+
+    test('large plots are evicted by size, the oldest first and the newest never', () => {
+        const photo = 'x'.repeat(SVG_CACHE_MAX_CHARS * 0.4);
+        const add = (s: ViewerState, id: string, svgText: string) => reduce(s, {
+            type: 'SET_SVG_CACHE_ENTRY',
+            cacheKey: `s:${id}:800:600`,
+            entry: entry(svgText, 1),
+        });
+        let s = initial_state();
+        for (const id of ['p1', 'p2', 'p3']) s = add(s, id, photo);
+        expect([...s.svgCache.keys()]).toEqual(['s:p2:800:600', 's:p3:800:600']);
+        s = add(s, 'p4', 'x'.repeat(SVG_CACHE_MAX_CHARS + 1));
+        expect([...s.svgCache.keys()]).toEqual(['s:p4:800:600']);
+        s = add(s, 'p5', '<svg></svg>');
+        expect([...s.svgCache.keys()]).toEqual(['s:p5:800:600']);
     });
 
     test('re-inserting an existing cacheKey moves it to most-recent insertion slot', () => {
