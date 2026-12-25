@@ -787,11 +787,13 @@ local({
         message(paste0("Raven: ", msg))
     }
 
-    .raven_post <- function(path, body_str) {
+    # With wait = TRUE, waits for the answer (at most the 2 s timeout) and
+    # returns whether the extension took the request.
+    .raven_post <- function(path, body_str, wait = FALSE) {
         port <- as.integer(Sys.getenv("RAVEN_SESSION_PORT"))
         token <- Sys.getenv("RAVEN_SESSION_TOKEN")
         if (is.na(port) || port <= 0L || !nzchar(token)) {
-            return(invisible(NULL))
+            return(invisible(FALSE))
         }
         tryCatch({
             con <- socketConnection(host = "127.0.0.1", port = port,
@@ -811,9 +813,10 @@ local({
             writeBin(charToRaw(hdr), con)
             writeBin(body_bytes, con)
             flush(con)
-            invisible(NULL)
+            invisible(!wait || isTRUE(grepl(" 200 ", readLines(con, n = 1L, warn = FALSE), fixed = TRUE)))
         }, error = function(e) {
             .raven_log(paste0("session POST failed: ", conditionMessage(e)))
+            invisible(FALSE)
         })
     }
 
@@ -863,12 +866,24 @@ local({
         if (identical(names(dev), "unigd")) dev else NULL
     }
 
-    # httpgd's connection details for the current device, or NULL when it has
-    # no httpgd server (another kind of device, or a plain unigd::ugd()).
+    # The host, port and token of the current device's httpgd server, or NULL
+    # when it has none (another kind of device, or a plain unigd::ugd()).
     .raven_httpgd_details <- function() {
         dev <- .raven_unigd_device()
         if (is.null(dev)) return(NULL)
-        tryCatch(httpgd::hgd_details(dev), error = function(e) NULL)
+        tryCatch(httpgd::hgd_details(dev)[c("host", "port", "token")], error = function(e) NULL)
+    }
+
+    # Tells the extension which httpgd server has this session's plots.
+    .raven_post_session_ready <- function(session_id, details, wait = FALSE) {
+        .raven_post("/session-ready", paste0(
+            "{",
+            "\\"sessionId\\":", .raven_json_str(session_id), ",",
+            "\\"httpgdHost\\":", .raven_json_str(as.character(details$host)), ",",
+            "\\"httpgdPort\\":", as.integer(details$port), ",",
+            "\\"httpgdToken\\":", .raven_json_str(as.character(details$token)),
+            "}"
+        ), wait)
     }
 
     # 2. Start httpgd device, post session-ready, and register the
@@ -882,8 +897,13 @@ local({
             return(invisible(NULL))
         }
 
+        # The viewer's page has another origin than httpgd, so it can load
+        # plots only when httpgd sends CORS headers. httpgd 3 does so only on
+        # request; httpgd 2 always does. Every request needs the token either
+        # way. The option is for a device the user opens later with hgd().
+        if (is.null(getOption("httpgd.cors"))) options(httpgd.cors = TRUE)
         tryCatch({
-            httpgd::hgd(host = "127.0.0.1", port = 0, token = TRUE, silent = TRUE)
+            httpgd::hgd(host = "127.0.0.1", port = 0, cors = TRUE, token = TRUE, silent = TRUE)
         }, error = function(e) {
             .raven_log(paste0("could not start httpgd: ", conditionMessage(e)))
         })
@@ -899,14 +919,7 @@ local({
         if (!nzchar(.raven_session_id)) return(invisible(NULL))
 
         # 3. POST session-ready.
-        .raven_post("/session-ready", paste0(
-            "{",
-            "\\"sessionId\\":", .raven_json_str(.raven_session_id), ",",
-            "\\"httpgdHost\\":", .raven_json_str(as.character(.raven_details$host)), ",",
-            "\\"httpgdPort\\":", as.integer(.raven_details$port), ",",
-            "\\"httpgdToken\\":", .raven_json_str(as.character(.raven_details$token)),
-            "}"
-        ))
+        .raven_post_session_ready(.raven_session_id, .raven_details)
 
         # 4. addTaskCallback to push plot-available on state changes. It runs
         #    after every top-level command, so it must be cheap and must never
@@ -919,20 +932,33 @@ local({
         #      the garbage collector may already have freed.
         #    - It looks up unigd:: on every call. A saved function would point
         #      at unmapped native code once the user unloads the package.
+        #    A device opened later, as in dev.off() and then hgd(), has its own
+        #    server, and counts from 0 again. The extension hears of it with
+        #    the device's first plot. It must have handled that before the
+        #    plot-available, or it would ask the old server for the plot.
+        .raven_seen <- .raven_details
         .raven_state <- list(hsize = -1L, upid = -1L)
         addTaskCallback(function(...) {
             tryCatch({
                 dev <- .raven_unigd_device()
-                state <- if (!is.null(dev)) unigd::ugd_id(which = dev, state = TRUE)$state
+                details <- .raven_httpgd_details()
+                state <- if (!is.null(details)) unigd::ugd_id(which = dev, state = TRUE)$state
+                if (!is.null(details) && !identical(details, .raven_seen)) {
+                    .raven_seen <<- details
+                    .raven_state <<- list(hsize = -1L, upid = -1L)
+                }
                 hsize <- as.integer(state$hsize)
                 upid  <- as.integer(state$upid)
                 if (length(hsize) == 1L && length(upid) == 1L &&
                     !is.na(hsize) && !is.na(upid) &&
-                    (hsize != .raven_state$hsize || upid != .raven_state$upid) &&
-                    !is.null(.raven_httpgd_details())) {
+                    (hsize != .raven_state$hsize || upid != .raven_state$upid)) {
                     .raven_state$hsize <<- hsize
                     .raven_state$upid  <<- upid
-                    if (hsize > 0L) {
+                    if (hsize > 0L && !identical(details, .raven_details) &&
+                        .raven_post_session_ready(.raven_session_id, details, wait = TRUE)) {
+                        .raven_details <<- details
+                    }
+                    if (hsize > 0L && identical(details, .raven_details)) {
                         .raven_post("/plot-available", paste0(
                             "{",
                             "\\"sessionId\\":", .raven_json_str(.raven_session_id), ",",

@@ -7,7 +7,7 @@ import {
     isWebviewToExtensionMessage,
     SaveFormat,
 } from './messages';
-import { RSessionServer } from '../r-session-server';
+import { RSessionServer, SessionInfo } from '../r-session-server';
 import { download_to_buffer } from './http-download';
 import { csp_sources_for_external_base } from './csp';
 import { applyViewerTabIcon } from '../viewer-tab-icon';
@@ -95,6 +95,10 @@ export interface PlotViewerPanelOptions {
  *     stays where the user put it.
  *   - User-closed panels invoke `onDisposed`; the next plot from the same
  *     session creates a fresh panel via `PlotServices`.
+ *   - A session can move to another httpgd device: `dev.off()` and then
+ *     `hgd()`, or an R restarted in the same terminal. It has its own port
+ *     and token, and numbers its plots from 0 again. Its first plot reloads
+ *     the panel's page, which drops everything kept from the old device.
  *
  * Theme toggle wiring: the toolbar's "Apply VS Code theme" button posts
  * `set-theme-applied` on click; the host writes the choice to
@@ -128,11 +132,16 @@ export class PlotViewerPanel {
     }
 
     private panel: vscode.WebviewPanel | null = null;
-    /** httpgd base URL after `vscode.env.asExternalUri` mapping. Computed
-     *  once when the panel is created so the CSP and the URLs sent to the
-     *  webview stay consistent. Equal to the loopback URL on local hosts. */
-    private external_base_url: string | null = null;
+    /** The httpgd device the panel's page was built for. The server makes a
+     *  new `SessionInfo` for each device. */
+    private session: SessionInfo | null = null;
+    /** `session`'s base URL after `vscode.env.asExternalUri` mapping. Computed
+     *  once per page so the CSP and the URLs sent to the webview stay
+     *  consistent. Equal to the loopback URL on local hosts. */
+    private external_base_url = '';
     private ensure_panel_in_flight: Promise<void> | null = null;
+    /** Set when the panel is closed. `PlotServices` makes a new object then. */
+    private closed = false;
 
     constructor(
         private readonly context: vscode.ExtensionContext,
@@ -166,32 +175,55 @@ export class PlotViewerPanel {
     }
 
     dispose(): void {
+        this.closed = true;
         this.panel?.dispose();
         this.panel = null;
     }
 
-    private async ensure_panel(): Promise<void> {
-        if (this.panel) return;
-        if (this.ensure_panel_in_flight) return this.ensure_panel_in_flight;
-        this.ensure_panel_in_flight = this.create_panel().finally(() => {
+    /** Make sure the panel exists and its page is for the session's current device. */
+    private ensure_panel(): Promise<void> {
+        this.ensure_panel_in_flight ??= this.load_current_device().finally(() => {
             this.ensure_panel_in_flight = null;
         });
         return this.ensure_panel_in_flight;
     }
 
-    private async create_panel(): Promise<void> {
-        // Compute the externally-reachable httpgd base URL once and reuse it
-        // for both the CSP allow-list and every URL we post to the webview,
-        // so they cannot drift. On a local host this is the loopback URL
-        // unchanged; on a remote host (SSH, WSL, Codespaces) it's the
-        // tunnel origin assigned by VS Code.
-        const session = this.server.getSession(this.sessionId);
-        if (session && this.external_base_url === null) {
-            const mapped = await vscode.env.asExternalUri(vscode.Uri.parse(session.httpgdBaseUrl));
+    private async load_current_device(): Promise<void> {
+        for (;;) {
+            // Mapping the address below can take a while on a remote host, so
+            // this is checked again after it: the session may have moved on.
+            const session = this.server.getSession(this.sessionId) ?? null;
+            if (this.closed || (this.panel && session === this.session)) return;
+            // Compute the externally-reachable httpgd base URL once and reuse it
+            // for both the CSP allow-list and every URL we post to the webview,
+            // so they cannot drift. On a local host this is the loopback URL
+            // unchanged; on a remote host (SSH, WSL, Codespaces) it's the
+            // tunnel origin assigned by VS Code.
+            const mapped = session
+                ? await vscode.env.asExternalUri(vscode.Uri.parse(session.httpgdBaseUrl))
+                : null;
+            if (this.closed) return;
+            this.session = session;
             // Strip a trailing slash that vscode.Uri may add, so that
             // `${base}/plot` keeps the same shape as before.
-            this.external_base_url = mapped.toString(true).replace(/\/$/, '');
+            this.external_base_url = mapped?.toString(true).replace(/\/$/, '') ?? '';
+            this.panel ??= this.create_panel();
+            // Invariant: do NOT post state-update from here. The webview's
+            // message listener isn't installed until onMount runs in the
+            // Svelte App, which is after the bundle loads. The webview-ready
+            // round-trip is the single bottleneck that guarantees the
+            // listener is live before any state arrives.
+            this.panel.webview.html = build_html(
+                this.panel.webview,
+                this.context.extensionUri,
+                crypto.randomBytes(16).toString('base64'),
+                this.external_base_url,
+                PlotViewerPanel.readThemePreference(this.context),
+            );
         }
+    }
+
+    private create_panel(): vscode.WebviewPanel {
         const config = vscode.workspace.getConfiguration('raven.plot');
         const column_setting = config.get<ViewerColumn>('viewerColumn', 'beside');
         const title = this.panelIndex === 1
@@ -210,47 +242,32 @@ export class PlotViewerPanel {
             },
         );
         applyViewerTabIcon(panel, 'graph');
-        const nonce = crypto.randomBytes(16).toString('base64');
-        const initialThemeApplied = PlotViewerPanel.readThemePreference(this.context);
-        panel.webview.html = build_html(
-            panel.webview,
-            this.context.extensionUri,
-            nonce,
-            this.external_base_url ?? '',
-            initialThemeApplied,
-        );
-        // Invariant: do NOT post state-update from inside create_panel.
-        // The webview's message listener isn't installed until onMount
-        // runs in the Svelte App, which is after the bundle loads. The
-        // webview-ready round-trip is the single bottleneck that
-        // guarantees the listener is live before any state arrives.
         panel.webview.onDidReceiveMessage((msg) => this.on_webview_message(msg));
         panel.onDidDispose(() => {
+            this.closed = true;
             this.panel = null;
             this.options.onDisposed();
         });
-        this.panel = panel;
+        return panel;
     }
 
     private post_state_update(): void {
         if (!this.panel) return;
-        const session = this.server.getSession(this.sessionId);
-        // The mapped URL is computed once at panel creation. The CSP in the
-        // webview HTML was generated against the same value, so the webview
-        // can always fetch/connect to whatever we post here.
-        const externalBaseUrl = this.external_base_url ?? session?.httpgdBaseUrl ?? '';
+        // The device the page was built for, whose address its CSP allows.
+        // A newer one gets here with its first plot.
+        const session = this.session;
         this.post(this.panel, {
             type: 'state-update',
             payload: {
                 activeSession: session
                     ? {
                           sessionId: session.sessionId,
-                          httpgdBaseUrl: externalBaseUrl,
+                          httpgdBaseUrl: this.external_base_url,
                           httpgdToken: session.httpgdToken,
                           upid: session.lastUpid,
                       }
                     : null,
-                sessionEnded: session?.ended ?? false,
+                sessionEnded: this.server.getSession(this.sessionId)?.ended ?? false,
                 themeApplied: PlotViewerPanel.readThemePreference(this.context),
             },
         });
@@ -312,7 +329,7 @@ export class PlotViewerPanel {
     }
 
     private async handle_save(plot_id: string, format: SaveFormat): Promise<void> {
-        const session = this.server.getSession(this.sessionId);
+        const session = this.session;
         if (!session) return;
         // Pass only the filter matching the chosen format. macOS NSSavePanel
         // enforces the active filter's extension, and the dialog selects the
@@ -347,16 +364,15 @@ export class PlotViewerPanel {
     }
 
     private async handle_open_externally(plot_id: string): Promise<void> {
-        const session = this.server.getSession(this.sessionId);
+        const session = this.session;
         if (!session) return;
-        // Use the externally-reachable URL computed at panel creation so the
-        // user's local browser opens the forwarded port on remote hosts
-        // (SSH, WSL, Codespaces) instead of an unreachable loopback.
-        const externalBase = this.external_base_url ?? session.httpgdBaseUrl;
+        // Use the externally-reachable URL so the user's local browser opens
+        // the forwarded port on remote hosts (SSH, WSL, Codespaces) instead
+        // of an unreachable loopback.
         const cacheBuster = session.lastUpid > 0
             ? `&c=${session.lastUpid}`
             : '';
-        const url = `${externalBase}/plot?id=${encodeURIComponent(plot_id)}` +
+        const url = `${this.external_base_url}/plot?id=${encodeURIComponent(plot_id)}` +
             `&renderer=svg&token=${encodeURIComponent(session.httpgdToken)}${cacheBuster}`;
         await vscode.env.openExternal(vscode.Uri.parse(url));
     }

@@ -48,7 +48,9 @@ const HAS_R = await r_available();
 
 type CapturedRequest = { headers: string; body: string };
 
-async function start_capture_server(): Promise<{
+async function start_capture_server(
+    status: (r: CapturedRequest) => string = () => '200 OK',
+): Promise<{
     port: number;
     requests: CapturedRequest[];
     waitForRequest: (
@@ -84,7 +86,7 @@ async function start_capture_server(): Promise<{
                     waiters.splice(i, 1);
                 }
             }
-            socket.end('HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n');
+            socket.end(`HTTP/1.0 ${status(req)}\r\nContent-Length: 0\r\n\r\n`);
         });
         socket.on('error', () => {});
         socket.on('close', () => sockets.delete(socket));
@@ -185,19 +187,24 @@ describe('R bootstrap end-to-end (real R subprocess)', () => {
     );
 });
 
-type Session = { exit: number | null; output: string; posts: string[] };
+type Session = { exit: number | null; output: string; posts: string[]; servers: string[] };
 
 /**
  * Runs `lines` as top-level commands of an interactive R that loads the
  * generated profile. `posts` lists the bridge's POSTs in order:
- * `session-ready`, or `hsize/upid` for a plot-available. `exit` is null when
- * R crashed or hung; its crash menu waits for input, so R is killed.
+ * `session-ready`, or `hsize/upid` for a plot-available. `servers` lists the
+ * port and token of each session-ready. `exit` is null when R crashed or hung;
+ * its crash menu waits for input, so R is killed.
  */
 async function run_session(
     lines: string[],
-    { user_profile = '', env = {} }: { user_profile?: string; env?: Record<string, string> } = {},
+    { user_profile = '', env = {}, status }: {
+        user_profile?: string;
+        env?: Record<string, string>;
+        status?: (r: CapturedRequest) => string;
+    } = {},
 ): Promise<Session> {
-    const cap = await start_capture_server();
+    const cap = await start_capture_server(status);
     const tmp = mkdtempSync(join(tmpdir(), 'raven-plot-hook-'));
     const user_profile_path = join(tmp, 'user-profile.R');
     writeFileSync(user_profile_path, user_profile);
@@ -246,7 +253,11 @@ async function run_session(
         const body = JSON.parse(r.body) as { hsize: number; upid: number };
         return `${body.hsize}/${body.upid}`;
     });
-    return { exit: killed ? null : code, output, posts };
+    const servers = cap.requests.filter(r => r.headers.startsWith('POST /session-ready')).map(r => {
+        const body = JSON.parse(r.body) as { httpgdPort: number; httpgdToken: string };
+        return `${body.httpgdPort} ${body.httpgdToken}`;
+    });
+    return { exit: killed ? null : code, output, posts, servers };
 }
 
 const pages = (posts: string[]) => posts.map(p => p.split('/')[0]);
@@ -287,12 +298,40 @@ describe('plot hook with another graphics device open (real httpgd)', () => {
                 'plot(2)',
                 'invisible(dev.off())',
                 'httpgd::hgd(silent = TRUE)',
+                'x <- 2',
                 'plot(3)',
                 'plot(4)',
+                // In one command, and back at the page and update counts of before.
+                '{ dev.off(); httpgd::hgd(silent = TRUE); plot(5); plot(6) }',
+                'd <- httpgd::hgd_details(); cat("LAST", d$port, d$token, "\\n")',
             ]);
             expect(s.output).not.toContain('Raven:');
             expect(s.exit).toBe(0);
-            expect(pages(s.posts)).toEqual(['session-ready', '1', '1', '2']);
+            expect(pages(s.posts)).toEqual([
+                'session-ready', '1', 'session-ready', '1', '2', 'session-ready', '2',
+            ]);
+            expect(new Set(s.servers).size).toBe(3);
+            expect(s.output).toContain(`LAST ${s.servers[2]} \n`);
+        },
+        25_000,
+    );
+
+    test.skipIf(!HAS_R_HTTPGD)(
+        'the viewer may load plots, from the first device and from a reopened one',
+        async () => {
+            // The viewer's page has another origin than httpgd. httpgd 3 sends
+            // no CORS headers unless asked, and the page then can't load plots.
+            const check = 'local({ d <- httpgd::hgd_details(); con <- socketConnection("127.0.0.1", d$port, blocking = TRUE, open = "r+", timeout = 5); '
+                + 'cat("GET /plots?token=", d$token, " HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nOrigin: http://viewer\\r\\nConnection: close\\r\\n\\r\\n", sep = "", file = con); '
+                + 'cat("CORS", any(grepl("^access-control-allow-origin: [*]", readLines(con, 8), ignore.case = TRUE)), "\\n"); close(con) })';
+            const s = await run_session([
+                check,
+                'invisible(dev.off())',
+                'httpgd::hgd(silent = TRUE)',
+                check,
+            ]);
+            expect(s.exit).toBe(0);
+            expect(s.output.match(/CORS (TRUE|FALSE)/g)).toEqual(['CORS TRUE', 'CORS TRUE']);
         },
         25_000,
     );
@@ -334,7 +373,11 @@ ugd_id <- function(index = 0, limit = 1, which = grDevices::dev.cur(), state = F
 }
 `);
     const httpgd = pkg('httpgd', '2.0.2', 'Imports: unigd\n', 'import(unigd)\nexport(hgd, hgd_details, hgd_url)\n', `
-hgd <- function(...) {
+hgd <- function(..., cors = getOption("httpgd.cors", FALSE)) {
+    s <- asNamespace("unigd")$state
+    s$hsize <- s$upid <- 0L
+    s$port <- if (is.null(s$port)) 9L else s$port + 1L
+    s$cors <- cors
     grDevices::pdf(NULL)
     d <- .Devices
     d[[grDevices::dev.cur()]] <- "unigd"
@@ -346,7 +389,7 @@ hgd_details <- function(which = grDevices::dev.cur()) {
         cat("STUB CRASH\\n")
         quit("no", status = 70, runLast = FALSE)
     }
-    list(host = "127.0.0.1", port = 9L, token = "tok")
+    list(host = "127.0.0.1", port = asNamespace("unigd")$state$port, token = "tok")
 }
 hgd_url <- function(endpoint = "live", which = grDevices::dev.cur()) {
     d <- hgd_details(which)
@@ -397,6 +440,61 @@ describe('plot hook with stub httpgd and unigd (any R)', () => {
             expect(s.output).not.toContain('Raven:');
             expect(s.exit).toBe(0);
             expect(s.posts).toEqual(['session-ready', '1/1', '1/2', '2/3']);
+        },
+        40_000,
+    );
+
+    test.skipIf(!HAS_R)(
+        'announces a reopened device with its first plot, and again only if that failed',
+        async () => {
+            const lib = await install_stubs('export(ugd_id)\n');
+            let refused = 0;
+            const s = await run_session(
+                [
+                    'draw <- unigd:::draw',
+                    'cors <- function() cat("CORS", unigd:::state$cors, "\\n")',
+                    'cors()',
+                    'draw(TRUE)',
+                    'invisible(dev.off())',
+                    'httpgd::hgd()',
+                    'cors()',
+                    'x <- 1',
+                    'draw(TRUE)', // same counts as the first device
+                    'draw(FALSE)',
+                    '{ dev.off(); httpgd::hgd(); draw(TRUE) }', // refused
+                    'x <- 2',
+                    'draw(FALSE)',
+                    'cat("END", "OK\\n")',
+                ],
+                {
+                    env: { R_LIBS: lib },
+                    status: r => r.body.includes('"httpgdPort":11,') && refused++ === 0
+                        ? '400 Bad Request' : '200 OK',
+                },
+            );
+            expect(s.output).toContain('END OK');
+            expect(s.output).not.toContain('Raven:');
+            expect(s.exit).toBe(0);
+            expect(s.output.match(/CORS (TRUE|FALSE)/g)).toEqual(['CORS TRUE', 'CORS TRUE']);
+            expect(s.posts).toEqual([
+                'session-ready', '1/1',
+                'session-ready', '1/1', '1/2',
+                'session-ready', 'session-ready', '1/2',
+            ]);
+            expect(s.servers).toEqual(['9 tok', '10 tok', '11 tok', '11 tok']);
+        },
+        40_000,
+    );
+
+    test.skipIf(!HAS_R)(
+        "keeps the user's httpgd.cors for devices they open",
+        async () => {
+            const lib = await install_stubs('export(ugd_id)\n');
+            const s = await run_session(
+                ['x <- unigd:::state$cors', 'httpgd::hgd()', 'cat("CORS", x, unigd:::state$cors, "\\n")'],
+                { user_profile: 'options(httpgd.cors = FALSE)\n', env: { R_LIBS: lib } },
+            );
+            expect(s.output).toContain('CORS TRUE FALSE');
         },
         40_000,
     );
