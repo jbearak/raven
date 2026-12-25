@@ -1780,6 +1780,17 @@ the seam.
   sidecar installed by `raven packages update`, then an exe-relative sidecar
   (e.g. one placed next to the binary by hand). Installs normally have only the
   user-data candidate, since `names.db` is not bundled with the binary.
+- **`fetch` on a bad network:** each r-universe host is a `RuniverseHost`
+  (`cli/packages/runiverse_host.rs`) shared by all of a fetch's requests. It
+  owns the stall limit, the retries, and the decision to give up on a host; the
+  module doc has the rules and the time bounds. A host that has answered is
+  dropped only when two full sets of parallel requests fail in a row, and only
+  for that round of dependencies: a few packages it can't serve can fill every
+  worker, or be all that is left at the end of a round, while the host is fine
+  for the rest. HTTP errors are read from the status that `--write-out`
+  prints, never from curl's exit code, which differs between versions. Any new
+  curl option must exist in the oldest curl Raven may meet, since each
+  distribution ships its own and Raven doesn't check the version.
 
 ### The `PackageMetadataProvider` seam
 

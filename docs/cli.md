@@ -891,7 +891,7 @@ If a [cyclic source graph](cross-file.md#traversal-budgets-in-large-workspaces) 
 #### Fetch options
 
 - `--missing-only`: skip already-installed packages. Without R it fetches everything.
-- `--fail-on-missing`: exit non-zero if any used package resolved nowhere (after writing the file). By default, unresolvable packages produce warnings and a success exit.
+- `--fail-on-missing`: exit non-zero if any used package resolved nowhere or couldn't be downloaded (after writing the file). By default, both produce warnings and a success exit.
 - `--output PATH`: where to write or merge (default: `.raven/packages.json` at the workspace root).
 - `--workspace DIR`: workspace root to scan for usage and config (default: current directory).
 - `--base-urls URL[,URL]`: override the ordered r-universe host list (for testing); each URL must include the scheme. Default: `https://cran.r-universe.dev,https://bioc.r-universe.dev`.
@@ -909,11 +909,12 @@ A corrupt or unsupported-schema existing file is reported as an error and the co
 
 - An **inform** line names the packages about to be downloaded.
 - Per-package **warnings** name packages that resolve nowhere on r-universe (GitHub-only, internal, not yet indexed, or typos like `library(dpylr)`).
+- A final **download warning** lists the packages that a network or server failure left out of the file, with the first reason. Raven may report their functions as undefined. Run `raven packages fetch` again to add them: it asks only for what the file doesn't cover.
 - A **renv.lock version-skew warning** appears when the fetched record's version differs from the version `renv.lock` pins. r-universe serves only the latest version, so `fetch` cannot get the exact pinned one. The warning names both versions and points at `freeze` or `--missing-only` for a version-exact capture. Export names are usually stable across versions, so this is a heads-up, never an error, and never gated by `--fail-on-missing`.
 
 #### `--fail-on-missing`
 
-By default, packages that resolve nowhere produce warnings and a success exit. With `--fail-on-missing`, any resolved-nowhere package makes the command exit non-zero **after** writing the file, so partial results are still available. A way to suppress expected-missing private or internal packages is planned; for now they are warned about on every run.
+By default, packages that resolve nowhere, or that a network failure left out, produce warnings and a success exit. In CI, add `--fail-on-missing` if an incomplete file should stop the job. With it, any such package makes the command exit non-zero **after** writing the file, so partial results are still available. A way to suppress expected-missing private or internal packages is planned; for now they are warned about on every run.
 
 #### Gitignore guidance
 
@@ -921,7 +922,13 @@ The fetched file is a temporary CI file, regenerated each run from the latest r-
 
 #### Network and atomicity
 
-`fetch` downloads with curl, a few packages at a time, trying CRAN then Bioconductor for each package. It writes atomically (to a temporary file, then renames), so a failure mid-fetch cannot hand a half-written file to `raven check`. If every download fails at the transport level (network down, curl missing), the command reports the failure and writes nothing; any existing file is left intact. A partial failure writes what it got and warns about the rest.
+`fetch` downloads with curl, a few packages at a time, trying CRAN then Bioconductor for each package. It writes atomically (to a temporary file, then renames), so a failure mid-fetch cannot hand a half-written file to `raven check`. If every download fails at the transport level (network down, curl missing), the command reports the failure and writes nothing; any existing file is left intact. A partial failure writes what it got and names the rest.
+
+On an unreliable network, `fetch` retries before it leaves a package out:
+
+- **Retried.** A dropped connection, a timeout, or HTTP 408, 429, or 5xx is asked again after 1 second, then after 3 more. A longer `Retry-After` in seconds is honored up to one minute; if the server asks for more, the package counts as failed. Nothing is retried once the command has run for ten minutes.
+- **Stalled.** A request that receives nothing for 30 seconds is stopped. It is asked again once, and only if that host has answered something before.
+- **Host down.** A host that never answers is skipped after about 30 seconds, however many packages you use. One that stops answering partway is skipped once 16 packages in a row have failed, and tried again when `fetch` moves on to the dependencies it has found.
 
 #### Scope limits
 

@@ -468,6 +468,7 @@ jobs:
           'cli::packages::tests::windows_output'
           'cli::packages::tests::run_curl_sends_one_literal_url'
           'cli::packages::tests::curl_failure_'
+          'cli::packages::runiverse_host::'
 
       - name: Console end-to-end tests (ConPTY)
         run: cargo test -p raven --features test-support --test console_windows -- --nocapture
