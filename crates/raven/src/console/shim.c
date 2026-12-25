@@ -66,9 +66,14 @@ typedef struct RavenRApi {
 
 static RavenRApi api;
 static int api_ready = 0;
+/* What R_PolledEvents is before anything sets it: a function of R's own that
+ * does nothing. */
+static void (*no_polled_events)(void) = NULL;
 
+/* Called before R starts, so before a profile can load a package that polls. */
 void raven_shim_init(const RavenRApi *table) {
     api = *table;
+    if (api.R_PolledEvents) no_polled_events = *api.R_PolledEvents;
     api_ready = 1;
 }
 
@@ -254,16 +259,23 @@ int raven_read_console(const char *prompt, unsigned char *buf, int len, int hist
 /* ---- event pump --------------------------------------------------------- */
 
 static void toplevel_pump(void *data) {
-    (void)data;
+    int *ran = (int *)data;
     /* Windows: graphics windows, Tcl/Tk, a pending interrupt. */
-    if (api.R_ProcessEvents) api.R_ProcessEvents();
-    if (api.R_PolledEvents && *api.R_PolledEvents) (*api.R_PolledEvents)();
+    if (api.R_ProcessEvents) {
+        *ran = 1;
+        api.R_ProcessEvents();
+    }
+    if (api.R_PolledEvents && *api.R_PolledEvents && *api.R_PolledEvents != no_polled_events) {
+        *ran = 1;
+        (*api.R_PolledEvents)();
+    }
     if (!api.R_checkActivity || !api.R_runHandlers || !api.R_InputHandlers) return;
     /* Drain ready file-descriptor handlers (later, httpuv, the help server),
      * but bounded so a busy handler cannot starve the editor. */
     for (int i = 0; i < 16; i++) {
         void *mask = api.R_checkActivity(0, 1);
         if (!mask) break;
+        *ran = 1;
         api.R_runHandlers(*api.R_InputHandlers, mask);
     }
 }
@@ -271,10 +283,13 @@ static void toplevel_pump(void *data) {
 /*
  * Service R's event loop once without blocking: polled events (Tcl/Tk,
  * graphics devices) and ready input handlers (Unix), or R_ProcessEvents
- * (Windows). Returns 1, or 0 when an event
- * handler errored or was interrupted (R has already reported it).
+ * (Windows). Errors and interrupts in a handler end here (R has already
+ * reported them). Returns 0 when certainly no R code ran: nothing was ready
+ * and nothing polls. Windows R doesn't say what it did, so there it is 1.
  */
 int raven_pump_events(void) {
     if (!api_ready) return 0;
-    return api.R_ToplevelExec(toplevel_pump, NULL);
+    int ran = 0;
+    api.R_ToplevelExec(toplevel_pump, &ran);
+    return ran;
 }

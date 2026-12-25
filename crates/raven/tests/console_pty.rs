@@ -1162,6 +1162,133 @@ fn selected_completion_prefix_is_not_green() {
     );
 }
 
+/// Completion inside a call answers as R's own completer does, over
+/// user-redefined generics, S4, masks and hostile packages, without listing
+/// every attached package once per method. The fixture has the cases; it also
+/// fails on a version of R whose completer the fast way no longer fits.
+#[test]
+fn argument_completion_matches_r() {
+    if !r_available() {
+        return;
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new("R")
+        .args(["--vanilla", "--no-echo", "-f"])
+        .arg(root.join("tests/fixtures/console/argument_completion.R"))
+        .arg("--args")
+        .arg(root.join("src/console/helpers.R"))
+        .output()
+        .expect("run R");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("differences: 0"), "{text}\n{stderr}");
+    let listed: Vec<u32> = text
+        .lines()
+        .find_map(|l| l.strip_prefix("listed: "))
+        .expect("a count")
+        .split_whitespace()
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    let [calls, frames] = listed[..] else {
+        panic!("{text}")
+    };
+    // methods() and the names completed in the same call list each once.
+    assert!(calls <= 3 * frames, "{calls} listings of {frames} frames");
+}
+
+/// Keys typed while the completion menu is open reuse the argument names
+/// looked up for the first. Counts calls to `args()`, which R's completer
+/// makes once per function whose arguments it looks up.
+#[test]
+fn argument_names_are_kept_while_the_menu_is_open() {
+    if !r_available() {
+        return;
+    }
+    let mut c = Console::spawn(&[]);
+    c.expect("> ");
+    c.line(
+        "looked <- 0; counted <- args; body(counted) <- bquote({ \
+         assign('looked', get('looked', envir = globalenv()) + 1, envir = globalenv()); .(body(args)) }); \
+         unlockBinding('args', baseenv()); assign('args', counted, envir = baseenv())",
+    );
+    c.send("print(");
+    c.send("\t");
+    c.expect("digits");
+    // Leave the menu, then the line.
+    c.send("\x1b");
+    c.send("\x03");
+    c.line("first <- looked; cat('looked', 'up', first, '\\n')");
+    let text = c.expect("looked up ");
+    assert!(!text.contains("looked up 0 "), "{text}");
+    c.send("print(");
+    c.send("\t");
+    c.expect("digits");
+    for key in ["d", "i", "g"] {
+        c.send(key);
+        c.expect("digits");
+    }
+    c.send("\x1b");
+    c.send("\x03");
+    c.line("cat('kept', (looked - first) < 1.5 * first, looked, '\\n')");
+    let text = c.expect("kept ");
+    assert!(text.contains("kept TRUE"), "{text}");
+}
+
+/// R code that runs while the completion menu is open (here a timer) can
+/// change any function, so the next key looks arguments up again.
+#[test]
+fn argument_names_follow_code_run_while_the_menu_is_open() {
+    if !r_available() {
+        return;
+    }
+    // `later` wakes R's input handlers, Tcl its polled events. Tcl comes with
+    // R, but starting it can show an icon in the macOS Dock.
+    let timer = if later_available() {
+        "later::later(change, 3)"
+    } else if tcltk_available() {
+        "invisible(tcltk::tcl('after', 3000L, change))"
+    } else {
+        return;
+    };
+    let done = std::env::temp_dir().join(format!("raven-console-changed-{}", std::process::id()));
+    let _ = std::fs::remove_file(&done);
+    let mut c = Console::spawn(&[]);
+    c.expect("> ");
+    // Completion loads `tools` the first time, and a newly loaded namespace
+    // alone would make it look arguments up again.
+    c.line(&format!(
+        "invisible(loadNamespace('tools')); f <- function(red, green) 1; change <- function(...) {{ \
+         f <<- function(red, green, gold) 1; file.create('{}') }}; {timer}",
+        done.display()
+    ));
+    c.send("f(");
+    c.send("\t");
+    c.expect("green");
+    let deadline = Instant::now() + TIMEOUT;
+    while !done.exists() {
+        c.pump();
+        assert!(Instant::now() < deadline, "the timer never fired");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_file(&done);
+    c.send("g");
+    c.expect("gold");
+}
+
+fn tcltk_available() -> bool {
+    let ok = Command::new("Rscript")
+        .args([
+            "-e",
+            "quit(status = !requireNamespace('tcltk', quietly = TRUE))",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("skipping: R was built without Tcl/Tk");
+    }
+    ok
+}
+
 #[test]
 fn history_search_prompt_is_in_the_text_color() {
     if !r_available() {

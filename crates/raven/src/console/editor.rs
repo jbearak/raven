@@ -4,7 +4,7 @@
 //! is idle. The validator and completer call into R, always through `shim.c`.
 
 use std::borrow::Cow;
-use std::ffi::CString;
+use std::ffi::{CString, c_int};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -467,12 +467,14 @@ impl Completer for RCompleter {
         let Ok(arg) = CString::new(head) else {
             return CompletionResult::fresh(Vec::<Suggestion>::new());
         };
-        let args = [arg.as_ptr()];
+        // `env$complete(line, same)` in helpers.R.
+        let same = if super::take_r_ran() { c"" } else { c"same" };
+        let args = [arg.as_ptr(), same.as_ptr()];
         let mut out: Sexp = std::ptr::null_mut();
         // SAFETY: R thread, R idle; the shim guards jumps. Ctrl-C is live
         // during the call so a slow completion can be cancelled.
         let status = super::term::with_interrupt_key(|| unsafe {
-            libr::raven_call(self.fun, 1, args.as_ptr(), &mut out)
+            libr::raven_call(self.fun, args.len() as c_int, args.as_ptr(), &mut out)
         });
         if status != 0 || out.is_null() {
             return CompletionResult::fresh(Vec::<Suggestion>::new());
