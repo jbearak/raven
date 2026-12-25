@@ -3302,6 +3302,28 @@ pub fn compute_artifacts(uri: &Url, tree: &Tree, content: &str) -> ScopeArtifact
     compute_artifacts_with_metadata(uri, tree, content, None)
 }
 
+/// Whether `artifacts`, computed with `metadata`, name the same definitions
+/// and R6 classes that [`compute_artifacts`] gives for the same file.
+///
+/// Metadata adds four kinds of event to the timeline: declared names, forward
+/// directives, source batches, and selective imports. Nothing else in it
+/// reaches the definitions or classes. The declared names are read from
+/// `metadata`, since they come from the file's text alone. The others are read
+/// from `artifacts`: an index entry's sources can be replaced after its
+/// artifacts were computed.
+pub(crate) fn definitions_come_from_syntax(
+    artifacts: &ScopeArtifacts,
+    metadata: &super::types::CrossFileMetadata,
+) -> bool {
+    metadata.declared_variables.is_empty()
+        && metadata.declared_functions.is_empty()
+        && !artifacts.timeline.iter().any(|event| match event {
+            ScopeEvent::Source { source, .. } => source.is_directive,
+            ScopeEvent::SourceBatch { .. } | ScopeEvent::SelectiveImport { .. } => true,
+            _ => false,
+        })
+}
+
 /// True when `node` is a `load_all(...)` call — bare, or qualified as
 /// `devtools::load_all` / `pkgload::load_all`. `devtools::load_all()`
 /// re-exports `pkgload::load_all()`; both load the package under development
@@ -3379,6 +3401,8 @@ pub fn compute_artifacts_with_metadata(
     let mut artifacts = ScopeArtifacts::default();
     let root = tree.root_node();
     let line_index = LineIndex::new(content);
+    #[cfg(any(test, feature = "test-support"))]
+    crate::test_utils::artifact_computations::record(uri);
 
     // Collect definitions from AST, then reuse the same lazy whole-tree binding
     // cache for source, removal, exists, and package detection below.

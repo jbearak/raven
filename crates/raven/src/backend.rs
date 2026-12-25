@@ -4522,6 +4522,12 @@ async fn prepare_workspace_scan(
     let retained_uris: std::collections::HashSet<_> = retained_entries.keys().cloned().collect();
     let mut scanned_uris: std::collections::HashSet<_> = scanned_entries.keys().cloned().collect();
     let mut complete_entries = retained_entries;
+    // A scanned entry's artifacts come from its own metadata, so the
+    // derivations below may keep them. The scan replaces what it read again;
+    // an entry it did not read can hold metadata that replaced the metadata
+    // its artifacts were computed from (`replace_complete_metadata`).
+    complete_entries.retain(|uri, _| !scanned_entries.contains_key(uri));
+    crate::state::compute_entry_artifacts(complete_entries.iter_mut().collect());
     complete_entries.extend(scanned_entries);
     let mut graph_entries = complete_entries.clone();
     for (uri, artifact) in retained_artifacts {
@@ -4540,7 +4546,7 @@ async fn prepare_workspace_scan(
     }
     let (workspace_name, package_workspace_root, library_paths) = basis.system_file_inputs();
     let context = WorkspaceGraphDerivationContext {
-        reuse_unchanged_artifacts: false,
+        reuse_unchanged_artifacts: true,
         workspace_root: inputs.basis.workspace_folders.first().cloned(),
         max_depth: inputs.basis.max_chain_depth,
         exclusions: inputs.exclusions.clone(),
@@ -4707,6 +4713,10 @@ async fn apply_workspace_scan_if_current(
         .ok()?
         .workspace_scan
 }
+
+#[cfg(test)]
+#[path = "backend_scan_artifacts_tests.rs"]
+mod scan_artifacts_tests;
 
 /// Attempts (disk scan + derivation + commit CAS) per scan intent before the
 /// driver gives up. Each attempt is a full re-scan, so the ceiling bounds the
@@ -7465,6 +7475,9 @@ struct PackageSeedProjectionCapture {
     package_state: crate::package_state::PackageState,
     indexed_r_files:
         std::collections::BTreeMap<std::path::PathBuf, crate::package_state::RFileInput>,
+    /// The index entries `indexed_r_files` came from, whose analysis the
+    /// derivation can use instead of repeating it.
+    index_entries: HashMap<Url, crate::workspace_index::IndexEntry>,
     open_events: Vec<crate::package_state::event::HandlerEvent>,
     rprofile_open: bool,
     open_records: std::collections::BTreeMap<Url, crate::open_document_store::OpenRecordToken>,
@@ -7578,6 +7591,16 @@ impl PrecomputedPackageSeed {
     {
         let (preamble_overrides, input_snapshot, package_mode, model_rprofile, projection_capture) = {
             let state = state_arc.read().await;
+            let indexed_r_files =
+                hydrate_package_r_files_from_state(&state, root, Default::default());
+            let index_entries = indexed_r_files
+                .keys()
+                .filter_map(|path| {
+                    let uri = Url::from_file_path(path).ok()?;
+                    let entry = state.workspace_index.get(&uri)?;
+                    Some((uri, entry))
+                })
+                .collect();
             (
                 snapshot_preamble_text_overrides(&state),
                 PackageSeedInputSnapshot::capture(&state, exclusions),
@@ -7587,11 +7610,8 @@ impl PrecomputedPackageSeed {
                     basis: state.capture_package_projection_basis(),
                     inputs: state.package_inputs.clone(),
                     package_state: state.package_state.clone(),
-                    indexed_r_files: hydrate_package_r_files_from_state(
-                        &state,
-                        root,
-                        Default::default(),
-                    ),
+                    indexed_r_files,
+                    index_entries,
                     open_events: snapshot_open_package_input_events(&state, root),
                     rprofile_open: authoritative_open_rprofile_uris(&state, root)
                         .next()
@@ -9383,6 +9403,7 @@ fn prepare_package_seed_projection(
         mut inputs,
         package_state,
         indexed_r_files,
+        index_entries,
         open_events,
         rprofile_open,
         open_records: _,
@@ -9416,10 +9437,11 @@ fn prepare_package_seed_projection(
     let preamble_scan = (inputs.package_mode != crate::cross_file::config::PackageMode::Disabled)
         .then_some(install.preamble_scan.clone());
     let _ = crate::package_state::event::apply_preamble_scan(&mut inputs, preamble_scan);
-    let derived = crate::package_state::derive_package_state(
+    let derived = crate::package_state::derive_package_state_with_index(
         &package_state,
         &inputs,
         &crate::package_state::PackageInputDelta::Initial,
+        &|uri| index_entries.get(uri).cloned(),
     );
     (basis, PreparedPackageProjection::new_seed(inputs, derived))
 }

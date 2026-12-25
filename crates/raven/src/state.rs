@@ -6909,10 +6909,11 @@ impl WorldState {
         delta: &crate::package_state::PackageInputDelta,
         routing_owner: PackageRoutingOwnerPolicy,
     ) -> Option<SystemFileRoutingOwnerIdentity> {
-        let new_package_state = crate::package_state::derive_package_state(
+        let new_package_state = crate::package_state::derive_package_state_with_index(
             &self.package_state,
             &self.package_inputs,
             delta,
+            &|uri| self.workspace_index.get(uri),
         );
         self.install_derived_package_state(new_package_state, routing_owner)
     }
@@ -13634,6 +13635,7 @@ pub(crate) fn derive_workspace_dependency_graph(
     // normally arrives with an expansion from the same candidate. Reuse it
     // when the effective path context is unchanged so one candidate observes
     // each directory only once.
+    let mut changed_entries = Vec::new();
     for (uri, entry) in entries.iter_mut() {
         let metadata = Arc::make_mut(&mut entry.metadata);
         let reused = batches.install_settled(false, uri, metadata)
@@ -13667,21 +13669,9 @@ pub(crate) fn derive_workspace_dependency_graph(
         {
             continue;
         }
-        let analysis = entry.contents.to_string();
-        entry.artifacts = Arc::new(if file_type_from_uri(uri) == FileType::R {
-            match entry.tree.as_ref() {
-                Some(tree) => crate::cross_file::scope::compute_artifacts_with_metadata(
-                    uri,
-                    tree,
-                    &analysis,
-                    Some(entry.metadata.as_ref()),
-                ),
-                None => crate::cross_file::scope::ScopeArtifacts::default(),
-            }
-        } else {
-            crate::cross_file::scope::ScopeArtifacts::default()
-        });
+        changed_entries.push((uri, entry));
     }
+    compute_entry_artifacts(changed_entries);
     for (uri, metadata) in &mut open_metadata {
         let metadata = Arc::make_mut(metadata);
         let reused = batches.install_settled(true, uri, metadata)
@@ -14330,21 +14320,36 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, SourceReadE
         .map_err(|_| SourceReadError::InvalidEncoding { offset: 0, byte: 0 })
 }
 
+/// An index entry for `doc`, with artifacts computed from the metadata its own
+/// text gives.
 fn processed_workspace_document(
     uri: Url,
     doc: Document,
     snapshot: crate::cross_file::file_cache::FileSnapshot,
 ) -> ProcessedFile {
-    // Pair `doc.tree` with the analysis text it was parsed from for both
-    // metadata extraction and artifact computation, so byte offsets align
-    // (#343). The scan excludes chunk documents but includes Stan; the shared
-    // document methods keep Stan inert and preserve its optional directive
-    // mask. The pairing must remain analysis-consistent if chunk scanning is
-    // ever added — feeding raw text against a masked tree can mis-slice.
-    let cross_file_meta = doc.cross_file_metadata();
-    let artifacts = std::sync::Arc::new(doc.cross_file_artifacts(&uri, &cross_file_meta));
+    let mut processed = parsed_workspace_document(uri, &doc, snapshot);
+    processed.entry.artifacts =
+        Arc::new(doc.cross_file_artifacts(&processed.uri, &processed.entry.metadata));
+    processed
+}
 
-    let cross_file_meta = Arc::new(cross_file_meta);
+/// An index entry for `doc` whose artifacts are still empty.
+///
+/// Artifacts depend on metadata that other files can change (an inherited
+/// working directory, source batches, import resolution), so a scan settles
+/// that first and then computes them once, with [`compute_entry_artifacts`].
+fn parsed_workspace_document(
+    uri: Url,
+    doc: &Document,
+    snapshot: crate::cross_file::file_cache::FileSnapshot,
+) -> ProcessedFile {
+    // Pair `doc.tree` with the analysis text it was parsed from, so byte
+    // offsets align (#343). The scan excludes chunk documents but includes
+    // Stan; the shared document methods keep Stan inert and preserve its
+    // optional directive mask. The pairing must remain analysis-consistent if
+    // chunk scanning is ever added — feeding raw text against a masked tree
+    // can mis-slice.
+    let cross_file_meta = Arc::new(doc.cross_file_metadata());
 
     let entry = crate::workspace_index::IndexEntry {
         contents: doc.contents.clone(),
@@ -14353,14 +14358,79 @@ fn processed_workspace_document(
         data_packages: doc.data_packages.clone(),
         snapshot,
         metadata: cross_file_meta,
-        artifacts,
+        artifacts: Default::default(),
         indexed_at_version: 0,
     };
 
     ProcessedFile { uri, entry }
 }
 
-/// Process a single file: read, parse, compute metadata and artifacts.
+/// Compute each entry's scope artifacts from its own metadata, tree, and text.
+///
+/// One entry's artifacts depend on nothing else and reading them needs no
+/// filesystem access, so the result is the same whatever order the entries run
+/// in. Two or more entries run on rayon's global pool, whose threads have the
+/// stack that deep syntax needs (`analysis_stack`). The caller waits for the
+/// pool, so it must hold no `WorldState` lock and no
+/// [`DirListingScope`](crate::cross_file::path_resolve::DirListingScope).
+///
+/// An entry without a tree, and one that isn't R, gets empty artifacts.
+pub(crate) fn compute_entry_artifacts(
+    mut entries: Vec<(&Url, &mut crate::workspace_index::IndexEntry)>,
+) {
+    use rayon::prelude::*;
+
+    let compute = |uri: &Url, entry: &mut crate::workspace_index::IndexEntry| {
+        entry.artifacts = Arc::new(match entry.tree.as_ref() {
+            Some(tree) if file_type_from_uri(uri) == FileType::R => {
+                crate::cross_file::scope::compute_artifacts_with_metadata(
+                    uri,
+                    tree,
+                    &text_parsed_into(tree, entry.contents.to_string()),
+                    Some(entry.metadata.as_ref()),
+                )
+            }
+            _ => crate::cross_file::scope::ScopeArtifacts::default(),
+        });
+    };
+    if entries.len() < 2 {
+        return entries
+            .iter_mut()
+            .for_each(|(uri, entry)| compute(uri, entry));
+    }
+    debug_assert!(
+        crate::cross_file::path_resolve::dir_listing_scope_id().is_none(),
+        "a job stolen onto this thread would share the directory listings"
+    );
+    entries
+        .par_iter_mut()
+        .for_each(|(uri, entry)| compute(uri, entry));
+}
+
+/// The text `tree` was parsed from, given the raw text of its R document.
+///
+/// An index entry keeps a report's raw text beside a tree parsed from its
+/// masked text, and which kind of document it is depends on what the editor
+/// last called it, not on its name. The tree itself settles it: a parse covers
+/// its whole input, and masking only ever removes bytes. So a tree as long as
+/// the raw text was parsed from it (or from an identical mask).
+fn text_parsed_into(tree: &Tree, raw: String) -> String {
+    let parsed_len = tree.root_node().end_byte();
+    if parsed_len == raw.len() {
+        return raw;
+    }
+    match crate::cross_file::masked_analysis_text(ChunkKind::Rmd, &raw) {
+        Some(masked) if masked.len() == parsed_len => masked,
+        _ => raw,
+    }
+}
+
+#[cfg(test)]
+#[path = "state_scan_artifacts_tests.rs"]
+mod scan_artifacts_tests;
+
+/// Process a single file: read, parse, and extract metadata. Its artifacts are
+/// still empty (see [`parsed_workspace_document`]).
 /// Returns `None` if the file can't be read or converted to a URI.
 fn process_workspace_file(path: &Path) -> Option<ProcessedFile> {
     let text = read_source(path).ok()?;
@@ -14371,7 +14441,7 @@ fn process_workspace_file(path: &Path) -> Option<ProcessedFile> {
     let doc = Document::new_with_uri(&text, None, &uri);
     let snapshot =
         crate::cross_file::file_cache::FileSnapshot::with_content_hash(&metadata_result, &text);
-    Some(processed_workspace_document(uri, doc, snapshot))
+    Some(parsed_workspace_document(uri, &doc, snapshot))
 }
 
 /// Reparse scanned files whose last editor language supplied a chunk
@@ -14635,7 +14705,7 @@ pub(crate) fn scan_workspace_reporting(
     while let Some((uri, depth)) = module_queue.pop_front() {
         let entry = entries.get_mut(&uri).expect("queued module was installed");
         failed_source_batches.extend(
-            finish_scanned_entry(
+            settle_scanned_metadata(
                 &uri,
                 entry,
                 workspace_root.as_ref(),
@@ -14670,6 +14740,8 @@ pub(crate) fn scan_workspace_reporting(
         }
     }
     drop(listings);
+    // Every file's metadata is final now, so its artifacts are computed once.
+    compute_entry_artifacts(entries.iter_mut().collect());
 
     log::info!("Scanned {} workspace files", entries.len());
 
@@ -14696,10 +14768,11 @@ pub(crate) fn scan_workspace_reporting(
     (entries, report)
 }
 
-/// The scan's last per-file stage: expand source batches, resolve selective
-/// imports, and compute artifacts. Returns the source batches that
-/// failed closed.
-fn finish_scanned_entry(
+/// The last stage that changes a scanned file's metadata: expand source batches
+/// and resolve selective imports. Returns the source batches that failed
+/// closed. The entry's artifacts are due after it
+/// ([`compute_entry_artifacts`]).
+fn settle_scanned_metadata(
     uri: &Url,
     entry: &mut crate::workspace_index::IndexEntry,
     workspace_root: Option<&Url>,
@@ -14719,20 +14792,6 @@ fn finish_scanned_entry(
         workspace_root,
         box_context,
     );
-    let analysis = entry.contents.to_string();
-    entry.artifacts = Arc::new(if file_type_from_uri(uri) == FileType::R {
-        match entry.tree.as_ref() {
-            Some(tree) => crate::cross_file::scope::compute_artifacts_with_metadata(
-                uri,
-                tree,
-                &analysis,
-                Some(entry.metadata.as_ref()),
-            ),
-            None => crate::cross_file::scope::ScopeArtifacts::default(),
-        }
-    } else {
-        crate::cross_file::scope::ScopeArtifacts::default()
-    });
     finalized.batch_failures
 }
 
@@ -14852,7 +14911,7 @@ fn admit_local_module_targets(
             continue;
         };
         failures.extend(
-            finish_scanned_entry(
+            settle_scanned_metadata(
                 &item.uri,
                 &mut item.entry,
                 workspace_root,
@@ -14871,6 +14930,15 @@ fn admit_local_module_targets(
             );
         }
         admitted.push(item.uri);
+    }
+    if !admitted.is_empty() {
+        let new: HashSet<_> = admitted.iter().collect();
+        compute_entry_artifacts(
+            entries
+                .iter_mut()
+                .filter(|(uri, _)| new.contains(uri))
+                .collect(),
+        );
     }
     admitted
 }
@@ -19087,7 +19155,10 @@ tarchetypes::tar_render(nested, "nested.Rmd")
             "Prélude éééé prose_symbol éééé.\n\n```{r}\nchunk_symbol <- function(a) a + 1\n```\n";
         fs::write(&path, src).unwrap();
 
-        let processed = process_workspace_file(&path).expect("process_workspace_file must succeed");
+        let mut processed =
+            process_workspace_file(&path).expect("process_workspace_file must succeed");
+        // The scan computes artifacts once every file's metadata is settled.
+        compute_entry_artifacts(vec![(&processed.uri, &mut processed.entry)]);
 
         // Artifacts derive from the masked analysis text: the chunk symbol is
         // exported, the prose symbol is not.
