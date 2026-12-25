@@ -408,7 +408,7 @@ function cellTester(search: Search, ci: number, col: ColumnSchema): CellTester {
     const t = col.arrowType;
     if (t.startsWith('Dictionary')) {
         let levels = col.dictionary;
-        if (!levels && typeof reader.dictionaryVector === 'function') {
+        if (!levels) {
             const vec = reader.dictionaryVector(ci);
             if (vec) {
                 levels = [];
