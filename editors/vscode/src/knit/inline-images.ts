@@ -71,6 +71,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { escapeHtml } from './code-highlighter';
+import { isRasterFigure } from './large-figures';
 
 const MAX_RESTORED_WORKSPACE_IMAGE_BYTES = 64 * 1024 * 1024;
 
@@ -346,8 +347,10 @@ export function inlineLocalImagesAsDataUrls(
         // Key the SVG-plot marker off the resolved MIME (canonical file),
         // consistent with the data URL — so a figure that is actually SVG
         // is themed even if reached through a differently-suffixed name.
+        // An SVG that only wraps a PNG has nothing to recolor, and the
+        // shell's sanitizer would remove its image, so it stays an `<img>`.
         const finalAttrs = options.markSvgPlots && mime === 'image/svg+xml'
-            && isKnitFigurePath(normalizedRelative)
+            && isKnitFigurePath(normalizedRelative) && !isRasterFigure(bytes)
             ? withImgAttribute(rewrittenAttrs, 'data-raven-plot-svg', 'true')
             : rewrittenAttrs;
         return `<img${finalAttrs}>`;

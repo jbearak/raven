@@ -23,6 +23,8 @@ import { computeHtmlOutputPath } from './knit-paths';
 import { canonicalOpKey, previewArtifactPaths } from './raven-knit-paths';
 import { OperationRegistry, type OperationController } from './operation-controller';
 import * as fs from 'fs';
+import { LARGE_FIGURES_R, LARGE_FIGURES_R_FILENAME } from './large-figures';
+import { writePrivateFileAtomic } from './private-file';
 import { runPostKnitRender } from './post-knit-renderer';
 import type { LanguageClient } from 'vscode-languageclient/node';
 import { resolveRConsoleActivation } from '../r-console-activation';
@@ -431,6 +433,24 @@ async function runKnitCommand(
             }
         }
 
+        // Very large figures become PNG only when SVG is Raven's own choice:
+        // not when the YAML names a device, even one Raven doesn't support.
+        let largeFiguresScript: string | undefined;
+        if (
+            chunkOpts.dev === 'svg'
+            && outputOpts.chunkOpts.dev === undefined
+            && !outputOpts.ignored.includes('dev')
+        ) {
+            const scriptPath = path.join(previewPaths.previewDir, LARGE_FIGURES_R_FILENAME);
+            try {
+                await writePrivateFileAtomic(scriptPath, LARGE_FIGURES_R);
+                largeFiguresScript = scriptPath;
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                output.appendLine(`[knit] Large figures will stay SVG: ${message}`);
+            }
+        }
+
         let expression: string;
         try {
             expression = buildKnitExpression({
@@ -448,6 +468,7 @@ async function runKnitCommand(
                 baseDir: previewPaths.previewDir,
                 figPath: 'figure/',
                 chunkOpts,
+                largeFiguresScript,
             });
         } catch (err) {
             const isPathError = err instanceof ValidatePathError;
