@@ -1308,7 +1308,9 @@ After a successful outer commit, package-wide exact open candidates, closed-file
 
 `start_lsp()` passes `usize::MAX` to `Server::concurrency_level`. That is safe because tower-lsp no longer runs handlers: its futures only wait for replies. Any small limit would block the reader once unanswered requests filled tower-lsp's 100-message channel. That is a deadlock when a handler awaits the client (`initialized` registers file watches and waits), because the client's answer sits behind those messages. Never pass a message to the `LspService` from anywhere but the queue's loop.
 
-The queue is bounded by bytes instead (`HELD_BYTES_LIMIT`), and the loop pauses when the client stops reading replies (`UNSENT_REPLIES_LIMIT`). `exit`, end of input, and a read error close the queue: queued work is dropped, queued requests get `RequestCancelled`, and the running handler is dropped at its next await. A client that pipes a session in and closes stdin must therefore wait for its replies first. A handler panic still ends the process, so that the editor restarts the server.
+The queue is bounded by bytes instead (`HELD_BYTES_LIMIT`, 64 MB), and the loop pauses when the client stops reading replies (`UNSENT_REPLIES_LIMIT`). The limit does not bring the deadlock back: while the client owes an answer to one of the server's own requests, the reader goes on past it. `QueueSocket` tracks those requests. The module doc explains why no wait can depend on itself; keep that argument true when you add one.
+
+`exit`, end of input, and a read error close the queue: queued work is dropped, queued requests get `RequestCancelled`, and the running handler is dropped at its next await. A client that pipes a session in and closes stdin must therefore wait for its replies first. A handler panic still ends the process, so that the editor restarts the server.
 
 The module doc lists the invariants. `message_queue_tests.rs` checks random sessions against strict one-at-a-time processing; after changing the queue, run it with a larger `PROPTEST_CASES`.
 

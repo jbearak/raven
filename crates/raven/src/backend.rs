@@ -25603,6 +25603,7 @@ pub async fn start_lsp(startup_trust: WorkspaceTrust) -> anyhow::Result<()> {
         stdin,
         stdout,
         socket,
+        crate::message_queue::HELD_BYTES_LIMIT,
     )
     .await;
 

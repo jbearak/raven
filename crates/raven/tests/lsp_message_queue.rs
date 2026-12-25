@@ -169,9 +169,11 @@ impl Server {
     }
 }
 
-/// `initialized` registers file watches with the client and waits for its answer.
-/// An editor that restores many files writes their `didOpen`s first, so the answer
-/// arrives behind them. Raven must read that far, or it waits forever.
+/// The order VS Code uses when it restores a session: `initialized` and a `didOpen`
+/// for every file go out before any answer to the server's own requests.
+/// `initialized` registers file watches with the client and waits for that answer,
+/// so the server must read past all the files to find it. tower-lsp 0.20 stops
+/// reading at 100 waiting messages, which left the server idle for good.
 #[test]
 fn a_restored_session_with_hundreds_of_files_does_not_hang() {
     let mut server = Server::start();

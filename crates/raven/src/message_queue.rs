@@ -29,34 +29,56 @@
 //!   `call`, so an early call would reject work queued ahead of a `shutdown`.
 //! - **Memory.** The reader stops while the queue holds [`HELD_BYTES_LIMIT`], and
 //!   the loop stops while [`UNSENT_REPLIES_LIMIT`] replies wait to be written.
-//!   Handlers may await a reply from the client, and that reply sits behind
-//!   everything the client sent first. A reader that stops early would leave the
-//!   handler waiting forever, so the byte limit is a safety net, far above what
-//!   an editor queues.
 //! - **End of session.** `exit`, end of input, a read error and dropping the
 //!   service all close the queue. Queued work is dropped, the running handler is
 //!   dropped at its next await, and [`QueueInput`] reports end of input so that
 //!   tower-lsp's server loop returns even if the client keeps stdin open.
+//!
+//! # Why it cannot deadlock
+//!
+//! Handlers may send the client a request and await the answer. `initialized`
+//! does, to register file watches. An editor sends `initialized` and a `didOpen`
+//! for every restored file before it answers anything, so the answer arrives
+//! behind all of them, and the reader must get that far. tower-lsp 0.20 does not:
+//! its reader stops once 100 messages wait for the running handler, so with more
+//! than about 100 files open the handler waited for an answer that the reader
+//! would never read.
+//!
+//! Here, each side can wait only for something that does not depend on it:
+//!
+//! - The reader never waits for a handler. It waits for room under
+//!   [`HELD_BYTES_LIMIT`], but only while the client owes no answer. As soon as a
+//!   request to the client goes out, the reader carries on past the limit until
+//!   the answer is in ([`HeldBytes::poll_below_limit`]). The queue then grows by
+//!   what the client sends before it answers, and it stops again afterwards.
+//! - With no answer owed, a handler waits only for the server's own work, so it
+//!   finishes, frees its bytes, and wakes the reader.
+//! - tower-lsp's channel still holds 100 futures, but it has no concurrency limit
+//!   to fill it: notifications finish at once, and waiting requests leave it.
+//! - Writing to the client waits for the client to read. A client that stops
+//!   reading while it writes can block any server that uses pipes; editors read
+//!   and write independently.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
+use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use tower::Service;
 use tower_lsp::jsonrpc::{Error, Id, Request, Response};
 use tower_lsp::lsp_types::DidChangeTextDocumentParams;
-use tower_lsp::{ClientSocket, Server};
+use tower_lsp::{ClientSocket, Loopback, Server};
 
 use crate::backend::CURRENT_LSP_REQUEST_ID;
 
 /// Approximate bytes of messages the queue holds before the reader waits. Room
 /// for several hundred restored files of 100 KB, which few R files reach.
-const HELD_BYTES_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const HELD_BYTES_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Bytes charged for a message on top of its JSON params.
 const MESSAGE_OVERHEAD: usize = 1024;
@@ -68,13 +90,15 @@ const UNSENT_REPLIES_LIMIT: usize = 8;
 /// Run a language server over `input` and `output` until the client leaves.
 ///
 /// `layer` wraps the queue in services that must see each message as it is read.
-/// A panic in a handler panics here, which ends the process.
+/// `held_bytes_limit` is [`HELD_BYTES_LIMIT`] outside tests. A panic in a handler
+/// panics here, which ends the process.
 pub(crate) async fn serve<S, T, I, O>(
     service: S,
     layer: impl FnOnce(QueueService) -> T,
     input: I,
     output: O,
     socket: ClientSocket,
+    held_bytes_limit: usize,
 ) where
     S: Service<Request, Response = Option<Response>> + Send + 'static,
     S::Error: std::fmt::Display + Send,
@@ -85,7 +109,7 @@ pub(crate) async fn serve<S, T, I, O>(
     I: AsyncRead + Unpin,
     O: AsyncWrite,
 {
-    let queue = MessageQueue::new(HELD_BYTES_LIMIT);
+    let queue = MessageQueue::new(held_bytes_limit);
     // A thread of its own, so that neither a long handler nor busy runtime
     // workers can stop the other side. Blocking threads get the stack size that
     // syntax tree walks need (see `analysis_stack`).
@@ -93,7 +117,7 @@ pub(crate) async fn serve<S, T, I, O>(
     let handlers = queue.clone();
     let handlers = tokio::task::spawn_blocking(move || runtime.block_on(handlers.run(service)));
 
-    let server = Server::new(queue.input(input), output, socket)
+    let server = Server::new(queue.input(input), output, queue.socket(socket))
         // These futures only wait for replies. Any smaller number would let
         // unanswered requests stop the reader; see the module doc on order.
         .concurrency_level(usize::MAX)
@@ -158,6 +182,15 @@ impl MessageQueue {
         QueueInput {
             inner,
             queue: self.clone(),
+        }
+    }
+
+    /// Wrap the client socket so that the queue knows which answers handlers may
+    /// be waiting for.
+    fn socket(&self, inner: ClientSocket) -> QueueSocket {
+        QueueSocket {
+            inner,
+            held: Arc::clone(&self.0.held),
         }
     }
 
@@ -408,7 +441,72 @@ impl<R: AsyncRead + Unpin> AsyncRead for QueueInput<R> {
     }
 }
 
-/// The memory that unhandled messages and unwritten replies stand for.
+/// See [`MessageQueue::socket`].
+struct QueueSocket {
+    inner: ClientSocket,
+    held: Arc<HeldBytes>,
+}
+
+/// One direction of a [`QueueSocket`]: requests on their way to the client, or
+/// the client's answers.
+struct SocketHalf<T> {
+    inner: T,
+    held: Arc<HeldBytes>,
+}
+
+impl Loopback for QueueSocket {
+    type RequestStream = SocketHalf<<ClientSocket as Loopback>::RequestStream>;
+    type ResponseSink = SocketHalf<<ClientSocket as Loopback>::ResponseSink>;
+
+    fn split(self) -> (Self::RequestStream, Self::ResponseSink) {
+        let (requests, responses) = self.inner.split();
+        let half = SocketHalf {
+            inner: requests,
+            held: Arc::clone(&self.held),
+        };
+        let other = SocketHalf {
+            inner: responses,
+            held: self.held,
+        };
+        (half, other)
+    }
+}
+
+impl<T: Stream<Item = Request> + Unpin> Stream for SocketHalf<T> {
+    type Item = Request;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Request>> {
+        let request = ready!(Pin::new(&mut self.inner).poll_next(cx));
+        if let Some(id) = request.as_ref().and_then(Request::id) {
+            self.held.answer_is_owed(id.clone());
+        }
+        Poll::Ready(request)
+    }
+}
+
+impl<T: Sink<Response> + Unpin> Sink<Response> for SocketHalf<T> {
+    type Error = T::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), T::Error>> {
+        Pin::new(&mut self.inner).poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, response: Response) -> Result<(), T::Error> {
+        self.held.answer_arrived(response.id());
+        Pin::new(&mut self.inner).start_send(response)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), T::Error>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), T::Error>> {
+        Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
+
+/// The memory that unhandled messages and unwritten replies stand for, and
+/// whether the reader must go on regardless.
 struct HeldBytes {
     limit: usize,
     state: Mutex<HeldState>,
@@ -417,6 +515,8 @@ struct HeldBytes {
 #[derive(Default)]
 struct HeldState {
     bytes: usize,
+    /// Requests sent to the client that it has not answered.
+    owed: HashSet<Id>,
     reader: Option<Waker>,
 }
 
@@ -430,13 +530,29 @@ impl HeldBytes {
         }
     }
 
+    /// Ready when the reader may read another message: below the limit, or at any
+    /// size while the client owes an answer. A handler may be waiting for that
+    /// answer, and stopping here would leave it unread for good.
     fn poll_below_limit(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut state = self.state.lock().unwrap();
-        if state.bytes < self.limit {
+        if state.bytes < self.limit || !state.owed.is_empty() {
             return Poll::Ready(());
         }
         state.reader = Some(cx.waker().clone());
         Poll::Pending
+    }
+
+    fn answer_is_owed(&self, id: Id) {
+        let mut state = self.state.lock().unwrap();
+        state.owed.insert(id);
+        // The reader may already have stopped at the limit.
+        if let Some(reader) = state.reader.take() {
+            reader.wake();
+        }
+    }
+
+    fn answer_arrived(&self, id: &Id) {
+        self.state.lock().unwrap().owed.remove(id);
     }
 }
 

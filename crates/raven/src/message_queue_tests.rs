@@ -680,6 +680,7 @@ async fn the_server_loop_keeps_order_and_reads_answers_behind_a_flood() {
         server_input,
         server_output,
         socket,
+        HELD_BYTES_LIMIT,
     ));
 
     input
@@ -747,6 +748,74 @@ async fn the_server_loop_keeps_order_and_reads_answers_behind_a_flood() {
         .unwrap();
 }
 
+/// The reader stops at the byte limit, but not while a handler waits for the client:
+/// the answer is behind what the client had already sent. Here the queue is over
+/// the limit before the handler even asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_queue_does_not_block_an_answer_a_handler_waits_for() {
+    let (inner, socket, state) = TextServer::service(0);
+    // The pipes hold less than the flood, so the client gets stuck if the server
+    // stops reading.
+    let (mut input, server_input) = tokio::io::duplex(1 << 12);
+    let (server_output, mut output) = tokio::io::duplex(1 << 16);
+    let limit = 20 * MESSAGE_OVERHEAD;
+    let server = tokio::spawn(serve(
+        inner,
+        |queue| queue,
+        server_input,
+        server_output,
+        socket,
+        limit,
+    ));
+    input
+        .write_all(&frame_request(&initialize()))
+        .await
+        .unwrap();
+    assert_eq!(read_message(&mut output).await["id"], "init");
+
+    let ask = notification(
+        "workspace/didChangeConfiguration",
+        json!({"settings": null}),
+    );
+    let edits = 200;
+    let mut writer = tokio::spawn(async move {
+        // The handler of `open` holds the queue until the test releases it.
+        for message in [open(A, 1, "."), ask] {
+            input.write_all(&frame_request(&message)).await.unwrap();
+        }
+        for version in 0..edits {
+            let edit = prepend(A, version + 2, "x");
+            input.write_all(&frame_request(&edit)).await.unwrap();
+        }
+        input
+    });
+    let stuck = tokio::time::timeout(Duration::from_millis(500), &mut writer).await;
+    assert!(stuck.is_err(), "nothing is owed, so the reader stops");
+
+    state.gate.add_permits(1);
+    let wait = Duration::from_secs(20);
+    let question = tokio::time::timeout(wait, read_message(&mut output))
+        .await
+        .expect("the handler asks");
+    assert_eq!(question["method"], "workspace/configuration");
+    let mut input = tokio::time::timeout(wait, writer)
+        .await
+        .expect("the reader goes on past the limit")
+        .unwrap();
+    let answer = json!({"jsonrpc": "2.0", "id": question["id"], "result": [null]});
+    input.write_all(&frame(&answer)).await.unwrap();
+    state.gate.add_permits(1000);
+    input.write_all(&frame_request(&hover(1, A))).await.unwrap();
+    let last = tokio::time::timeout(wait, read_message(&mut output))
+        .await
+        .expect("the queue drains");
+    let expected = format!("Some({}) {}.", edits + 1, "x".repeat(edits as usize));
+    assert_eq!(last["result"]["contents"], expected);
+    assert_eq!(state.log()[1..3], ["configuration", "answered true"]);
+    drop(input);
+    server.await.unwrap();
+}
+
 /// A client whose editor crashed is gone, not waiting: nothing queued may run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_server_loop_ends_when_the_client_disconnects_with_a_full_queue() {
@@ -761,6 +830,7 @@ async fn the_server_loop_ends_when_the_client_disconnects_with_a_full_queue() {
         server_input,
         server_output,
         socket,
+        HELD_BYTES_LIMIT,
     ));
     input
         .write_all(&frame_request(&initialize()))
@@ -790,6 +860,7 @@ async fn a_handler_panic_ends_the_server_loop() {
         server_input,
         server_output,
         socket,
+        HELD_BYTES_LIMIT,
     ));
     input
         .write_all(&frame_request(&initialize()))
