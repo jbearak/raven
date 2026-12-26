@@ -10,8 +10,10 @@ base::local(envir = base::new.env(parent = base::baseenv()), {
 
     # Completion for the text left of the cursor. Returns c(token, candidates):
     # `token` is the suffix of `line` the candidates replace. `same` is "same"
-    # when no R code can have run since the last call (see complete_token).
+    # when no R code can have run since the last call (see `kept`).
     env$complete <- function(line, same = "") {
+        # First, because the caller says it once, whatever happens below.
+        if (!identical(same, "same")) seen <<- NULL
         tryCatch({
             pkg <- regmatches(line, regexec(
                 "(?:library|require|requireNamespace|loadNamespace)\\(\\s*['\"]?([A-Za-z0-9._]*)$",
@@ -24,7 +26,7 @@ base::local(envir = base::new.env(parent = base::baseenv()), {
             utils:::.assignLinebuffer(line)
             utils:::.assignEnd(nchar(line, type = "chars"))
             token <- utils:::.guessTokenFromLine()
-            complete_token(identical(same, "same"))
+            complete_token()
             c(token, utils:::.retrieveCompletions())
         }, error = function(e) character(), interrupt = function(e) character())
     }
@@ -81,8 +83,8 @@ base::local(envir = base::new.env(parent = base::baseenv()), {
         front$.completeToken
     }
 
-    # `same`: the caller knows that no R code has run since the last call, so
-    # no function can have changed and the names kept then still hold. Loaded
+    # While the caller knows that no R code has run since the last call, no
+    # function can have changed and the names kept then still hold. Loaded
     # namespaces and the search path are compared all the same, because
     # completing `pkg::` loads a namespace. utils' functions are compared so
     # that patching one (trace(), assignInNamespace()) works as it does in R.
@@ -90,14 +92,14 @@ base::local(envir = base::new.env(parent = base::baseenv()), {
     made_from <- NULL
     seen <- NULL
     completer <- NULL
-    complete_token <- function(same) {
+    complete_token <- function() {
         funs <- mget(chain, envir = asNamespace("utils"), ifnotfound = list(NULL))
         if (is.null(completer) || !identical(funs, made_from)) {
             completer <<- tryCatch(fast_completer(funs), error = function(e) funs$.completeToken)
             made_from <<- funs
         }
         now <- list(search(), loadedNamespaces())
-        if (!same || !identical(now, seen)) {
+        if (!identical(now, seen)) {
             kept <<- new.env(parent = emptyenv())
             seen <<- now
         }

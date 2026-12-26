@@ -118,6 +118,16 @@ if (!base::is.element("attached4=", here$helpers$complete("mean(", "same"))) {
     here$differs("a package attached between two keys")
 }
 
+# A function redefined at an earlier prompt than the one where completing a
+# package name comes first.
+redefined <- function(oldarg) 1
+compare("a function", "redefined(", "oldarg=")
+redefined <- function(newarg) 1
+invisible(here$helpers$complete("library(stat"))
+if (!base::identical(here$helpers$complete("redefined(", "same"), here$r_completes("redefined("))) {
+    here$differs("a function redefined before a package name was completed")
+}
+
 # The user's own definitions of the functions completion calls.
 for (name in hostile) assign(name, stop_all, envir = globalenv())
 compare("masked in the global environment", c("mean(", "print("), "x=")
