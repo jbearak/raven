@@ -421,12 +421,14 @@ pub fn resolve(
         .or_else(|| scope.symbols.get(lookup_key))
         .and_then(|symbol| {
             let package = crate::cross_file::scope::package_name_from_uri(&symbol.source_uri)?;
-            let exported = crate::cross_file::scope::package_export_from_uri(&symbol.source_uri)
-                .map_or_else(|| lookup_key.to_string(), |name| name.into_owned());
-            Some((
-                package_symbol_owner(state, &scope, package, &exported),
-                exported,
-            ))
+            let export = crate::cross_file::scope::package_export_from_uri(&symbol.source_uri);
+            // An import that names the export means that package's own.
+            let owner = match export {
+                Some(_) => package.to_string(),
+                None => package_symbol_owner(state, &scope, package, lookup_key),
+            };
+            let exported = export.map_or_else(|| lookup_key.to_string(), |name| name.into_owned());
+            Some((owner, exported))
         });
     let (package, exported) = package_symbol
         .or_else(|| {
@@ -925,8 +927,10 @@ fn get_scope(
 /// after `library(dplyr)`, `filter` is `dplyr::filter`, not `stats::filter`.
 /// Many packages depend on a default one, so their entry in the library names
 /// it as an owner (`library(MASS)` lists stats' `filter`), but it was attached
-/// before all of them and masks nothing. When several attached packages export the name, the scope doesn't record
-/// which came last, and the alphabetically first is used.
+/// before all of them and masks nothing. Nor does a package that is only
+/// loaded, by `loadNamespace()`. When several attached packages export the
+/// name, the scope doesn't record which came last, and the alphabetically
+/// first is used.
 ///
 /// The result can be the `load_all()` sentinel, which must not reach R.
 pub(crate) fn package_symbol_owner(
@@ -938,11 +942,7 @@ pub(crate) fn package_symbol_owner(
     if package != "base" {
         return package.to_string();
     }
-    let mut attached: Vec<String> = scope
-        .loaded_packages
-        .union(&scope.inherited_packages)
-        .cloned()
-        .collect();
+    let mut attached: Vec<String> = scope.attached_packages.iter().cloned().collect();
     attached.sort_unstable();
     let library = &state.package_library;
     let masking_owner = |packages: &[String]| {

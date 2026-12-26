@@ -31096,10 +31096,16 @@ pub fn prepare_signature_help(
     // Determine resolution strategy
     let resolution = if let Some(symbol) = scope.symbols.get(func_name) {
         if let Some(pkg) = crate::cross_file::scope::package_name_from_uri(&symbol.source_uri) {
-            let topic = crate::cross_file::scope::package_export_from_uri(&symbol.source_uri)
-                .map_or_else(|| func_name.to_string(), |topic| topic.into_owned());
-            let owner = crate::parameter_resolver::package_symbol_owner(state, &scope, pkg, &topic);
-            package_resolution(topic, owner)
+            match crate::cross_file::scope::package_export_from_uri(&symbol.source_uri) {
+                // An import that names the export means that package's own.
+                Some(topic) => package_resolution(topic.into_owned(), pkg.to_string()),
+                None => {
+                    let owner = crate::parameter_resolver::package_symbol_owner(
+                        state, &scope, pkg, func_name,
+                    );
+                    package_resolution(func_name.to_string(), owner)
+                }
+            }
         } else {
             resolve_user_or_fallback(state, func_name, uri, position, &scope)
         }
@@ -55399,6 +55405,65 @@ result <- add(1, 2)"#;
         );
     }
 
+    /// `loadNamespace()` puts nothing on the search path, and an import from base
+    /// that names the function can't mean another package's.
+    #[tokio::test]
+    async fn only_attached_packages_mask_a_default_function() {
+        let mut state = state_with_default_packages().await;
+        for (topic, package) in [("filter", "stats"), ("filter", "dplyr")] {
+            state.help_cache.insert(topic, Some(package), None);
+        }
+        let uri = Url::parse("file:///namespace.R").unwrap();
+        let code = "loadNamespace(\"dplyr\")\nfilter()\nlibrary(dplyr)\nfilter()\n";
+        state.open_document(uri.clone(), code, None);
+        for (line, expected) in [(1, "filter(x, filter)"), (3, "filter(.data, ...)")] {
+            let label = signature_label(&state, &uri, Position::new(line, 7)).await;
+            assert_eq!(label, expected, "line {line}");
+        }
+
+        let masks_sum = crate::package_library::PackageInfo::new(
+            "mask".to_string(),
+            HashSet::from(["sum".to_string()]),
+        );
+        state.package_library.insert_package(masks_sum).await;
+        for (package, arguments) in [("base", "sum(x, na.rm)"), ("mask", "sum(masked)")] {
+            state.help_cache.insert("sum", Some(package), None);
+            state.signature_cache.insert_package(
+                format!("{package}::sum"),
+                crate::parameter_resolver::FunctionSignature {
+                    name: "sum".to_string(),
+                    parameters: parse_signature_params(arguments),
+                    source: crate::parameter_resolver::SignatureSource::RSubprocess {
+                        package: Some(package.to_string()),
+                    },
+                },
+            );
+        }
+        for (name, import, expected) in [
+            ("masked", "", ["masked"].as_slice()),
+            ("named", "box::use(base[sum])", &["x", "na.rm"]),
+        ] {
+            let uri = Url::parse(&format!("file:///{name}.R")).unwrap();
+            let code = format!("library(mask)\n{import}\nsum()\n");
+            state.open_document(uri.clone(), &code, None);
+            let position = Position::new(2, 4);
+            let label = signature_label(&state, &uri, position).await;
+            assert_eq!(label, format!("sum({})", expected.join(", ")), "{name}");
+            let signature = crate::parameter_resolver::resolve(
+                &state,
+                &state.signature_cache,
+                "sum",
+                None,
+                false,
+                &uri,
+                position,
+            )
+            .unwrap_or_else(|_| panic!("{name}: no arguments"));
+            let parameters: Vec<_> = signature.parameters.iter().map(|p| &p.name).collect();
+            assert_eq!(parameters, expected, "{name}");
+        }
+    }
+
     /// `library(MASS)` attaches stats too, so MASS' entry in the library names
     /// stats as the owner of `filter`. It still doesn't mask dplyr's.
     #[tokio::test]
@@ -55488,7 +55553,9 @@ result <- add(1, 2)"#;
         let uri = Url::parse("file:///dev.R").unwrap();
         state.open_document(uri.clone(), "filter()\n", None);
         let mut scope = scope::ScopeAtPosition::default();
-        scope.loaded_packages.insert(LOAD_ALL_SENTINEL.to_string());
+        scope
+            .attached_packages
+            .insert(LOAD_ALL_SENTINEL.to_string());
         let owner =
             crate::parameter_resolver::package_symbol_owner(&state, &scope, "base", "filter");
         assert_eq!(owner, LOAD_ALL_SENTINEL);

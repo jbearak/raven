@@ -1970,7 +1970,14 @@ Value:
             let (cache, r) = (cache.clone(), r.clone());
             tokio::task::spawn_blocking(move || cache.get_or_fetch("slow", Some("pkg"), &r))
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The map and both callers hold the lookup.
+        let key = cache_key("slow", Some("pkg"));
+        wait_until("the second caller joins", || {
+            lock(&cache.in_flight)
+                .get(&key)
+                .is_some_and(|lookup| Arc::strong_count(lookup) == 3)
+        })
+        .await;
         cache.drain();
         assert!(background.await.unwrap().is_some());
         assert!(second.await.unwrap().is_some());
