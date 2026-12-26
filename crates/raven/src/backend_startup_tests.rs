@@ -351,6 +351,26 @@ async fn sysdata_names_load_when_the_library_is_in_first() {
         .await;
 }
 
+/// With package support off no library ever comes, so nothing asks R for the
+/// names in `R/sysdata.rda`, and findings must not wait for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sysdata_names_are_not_awaited_with_package_support_off() {
+    let startup = Startup::new(&[
+        ("DESCRIPTION", "Package: demo\nVersion: 1.0\n"),
+        ("R/sysdata.rda", "only R could name what is in here"),
+        ("R/a.R", "zz_missing\n"),
+    ])
+    .await;
+    let mut state = startup.backend().state.write().await;
+    state.cross_file_config.packages_enabled = false;
+    drop(state);
+    startup.backend().initialized(InitializedParams {}).await;
+    let uri = startup.open("R/a.R").await;
+    startup
+        .settles_on_only(&uri, "zz_missing is not defined")
+        .await;
+}
+
 /// A library build that loses its commit races is rebuilt by the reconcile
 /// coordinator after a backoff. The wait ends with that later commit, not with
 /// the startup build task.

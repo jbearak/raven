@@ -5214,7 +5214,12 @@ impl WorldState {
         if !self.startup_package_data.awaits(load) {
             return;
         }
-        if load == StartupLoad::PackageInputs && crate::backend::sysdata_r_fallback_needed(self) {
+        // Without package support no library comes, which is what starts the
+        // sysdata load.
+        if load == StartupLoad::PackageInputs
+            && self.cross_file_config.packages_enabled
+            && crate::backend::sysdata_r_fallback_needed(self)
+        {
             self.startup_package_data.await_sysdata();
         }
         self.startup_package_data.finish(load);
