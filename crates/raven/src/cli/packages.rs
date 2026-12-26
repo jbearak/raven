@@ -559,7 +559,7 @@ async fn run_fetch_with(
     limits: FetchLimits,
 ) -> Result<(), String> {
     use crate::package_db::renv_lock::read_renv_lock_package_versions;
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let root = resolve_packages_workspace(args.workspace.as_deref())?;
@@ -571,7 +571,10 @@ async fn run_fetch_with(
         Err(crate::package_db::json_db::RepoDbError::Absent) => Vec::new(),
         Err(e) => return Err(e.to_string()),
     };
-    let existing_names: HashSet<String> = existing_records.iter().map(|r| r.name.clone()).collect();
+    let existing_depends: HashMap<&str, &[String]> = existing_records
+        .iter()
+        .map(|r| (r.name.as_str(), r.depends.as_slice()))
+        .collect();
 
     // Step 3: base packages
     let base = embedded_base_packages();
@@ -597,20 +600,31 @@ async fn run_fetch_with(
                 .is_some_and(|o| o.library.package_exists(name))
     };
 
-    // Step 5: used packages (non-base, deduped)
-    let mut used_nonbase: Vec<String> = collect_used_package_names(&root, PackageScan::Fetch)?
-        .into_iter()
-        .filter(|name| !base.contains(name))
-        .collect();
-    used_nonbase.sort();
-    used_nonbase.dedup();
+    // Step 5: what `names` need and the file lacks. It looks through the
+    // dependencies of packages the file has, because a network failure can have
+    // saved a package without them. Asks for each package once.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut still_missing = |mut names: Vec<String>| {
+        let mut missing: Vec<String> = Vec::new();
+        while let Some(name) = names.pop() {
+            if name == "R" || base.contains(&name) || !seen.insert(name.clone()) {
+                continue;
+            }
+            if is_installed(&name) {
+                continue;
+            }
+            match existing_depends.get(name.as_str()) {
+                Some(depends) => names.extend_from_slice(depends),
+                None => missing.push(name),
+            }
+        }
+        missing.sort();
+        missing
+    };
 
     // Step 6: initial fetch set
-    let to_fetch: Vec<String> = used_nonbase
-        .iter()
-        .filter(|n| !existing_names.contains(*n) && !is_installed(n))
-        .cloned()
-        .collect();
+    let used = collect_used_package_names(&root, PackageScan::Fetch)?;
+    let to_fetch = still_missing(used.into_iter().collect());
 
     // Step 7: inform
     if !to_fetch.is_empty() {
@@ -622,7 +636,6 @@ async fn run_fetch_with(
     }
 
     // Step 8: BFS waves
-    let mut seen: HashSet<String> = to_fetch.iter().cloned().collect();
     let mut found_names: HashSet<String> = HashSet::new();
     let mut fetched_records: Vec<PackageRecord> = Vec::new();
     let mut found_count: usize = 0;
@@ -643,16 +656,7 @@ async fn run_fetch_with(
                 PackageFetchOutcome::Found(rec) => {
                     found_count += 1;
                     found_names.insert(name);
-                    for dep in &rec.depends {
-                        if dep != "R"
-                            && !base.contains(dep)
-                            && !existing_names.contains(dep)
-                            && !is_installed(dep)
-                            && seen.insert(dep.clone())
-                        {
-                            next_queue.push(dep.clone());
-                        }
-                    }
+                    next_queue.extend_from_slice(&rec.depends);
                     fetched_records.push(rec);
                 }
                 PackageFetchOutcome::NotFound => {}
@@ -661,7 +665,7 @@ async fn run_fetch_with(
                 }
             }
         }
-        queue = next_queue;
+        queue = still_missing(next_queue);
     }
 
     // Step 9: hard error when infrastructure failure prevented any successful fetch.
@@ -684,7 +688,11 @@ async fn run_fetch_with(
     // Step 11: resolved-nowhere warnings
     let mut resolved_nowhere: Vec<String> = seen
         .iter()
-        .filter(|n| !existing_names.contains(*n) && !is_installed(n) && !found_names.contains(*n))
+        .filter(|n| {
+            !existing_depends.contains_key(n.as_str())
+                && !is_installed(n)
+                && !found_names.contains(*n)
+        })
         .cloned()
         .collect();
     resolved_nowhere.sort();

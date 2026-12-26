@@ -166,10 +166,7 @@ impl RuniverseHost {
     /// How long to wait before asking again, or `None` when `fault` is final.
     fn delay_before_retry(&self, fault: &Fault, retries: usize) -> Option<Duration> {
         let delay = *self.limits.retry_delays.get(retries)?;
-        if self.fetch_started.elapsed() > self.limits.retry_window {
-            return None;
-        }
-        match fault.kind {
+        let delay = match fault.kind {
             FaultKind::Final => None,
             FaultKind::Passing => Some(delay),
             FaultKind::PassingAfter(wait) => {
@@ -181,7 +178,8 @@ impl RuniverseHost {
                 let state = self.state();
                 (retries == 0 && state.ever_answered && state.failed_in_a_row == 0).then_some(delay)
             }
-        }
+        }?;
+        (self.fetch_started.elapsed() + delay <= self.limits.retry_window).then_some(delay)
     }
 
     /// The host works, whatever its earlier failures suggested.
@@ -260,7 +258,10 @@ fn request(url: &str, stall_seconds: u32) -> Response {
     let output = curl_command(url, MAX_ASSET_BYTES).and_then(|mut curl| {
         // Without `--fail`, so the status and headers of an error response
         // arrive whole whatever the curl version.
+        // `--retry 0` overrides a `retry` in the user's `.curlrc`, with which
+        // curl prints the failed response ahead of the good one.
         curl.args(["--include", "--write-out", "\\n%{http_code}"])
+            .args(["--retry", "0"])
             .args(["--speed-limit", "1"])
             .args(["--speed-time", &stall_seconds.to_string()]);
         send_curl_config(curl.spawn()?, url)
@@ -768,6 +769,17 @@ pub(super) mod tests {
         });
         failure(host.ask("broken"));
         assert_eq!(server.arrivals("broken").len(), 1);
+
+        // Nor one that a long `Retry-After` would push past the window.
+        let server = Server::start(|_, _| Reply::Status(429, "Retry-After: 50\r\n"));
+        let host = server.host(FetchLimits {
+            retry_window: Duration::from_secs(40),
+            ..QUICK
+        });
+        let started = Instant::now();
+        failure(host.ask("busy"));
+        assert!(started.elapsed() < Duration::from_secs(40));
+        assert_eq!(server.arrivals("busy").len(), 1);
     }
 
     fn read(exit_code: i32, stdout: &str) -> Response {

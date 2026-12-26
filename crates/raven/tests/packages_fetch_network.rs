@@ -8,7 +8,8 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 
-/// Serves a small record for every package. `fault` says what the `n`th request
+/// Serves a small record for every package, of which `needy` depends on
+/// `fakedep`. `fault` says what the `n`th request
 /// for a package gets instead, counting from 1: a status, or no answer at all
 /// for status 0. The receiver yields each package as it is asked for.
 fn serve(
@@ -48,10 +49,17 @@ fn serve(
                         return;
                     }
                     Some(status) => (status, "busy".to_owned()),
-                    None => (
-                        200,
-                        format!(r#"{{"Package":"{package}","Version":"1.0.0","_exports":["f"]}}"#),
-                    ),
+                    None => {
+                        let depends = if package == "needy" {
+                            r#","_dependencies":[{"package":"fakedep","role":"Depends"}]"#
+                        } else {
+                            ""
+                        };
+                        let body = format!(
+                            r#"{{"Package":"{package}","Version":"1.0.0","_exports":["f"]{depends}}}"#
+                        );
+                        (200, body)
+                    }
                 };
                 let _ = write!(
                     stream,
@@ -104,6 +112,38 @@ fn a_request_that_fails_once_does_not_lose_its_package() {
         ["fakeone", "fakethree", "faketwo"]
     );
     assert!(!stderr.contains("warning"), "{stderr}");
+}
+
+/// curl's own retries print each failed response ahead of the good one.
+#[test]
+fn retries_set_in_curlrc_lose_no_package() {
+    let (base_url, _requests) = serve(|_, nth| (nth == 1).then_some(503));
+    let (workspace, mut command) = fetch_command(&base_url);
+    let curl_home = tempfile::tempdir().unwrap();
+    std::fs::write(curl_home.path().join(".curlrc"), "retry = 3\n").unwrap();
+    let output = command.env("CURL_HOME", curl_home.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        written_packages(&workspace),
+        ["fakeone", "fakethree", "faketwo"]
+    );
+}
+
+/// The warning says to run `fetch` again. By then the file has `needy`, whose
+/// dependency is what failed.
+#[test]
+fn a_second_run_adds_a_dependency_that_failed() {
+    let (base_url, _requests) =
+        serve(|package, nth| (package == "fakedep" && nth <= 3).then_some(503));
+    let (workspace, mut command) = fetch_command(&base_url);
+    std::fs::write(workspace.path().join("script.R"), "library(needy)\n").unwrap();
+    for expected in [["needy"].as_slice(), &["fakedep", "needy"]] {
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(written_packages(&workspace), expected, "{stderr}");
+    }
 }
 
 #[test]
