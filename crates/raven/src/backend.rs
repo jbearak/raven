@@ -14374,44 +14374,34 @@ async fn put_back_watched_file(state_arc: &Arc<RwLock<WorldState>>, uri: &Url) {
     }]);
 }
 
-/// Queue the files in ignored or hidden folders that the scripts of a committed
-/// batch source and that aren't indexed. The workspace scan reads such a file
-/// because a script sources it, but a closed script can also start to source it
-/// later, as after `git pull`, and then no event reports the file. What a queued
-/// file sources follows with its own batch.
-async fn queue_unreported_sources(
+/// The files in ignored or hidden folders that `scripts` source and that aren't
+/// indexed.
+///
+/// The workspace scan reads such a file because a script sources it, but a
+/// closed script can also start to source it later, as after `git pull`, and
+/// then no event reports the file. So a batch queues the ones that its commit
+/// added. Only those: a file that can't be read stays unindexed, and its event
+/// can bring the script that sources it back into the next batch.
+async fn unindexed_skipped_sources(
     state_arc: &Arc<RwLock<WorldState>>,
     scripts: &[WatchedResyncItem],
-) {
-    let sources: std::collections::BTreeSet<Url> = {
-        let state = state_arc.read().await;
-        if !state.cross_file_config.on_demand_indexing_enabled {
-            return;
-        }
-        scripts
-            .iter()
-            .flat_map(|script| state.cross_file_graph.iter_dependencies(&script.uri))
-            .map(|edge| &edge.to)
-            .filter(|uri| {
-                !state.workspace_index.contains_artifacts(uri)
-                    && !state.is_document_open_or_alias(uri)
-                    && (state.workspace_exclusions.is_gitignored_uri(uri)
-                        || state.is_bulk_discovery_pruned_uri(uri))
-            })
-            .cloned()
-            .collect()
-    };
-    for uri in sources {
-        let Ok(path) = uri.to_file_path() else {
-            continue;
-        };
-        if tokio::fs::metadata(&path)
-            .await
-            .is_ok_and(|data| data.is_file())
-        {
-            put_back_watched_file(state_arc, &uri).await;
-        }
+) -> std::collections::BTreeSet<Url> {
+    let state = state_arc.read().await;
+    if !state.cross_file_config.on_demand_indexing_enabled {
+        return Default::default();
     }
+    scripts
+        .iter()
+        .flat_map(|script| state.cross_file_graph.iter_dependencies(&script.uri))
+        .map(|edge| &edge.to)
+        .filter(|uri| {
+            !state.workspace_index.contains_artifacts(uri)
+                && !state.is_document_open_or_alias(uri)
+                && (state.workspace_exclusions.is_gitignored_uri(uri)
+                    || state.is_bulk_discovery_pruned_uri(uri))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Commit one item from an invocation-owned traversal-budget fallback.
@@ -16322,6 +16312,7 @@ async fn run_watched_resync_batch_owned(
     // until the next package event, as after any change to it.
     let accept_overtaken_disk =
         attempts_remaining == 0 && state_arc.read().await.watched_lane.is_taken();
+    let known_skipped_sources = unindexed_skipped_sources(&state_arc, &uris_to_update).await;
     let full_retry_batch = WatchedResyncBatch {
         updates: uris_to_update.clone(),
         affected: affected_for_async.clone(),
@@ -16796,7 +16787,6 @@ async fn run_watched_resync_batch_owned(
                     committed_outer_batch = true;
                     reserved_tickets.extend(effects.revalidations);
                     package_transfer_candidates = exact_package_candidates;
-                    queue_unreported_sources(&state_arc, &uris_to_update).await;
                     if let Some(routing) = effects.package_routing {
                         match run_system_file_convergence_transaction_for_routing_owner(
                             &state_arc,
@@ -17187,6 +17177,17 @@ async fn run_watched_resync_batch_owned(
                     }
                 }
             }
+        }
+    }
+
+    for uri in unindexed_skipped_sources(&state_arc, &uris_to_update).await {
+        if !known_skipped_sources.contains(&uri)
+            && let Ok(path) = uri.to_file_path()
+            && tokio::fs::metadata(&path)
+                .await
+                .is_ok_and(|data| data.is_file())
+        {
+            put_back_watched_file(&state_arc, &uri).await;
         }
     }
 
@@ -53818,32 +53819,64 @@ mod project_config_initialize_tests {
         /// skips, and no event reports that file.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_skipped_file_is_read_once_a_closed_script_sources_it() {
+            // The second time, each file commits on its own.
+            for budget in [50_000, 1] {
+                let (svc, tmp) = project(&[]).await;
+                let (backend, root) = (svc.inner(), tmp.path());
+                backend
+                    .state
+                    .write()
+                    .await
+                    .cross_file_config
+                    .max_transitive_dependents_visited = budget;
+                write(root, ".gitignore", "ignored/\n");
+                assert!(backend.refresh_discovery_policy().await);
+                for folder in ["ignored", ".hidden"] {
+                    fs::create_dir(root.join(folder)).unwrap();
+                }
+                write(root, "ignored/a.R", "source(\".hidden/b.R\")\n");
+                write(root, "ignored/unused.R", "x <- 1\n");
+                write(root, ".hidden/b.R", "b <- 1\n");
+                write(
+                    root,
+                    "main.R",
+                    "source(\"ignored/a.R\")\nsource(\"ignored/missing.R\")\n",
+                );
+                changed(backend, root, &["main.R"]).await;
+                settle(backend).await;
+                for (name, expected) in [
+                    ("ignored/a.R", true),
+                    (".hidden/b.R", true),
+                    ("ignored/unused.R", false),
+                    ("ignored/missing.R", false),
+                ] {
+                    let known = indexed(backend, root, name).await.is_some();
+                    assert_eq!(known, expected, "{budget} {name}");
+                }
+            }
+        }
+
+        /// The event of an ignored file that can't be read also brings the
+        /// `tar_source()` script that lists it. That must not queue it again.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_skipped_file_that_cannot_be_read_is_queued_once() {
             let (svc, tmp) = project(&[]).await;
             let (backend, root) = (svc.inner(), tmp.path());
-            write(root, ".gitignore", "ignored/\n");
+            write(root, ".gitignore", "R/local*.R\n");
             assert!(backend.refresh_discovery_policy().await);
-            for folder in ["ignored", ".hidden"] {
-                fs::create_dir(root.join(folder)).unwrap();
+            fs::create_dir(root.join("R")).unwrap();
+            write(root, "R/a.R", "a <- 1\n");
+            for name in ["R/local1.R", "R/local2.R"] {
+                fs::write(root.join(name), b"x <- '\xe9'\n").unwrap();
             }
-            write(root, "ignored/a.R", "source(\".hidden/b.R\")\n");
-            write(root, "ignored/unused.R", "x <- 1\n");
-            write(root, ".hidden/b.R", "b <- 1\n");
-            write(
-                root,
-                "main.R",
-                "source(\"ignored/a.R\")\nsource(\"ignored/missing.R\")\n",
-            );
-            changed(backend, root, &["main.R"]).await;
+            write(root, "_targets.R", "library(targets)\ntar_source(\"R\")\n");
+            changed(backend, root, &["_targets.R", "R/a.R"]).await;
             settle(backend).await;
-            for (name, expected) in [
-                ("ignored/a.R", true),
-                (".hidden/b.R", true),
-                ("ignored/unused.R", false),
-                ("ignored/missing.R", false),
-            ] {
-                let known = indexed(backend, root, name).await.is_some();
-                assert_eq!(known, expected, "{name}");
-            }
+            let before = attempts(backend).await;
+            changed(backend, root, &["_targets.R", "R/a.R"]).await;
+            settle(backend).await;
+            let batches = attempts(backend).await - before;
+            assert!(batches <= 3, "{batches} batches for one notification");
         }
 
         /// Restricted Mode reads nothing outside the workspace, also when a
