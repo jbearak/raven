@@ -10980,6 +10980,15 @@ impl WorldState {
         } else {
             Vec::new()
         };
+        // Closing a file that is gone from disk removes it. Other plans project
+        // the same file again below.
+        let removed: Vec<Url> = plan
+            .reset_closed_roots
+            .iter()
+            .filter(|root| !plan.graph.iter().any(|projection| projection.uri == **root))
+            .cloned()
+            .collect();
+        self.remember_links_to(&removed);
         for root in &plan.reset_closed_roots {
             self.workspace_index.invalidate(root);
             self.cross_file_graph.remove_file(root);
@@ -11180,6 +11189,22 @@ impl WorldState {
         }
     }
 
+    /// Note in [`Self::linked_when_removed`] which files link to those that are
+    /// about to be removed. Call it once for all of them, before the first one
+    /// goes: when a script and what it sources go together, removing the first
+    /// one drops the edge to the other.
+    fn remember_links_to(&mut self, removed: &[Url]) {
+        for uri in removed {
+            let linked = self.cross_file_graph.files_that_link_to(uri);
+            if !linked.is_empty() {
+                let known = self.linked_when_removed.entry(uri.clone()).or_default();
+                known.extend(linked);
+                known.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+                known.dedup();
+            }
+        }
+    }
+
     fn try_commit_closed_batch(
         &mut self,
         mutations: Vec<PreparedClosedMutation>,
@@ -11232,24 +11257,14 @@ impl WorldState {
         }
 
         let previous_r6_parent_context = self.r6_creator_parent_context(None);
-        // Read from the old graph too: when a script and what it sources go
-        // together, removing the first one drops the edge to the other.
-        let links_to_removed: Vec<(Url, Vec<Url>)> = mutations
+        let removed: Vec<Url> = mutations
             .iter()
             .filter_map(|mutation| match mutation {
-                PreparedClosedMutation::Remove { uri, .. } => {
-                    Some((uri.clone(), self.cross_file_graph.files_that_link_to(uri)))
-                }
+                PreparedClosedMutation::Remove { uri, .. } => Some(uri.clone()),
                 PreparedClosedMutation::Upsert(_) => None,
             })
-            .filter(|(_, linked)| !linked.is_empty())
             .collect();
-        for (uri, linked) in links_to_removed {
-            let known = self.linked_when_removed.entry(uri).or_default();
-            known.extend(linked);
-            known.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
-            known.dedup();
-        }
+        self.remember_links_to(&removed);
         // Removal fanout must be derived from the old graph. Collect every
         // target before applying the first mutation so a multi-file batch is
         // all-or-none both for authority mutation and fanout ownership.
