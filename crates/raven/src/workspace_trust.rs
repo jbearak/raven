@@ -110,7 +110,9 @@
 //!   inherited-working-directory variant, and
 //!   `WorldState::index_cross_package_resolved_files`) read a stored URI as
 //!   is, so they refuse a closed file outside the state's current folders and
-//!   library paths (`WorldState::restricted_read_refused`). A closed file
+//!   library paths (`WorldState::restricted_read_refused`). So does the disk
+//!   refresh of an indexed file (`resync_file_from_disk` in `backend.rs`),
+//!   since a link can take the place of a folder above it. A closed file
 //!   keeps what it resolved before a folder was removed.
 //!
 //! The normalized path must be inside a workspace folder before any probe.

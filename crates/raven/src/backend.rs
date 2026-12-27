@@ -13852,7 +13852,7 @@ impl WatchedClosedDiskObservation {
             }
             WatchedClosedDiskIdentity::Missing => tokio::fs::metadata(&path)
                 .await
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                .is_err_and(|error| is_missing_file(&error)),
             WatchedClosedDiskIdentity::Invalid(expected) => {
                 match (
                     crate::bounded_read::read_regular_file_async(&path).await,
@@ -14497,7 +14497,8 @@ struct KnownScripts {
 /// The events of the scripts in the folders among `paths`, going by what is on
 /// disk now:
 ///
-/// - an indexed file that is gone was deleted;
+/// - an indexed file that is gone, or that a link now takes out of a restricted
+///   workspace, was deleted;
 /// - an indexed file that differs from its snapshot changed (another folder
 ///   took this one's name);
 /// - a file that isn't indexed was created, if the workspace scan would find it
@@ -14533,6 +14534,12 @@ fn scripts_behind_changed_paths(
             );
         }
     }
+    let leads_outside = |path: &std::path::Path| {
+        containment.as_ref().is_some_and(|containment| {
+            let real = path.canonicalize();
+            real.is_ok_and(|real| !containment.contains(&real))
+        })
+    };
     let mut on_disk: std::collections::BTreeSet<Url> = found
         .into_iter()
         .filter_map(|path| Url::from_file_path(path).ok())
@@ -14545,6 +14552,7 @@ fn scripts_behind_changed_paths(
         on_disk.remove(&uri);
         indexed.insert(uri.clone());
         let typ = match path.metadata() {
+            Ok(_) if leads_outside(&path) => FileChangeType::DELETED,
             Ok(data) => {
                 present.insert(uri.as_str().to_ascii_lowercase(), path);
                 let current = crate::cross_file::file_cache::FileSnapshot::from_metadata(&data);
@@ -14553,14 +14561,7 @@ fn scripts_behind_changed_paths(
                 }
                 FileChangeType::CHANGED
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                FileChangeType::DELETED
-            }
+            Err(error) if is_missing_file(&error) => FileChangeType::DELETED,
             Err(_) => continue,
         };
         changes.push(FileEvent { uri, typ });
@@ -14570,7 +14571,7 @@ fn scripts_behind_changed_paths(
             .sourced
             .into_iter()
             .filter(|uri| !indexed.contains(uri))
-            .filter(|uri| inside(uri).is_some_and(|path| path.is_file())),
+            .filter(|uri| inside(uri).is_some_and(|path| path.is_file() && !leads_outside(&path))),
     );
     // After `utils` was renamed to `Utils`, a filesystem that ignores case finds
     // the files under both names. Keep the one that is indexed.
@@ -14594,6 +14595,15 @@ fn scripts_behind_changed_paths(
             }),
     );
     changes
+}
+
+/// Whether a file is gone: its name is, or a folder above it, which can be a
+/// regular file by now.
+fn is_missing_file(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 /// Whether `uri` names a directory now. A watched event can name one, which has
@@ -14648,7 +14658,7 @@ async fn resync_missing_file(
     let observation_is_current = match observation {
         RemovalDiskObservation::Missing => tokio::fs::metadata(&path)
             .await
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            .is_err_and(|error| is_missing_file(&error)),
         RemovalDiskObservation::Undecodable(ref expected) => {
             match (
                 crate::bounded_read::read_regular_file_async(&path).await,
@@ -14772,9 +14782,14 @@ async fn resync_file_from_disk(
     expected_watched_generation: Option<u64>,
     commit_mode: ResyncCommitMode,
 ) -> ResyncOutcome {
+    // A link that took the place of a folder can lead out of the workspace.
+    let refused = state_arc.read().await.restricted_read_refused(uri);
     {
         let mut state = state_arc.write().await;
-        if state.is_project_excluded_uri(uri) || state.is_unreferenced_gitignored_uri(uri) {
+        if refused
+            || state.is_project_excluded_uri(uri)
+            || state.is_unreferenced_gitignored_uri(uri)
+        {
             if state.is_document_open_or_alias(uri) {
                 log::trace!(
                     "Disk resync excluded-file removal vetoed by open document: {}",
@@ -14836,7 +14851,7 @@ async fn resync_file_from_disk(
 
     let content = match crate::state::read_source_async(&path).await {
         Ok(c) => c,
-        Err(crate::state::SourceReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(crate::state::SourceReadError::Io(e)) if is_missing_file(&e) => {
             return resync_missing_file(
                 state_arc,
                 uri,
@@ -14881,7 +14896,7 @@ async fn resync_file_from_disk(
 
     let metadata = match tokio::fs::metadata(&path).await {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if is_missing_file(&e) => {
             return resync_missing_file(
                 state_arc,
                 uri,
@@ -53729,6 +53744,50 @@ mod project_config_initialize_tests {
             assert!(known("new/own.R"));
             for name in ["new/file.R", "new/folder/secret.R", "link/secret.R"] {
                 assert!(!known(name), "{name}");
+            }
+        }
+
+        /// A file or a link can take the place of a folder that was indexed.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_folder_that_became_a_file_or_a_link_takes_its_files() {
+            use crate::workspace_trust::WorkspaceTrust::{Restricted, Trusted};
+
+            let outside = TempDir::new().unwrap();
+            write(outside.path(), "a.R", "from_outside <- 1\n");
+            for (link, trust, expected) in [
+                (false, Trusted, None),
+                (true, Trusted, Some("from_outside <- 1\n")),
+                (true, Restricted, None),
+            ] {
+                // The folder's notification, or an event for the file itself.
+                for by_folder in [true, false] {
+                    let (svc, tmp) = project(&["main.R"]).await;
+                    let (backend, root) = (svc.inner(), tmp.path());
+                    backend.state.write().await.workspace_trust = trust;
+                    fs::create_dir(root.join("utils")).unwrap();
+                    write(root, "utils/a.R", "inside <- 1\n");
+                    changed(backend, root, &["utils/a.R"]).await;
+                    settle(backend).await;
+                    assert!(indexed(backend, root, "utils/a.R").await.is_some());
+
+                    fs::remove_dir_all(root.join("utils")).unwrap();
+                    if link {
+                        std::os::unix::fs::symlink(outside.path(), root.join("utils")).unwrap();
+                    } else {
+                        write(root, "utils", "x");
+                    }
+                    if by_folder {
+                        report(backend, root, &["utils"]).await;
+                    } else {
+                        let typ =
+                            [FileChangeType::DELETED, FileChangeType::CHANGED][usize::from(link)];
+                        notify(backend, root, &["utils/a.R"], typ).await;
+                        settle(backend).await;
+                    }
+                    let text = indexed(backend, root, "utils/a.R").await;
+                    assert_eq!(text.as_deref(), expected, "{link} {trust:?} {by_folder}");
+                }
             }
         }
 
