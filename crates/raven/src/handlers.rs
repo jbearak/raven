@@ -31099,12 +31099,12 @@ pub fn prepare_signature_help(
             match crate::cross_file::scope::package_export_from_uri(&symbol.source_uri) {
                 // An import that names the export means that package's own.
                 Some(topic) => package_resolution(topic.into_owned(), pkg.to_string()),
-                None => {
-                    let owner = crate::parameter_resolver::package_symbol_owner(
-                        state, &scope, pkg, func_name,
-                    );
-                    package_resolution(func_name.to_string(), owner)
-                }
+                None => match crate::parameter_resolver::package_symbol_owner(
+                    state, &scope, uri, pkg, func_name,
+                ) {
+                    Some(owner) => package_resolution(func_name.to_string(), owner),
+                    None => resolve_user_or_fallback(state, func_name, uri, position, &scope),
+                },
             }
         } else {
             resolve_user_or_fallback(state, func_name, uri, position, &scope)
@@ -55464,6 +55464,101 @@ result <- add(1, 2)"#;
         }
     }
 
+    /// A package's code finds its own functions and its imports before those of
+    /// the default packages.
+    #[tokio::test]
+    async fn package_code_gets_the_arguments_of_what_it_imports() {
+        use crate::package_state::{
+            ContentDigest, DescriptionInput, NamespaceInput, PackageInputDelta, RFileInput,
+            RFileKind,
+        };
+        let root = std::path::PathBuf::from("/work/demo");
+        let mut state = state_with_default_packages().await;
+        state.workspace_folders = vec![Url::from_file_path(&root).unwrap()];
+        state.package_inputs.workspace_root = Some(root.clone());
+        state.package_inputs.package_mode = crate::cross_file::config::PackageMode::Auto;
+        state.package_inputs.description = Some(DescriptionInput {
+            text: "Package: demo\nImports: dplyr\n".into(),
+        });
+        for (topic, package) in [("filter", "stats"), ("filter", "dplyr"), ("lm", "stats")] {
+            state.help_cache.insert(topic, Some(package), None);
+        }
+        let code = "f <- function(d) filter(d)\n";
+        let other = "filter <- function(mine) mine\n";
+        for (namespace, sibling, file, expected) in [
+            (
+                "importFrom(dplyr, filter)",
+                "",
+                "R/a.R",
+                "filter(.data, ...)",
+            ),
+            ("import(dplyr)", "", "R/a.R", "filter(.data, ...)"),
+            (
+                "importFrom(dplyr, filter)",
+                "",
+                "tests/testthat/test-a.R",
+                "filter(.data, ...)",
+            ),
+            (
+                "importFrom(dplyr, mutate)",
+                "",
+                "R/a.R",
+                "filter(x, filter)",
+            ),
+            (
+                "importFrom(dplyr, filter)",
+                "",
+                "analysis/a.R",
+                "filter(x, filter)",
+            ),
+            ("importFrom(dplyr, filter)", other, "R/a.R", "filter(...)"),
+        ] {
+            state.package_inputs.namespace = Some(NamespaceInput {
+                text: namespace.into(),
+            });
+            state.package_inputs.r_files.clear();
+            for (name, text) in [("R/a.R", code), ("R/b.R", sibling)] {
+                let text: std::sync::Arc<str> = text.into();
+                state.package_inputs.r_files.insert(
+                    root.join(name),
+                    RFileInput {
+                        kind: RFileKind::Source,
+                        content_digest: ContentDigest::of(&text),
+                        text,
+                    },
+                );
+            }
+            state.apply_package_event(&PackageInputDelta::Initial);
+            let uri = Url::from_file_path(root.join(file)).unwrap();
+            state.open_document(uri.clone(), code, None);
+            let position = Position::new(0, 24);
+            let case = format!("{namespace} in {file} with {sibling:?}");
+            assert_eq!(
+                signature_label(&state, &uri, position).await,
+                expected,
+                "{case}"
+            );
+            let signature = crate::parameter_resolver::resolve(
+                &state,
+                &state.signature_cache,
+                "filter",
+                None,
+                false,
+                &uri,
+                position,
+            );
+            let names = signature.map(|s| {
+                let names: Vec<_> = s.parameters.into_iter().map(|p| p.name).collect();
+                format!("filter({})", names.join(", "))
+            });
+            assert_eq!(
+                names.unwrap_or("filter(...)".to_string()),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
     /// `library(MASS)` attaches stats too, so MASS' entry in the library names
     /// stats as the owner of `filter`. It still doesn't mask dplyr's.
     #[tokio::test]
@@ -55557,7 +55652,8 @@ result <- add(1, 2)"#;
             .attached_packages
             .insert(LOAD_ALL_SENTINEL.to_string());
         let owner =
-            crate::parameter_resolver::package_symbol_owner(&state, &scope, "base", "filter");
+            crate::parameter_resolver::package_symbol_owner(&state, &scope, &uri, "base", "filter")
+                .unwrap();
         assert_eq!(owner, LOAD_ALL_SENTINEL);
         let lookup = state
             .signature_cache
