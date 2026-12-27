@@ -13790,8 +13790,12 @@ enum ResyncOutcome {
     /// Watched-file callers use this as the only signal that should schedule
     /// a delayed convergence retry.
     SkippedInvalidEncoding,
-    /// Nothing to resync: non-`file:` URI, the file exists but could not be
-    /// read for a non-encoding reason, a watched retry was superseded by a
+    /// The path exists but can't be read as a source file: a directory, a file
+    /// over the size limit, or one without read permission. No state was
+    /// mutated. Reading it again gives the same answer, so callers must not
+    /// retry; a later watcher event or reopen converges.
+    Unreadable,
+    /// Nothing to resync: non-`file:` URI, a watched retry was superseded by a
     /// newer watcher event, or a concurrent resync already committed a NEWER
     /// disk snapshot for this file (staleness veto). No state was mutated.
     Skipped,
@@ -14392,7 +14396,7 @@ async fn resync_invocation_fallback_item(
                 );
                 return true;
             }
-            ResyncOutcome::Vetoed => return true,
+            ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => return true,
             ResyncOutcome::Prepared { mutation, disk } => {
                 let mut disk_is_current = true;
                 if let Some(observation) = &disk
@@ -14454,9 +14458,6 @@ async fn resync_invocation_fallback_item(
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if is_directory_uri(&item.uri) {
-                    return true;
-                }
                 if !watched_file_resync_generation_matches(
                     &*state_arc.read().await,
                     &item.uri,
@@ -14736,7 +14737,7 @@ async fn resync_file_from_disk(
                     (Ok(bytes), Ok(metadata)) => RemovalDiskObservation::Undecodable(
                         file_snapshot_with_bytes_hash(&metadata, &bytes),
                     ),
-                    _ => return ResyncOutcome::Skipped,
+                    _ => return ResyncOutcome::Unreadable,
                 };
                 return resync_missing_file(
                     state_arc,
@@ -14751,10 +14752,8 @@ async fn resync_file_from_disk(
             return ResyncOutcome::SkippedInvalidEncoding;
         }
         Err(e) => {
-            // Transient IO errors (permissions, interrupted reads): mutate
-            // nothing; a later watcher event or reopen converges.
             log::trace!("Failed to read file {}: {}", uri, e);
-            return ResyncOutcome::Skipped;
+            return ResyncOutcome::Unreadable;
         }
     };
 
@@ -14770,7 +14769,7 @@ async fn resync_file_from_disk(
             )
             .await;
         }
-        Err(_) => return ResyncOutcome::Skipped,
+        Err(_) => return ResyncOutcome::Unreadable,
     };
 
     // Mask Rmd/Quarto prose so directives/source()/library() come from chunk
@@ -15251,9 +15250,10 @@ async fn run_close_resync(
             put_back_watched_file(&state_arc, &uri).await;
             (Vec::new(), false, false)
         }
-        ResyncOutcome::Vetoed | ResyncOutcome::SkippedInvalidEncoding | ResyncOutcome::Skipped => {
-            (Vec::new(), false, false)
-        }
+        ResyncOutcome::Vetoed
+        | ResyncOutcome::Unreadable
+        | ResyncOutcome::SkippedInvalidEncoding
+        | ResyncOutcome::Skipped => (Vec::new(), false, false),
     };
     #[cfg(test)]
     {
@@ -16194,12 +16194,16 @@ async fn run_watched_resync_batch_owned(
                 }
             }
             ResyncOutcome::Vetoed => {}
+            ResyncOutcome::Unreadable => {
+                // A directory still matters to the package inputs.
+                if is_directory_uri(&item.uri) {
+                    eligible_update_indices.insert(item_index);
+                }
+            }
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if is_directory_uri(&item.uri) {
-                    eligible_update_indices.insert(item_index);
-                } else if invocation_owned {
+                if invocation_owned {
                     invocation_retry_needed = true;
                 }
             }
@@ -16207,6 +16211,9 @@ async fn run_watched_resync_batch_owned(
     }
 
     for item in &deleted_uris {
+        if item.package_input_only {
+            continue;
+        }
         let old_meta = state_arc.read().await.get_enriched_metadata(&item.uri);
         match resync_file_from_disk(
             &state_arc,
@@ -16226,13 +16233,11 @@ async fn run_watched_resync_batch_owned(
             ResyncOutcome::Updated { effects, .. } | ResyncOutcome::Removed { effects } => {
                 reserved_tickets.extend(effects.revalidations);
             }
-            ResyncOutcome::Vetoed => {}
+            ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                // A deleted directory that exists again never reads as a
-                // file, so a retry would not end.
-                if invocation_owned && !is_directory_uri(&item.uri) {
+                if invocation_owned {
                     invocation_retry_needed = true;
                 }
             }
@@ -16854,7 +16859,7 @@ async fn run_watched_resync_batch_owned(
                     ResyncOutcome::Prepared { .. } => {
                         unreachable!("sequential fallback uses immediate commits")
                     }
-                    ResyncOutcome::Vetoed => {}
+                    ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
                     ResyncOutcome::Overtaken => {
                         put_back_watched_file(&state_arc, &item.uri).await;
                     }
@@ -16877,6 +16882,9 @@ async fn run_watched_resync_batch_owned(
             for item in &deleted_uris {
                 if !invocation_commit_complete {
                     break;
+                }
+                if item.package_input_only {
+                    continue;
                 }
                 if invocation_owned {
                     if !resync_invocation_fallback_item(
@@ -16913,7 +16921,7 @@ async fn run_watched_resync_batch_owned(
                     ResyncOutcome::Prepared { .. } => {
                         unreachable!("sequential fallback uses immediate commits")
                     }
-                    ResyncOutcome::Vetoed => {}
+                    ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
                     ResyncOutcome::Overtaken => {
                         put_back_watched_file(&state_arc, &item.uri).await;
                     }
@@ -17439,6 +17447,9 @@ fn watched_change_admission_with_owned(
         }
         return WatchedChangeAdmission::Pruned;
     }
+    if watched_package_input_is_not_code(state, uri) {
+        return WatchedChangeAdmission::PackageInputOnly;
+    }
     if state.workspace_index.contains(uri)
         || state.workspace_index.contains_artifacts(uri)
         || !state.cross_file_graph.get_dependents(uri).is_empty()
@@ -17478,6 +17489,27 @@ fn watched_change_admission_with_owned(
     } else {
         WatchedChangeAdmission::Pruned
     }
+}
+
+/// Whether `uri` is `DESCRIPTION`, `NAMESPACE`, or a dataset that isn't an R
+/// script, and nothing sources it. The package inputs need its event, but the
+/// index must not read it: parsing a 5 MB CSV file as R took 12 seconds and
+/// 450 MB.
+fn watched_package_input_is_not_code(state: &WorldState, uri: &Url) -> bool {
+    let (Some(root), Ok(path)) = (
+        state
+            .workspace_folders
+            .first()
+            .and_then(|folder| folder.to_file_path().ok()),
+        uri.to_file_path(),
+    ) else {
+        return false;
+    };
+    let is_script = crate::state::is_stat_model_extension(&path)
+        || state.chunk_kind_for_closed_file(uri) != crate::chunks::ChunkKind::R;
+    (is_package_manifest_path(&path, &root) || is_package_data_path(&path, &root) && !is_script)
+        && !state.workspace_index.contains_artifacts(uri)
+        && state.cross_file_graph.get_dependents(uri).is_empty()
 }
 
 #[cfg(test)]
@@ -17653,7 +17685,7 @@ fn collect_watched_resync(
                 deletions.push(WatchedResyncItem {
                     uri: uri.clone(),
                     generation,
-                    package_input_only: false,
+                    package_input_only: watched_package_input_is_not_code(state, uri),
                 });
                 extend_with_watched_pre_update_dependents(
                     &mut affected,
@@ -53291,34 +53323,63 @@ mod project_config_initialize_tests {
             );
         }
 
-        /// A folder can be back by the time its deletion arrives. With a
-        /// config change in the same notification, the handler waits for the
-        /// batch, so a batch that retried forever would stop the server.
+        /// A path can stay unreadable: a file over the size limit, or a folder
+        /// that is back by the time its deletion arrives. With a config change
+        /// in the same notification, the handler waits for the batch, so a
+        /// batch that retried forever would stop the server.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_deleted_folder_that_is_back_does_not_block_the_server() {
-            for config in ["raven.toml", ".gitignore"] {
+        async fn a_path_that_cannot_be_read_does_not_block_the_server() {
+            for (name, typ) in [
+                ("data", FileChangeType::DELETED),
+                ("scripts", FileChangeType::DELETED),
+                ("big.R", FileChangeType::CREATED),
+                ("big.R", FileChangeType::DELETED),
+            ] {
                 let tmp = TempDir::new().unwrap();
                 let root = tmp.path().canonicalize().unwrap();
-                fs::create_dir(root.join("data")).unwrap();
                 write(&root, "DESCRIPTION", "Package: demo\n");
-                write(&root, "data/set.rda", "x");
+                for folder in ["data", "scripts"] {
+                    fs::create_dir(root.join(folder)).unwrap();
+                }
                 let (svc, _) = recorded(&root).await;
-                write(&root, config, "");
-                let event = |name: &str, typ| FileEvent {
-                    uri: uri(&root, name),
-                    typ,
-                };
-                let changes = vec![
-                    event(config, FileChangeType::CHANGED),
-                    event("data", FileChangeType::DELETED),
-                ];
+                // Sparse, and over the size limit.
+                let big = fs::File::create(root.join("big.R")).unwrap();
+                big.set_len(1 << 30).unwrap();
+                write(&root, ".gitignore", "");
+                let changes = [(".gitignore", FileChangeType::CHANGED), (name, typ)]
+                    .map(|(name, typ)| FileEvent {
+                        uri: uri(&root, name),
+                        typ,
+                    })
+                    .to_vec();
                 tokio::time::timeout(
                     LIMIT,
                     svc.inner()
                         .did_change_watched_files(DidChangeWatchedFilesParams { changes }),
                 )
                 .await
-                .unwrap_or_else(|_| panic!("{config}: the handler never returned"));
+                .unwrap_or_else(|_| panic!("{name} {typ:?}: the handler never returned"));
+            }
+        }
+
+        /// A dataset only names an object. Read as R code, a CSV file of a few
+        /// megabytes costs seconds.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn package_files_that_are_not_scripts_are_never_indexed() {
+            let (svc, tmp) = project(&["main.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            fs::create_dir(root.join("data")).unwrap();
+            let files = ["DESCRIPTION", "NAMESPACE", "data/set.csv", "data/make.R"];
+            for typ in [FileChangeType::CREATED, FileChangeType::DELETED] {
+                for name in files {
+                    write(root, name, "a <- 1\n");
+                }
+                notify(backend, root, &files, typ).await;
+                settle(backend).await;
+                let state = backend.state.read().await;
+                let known =
+                    files.map(|name| state.workspace_index.contains_artifacts(&uri(root, name)));
+                assert_eq!(known, [false, false, false, true], "{typ:?}");
             }
         }
 
