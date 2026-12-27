@@ -848,7 +848,8 @@ pub async fn run_freeze(args: FreezeArgs, trust: WorkspaceTrust) -> Result<(), S
     Ok(())
 }
 
-enum PackageScan {
+#[derive(Clone, Copy)]
+pub(crate) enum PackageScan {
     Fetch,
     Freeze,
 }
@@ -878,28 +879,56 @@ fn embedded_base_packages() -> std::collections::HashSet<String> {
 /// args ∪ the `::`/`:::` namespace LHS. A single tree walk
 /// ([`collect_referenced_packages`]) collects both — covering `requireNamespace`
 /// directly rather than relying on `Document::loaded_packages` (whose detector
-/// omits it). Conditional loaders share one cyclic scope budget per file.
-/// Fetch needs a confirmed attachment. Freeze can keep uncertain candidates
-/// because its `package_exists` gate drops anything not installed.
-fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan) -> Vec<String> {
+/// omits it).
+///
+/// Every such name can be read from its own file's syntax tree, so the files
+/// are parsed in parallel and no cross-file index is built. The exception is a
+/// bare `p_load()`, which loads packages only where `pacman` is attached,
+/// possibly by another file. When any file has one, the index is built to
+/// settle those calls ([`activated_conditional_packages`]).
+pub(crate) fn scan_workspace_referenced_packages(
+    root: &std::path::Path,
+    scan: PackageScan,
+) -> Vec<String> {
     use tower_lsp::lsp_types::Url;
     let Ok(workspace_url) = Url::from_file_path(root) else {
         return Vec::new();
     };
-    let index = crate::state::scan_workspace(std::slice::from_ref(&workspace_url), 0);
+    let per_file =
+        crate::state::map_workspace_trees(std::slice::from_ref(&workspace_url), |tree, text| {
+            let mut names = std::collections::BTreeSet::new();
+            let conditional = collect_referenced_packages(tree, text, &mut names);
+            (names, conditional)
+        });
+    let mut names = std::collections::BTreeSet::new();
+    let mut any_conditional = false;
+    for (file_names, conditional) in per_file {
+        names.extend(file_names);
+        any_conditional |= conditional;
+    }
+    if any_conditional {
+        names.extend(activated_conditional_packages(&workspace_url, scan));
+    }
+    names.into_iter().collect()
+}
+
+/// The packages named by conditional loaders (a bare `p_load()`) whose
+/// prerequisite is attached at the call, judged over the whole workspace's
+/// source graph. Conditional loaders share one cyclic scope budget per file.
+/// Fetch needs a confirmed attachment. Freeze can keep uncertain candidates
+/// because its `package_exists` gate drops anything not installed.
+fn activated_conditional_packages(
+    workspace_url: &tower_lsp::lsp_types::Url,
+    scan: PackageScan,
+) -> std::collections::BTreeSet<String> {
+    let index = crate::state::scan_workspace(std::slice::from_ref(workspace_url), 0);
     let mut graph = crate::cross_file::dependency::DependencyGraph::new();
     for (uri, doc) in &index {
-        graph.update_file(uri, &doc.metadata, Some(&workspace_url), |target| {
+        graph.update_file(uri, &doc.metadata, Some(workspace_url), |target| {
             index.get(target).map(|entry| entry.contents.to_string())
         });
     }
     let mut names = std::collections::BTreeSet::new();
-    for doc in index.values() {
-        if let Some(tree) = &doc.tree {
-            let text = doc.contents.to_string();
-            collect_referenced_packages(tree, &text, &mut names);
-        }
-    }
     let get_artifacts =
         |uri: &tower_lsp::lsp_types::Url| index.get(uri).map(|entry| entry.artifacts.clone());
     let get_metadata =
@@ -923,7 +952,7 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
                     &get_artifacts,
                     &get_metadata,
                     &graph,
-                    Some(&workspace_url),
+                    Some(workspace_url),
                     10,
                     &std::collections::HashSet::new(),
                     true,
@@ -956,7 +985,7 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
             }
         }
     }
-    names.into_iter().collect()
+    names
 }
 
 /// Collect every referenced package name from one parsed tree (decision #10):
@@ -968,20 +997,26 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
 /// - a string literal statically matched to `requireNamespace()`'s `package`
 ///   formal.
 ///
+/// Returns whether the file has a conditional loader, whose packages are left
+/// out because one file can't tell whether its prerequisite is attached.
+///
 /// Iterate siblings with a cursor to avoid quadratic scans of wide recovery
 /// nodes. Reversing just the new stack entries preserves left-to-right preorder.
 pub(crate) fn collect_referenced_packages(
     tree: &tree_sitter::Tree,
     text: &str,
     out: &mut std::collections::BTreeSet<String>,
-) {
+) -> bool {
     let detected_loads = crate::cross_file::source_detect::detect_library_calls(tree, text);
+    let mut has_conditional_loader = false;
     for call in detected_loads {
         // Conditional bare p_load calls require graph-aware scope at the call
-        // site. The workspace pass below adds only the active ones; a flat
-        // per-file fold would let a function-body library(pacman) enable an
-        // unrelated top-level call merely because it appears earlier in text.
+        // site. `activated_conditional_packages` adds only the active ones; a
+        // flat per-file fold would let a function-body library(pacman) enable
+        // an unrelated top-level call merely because it appears earlier in
+        // text.
         if call.requires_attached.is_some() {
+            has_conditional_loader = true;
             continue;
         }
         if is_valid_package_name(&call.package) {
@@ -1026,6 +1061,7 @@ pub(crate) fn collect_referenced_packages(
         stack.extend(node.children(&mut cursor));
         stack[start..].reverse();
     }
+    has_conditional_loader
 }
 
 fn static_require_namespace_package(arguments: tree_sitter::Node, text: &str) -> Option<String> {
@@ -1268,13 +1304,25 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
             )
         })?;
     let expected = expected_sha256(&checksums, "names.db")?;
-    let names_bytes = download_asset(&args.base_url, "names.db", MAX_ASSET_BYTES).await?;
-    verify_sha256(&names_bytes, &expected)?;
-    let installed = install_downloaded_sidecars(&dest_dir, names_bytes)?;
-    eprintln_escaped!(
-        "Installed names.db to {}",
-        installed.names_db_path.display()
-    );
+    let installed = match installed_if_current(&dest_dir, &expected) {
+        Some(installed) => {
+            eprintln_escaped!(
+                "names.db is already up to date at {}",
+                installed.names_db_path.display()
+            );
+            installed
+        }
+        None => {
+            let names_bytes = download_asset(&args.base_url, "names.db", MAX_ASSET_BYTES).await?;
+            verify_sha256(&names_bytes, &expected)?;
+            let installed = install_downloaded_sidecars(&dest_dir, names_bytes)?;
+            eprintln_escaped!(
+                "Installed names.db to {}",
+                installed.names_db_path.display()
+            );
+            installed
+        }
+    };
     eprintln_escaped!(
         "names.db source: {}; snapshot: {}; packages: {}",
         installed.names_db_provenance.source,
@@ -1282,6 +1330,24 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
         installed.names_db_provenance.package_count
     );
     Ok(())
+}
+
+/// The `names.db` already in `dest_dir`, when it is byte for byte the published
+/// one (`expected` is that file's SHA-256) and this Raven can read it, so
+/// downloading it again would change nothing. `None` for a missing, damaged,
+/// older, or unreadable file, which `update` then replaces.
+///
+/// The digest covers the bytes `open` read, so the provenance reported to the
+/// user belongs to the file that matched even if another `update` replaces it
+/// meanwhile. An interrupted write can't match either: it changes the digest.
+fn installed_if_current(dest_dir: &Path, expected: &str) -> Option<InstalledSidecars> {
+    let names_db_path = dest_dir.join("names.db");
+    let db = ShippedDb::open(&names_db_path).ok()?;
+    verify_sha256(db.bytes(), expected).ok()?;
+    Some(InstalledSidecars {
+        names_db_path,
+        names_db_provenance: db.provenance().clone(),
+    })
 }
 
 /// The file `build-names-db.yml` publishes next to `names.db`: `sha256sum`
@@ -2119,7 +2185,8 @@ pub fn print_update_help() {
         "raven packages update — download Raven's package symbol database\n\n\
          Usage: raven packages update [YYYY-MM-DD | --base-url URL] [OPTIONS]\n\n\
          Downloads names.db, Raven's broad CRAN/Bioconductor package symbol database,\n\
-         and checks it against the checksums.sha256 published next to it.\n\
+         and checks it against the checksums.sha256 published next to it. When the\n\
+         installed copy already matches, only checksums.sha256 is downloaded.\n\
          Use this in CI or local installs when R packages are not installed but Raven\n\
          should still recognize exported package symbols.\n\n\
          Options:\n  \
@@ -2361,6 +2428,115 @@ mod tests {
             !packages.contains(&"function_false_pkg".to_string()),
             "{packages:?}"
         );
+    }
+
+    /// Write `files` under a new directory and return the names fetch and
+    /// freeze scan from it, which these cases expect to agree, and how many
+    /// cross-file indexes one scan built.
+    fn scanned_names(files: &[(&str, &str)]) -> (Vec<String>, u64) {
+        let root = tempfile::tempdir().expect("temporary workspace");
+        for (path, text) in files {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let before = crate::state::workspace_index_builds();
+        let fetch =
+            super::scan_workspace_referenced_packages(root.path(), super::PackageScan::Fetch);
+        let builds = crate::state::workspace_index_builds() - before;
+        let freeze =
+            super::scan_workspace_referenced_packages(root.path(), super::PackageScan::Freeze);
+        assert_eq!(fetch, freeze);
+        (fetch, builds)
+    }
+
+    #[test]
+    fn package_scan_builds_no_index_without_a_conditional_loader() {
+        let (names, builds) = scanned_names(&[
+            (
+                "main.R",
+                "library(pacman)\nsource(\"R/child.R\")\npacman::p_load(alpha)\n",
+            ),
+            (
+                "R/child.R",
+                "require(beta) # nolint\ngamma::f() # raven: ignore\n\
+                 requireNamespace(\"delta\")\nloadNamespace(\"epsilon\")\n\
+                 sapply(c(\"zeta\", \"eta\"), library, character.only = TRUE)\n",
+            ),
+            (
+                "_targets.R",
+                "library(targets)\ntar_option_set(packages = c(\"theta\", \"iota\"))\n",
+            ),
+            // The parser recovers around the error, so both names count.
+            (
+                "broken.R",
+                "library(kappa)\nlambda::x()\nf <- function( {\n",
+            ),
+            ("report.Rmd", "```{r}\nlibrary(rmarkdownonly)\n```\n"),
+        ]);
+        assert_eq!(
+            names,
+            [
+                "alpha", "beta", "delta", "epsilon", "eta", "gamma", "iota", "kappa", "lambda",
+                "pacman", "targets", "theta", "zeta",
+            ]
+        );
+        assert_eq!(builds, 0, "syntax alone names every package here");
+    }
+
+    #[test]
+    fn package_scan_settles_a_bare_p_load_from_the_whole_source_graph() {
+        // `pacman` is attached in the same file, by a parent, by a grandparent,
+        // by a file sourced earlier, and by a declared parent.
+        for files in [
+            &[("a.R", "library(pacman)\np_load(loaded)\n")][..],
+            &[
+                (
+                    "a.R",
+                    "if (!require(\"pacman\")) install.packages(\"pacman\")\n",
+                ),
+                ("b.R", "source(\"a.R\")\np_load(loaded)\n"),
+            ],
+            &[
+                ("main.R", "library(pacman)\nsource(\"R/child.R\")\n"),
+                ("R/child.R", "p_load(loaded)\n"),
+            ],
+            &[
+                ("main.R", "library(pacman)\nsource(\"mid.R\")\n"),
+                ("mid.R", "source(\"leaf.R\")\n"),
+                ("leaf.R", "p_load(char = c(\"loaded\"))\n"),
+            ],
+            &[
+                ("a.R", "# raven: sourced-by b.R\np_load(loaded)\n"),
+                ("b.R", "library(pacman)\n"),
+            ],
+        ] {
+            let (names, builds) = scanned_names(files);
+            assert_eq!(names, ["loaded", "pacman"], "{files:?}");
+            assert_eq!(builds, 1, "{files:?}");
+        }
+
+        // `pacman` is attached too late, only when a function runs, only in a
+        // file that has no path to the call, or not at all.
+        for files in [
+            &[("a.R", "p_load(unloaded)\nlibrary(pacman)\n")][..],
+            &[("a.R", "f <- function() library(pacman)\np_load(unloaded)\n")],
+            &[("a.R", "p_load(unloaded)\n"), ("b.R", "library(pacman)\n")],
+            &[
+                ("a.R", "p_load(unloaded)\n"),
+                ("b.R", "loadNamespace(\"pacman\")\n"),
+            ],
+        ] {
+            let (names, _) = scanned_names(files);
+            assert_eq!(names, ["pacman"], "{files:?}");
+        }
+
+        // The fallback adds to what the other files name, and never drops it.
+        let (names, _) = scanned_names(&[
+            ("a.R", "p_load(unloaded)\nown::f()\n"),
+            ("b.R", "library(other)\n"),
+        ]);
+        assert_eq!(names, ["other", "own"]);
     }
 
     #[test]
@@ -4027,13 +4203,22 @@ mod tests {
 
     /// Serves fixed files over HTTP; anything else is a 404.
     fn serve_assets(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        serve_assets_recorded(files).0
+    }
+
+    /// [`serve_assets`], also returning the path of each request as it arrives.
+    fn serve_assets_recorded(
+        files: Vec<(&'static str, Vec<u8>)>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let files = std::sync::Arc::new(files);
+        let (sender, requests) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let files = files.clone();
+                let sender = sender.clone();
                 std::thread::spawn(move || {
                     use std::io::{BufRead, BufReader, Write};
                     let mut request = String::new();
@@ -4041,6 +4226,7 @@ mod tests {
                         return;
                     }
                     let path = request.split_whitespace().nth(1).unwrap_or("");
+                    let _ = sender.send(path.to_owned());
                     match files.iter().find(|(p, _)| *p == path) {
                         Some((_, body)) => {
                             let _ = write!(
@@ -4060,7 +4246,7 @@ mod tests {
                 });
             }
         });
-        format!("http://127.0.0.1:{}", addr.port())
+        (format!("http://127.0.0.1:{}", addr.port()), requests)
     }
 
     fn names_db_bytes(version: &str) -> Vec<u8> {
@@ -4094,15 +4280,19 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         let existing = dest.path().join("names.db");
         std::fs::write(&existing, b"existing").unwrap();
+        let result = update_into(base_url, dest.path());
+        (result, std::fs::read(&existing).unwrap())
+    }
+
+    fn update_into(base_url: String, dest_dir: &std::path::Path) -> Result<(), String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let result = rt.block_on(super::run_update(super::UpdateArgs {
+        rt.block_on(super::run_update(super::UpdateArgs {
             base_url,
-            dest_dir: Some(dest.path().to_path_buf()),
-        }));
-        (result, std::fs::read(&existing).unwrap())
+            dest_dir: Some(dest_dir.to_path_buf()),
+        }))
     }
 
     #[test]
@@ -4115,6 +4305,77 @@ mod tests {
         let (result, installed) = update_from(base);
         result.unwrap();
         assert_eq!(installed, db);
+    }
+
+    /// Installing over nothing downloads the database once; running `update`
+    /// again asks only for the checksum and leaves the file alone.
+    #[test]
+    fn update_downloads_nothing_when_the_installed_names_db_matches() {
+        let db = names_db_bytes("1.1.4");
+        let (base, requests) = serve_assets_recorded(vec![
+            ("/names.db", db.clone()),
+            ("/checksums.sha256", sha256_line(&db)),
+        ]);
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("names.db");
+
+        update_into(base.clone(), dest.path()).unwrap();
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            ["/checksums.sha256", "/names.db"]
+        );
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        update_into(base, dest.path()).unwrap();
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            ["/checksums.sha256"]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), db);
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(after, written);
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
+
+        // What `update` prints about the file comes from the file itself.
+        let expected = super::expected_sha256(&sha256_line(&db), "names.db").unwrap();
+        let current = super::installed_if_current(dest.path(), &expected).unwrap();
+        assert_eq!(current.names_db_path, path);
+        assert_eq!(current.names_db_provenance.source, "t");
+        assert_eq!(current.names_db_provenance.snapshot_date, "2026-06-01");
+        assert_eq!(current.names_db_provenance.package_count, 1);
+    }
+
+    /// Any difference from the published file means a fresh download, however
+    /// plausible the installed file looks.
+    #[test]
+    fn update_replaces_a_damaged_or_outdated_names_db() {
+        let db = names_db_bytes("1.1.4");
+        let mut flipped = db.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let mut extended = db.clone();
+        extended.push(0);
+        for (case, installed) in [
+            ("one bit flipped", flipped),
+            ("trailing byte", extended),
+            ("truncated", db[..db.len() - 1].to_vec()),
+            ("empty", Vec::new()),
+            ("an older database", names_db_bytes("1.1.3")),
+        ] {
+            let (base, requests) = serve_assets_recorded(vec![
+                ("/names.db", db.clone()),
+                ("/checksums.sha256", sha256_line(&db)),
+            ]);
+            let dest = tempfile::tempdir().unwrap();
+            let path = dest.path().join("names.db");
+            std::fs::write(&path, installed).unwrap();
+            update_into(base, dest.path()).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), db, "{case}");
+            assert_eq!(
+                requests.try_iter().collect::<Vec<_>>(),
+                ["/checksums.sha256", "/names.db"],
+                "{case}"
+            );
+        }
     }
 
     /// A well-formed database that isn't the one the checksum names (a
