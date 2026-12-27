@@ -1,0 +1,27 @@
+.dotted
+base_closure
+base_namespace
+compact
+compiled
+complex_numbers
+formula
+frame
+integers
+interpreted
+missing_argument
+namespace_closure
+namespace_itself
+nested
+number
+odd name
+own_environment
+package_environment
+pairs
+parsed
+pointer
+primitives
+quoted
+raw_bytes
+s4_object
+text
+unlisted

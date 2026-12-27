@@ -79,13 +79,7 @@ impl<'a> ScopeContributions<'a> {
             selected.immediate_groups.push(&contrib.dataset_symbols);
         }
         let kind = package_state::is_r_source_path(&path, root);
-        // testthat evaluates package tests in a child of the namespace. Other
-        // test frameworks and dev-context scripts only get the existing package
-        // contribution approximation, not namespace-runtime bindings.
-        if kind == Some(RFileKind::Source)
-            || (kind == Some(RFileKind::Test)
-                && path.starts_with(root.join("tests").join("testthat")))
-        {
+        if is_evaluated_in_namespace(&path, root, kind) {
             selected.immediate_groups.push(&NAMESPACE_RUNTIME_SYMBOLS);
         }
         if kind == Some(RFileKind::Source) {
@@ -273,6 +267,51 @@ impl<'a> ScopeContributions<'a> {
             is_declared: false,
         }
     }
+}
+
+/// testthat evaluates package tests in a child of the namespace. Other test
+/// frameworks and dev-context scripts only get the existing package contribution
+/// approximation, not what is certain only inside the namespace.
+fn is_evaluated_in_namespace(path: &Path, root: &Path, kind: Option<RFileKind>) -> bool {
+    kind == Some(RFileKind::Source)
+        || (kind == Some(RFileKind::Test) && path.starts_with(root.join("tests").join("testthat")))
+}
+
+/// What a file of the package under development sees ahead of R's default
+/// packages, for a name that those export too.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NamespaceBinding<'a> {
+    /// Defined in the package's own code.
+    Own,
+    /// Named by `importFrom()`, for each of these packages.
+    ImportedFrom(&'a BTreeSet<String>),
+    /// Not found by name. These packages are imported whole.
+    PerhapsFrom(&'a BTreeSet<String>),
+}
+
+/// `None` for a file that isn't evaluated in the package's namespace. There, as
+/// in a vignette, R looks in the attached packages first.
+pub(crate) fn namespace_binding<'a>(
+    uri: &Url,
+    contribution: &'a PackageScopeContribution,
+    name: &str,
+) -> Option<NamespaceBinding<'a>> {
+    let root = contribution.workspace_root.as_ref()?;
+    let path = uri.to_file_path().ok()?;
+    if !is_evaluated_in_namespace(&path, root, package_state::is_r_source_path(&path, root)) {
+        return None;
+    }
+    let own = [
+        &contribution.r_internal_symbols,
+        &contribution.onload_symbols,
+    ];
+    Some(if own.iter().any(|names| names.contains(name)) {
+        NamespaceBinding::Own
+    } else if let Some(packages) = contribution.imported_symbols.get(name) {
+        NamespaceBinding::ImportedFrom(packages)
+    } else {
+        NamespaceBinding::PerhapsFrom(&contribution.full_imports)
+    })
 }
 
 /// Candidate origins for an already-resolved synthetic helper binding, newest

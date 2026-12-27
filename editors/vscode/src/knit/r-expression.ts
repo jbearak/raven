@@ -158,6 +158,14 @@ export interface KnitExpressionInput {
      * via a single `opts_chunk$set(...)` call before `knitr::knit`.
      */
     chunkOpts: ChunkOpts;
+    /**
+     * Path of a file holding `LARGE_FIGURES_R` (`large-figures.ts`), which
+     * draws very large figures as PNG. Set only when SVG is Raven's own
+     * default. It is a file because R silently drops a `-e` expression over
+     * 10,000 bytes and then waits for input; the paths below already count
+     * toward that. A script that fails to load leaves the knit as it was.
+     */
+    largeFiguresScript?: string;
 }
 
 /**
@@ -214,6 +222,9 @@ export function buildKnitExpression(input: KnitExpressionInput): string {
     validateFormatIdentifier(input.format);
     if (input.knitRootDir !== null) {
         validatePathForRExpression(input.knitRootDir);
+    }
+    if (input.largeFiguresScript !== undefined) {
+        validatePathForRExpression(input.largeFiguresScript);
     }
     if (input.chunkOpts.dev !== undefined && !DEV_ALLOWLIST.has(input.chunkOpts.dev)) {
         throw new ValidatePathError(`Chunk dev value not in allowlist: ${input.chunkOpts.dev}`);
@@ -293,6 +304,11 @@ export function buildKnitExpression(input: KnitExpressionInput): string {
         ` knitr::opts_knit$set(root.dir = ${rootDirLiteral}, base.dir = ${baseDirLit});`,
         ` knitr::opts_chunk$set(fig.path = ${figPathLit});`,
         yamlOptsChunk,
+        // The enclosure is `baseenv()` so names a document defines can't
+        // shadow what the script calls.
+        input.largeFiguresScript !== undefined
+            ? ` try(sys.source(${escapeRString(input.largeFiguresScript)}, envir = new.env(parent = baseenv())), silent = TRUE);`
+            : '',
         ` .raven_output <- ${outputLit};`,
         ` .raven_tmp_output <- paste0(.raven_output, '.tmp');`,
         ` knitr::knit(`,

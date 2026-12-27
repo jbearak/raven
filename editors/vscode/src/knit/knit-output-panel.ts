@@ -24,6 +24,12 @@ import {
 } from './vscode-theme-palette';
 import { applyViewerTabIcon } from '../viewer-tab-icon';
 
+/** A short message shown in place of the report. `html` is trusted markup. */
+function panelMessageHtml(html: string): string {
+    return '<!doctype html><html><body style="font-family: var(--vscode-font-family, sans-serif); '
+        + `padding: 1rem; color: var(--vscode-foreground);"><p>${html}</p></body></html>`;
+}
+
 /**
  * Webview panel that renders a single `.Rmd`'s rendered HTML output in
  * an `<iframe sandbox="allow-same-origin">` with Refresh / Open-in-
@@ -746,11 +752,10 @@ export class KnitOutputPanel {
             // when a restored panel has no artifact left to show. The
             // toolbar (including Knit again) is rendered by the
             // surrounding shell regardless, so point the user at it.
-            htmlContent = '<!doctype html><html><body style="font-family: var(--vscode-font-family); '
-                + 'padding: 1rem; color: var(--vscode-foreground);"><p>'
-                + 'This preview is no longer available. Press <strong>Knit again</strong> '
-                + '(the refresh button above) to regenerate it.'
-                + '</p></body></html>';
+            htmlContent = panelMessageHtml(
+                'This preview is no longer available. Press <strong>Knit again</strong> '
+                + '(the refresh button above) to regenerate it.',
+            );
         }
         // Subresources in the rendered HTML (CSS, images, fonts)
         // resolve relative to the document's directory. Setting the
@@ -798,14 +803,14 @@ export class KnitOutputPanel {
         const rootBase = args.knitRootDir ?? sourceDir;
         const workspaceRoot = vscode.workspace.getWorkspaceFolder(this.sourceUri)?.uri.fsPath
             ?? sourceDir;
-        htmlContent = inlineLocalImagesAsDataUrls(htmlContent, docDir, this.output, {
+        const inlineImages = (html: string): string => inlineLocalImagesAsDataUrls(html, docDir, this.output, {
             restoring: args.restoring,
             markSvgPlots: true,
             resolveBases: [rootBase],
             additionalRoots: [workspaceRoot],
         });
-        this.panel.webview.html = buildShellHtml({
-            htmlContent,
+        const buildShell = (content: string): string => buildShellHtml({
+            htmlContent: content,
             baseHref,
             cspSource: this.panel.webview.cspSource,
             outputPath: args.outputPath,
@@ -847,6 +852,28 @@ export class KnitOutputPanel {
                 typeof vscode.env.remoteName === 'string'
                 && vscode.env.remoteName.length > 0,
         });
+        // Every figure ends up inside one string, and V8 caps a string at
+        // about 512 MB (`RangeError: Invalid string length`). Without the
+        // catch the error leaves an empty panel and says nothing useful.
+        let shellHtml: string;
+        try {
+            shellHtml = buildShell(inlineImages(htmlContent));
+        } catch (err) {
+            this.output.appendLine(
+                `[panel] could not build the preview: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            shellHtml = buildShell(panelMessageHtml(
+                err instanceof RangeError
+                    ? '<strong>This report is too large to preview.</strong> Its figures add up to more '
+                        + 'than the panel can hold. To make them smaller, set <code>dev: png</code> under '
+                        + '<code>html_document:</code> in the YAML, or <code>dev = "png"</code> on the chunks '
+                        + 'with the largest plots, and press <strong>Knit again</strong>. You can still use '
+                        + '<strong>Export</strong> above to save the report as it is.'
+                    : '<strong>Raven could not show this preview.</strong> The Raven: Knit output channel '
+                        + 'has the details. You can still use <strong>Export</strong> above.',
+            ));
+        }
+        this.panel.webview.html = shellHtml;
         this.panel.title = `Knit Preview: ${path.basename(args.outputPath)}`;
         // Fire-and-forget: re-render the shell first, then resolve
         // and push the palette. The webview applies it as soon as

@@ -1,3 +1,4 @@
+pub mod artifact_computations;
 pub mod fixture_workspace;
 pub mod standalone_hub;
 
@@ -17,6 +18,17 @@ pub fn collect_referenced_packages(
     let mut names = std::collections::BTreeSet::new();
     crate::cli::packages::collect_referenced_packages(tree, text, &mut names);
     names
+}
+
+/// The package names `raven packages fetch` reads from the sources under
+/// `root`, and how many workspace indexes it built to find them.
+pub fn fetch_package_names(root: &std::path::Path) -> (Vec<String>, u64) {
+    let before = crate::state::workspace_index_builds();
+    let names = crate::cli::packages::scan_workspace_referenced_packages(
+        root,
+        crate::cli::packages::PackageScan::Fetch,
+    );
+    (names, crate::state::workspace_index_builds() - before)
 }
 
 /// True when the host filesystem distinguishes directory entries by case
