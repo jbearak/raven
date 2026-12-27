@@ -4,9 +4,9 @@
 // Real-time update system for cross-file awareness
 //
 
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicBool;
@@ -704,6 +704,56 @@ impl CrossFileActivityState {
     }
 }
 
+/// Open files that a change affected but `maxRevalidationsPerTrigger` left out.
+///
+/// The limit keeps one change from rechecking every open file at once. The
+/// files it leaves out still need the recheck, so each place that applies the
+/// limit postpones them here, and one background task
+/// (`backend::revalidate_postponed_documents`) works through them once changes
+/// pause.
+#[derive(Debug, Default)]
+pub struct PostponedRevalidations {
+    uris: Mutex<HashSet<Url>>,
+    added: Arc<tokio::sync::Notify>,
+}
+
+impl PostponedRevalidations {
+    /// Remember `uris` until [`Self::take`] hands them out.
+    pub fn postpone(&self, uris: impl IntoIterator<Item = Url>) {
+        let mut postponed = self.uris.lock().unwrap();
+        let mut uris = uris.into_iter().peekable();
+        if uris.peek().is_none() {
+            return;
+        }
+        postponed.extend(uris);
+        self.added.notify_one();
+    }
+
+    /// Notified each time files are postponed, also when they already were.
+    pub fn added(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.added)
+    }
+
+    /// Hand out up to `limit` files, the most recently used first, and forget
+    /// those that are no longer open.
+    pub fn take(
+        &self,
+        limit: usize,
+        activity: &CrossFileActivityState,
+        is_open: impl Fn(&Url) -> bool,
+    ) -> Vec<Url> {
+        let mut postponed = self.uris.lock().unwrap();
+        postponed.retain(|uri| is_open(uri));
+        let mut next: Vec<Url> = postponed.iter().cloned().collect();
+        next.sort_by_cached_key(|uri| (activity.priority_score(uri), uri.to_string()));
+        next.truncate(limit);
+        for uri in &next {
+            postponed.remove(uri);
+        }
+        next
+    }
+}
+
 /// Detect if a parent file's working directory has changed and find affected children.
 ///
 /// When a parent file's effective working directory changes — whether set
@@ -945,6 +995,22 @@ mod tests {
 
     fn test_uri(name: &str) -> Url {
         Url::parse(&format!("file:///{}", name)).unwrap()
+    }
+
+    #[test]
+    fn postponed_files_come_out_in_batches_most_recent_first() {
+        let postponed = PostponedRevalidations::default();
+        let [a, b, c, closed] = ["a.R", "b.R", "c.R", "closed.R"].map(test_uri);
+        postponed.postpone([a.clone(), b.clone(), closed.clone()]);
+        postponed.postpone([b.clone(), c.clone()]);
+        let mut activity = CrossFileActivityState::new();
+        activity.update(Some(c.clone()), vec![], 1);
+        let take = |limit| postponed.take(limit, &activity, |uri| *uri != closed);
+
+        assert_eq!(take(0), vec![]);
+        assert_eq!(take(2), vec![c, a]);
+        assert_eq!(take(2), vec![b]);
+        assert_eq!(take(2), vec![]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
