@@ -734,6 +734,58 @@ async fn gitignore_workspace_folder_changes_move_package_root_and_clear_removed_
     assert!(!state.workspace_index.contains_artifacts(&new));
 }
 
+/// An event that waits for its turn can outlast its workspace folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_folder_takes_its_waiting_events_with_it() {
+    let (kept, removed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let service = service();
+    let backend = service.inner();
+    initialize(backend, kept.path(), true).await;
+    let folder = WorkspaceFolder {
+        uri: Url::from_file_path(removed.path()).unwrap(),
+        name: "removed".into(),
+    };
+    let change_folders = async |added: Vec<WorkspaceFolder>, removed: Vec<WorkspaceFolder>| {
+        backend
+            .did_change_workspace_folders(DidChangeWorkspaceFoldersParams {
+                event: WorkspaceFoldersChangeEvent { added, removed },
+            })
+            .await;
+    };
+    change_folders(vec![folder.clone()], vec![]).await;
+    settle(backend).await;
+
+    let lane = Arc::clone(&backend.state.read().await.watched_lane);
+    let turn = lane.turn().await;
+    let uris = [
+        write(kept.path(), "a.R", "a <- 1\n"),
+        write(removed.path(), "b.R", "b <- 1\n"),
+    ];
+    backend
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: uris
+                .iter()
+                .map(|uri| FileEvent {
+                    uri: uri.clone(),
+                    typ: FileChangeType::CREATED,
+                })
+                .collect(),
+        })
+        .await;
+    change_folders(vec![], vec![folder]).await;
+    drop(turn);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !lane.is_idle() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the waiting events are handled");
+    let state = backend.state.read().await;
+    let indexed = uris.map(|uri| state.workspace_index.contains_artifacts(&uri));
+    assert_eq!(indexed, [true, false]);
+}
+
 #[tokio::test]
 async fn gitignore_package_seed_prunes_inputs_even_without_workspace_indexing() {
     let temp = tempfile::tempdir().unwrap();

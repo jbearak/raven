@@ -58,6 +58,14 @@ impl Buffer {
         self.positions.clear();
         std::mem::take(&mut self.events)
     }
+
+    fn retain(&mut self, keep: impl Fn(&Url) -> bool) {
+        for event in self.take() {
+            if keep(&event.uri) {
+                self.push(event);
+            }
+        }
+    }
 }
 
 /// The right to run watched-file work. Dropping it lets the next owner in.
@@ -130,6 +138,11 @@ impl WatchedLane {
         for event in events.into_iter().chain(newer) {
             buffer.push(event);
         }
+    }
+
+    /// Forget the buffered events of other files, whose workspace folder is gone.
+    pub(crate) fn retain(&self, keep: impl Fn(&Url) -> bool) {
+        self.buffer.lock().retain(keep);
     }
 
     /// Everything buffered, for an owner that handles it with its own events.

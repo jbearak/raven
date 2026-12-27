@@ -15792,9 +15792,10 @@ async fn run_watched_resync_batch_owned(
     // A batch is refused when a file it read has changed since, so that a
     // half-written file is read again. While a formatter or an agent keeps
     // writing, every attempt could be refused, so the last inline one commits
-    // what it read. That loses nothing: whatever changed the file sends an
-    // event of its own, and while this batch has the turn that event waits in
-    // the lane for the next one.
+    // what it read. The change sends an event of its own, and while this batch
+    // has the turn that event waits in the lane for the next one. Only a file
+    // that the client doesn't watch (VS Code: DESCRIPTION, NAMESPACE, data/)
+    // stays as read until the next package event, as after any change to it.
     let accept_overtaken_disk =
         attempts_remaining == 0 && state_arc.read().await.watched_lane.is_taken();
     let full_retry_batch = WatchedResyncBatch {
@@ -20756,6 +20757,12 @@ impl LanguageServer for Backend {
             for uri in &removed {
                 remove_file_from_cross_file_state(&mut state, uri);
             }
+            // An event still waiting for its turn would index the file again.
+            state.watched_lane.retain(|uri| {
+                inside(uri, &state.workspace_folders)
+                    || !inside(uri, &previous.prev_workspace_folders)
+                    || !restricted && owned.contains(uri)
+            });
             state.recompute_open_neighborhood_pins();
             (
                 previous,
