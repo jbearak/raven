@@ -50,6 +50,19 @@ source("analysis.R")
 result <- mutate(df, x = 1)  # No warning: dplyr loaded in parent before source()
 ```
 
+### While Raven starts
+
+When a project opens, Raven reads its files and, side by side, asks R about your packages. Until it knows which names those packages provide, it holds back `undefined-variable` findings rather than showing warnings that disappear a moment later. Syntax errors, missing files, and other findings appear right away.
+
+| Your file | When `undefined-variable` findings appear |
+|---|---|
+| Uses no packages | As soon as Raven has read the project, without waiting for R |
+| Loads packages, or belongs to an R package | When R has answered, usually a few seconds after you open the project |
+| R isn't installed, or a package isn't | No extra wait |
+| R doesn't respond | After about 30 seconds, without package information |
+
+If the wait is long on every start, R itself is slow to start. A project `.Rprofile` or `renv` activation is a common cause.
+
 ### Which files get diagnostics in VS Code
 
 In the VS Code extension, Raven shows diagnostics for files open in a tab.

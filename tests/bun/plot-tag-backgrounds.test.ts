@@ -1,22 +1,6 @@
-// Heuristic background-tagging for the "Apply VS Code theme" overlay.
-//
-// `tag_background_rects` walks a sanitized SVG and adds `class="raven-bg"`
-// to every <rect> that looks like a canvas or panel background:
-//
-//   1. The first <rect> direct child of <svg> — httpgd's outer canvas,
-//      regardless of fill.
-//   2. A <rect> direct child of a <g> AND with neither `stroke-linejoin`
-//      nor `stroke-linecap` attributes. ggplot2's element_rect (used
-//      for panel.background, plot.background, etc.) and httpgd's inner
-//      canvas render without these attributes (their grid defaults
-//      match httpgd's defaults). Data rects (GeomRect / GeomBar /
-//      GeomCol / GeomTile) ALWAYS carry both because GeomRect defaults
-//      to `linejoin = "mitre"` / `lineend = "butt"` and httpgd emits
-//      non-default join/cap values explicitly.
-//
-// This distinguisher is validated against captured real httpgd 2.1.4
-// output for both `theme_gray()` scatter and bar plots — see the
-// `tests/fixtures/httpgd/ggplot-*.svg` fixtures.
+// `tag_background_rects` finds the rects the "Apply VS Code theme" overlay
+// hides: the page, and panel, strip and legend backgrounds. Its doc comment has
+// the rules. The fixtures in `tests/fixtures/httpgd/` are real httpgd output.
 
 import { describe, test, expect, beforeAll } from 'bun:test';
 import { JSDOM } from 'jsdom';
@@ -64,7 +48,7 @@ describe('tag_background_rects — heuristic identifies canvas + panel rects', (
         const tagged = tag_background_rects(sanitized);
         const rects = parse_rects(tagged);
         const taggedRects = rects.filter(r => r.classList.contains('raven-bg'));
-        // Outer canvas (Rule 1) + inner canvas (Rule 2, no linejoin/
+        // Outer canvas (Rule 1) + inner canvas (Rule 3, no linejoin/
         // linecap, direct child of <g>) = 2. The <clipPath><rect/></clipPath>
         // defs rect is not tagged — its parent is <clipPath>, neither
         // <svg> nor <g>.
@@ -90,7 +74,7 @@ describe('tag_background_rects — heuristic identifies canvas + panel rects', (
         const rects = parse_rects(tagged);
         const taggedRects = rects.filter(r => r.classList.contains('raven-bg'));
         // 3 expected: outer canvas (#FFFFFF, Rule 1), inner canvas
-        // (#FFFFFF/#FFFFFF, Rule 2), panel.background (#EBEBEB, Rule 2).
+        // (#FFFFFF/#FFFFFF, Rule 3), panel.background (#EBEBEB, Rule 3).
         // The 3 <clipPath><rect/></clipPath> defs rects sit under
         // <clipPath> and are skipped.
         expect(taggedRects.length).toBe(3);
@@ -142,7 +126,7 @@ describe('tag_background_rects — heuristic identifies canvas + panel rects', (
         const out = tag_background_rects(input);
         const rects = parse_rects(out);
         const taggedRects = rects.filter(r => r.classList.contains('raven-bg'));
-        // 2 expected: outer canvas (Rule 1) + panel rect (Rule 2).
+        // 2 expected: outer canvas (Rule 1) + panel rect (Rule 3).
         // The defs clipPath rect's parent is <clipPath>, not <g>.
         expect(taggedRects.length).toBe(2);
     });
@@ -231,6 +215,57 @@ describe('tag_background_rects — heuristic identifies canvas + panel rects', (
         expect(innerCanvas).toBeDefined();
         expect(innerCanvas!.classList.contains('raven-bg')).toBe(true);
     });
+
+    /** `hide`, `hide fill` or `keep` for each drawn rect of a fixture, by fill color. */
+    function tags_by_fill(file: string): Record<string, string[]> {
+        const tagged = tag_background_rects(sanitize_svg(readFileSync(resolve(FIXTURES_DIR, file), 'utf-8')));
+        const out: Record<string, string[]> = {};
+        for (const rect of parse_rects(tagged)) {
+            if (rect.parentElement?.localName === 'clipPath') continue;
+            const fill = rect.getAttribute('fill') ?? rect.parentElement?.getAttribute('fill') ?? 'none';
+            const tag = rect.classList.contains('raven-bg') ? 'hide'
+                : rect.classList.contains('raven-bg-fill') ? 'hide fill' : 'keep';
+            (out[fill] ??= []).push(tag);
+        }
+        return out;
+    }
+
+    // httpgd 3 writes no line join for a rect without an outline, and writes
+    // the style of similar neighbors once, on a group around them.
+    test('httpgd 3, ggplot bars: panel, legend box and keys hidden, bars and swatches kept', () => {
+        expect(tags_by_fill('ggplot-bar-httpgd-3.0.0.svg')).toEqual({
+            '#FFFFFF': ['hide', 'hide', 'hide'], // page, plot.background, legend box
+            '#EBEBEB': ['hide', 'hide', 'hide'], // panel, two legend keys
+            '#F8766D': ['keep', 'keep', 'keep', 'keep'], // three bars, one swatch
+            '#00BFC4': ['keep', 'keep', 'keep', 'keep'],
+        });
+    });
+
+    test('httpgd 3, ggplot histogram with white bars: the bars are kept', () => {
+        expect(tags_by_fill('ggplot-histogram-httpgd-3.0.0.svg')).toEqual({
+            '#FFFFFF': ['hide', 'hide', ...Array<string>(10).fill('keep')],
+            '#EBEBEB': ['hide'],
+        });
+    });
+
+    for (const version of ['2.1.4', '3.0.0']) {
+        // Base R draws bars with round joins, like a ggplot background.
+        test(`httpgd ${version}, barplot(): bars and swatches kept, the legend box keeps its outline`, () => {
+            expect(tags_by_fill(`base-barplot-httpgd-${version}.svg`)).toEqual({
+                '#FFFFFF': ['hide', 'hide fill'], // page, legend box
+                '#4D4D4D': ['keep', 'keep', 'keep'], // two bars, one swatch
+                '#E6E6E6': ['keep', 'keep', 'keep'],
+            });
+        });
+
+        test(`httpgd ${version}, lattice barchart(): bars and the panel outline are kept`, () => {
+            expect(tags_by_fill(`lattice-barchart-httpgd-${version}.svg`)).toEqual({
+                '#FFFFFF': ['hide'],
+                '#94C6FF': ['keep', 'keep', 'keep'],
+                'none': ['hide', 'keep'], // lattice's empty page rect, the panel outline
+            });
+        });
+    }
 
     test('existing class attribute is preserved alongside raven-bg', () => {
         // Defensive: a future httpgd version (or third-party SVG)
