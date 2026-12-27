@@ -1551,11 +1551,12 @@ pub struct WorldState {
     /// folder is indexed.
     pub(crate) linked_when_removed: HashMap<Url, Vec<Url>>,
     /// Files in ignored or hidden folders that a watched batch queued because a
-    /// script sources them (`queue_skipped_sources` in `backend.rs`), until they
-    /// are indexed. One that can't be read never is, and must not be queued
-    /// again: its event can bring the script that sources it into the next
-    /// batch. New exclusion rules empty the set.
-    pub(crate) tried_skipped_sources: HashSet<Url>,
+    /// script sources them (`queue_skipped_sources` in `backend.rs`), as they
+    /// were on disk then, until they are indexed. One that can't be read never
+    /// is, and must not be queued again until it changes: its event can bring
+    /// the script that sources it into the next batch. New exclusion rules empty
+    /// the map.
+    pub(crate) tried_skipped_sources: HashMap<Url, crate::cross_file::file_cache::FileSnapshot>,
     /// The paths that `raven/pathsChanged` named while the startup scan ran.
     /// `None` when it isn't running. The scan may have read files in a folder
     /// that is gone by now, and only its commit makes them known.
@@ -8012,7 +8013,7 @@ impl WorldState {
             tar_source_watch_parent_check_count: 0,
             workspace_scan_complete: false,
             linked_when_removed: HashMap::new(),
-            tried_skipped_sources: HashSet::new(),
+            tried_skipped_sources: HashMap::new(),
             paths_changed_during_startup_scan: None,
             package_state: crate::package_state::PackageState::new(),
             package_state_record_generation: 0,

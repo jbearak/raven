@@ -14385,7 +14385,9 @@ async fn queue_skipped_sources<'a>(
     state_arc: &Arc<RwLock<WorldState>>,
     scripts: impl Iterator<Item = &'a WatchedResyncItem>,
 ) {
-    let mut sources: std::collections::BTreeSet<Url> = {
+    use crate::cross_file::file_cache::FileSnapshot;
+
+    let sources: std::collections::HashMap<Url, Option<FileSnapshot>> = {
         let state = state_arc.read().await;
         if !state.cross_file_config.on_demand_indexing_enabled {
             return;
@@ -14395,26 +14397,38 @@ async fn queue_skipped_sources<'a>(
             .map(|edge| &edge.to)
             .filter(|uri| {
                 !state.workspace_index.contains_artifacts(uri)
-                    && !state.tried_skipped_sources.contains(uri)
                     && !state.is_document_open_or_alias(uri)
                     && (state.workspace_exclusions.is_gitignored_uri(uri)
                         || state.is_bulk_discovery_pruned_uri(uri))
             })
-            .cloned()
+            .map(|uri| (uri.clone(), state.tried_skipped_sources.get(uri).cloned()))
             .collect()
     };
-    sources.retain(|uri| uri.to_file_path().is_ok_and(|path| path.is_file()));
-    if sources.is_empty() {
+    let mut untried = Vec::new();
+    for (uri, tried) in sources {
+        let Ok(path) = uri.to_file_path() else {
+            continue;
+        };
+        if let Ok(data) = tokio::fs::metadata(&path).await
+            && data.is_file()
+        {
+            let current = FileSnapshot::from_metadata(&data);
+            if tried.is_none_or(|tried| !tried.matches_disk(&current)) {
+                untried.push((uri, current));
+            }
+        }
+    }
+    if untried.is_empty() {
         return;
     }
     let mut state = state_arc.write().await;
-    state.tried_skipped_sources.extend(sources.iter().cloned());
     state
         .watched_lane
-        .put_back(sources.into_iter().map(|uri| FileEvent {
-            uri,
+        .put_back(untried.iter().map(|(uri, _)| FileEvent {
+            uri: uri.clone(),
             typ: FileChangeType::CHANGED,
         }));
+    state.tried_skipped_sources.extend(untried);
 }
 
 /// Commit one item from an invocation-owned traversal-budget fallback.
@@ -14941,6 +14955,16 @@ async fn resync_file_from_disk(
             // the package DidClose that read the same bytes), skip for the
             // watched path (transient non-atomic writes).
             if undecodable_as_missing {
+                if state_arc
+                    .read()
+                    .await
+                    .tried_skipped_sources
+                    .contains_key(uri)
+                {
+                    // Read only because a script sources it. Nothing is stored
+                    // that a removal could take, only the script's link.
+                    return ResyncOutcome::Unreadable;
+                }
                 log::trace!("Disk resync removing undecodable file state {}: {}", uri, e);
                 let observation = match (
                     crate::bounded_read::read_regular_file_async(&path).await,
@@ -53900,6 +53924,20 @@ mod project_config_initialize_tests {
             settle(backend).await;
             let batches = attempts(backend).await - before;
             assert!(batches <= 3, "{batches} batches for one notification");
+
+            // It keeps its link, and is read once it can be, although no event
+            // reports that.
+            let linked = async || {
+                let state = backend.state.read().await;
+                has_dependency_edge(&state, &uri(root, "_targets.R"), &uri(root, "R/local1.R"))
+            };
+            tokio::time::sleep(WATCHED_UNDECODABLE_RETRY_DELAY * 2).await;
+            settle(backend).await;
+            assert!(linked().await);
+            write(root, "R/local1.R", "readable <- 1\n");
+            changed(backend, root, &["_targets.R"]).await;
+            settle(backend).await;
+            assert!(indexed(backend, root, "R/local1.R").await.is_some());
         }
 
         /// Restricted Mode reads nothing outside the workspace, also when a
