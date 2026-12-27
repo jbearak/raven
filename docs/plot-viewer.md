@@ -31,6 +31,7 @@ No other R packages are required. Standard R, [arf](https://github.com/eitsupi/a
 - Run any plotting code in the R terminal Raven manages, for example `plot(1:10)` or `ggplot(...) + geom_point()`.
 - The first plot from each R session opens its own "Raven Plot Viewer" panel in the column set by `raven.plot.viewerColumn` (default: `beside`). The second session's panel is "Raven Plot Viewer 2", the third "Raven Plot Viewer 3", and so on, numbered per VS Code window. Each R terminal gets a separate viewer with its own plot history.
 - Later plots from the same session update that session's panel without taking focus from your editor.
+- While another graphics device such as `pdf()` or `png()` is open, plots go to that device. After its `dev.off()`, plots go to the viewer again.
 - If the R session ends, the last plot stays visible with an "R session ended" indicator until you close the panel.
 - When you start a new R session or reopen the panel, the next plot from the new session recreates the panel.
 
@@ -42,6 +43,11 @@ The toolbar has previous and next buttons for history, a button that removes the
 
 Hover any icon for a tooltip. The three right-side controls also have accessible labels for screen readers; the history and remove buttons rely on their tooltip text. Right-clicking a plot copies it to the clipboard as PNG.
 
+R redraws a plot when you resize the panel or go back to a plot you last saw at another size. If R is busy, the redraw waits until R is free. Meanwhile the panel shows the copy Raven already has, with a label:
+
+- "Scaled copy" is the right plot, scaled to fit the panel.
+- "Older copy" may lack your latest change, for example `points()`. It is also dimmed. If R exits before the change arrives, the "R session ended" indicator says so.
+
 ## Color theme
 
 The toolbar's Apply VS Code theme button recolors the live plot to match your editor theme. When on, the plot's canvas background is hidden so the editor background shows through, axis labels and tick text use the editor's foreground color, and the strokes of other shapes (axes, gridlines, and the outlines of shapes such as bars) use the same foreground color. When off, plots render with their R-supplied colors on a white canvas, which matches what `plot()` and `ggplot()` produce in any other R environment.
@@ -52,6 +58,7 @@ The toggle is off by default, is remembered across VS Code sessions, and applies
 
 - No viewer appears. Confirm httpgd is installed (`packageVersion("httpgd")`) and that R is running in a terminal Raven launched (the "R" entry in the terminal profile dropdown, or any of Raven's send-to-R commands). Plots from terminals you opened outside Raven don't reach the viewer.
 - R prints a message about installing or upgrading httpgd. Follow the printed `install.packages("httpgd")` instructions. Plots go to R's default graphics device until httpgd is available.
+- Plots stopped appearing after `dev.off()` or `graphics.off()`. With no other device open, `dev.off()` closes the viewer's own device, and `graphics.off()` always does. Later plots go to R's default graphics device. Run `httpgd::hgd()` to use the viewer again: the next plot opens in it, with a new plot history.
 - The plot viewer doesn't activate at all. Raven's R console is probably off; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting) for when it activates and how to turn it on.
 
 ## Settings
@@ -79,7 +86,7 @@ These apply to the Apply VS Code theme toggle:
 
 ### How the theme toggle reaches the plot
 
-The panel shows each plot as SVG embedded in the page rather than as an image, which lets the theme's colors and fonts reach individual plot elements. Before display, the SVG is sanitized with [DOMPurify](https://github.com/cure53/DOMPurify): scripts, event handlers, external references, and inline `style` attributes are removed. Presentation properties such as fill, stroke, and font are kept, so plot colors survive sanitizing.
+The panel shows each plot as SVG embedded in the page rather than as an image, which lets the theme's colors and fonts reach individual plot elements. Before display, the SVG is sanitized with [DOMPurify](https://github.com/cure53/DOMPurify): scripts, event handlers, external references, and inline `style` attributes are removed. Presentation properties such as fill, stroke, and font are kept, so plot colors survive sanitizing. Raster images, as drawn by `rasterImage()` or ggplot2's `geom_raster()`, are kept too: they are PNG data inside the plot. The viewer never loads an image from a web address.
 
 ## See also
 

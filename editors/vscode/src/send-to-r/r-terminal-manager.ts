@@ -6,7 +6,6 @@ import { PlotServices } from '../plot';
 import {
     build_terminal_env,
     generate_profile_source,
-    RAVEN_PROFILE_FILENAME,
     write_profile_file,
     RavenPlotEnv,
 } from '../plot/r-bootstrap-profile';
@@ -58,11 +57,9 @@ let server_binaries_getter: (() => ServerBinaries) | null = null;
 // Configured server binaries already reported as lacking `console`.
 const console_fallback_reported = new Set<string>();
 let extension_context: vscode.ExtensionContext | null = null;
-// Cache the in-flight (or completed) write promise rather than a "done" flag,
-// so concurrent first calls in one activation share a single write instead of
-// racing on the same temp path inside write_profile_file.
-let profile_write_promise: Promise<void> | null = null;
-let profile_written_for_storage_dir: string | null = null;
+// The in-flight profile write, if any, so concurrent launches share it instead
+// of racing on the same temp path inside write_profile_file.
+let profile_write_promise: Promise<string> | null = null;
 
 // Every live Raven-managed terminal and the program it runs. Map order is
 // recency: `touch` moves a terminal to the end when it becomes active.
@@ -503,16 +500,12 @@ async function get_plot_terminal_env(): Promise<{ env: RavenPlotEnv; sessionId: 
     const sessionId = crypto.randomUUID();
     const storage_uri = extension_context.globalStorageUri;
     const storage_dir = storage_uri.fsPath;
-    const profile_path = path.join(storage_dir, RAVEN_PROFILE_FILENAME);
-    // generate_profile_source() returns static content; write once per activation.
-    if (profile_written_for_storage_dir !== storage_dir) {
-        if (!profile_write_promise) {
-            profile_write_promise = write_profile_file(storage_dir, generate_profile_source())
-                .then(() => { profile_written_for_storage_dir = storage_dir; })
-                .catch(err => { profile_write_promise = null; throw err; });
-        }
-        await profile_write_promise;
-    }
+    // Checked at every launch, not once per activation: all windows share the
+    // file, so after an update a window still running the old extension can put
+    // its older profile back.
+    profile_write_promise ??= write_profile_file(storage_dir, generate_profile_source())
+        .finally(() => { profile_write_promise = null; });
+    const profile_path = await profile_write_promise;
 
     const previous = process.env.R_PROFILE_USER;
     const data_viewer_dir = path.join(storage_dir, 'data-viewer');

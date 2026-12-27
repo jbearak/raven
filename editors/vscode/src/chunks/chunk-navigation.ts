@@ -52,7 +52,11 @@ function track_chunk_context(context: vscode.ExtensionContext): void {
     update();
     context.subscriptions.push(
         vscode.window.onDidChangeActiveTextEditor(update),
-        vscode.workspace.onDidOpenTextDocument(update),
+        vscode.workspace.onDidOpenTextDocument((doc) => {
+            // Only the active document's reopening matters; scanning it for
+            // every file a Replace All opens would stall the extension host.
+            if (doc === vscode.window.activeTextEditor?.document) update();
+        }),
         vscode.workspace.onDidChangeTextDocument((e) => {
             if (e.document !== vscode.window.activeTextEditor?.document) return;
             if (pending !== undefined) clearTimeout(pending);
