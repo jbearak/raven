@@ -9,6 +9,7 @@
 //! offline without being in scope by default.
 
 use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
 /// One base package's compile-time export floor. `datasets` map to
 /// `PackageInfo.lazy_data`; export *kind* is deliberately not tracked.
@@ -19,12 +20,37 @@ pub struct EmbeddedBasePackage {
     pub depends: &'static [&'static str],
 }
 
-// Defines `static EMBEDDED_BASE_PACKAGES: &[EmbeddedBasePackage]`.
+// Defines `static EMBEDDED_BASE_R_VERSION: &str` and
+// `static EMBEDDED_BASE_PACKAGES: &[EmbeddedBasePackage]`.
 include!("embedded_base_generated.rs");
 
 /// The per-package embedded records (for `initialize()` cache population).
 pub fn packages() -> &'static [EmbeddedBasePackage] {
     EMBEDDED_BASE_PACKAGES
+}
+
+/// The recorded exports of the base package installed in `pkg_dir`, when they
+/// describe that R: same major and minor version. R adds or removes base
+/// functions, primitives included, only in a new minor version.
+///
+/// The table was recorded from loaded packages, so it has the names that a
+/// package's files leave out.
+pub(crate) fn exports_matching_installed(
+    name: &str,
+    pkg_dir: &std::path::Path,
+) -> Option<&'static [&'static str]> {
+    fn series(version: &str) -> Option<(&str, &str)> {
+        let mut parts = version.trim().split('.');
+        Some((parts.next()?, parts.next()?))
+    }
+    let package = packages().iter().find(|package| package.name == name)?;
+    let description =
+        crate::bounded_read::read_regular_to_string(&pkg_dir.join("DESCRIPTION")).ok()?;
+    let field = |field| crate::package_namespace::parse_dcf_field_pub(&description, field);
+    let installed = field("Version")?;
+    let matches = field("Priority")?.trim() == "base"
+        && series(&installed)? == series(EMBEDDED_BASE_R_VERSION)?;
+    matches.then_some(package.exports)
 }
 
 /// Flat always-in-scope set (exports ∪ datasets, default-attached 7 only) plus
@@ -45,6 +71,13 @@ pub fn load() -> (HashSet<String>, HashSet<String>) {
         }
     }
     (exports, pkgs)
+}
+
+/// The flat always-in-scope set of [`load`], built once and shared. The
+/// language server checks against it until a package library is ready.
+pub(crate) fn attached_exports() -> &'static Arc<HashSet<String>> {
+    static EXPORTS: OnceLock<Arc<HashSet<String>>> = OnceLock::new();
+    EXPORTS.get_or_init(|| Arc::new(load().0))
 }
 
 #[cfg(test)]

@@ -1015,6 +1015,9 @@ pub struct WorldState {
     pub(crate) source_batch_warning_sent: AtomicBool,
     /// Counted publication barrier for multi-commit analysis transitions.
     pub(crate) diagnostics_coherence: Arc<DiagnosticsCoherenceGate>,
+    /// Package data startup has not loaded yet. Change it through
+    /// [`WorldState::finish_startup_load`].
+    pub(crate) startup_package_data: crate::startup_package_data::StartupPackageData,
     /// Serializes each final diagnostic eligibility check + client publish
     /// with editor-resource removal and document-close clears.
     ///
@@ -1554,6 +1557,9 @@ pub struct WorldState {
     /// Additive lifecycle for deferred package-library routing ledgers.
     pub(crate) library_routing_retry: Arc<crate::package_state::PackageSeedRetryLifecycle>,
     pub(crate) watched_package_retry: Arc<crate::package_state::PackageSeedRetryLifecycle>,
+    /// Lets one watched-file batch run at a time and buffers the events that
+    /// arrive meanwhile.
+    pub(crate) watched_lane: Arc<crate::watched_lane::WatchedLane>,
     pub(crate) sysdata_fallback_retry: crate::package_state::PackageSeedRetryLifecycle,
 }
 
@@ -1616,6 +1622,16 @@ impl DiagnosticsCoherenceGate {
     pub(crate) fn publish_is_coherent(&self, captured_generation: u64) -> bool {
         let state = self.state.lock();
         state.active == 0 && state.generation == captured_generation
+    }
+
+    /// Refuse every publish whose snapshot was captured before now. The
+    /// refused worker computes and publishes again from the current state.
+    pub(crate) fn retire_captured_snapshots(&self) {
+        let mut state = self.state.lock();
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .expect("diagnostics coherence generation exhausted");
     }
 
     pub(crate) fn begin(self: &Arc<Self>) -> DiagnosticsCoherenceGuard {
@@ -5190,6 +5206,37 @@ impl WorldState {
         SystemFileRoutingOwnerIdentity(self.system_file_routing_owner_generation)
     }
 
+    /// Record that `load` is in state, or that startup gives up waiting for it.
+    ///
+    /// Call this under the same write lock as the commit that installs the
+    /// data. A check that ran without the data can no longer publish (its
+    /// snapshot is retired), and the documents already published without
+    /// undefined-variable findings are rechecked by
+    /// `backend::recheck_documents_as_startup_loads`.
+    pub(crate) fn finish_startup_load(&mut self, load: crate::startup_package_data::StartupLoad) {
+        use crate::startup_package_data::StartupLoad;
+
+        if !self.startup_package_data.awaits(load) {
+            return;
+        }
+        // Without package support no library comes, which is what starts the
+        // sysdata load.
+        if load == StartupLoad::PackageInputs
+            && self.cross_file_config.packages_enabled
+            && crate::backend::sysdata_r_fallback_needed(self)
+        {
+            self.startup_package_data.await_sysdata();
+        }
+        self.startup_package_data.finish(load);
+        self.diagnostics_coherence.retire_captured_snapshots();
+    }
+
+    /// Whether a package seed (`DESCRIPTION`, `NAMESPACE`, package R files) was
+    /// ever installed.
+    pub(crate) fn package_seed_is_installed(&self) -> bool {
+        self.package_seed_install_id != 0
+    }
+
     pub(crate) fn record_package_seed_installed(&mut self) -> PackageSeedInstalledIdentity {
         self.package_seed_install_id = NEXT_PACKAGE_SEED_INSTALL_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -6637,8 +6684,14 @@ impl WorldState {
             self.bump_tar_source_watch_path_generation(root);
         }
 
+        self.source_batch_parents_for_events(&event_paths)
+    }
+
+    /// Every finalized parent whose source batch one of these filesystem
+    /// events may change.
+    pub(crate) fn source_batch_parents_for_events(&self, event_paths: &[PathBuf]) -> Vec<Url> {
         let mut parents = HashSet::new();
-        for event_path in &event_paths {
+        for event_path in event_paths {
             for (watch_path, owners) in &self.tar_source_parents_by_watch_path {
                 if crate::cross_file::tar_source::paths_overlap(event_path, watch_path) {
                     parents.extend(
@@ -6911,10 +6964,11 @@ impl WorldState {
         delta: &crate::package_state::PackageInputDelta,
         routing_owner: PackageRoutingOwnerPolicy,
     ) -> Option<SystemFileRoutingOwnerIdentity> {
-        let new_package_state = crate::package_state::derive_package_state(
+        let new_package_state = crate::package_state::derive_package_state_with_index(
             &self.package_state,
             &self.package_inputs,
             delta,
+            &|uri| self.workspace_index.get(uri),
         );
         self.install_derived_package_state(new_package_state, routing_owner)
     }
@@ -7677,6 +7731,7 @@ impl WorldState {
             cross_file_file_cache: CrossFileFileCache::new(),
             diagnostics_gate: CrossFileDiagnosticsGate::new(),
             diagnostics_coherence: Arc::new(DiagnosticsCoherenceGate::default()),
+            startup_package_data: Default::default(),
             diagnostics_publish_lock: Arc::new(tokio::sync::Mutex::new(())),
             source_batch_warning_sent: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -7942,6 +7997,7 @@ impl WorldState {
             watched_package_retry: Arc::new(
                 crate::package_state::PackageSeedRetryLifecycle::default(),
             ),
+            watched_lane: Arc::default(),
             sysdata_fallback_retry: crate::package_state::PackageSeedRetryLifecycle::default(),
         }
     }
@@ -10412,6 +10468,7 @@ impl WorldState {
             guard.armed = false;
             drop(lifecycle);
             self.bump_package_config_generation();
+            self.finish_startup_load(crate::startup_package_data::StartupLoad::Library);
             Some(adopted)
         } else {
             debug_assert!(replacement_guard.is_none());
@@ -11156,6 +11213,10 @@ impl WorldState {
             }
             PreparedClosedMutation::Remove { .. } => true,
         });
+        // A branch switch can commit a directory's files together. Read the
+        // directory once for the batch, not once per file, since the caller
+        // holds the `WorldState` write lock.
+        let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
         for mutation in mutations {
             match mutation {
                 PreparedClosedMutation::Upsert(prepared) => {
@@ -11679,6 +11740,9 @@ impl WorldState {
             ..
         } = self;
 
+        // Files that share a directory read it once for the whole build, not
+        // once each. The loop is serial and waits on no rayon work.
+        let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
         for (uri, meta) in &mut entries {
             // Resolve system.file() sources if any are present
             if meta.sources.iter().any(|s| s.system_file.is_some()) {
@@ -13498,20 +13562,23 @@ fn reresolve_import_scripts_after_wd_change(
     );
 }
 
-/// Derive a deterministic complete graph from closed entries plus open overlays.
+/// Settle the metadata of every closed entry and open overlay against each
+/// other (inherited working directories, source batches, import scripts) and
+/// return the open files' metadata; the closed files' is updated in `entries`,
+/// along with the artifacts computed from it.
+///
+/// This is the first half of [`derive_workspace_dependency_graph`], on its own
+/// for a caller that needs no graph: a watched batch reads back only its own
+/// files, and building every file's edges was most of its cost.
 ///
 /// This function may resolve filesystem paths and therefore must run off any
 /// shared `WorldState` lock.
-pub(crate) fn derive_workspace_dependency_graph(
+pub(crate) fn settle_workspace_metadata(
     entries: &mut HashMap<Url, crate::workspace_index::IndexEntry>,
-    graph_roots: Option<&HashSet<Url>>,
     open_overlays: &[WorkspaceGraphOverlay],
     context: &WorkspaceGraphDerivationContext,
     refresh_open_source_batches: bool,
-) -> (
-    DependencyGraph,
-    HashMap<Url, Arc<crate::cross_file::CrossFileMetadata>>,
-) {
+) -> HashMap<Url, Arc<crate::cross_file::CrossFileMetadata>> {
     let workspace_root = context.workspace_root.as_ref();
     // What each entry's incoming artifacts were computed from (see
     // `reuse_unchanged_artifacts`), before anything below rewrites it.
@@ -13622,6 +13689,9 @@ pub(crate) fn derive_workspace_dependency_graph(
         context.max_depth,
         initial,
         |unstable| {
+            // Every file with a `# raven: sourced-by` line resolves it each
+            // round; files that share a directory read it once per round.
+            let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
             // Open files read closed parents as of the previous round, as
             // closed files read open ones, so neither half sees the other's
             // update from this round. (`raven check` opens nothing.)
@@ -13664,6 +13734,7 @@ pub(crate) fn derive_workspace_dependency_graph(
     // normally arrives with an expansion from the same candidate. Reuse it
     // when the effective path context is unchanged so one candidate observes
     // each directory only once.
+    let mut changed_entries = Vec::new();
     for (uri, entry) in entries.iter_mut() {
         let metadata = Arc::make_mut(&mut entry.metadata);
         let reused = batches.install_settled(false, uri, metadata)
@@ -13697,21 +13768,9 @@ pub(crate) fn derive_workspace_dependency_graph(
         {
             continue;
         }
-        let analysis = entry.contents.to_string();
-        entry.artifacts = Arc::new(if file_type_from_uri(uri) == FileType::R {
-            match entry.tree.as_ref() {
-                Some(tree) => crate::cross_file::scope::compute_artifacts_with_metadata(
-                    uri,
-                    tree,
-                    &analysis,
-                    Some(entry.metadata.as_ref()),
-                ),
-                None => crate::cross_file::scope::ScopeArtifacts::default(),
-            }
-        } else {
-            crate::cross_file::scope::ScopeArtifacts::default()
-        });
+        changed_entries.push((uri, entry));
     }
+    compute_entry_artifacts(changed_entries);
     for (uri, metadata) in &mut open_metadata {
         let metadata = Arc::make_mut(metadata);
         let reused = batches.install_settled(true, uri, metadata)
@@ -13740,6 +13799,26 @@ pub(crate) fn derive_workspace_dependency_graph(
             workspace_root,
         );
     }
+    open_metadata
+}
+
+/// Derive a deterministic complete graph from closed entries plus open overlays.
+///
+/// This function may resolve filesystem paths and therefore must run off any
+/// shared `WorldState` lock.
+pub(crate) fn derive_workspace_dependency_graph(
+    entries: &mut HashMap<Url, crate::workspace_index::IndexEntry>,
+    graph_roots: Option<&HashSet<Url>>,
+    open_overlays: &[WorkspaceGraphOverlay],
+    context: &WorkspaceGraphDerivationContext,
+    refresh_open_source_batches: bool,
+) -> (
+    DependencyGraph,
+    HashMap<Url, Arc<crate::cross_file::CrossFileMetadata>>,
+) {
+    let workspace_root = context.workspace_root.as_ref();
+    let open_metadata =
+        settle_workspace_metadata(entries, open_overlays, context, refresh_open_source_batches);
 
     let mut content: HashMap<Url, String> = entries
         .iter()
@@ -13753,6 +13832,10 @@ pub(crate) fn derive_workspace_dependency_graph(
         }
     }
 
+    // Files that share a directory read it once for the whole build, not once
+    // each. Both loops below are serial and wait on no rayon work. The scope
+    // starts here, not at the top of the function, so that stays easy to see.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     let mut graph = DependencyGraph::new();
     let mut closed_uris: Vec<_> = entries.keys().cloned().collect();
     closed_uris.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -13944,7 +14027,9 @@ pub(crate) fn collect_files_matching_for_discovery_with_errors(
 /// otherwise treats as a non-directory (still subject to `accept`): a symlink
 /// whose target sits behind a directory that can't be searched (named by the
 /// link), and a directory that lists its names but can't be searched, such as
-/// mode 0444 (named once).
+/// mode 0444 (named once). A file the walk doesn't collect is examined only
+/// until some entry in its directory has been, so a denial that covers just
+/// that file isn't looked for.
 /// `raven parse` and the workspace scan ask for these; of the commands on
 /// that scan, only `raven graph` reports them (`raven check` and the editor
 /// ignore walk errors). The files found are the same either way.
@@ -14058,6 +14143,8 @@ fn collect_files_matching_inner(
 
     // Whether `dir`'s entries already reported that their type can't be read.
     let mut unexamined_reported = false;
+    // Whether an entry was examined, which takes search permission on `dir`.
+    let mut searchable = false;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -14067,6 +14154,12 @@ fn collect_files_matching_inner(
             }
         };
         let path = entry.path();
+        // A file the walk doesn't collect needs no `stat`. Entries are examined
+        // until one succeeds, so a directory that lists its names but can't be
+        // searched is still reported.
+        if searchable && !accept(&path) && crate::workspace_walk::is_listed_file(&entry) {
+            continue;
+        }
         // Cheap first pass: prune by the entry name (a real `node_modules`,
         // `.git`, … — no canonicalize needed for the common case).
         let skip_listed = || {
@@ -14095,8 +14188,11 @@ fn collect_files_matching_inner(
         // entry whose type can't be read stays a candidate, as before: its
         // read then fails and is reported (`read_source` refuses special
         // files on its own).
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => Some(metadata),
+        let metadata = match crate::workspace_walk::examine_entry(&path) {
+            Ok(metadata) => {
+                searchable = true;
+                Some(metadata)
+            }
             Err(error) => {
                 if errors.entry_types
                     && error.kind() == std::io::ErrorKind::PermissionDenied
@@ -14360,21 +14456,36 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, SourceReadE
         .map_err(|_| SourceReadError::InvalidEncoding { offset: 0, byte: 0 })
 }
 
+/// An index entry for `doc`, with artifacts computed from the metadata its own
+/// text gives.
 fn processed_workspace_document(
     uri: Url,
     doc: Document,
     snapshot: crate::cross_file::file_cache::FileSnapshot,
 ) -> ProcessedFile {
-    // Pair `doc.tree` with the analysis text it was parsed from for both
-    // metadata extraction and artifact computation, so byte offsets align
-    // (#343). The scan excludes chunk documents but includes Stan; the shared
-    // document methods keep Stan inert and preserve its optional directive
-    // mask. The pairing must remain analysis-consistent if chunk scanning is
-    // ever added — feeding raw text against a masked tree can mis-slice.
-    let cross_file_meta = doc.cross_file_metadata();
-    let artifacts = std::sync::Arc::new(doc.cross_file_artifacts(&uri, &cross_file_meta));
+    let mut processed = parsed_workspace_document(uri, &doc, snapshot);
+    processed.entry.artifacts =
+        Arc::new(doc.cross_file_artifacts(&processed.uri, &processed.entry.metadata));
+    processed
+}
 
-    let cross_file_meta = Arc::new(cross_file_meta);
+/// An index entry for `doc` whose artifacts are still empty.
+///
+/// Artifacts depend on metadata that other files can change (an inherited
+/// working directory, source batches, import resolution), so a scan settles
+/// that first and then computes them once, with [`compute_entry_artifacts`].
+fn parsed_workspace_document(
+    uri: Url,
+    doc: &Document,
+    snapshot: crate::cross_file::file_cache::FileSnapshot,
+) -> ProcessedFile {
+    // Pair `doc.tree` with the analysis text it was parsed from, so byte
+    // offsets align (#343). The scan excludes chunk documents but includes
+    // Stan; the shared document methods keep Stan inert and preserve its
+    // optional directive mask. The pairing must remain analysis-consistent if
+    // chunk scanning is ever added — feeding raw text against a masked tree
+    // can mis-slice.
+    let cross_file_meta = Arc::new(doc.cross_file_metadata());
 
     let entry = crate::workspace_index::IndexEntry {
         contents: doc.contents.clone(),
@@ -14383,14 +14494,79 @@ fn processed_workspace_document(
         data_packages: doc.data_packages.clone(),
         snapshot,
         metadata: cross_file_meta,
-        artifacts,
+        artifacts: Default::default(),
         indexed_at_version: 0,
     };
 
     ProcessedFile { uri, entry }
 }
 
-/// Process a single file: read, parse, compute metadata and artifacts.
+/// Compute each entry's scope artifacts from its own metadata, tree, and text.
+///
+/// One entry's artifacts depend on nothing else and reading them needs no
+/// filesystem access, so the result is the same whatever order the entries run
+/// in. Two or more entries run on rayon's global pool, whose threads have the
+/// stack that deep syntax needs (`analysis_stack`). The caller waits for the
+/// pool, so it must hold no `WorldState` lock and no
+/// [`DirListingScope`](crate::cross_file::path_resolve::DirListingScope).
+///
+/// An entry without a tree, and one that isn't R, gets empty artifacts.
+pub(crate) fn compute_entry_artifacts(
+    mut entries: Vec<(&Url, &mut crate::workspace_index::IndexEntry)>,
+) {
+    use rayon::prelude::*;
+
+    let compute = |uri: &Url, entry: &mut crate::workspace_index::IndexEntry| {
+        entry.artifacts = Arc::new(match entry.tree.as_ref() {
+            Some(tree) if file_type_from_uri(uri) == FileType::R => {
+                crate::cross_file::scope::compute_artifacts_with_metadata(
+                    uri,
+                    tree,
+                    &text_parsed_into(tree, entry.contents.to_string()),
+                    Some(entry.metadata.as_ref()),
+                )
+            }
+            _ => crate::cross_file::scope::ScopeArtifacts::default(),
+        });
+    };
+    if entries.len() < 2 {
+        return entries
+            .iter_mut()
+            .for_each(|(uri, entry)| compute(uri, entry));
+    }
+    debug_assert!(
+        crate::cross_file::path_resolve::dir_listing_scope_id().is_none(),
+        "a job stolen onto this thread would share the directory listings"
+    );
+    entries
+        .par_iter_mut()
+        .for_each(|(uri, entry)| compute(uri, entry));
+}
+
+/// The text `tree` was parsed from, given the raw text of its R document.
+///
+/// An index entry keeps a report's raw text beside a tree parsed from its
+/// masked text, and which kind of document it is depends on what the editor
+/// last called it, not on its name. The tree itself settles it: a parse covers
+/// its whole input, and masking only ever removes bytes. So a tree as long as
+/// the raw text was parsed from it (or from an identical mask).
+fn text_parsed_into(tree: &Tree, raw: String) -> String {
+    let parsed_len = tree.root_node().end_byte();
+    if parsed_len == raw.len() {
+        return raw;
+    }
+    match crate::cross_file::masked_analysis_text(ChunkKind::Rmd, &raw) {
+        Some(masked) if masked.len() == parsed_len => masked,
+        _ => raw,
+    }
+}
+
+#[cfg(test)]
+#[path = "state_scan_artifacts_tests.rs"]
+mod scan_artifacts_tests;
+
+/// Process a single file: read, parse, and extract metadata. Its artifacts are
+/// still empty (see [`parsed_workspace_document`]).
 /// Returns `None` if the file can't be read or converted to a URI.
 fn process_workspace_file(path: &Path) -> Option<ProcessedFile> {
     let text = read_source(path).ok()?;
@@ -14401,7 +14577,7 @@ fn process_workspace_file(path: &Path) -> Option<ProcessedFile> {
     let doc = Document::new_with_uri(&text, None, &uri);
     let snapshot =
         crate::cross_file::file_cache::FileSnapshot::with_content_hash(&metadata_result, &text);
-    Some(processed_workspace_document(uri, doc, snapshot))
+    Some(parsed_workspace_document(uri, &doc, snapshot))
 }
 
 /// Reparse scanned files whose last editor language supplied a chunk
@@ -14429,12 +14605,71 @@ pub(crate) fn apply_workspace_scan_chunk_overrides(
 }
 
 pub fn scan_workspace(folders: &[Url], max_chain_depth: usize) -> WorkspaceScanResult {
+    scan_workspace_with_exclusions(folders, max_chain_depth, &standalone_exclusions(folders))
+}
+
+/// The exclusions of a scan given no settings: `.gitignore` only, since
+/// `[workspace].exclude` reaches a scan through its merged settings.
+fn standalone_exclusions(folders: &[Url]) -> crate::config_file::CompiledWorkspaceExclusions {
     let mut exclusions = crate::config_file::compile_workspace_exclusions(
         &serde_json::Value::Null,
         folders.iter().filter_map(|uri| uri.to_file_path().ok()),
     );
     exclusions.refresh_gitignore();
-    scan_workspace_with_exclusions(folders, max_chain_depth, &exclusions)
+    exclusions
+}
+
+/// Parse every file [`scan_workspace`] would index and return what `visit`
+/// makes of each syntax tree and the text it was parsed from, in walk order.
+///
+/// For callers that need only the syntax. It builds no metadata, scope
+/// artifacts, or dependency graph, which take most of the index's time, and
+/// each worker drops a file's text and tree before it reads the next, so
+/// memory doesn't grow with the workspace. Like the index, it skips a file
+/// that can't be read, decoded, or parsed. `visit` runs on rayon's workers.
+pub(crate) fn map_workspace_trees<T: Send>(
+    folders: &[Url],
+    visit: impl Fn(&Tree, &str) -> T + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+
+    let (paths, _) = discover_workspace_files(folders, &standalone_exclusions(folders), None);
+    paths
+        .par_iter()
+        .filter_map(|path| {
+            let text = read_source(path).ok()?;
+            let uri = Url::from_file_path(path).ok()?;
+            let file_type = file_type_from_uri(&uri);
+            let masked = analysis_mask(classify_chunk_document(uri.path()), file_type, &text);
+            let analysis_text = masked.as_deref().unwrap_or(&text);
+            let (tree, _) = parse_document_text(analysis_text, file_type, None);
+            Some(visit(&tree?, analysis_text))
+        })
+        .collect()
+}
+
+/// The files a workspace scan reads, in walk order, and each directory or
+/// entry the walk couldn't read, with the error.
+fn discover_workspace_files(
+    folders: &[Url],
+    exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+    mut containment: Option<&mut crate::workspace_walk::LinkContainment>,
+) -> (Vec<PathBuf>, Vec<(PathBuf, std::io::Error)>) {
+    let mut paths = Vec::new();
+    let mut errors = Vec::new();
+    for folder in folders {
+        log::info!("Scanning folder: {}", folder);
+        if let Ok(path) = folder.to_file_path() {
+            errors.extend(collect_files_matching_for_discovery_with_entry_errors(
+                &path,
+                &mut paths,
+                is_stat_model_extension,
+                exclusions,
+                containment.as_deref_mut(),
+            ));
+        }
+    }
+    (paths, errors)
 }
 
 pub fn scan_workspace_with_exclusions(
@@ -14459,6 +14694,21 @@ pub fn scan_workspace_with_exclusions(
         exclusions,
         &context,
         crate::workspace_trust::WorkspaceTrust::Trusted,
+    )
+}
+
+/// [`scan_workspace`], with how many directory entries its two walks (the
+/// files, and the `.gitignore` files) examined with a `stat`.
+#[cfg(feature = "test-support")]
+pub fn scan_workspace_counting_stats(
+    folders: &[Url],
+    max_chain_depth: usize,
+) -> (WorkspaceScanResult, usize) {
+    let before = crate::workspace_walk::EXAMINED_ENTRIES.get();
+    let result = scan_workspace(folders, max_chain_depth);
+    (
+        result,
+        crate::workspace_walk::EXAMINED_ENTRIES.get() - before,
     )
 }
 
@@ -14506,6 +14756,19 @@ pub(crate) struct WorkspaceScanReport {
     pub(crate) refused: Vec<PathBuf>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Workspace indexes built by calls on this thread, so a test can assert
+    /// that a command which needs only syntax builds none.
+    static WORKSPACE_INDEX_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many workspace indexes calls on this thread have built.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn workspace_index_builds() -> u64 {
+    WORKSPACE_INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
 /// [`scan_workspace_with_box_context`], also reporting the discovered files,
 /// the ones it couldn't process, and failed source batches.
 pub(crate) fn scan_workspace_reporting(
@@ -14517,13 +14780,14 @@ pub(crate) fn scan_workspace_reporting(
 ) -> (WorkspaceScanResult, WorkspaceScanReport) {
     use rayon::prelude::*;
 
+    #[cfg(any(test, feature = "test-support"))]
+    WORKSPACE_INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
+
     // Path resolution keeps its first-folder fallback. Recursive source walks
     // use the caller's containing folder from the compiled exclusions.
     let workspace_root = folders.first().cloned();
 
     // Phase 1: Collect file paths (serial directory walk — fast, I/O-bound)
-    let mut file_paths: Vec<PathBuf> = Vec::new();
-    let mut unlisted = Vec::new();
     // Links between folders stay readable: each folder is a root.
     let mut containment = crate::workspace_walk::LinkContainment::for_trust(
         trust,
@@ -14531,23 +14795,11 @@ pub(crate) fn scan_workspace_reporting(
             .iter()
             .filter_map(|folder| folder.to_file_path().ok()),
     );
-    for folder in folders {
-        log::info!("Scanning folder: {}", folder);
-        if let Ok(path) = folder.to_file_path() {
-            let errors = collect_files_matching_for_discovery_with_entry_errors(
-                &path,
-                &mut file_paths,
-                is_stat_model_extension,
-                exclusions,
-                containment.as_mut(),
-            );
-            unlisted.extend(
-                errors
-                    .into_iter()
-                    .map(|(dir, error)| (dir, error.to_string())),
-            );
-        }
-    }
+    let (file_paths, errors) = discover_workspace_files(folders, exclusions, containment.as_mut());
+    let unlisted = errors
+        .into_iter()
+        .map(|(dir, error)| (dir, error.to_string()))
+        .collect();
 
     log::info!(
         "Collected {} file paths for parallel processing",
@@ -14587,6 +14839,13 @@ pub(crate) fn scan_workspace_reporting(
         .cloned()
         .collect();
     let mut failed_source_batches = Vec::new();
+
+    // One directory-listing pass for every loop below: files that share a
+    // directory (a Shiny application directory beside thousands of other
+    // entries, say) read it once rather than once each. The loops are serial
+    // and wait on no rayon work, so the thread-local cache stays private to
+    // this scan.
+    let listings = crate::cross_file::path_resolve::DirListingScope::enter();
 
     // Second pass: iteratively enrich metadata with inherited_working_directory
     // Track only files that need enrichment to avoid O(n²) behavior
@@ -14656,16 +14915,10 @@ pub(crate) fn scan_workspace_reporting(
         entries.keys().cloned().map(|uri| (uri, 0)).collect();
     let mut module_seen: HashSet<Url> = entries.keys().cloned().collect();
     let mut discovered_modules = 0;
-    // One directory-listing pass for the whole loop: files that share a
-    // directory (a Shiny application directory beside thousands of other
-    // entries, say) read it once rather than once each. The loop is serial
-    // and waits on no rayon work, so the thread-local cache stays private to
-    // this scan.
-    let listings = crate::cross_file::path_resolve::DirListingScope::enter();
     while let Some((uri, depth)) = module_queue.pop_front() {
         let entry = entries.get_mut(&uri).expect("queued module was installed");
         failed_source_batches.extend(
-            finish_scanned_entry(
+            settle_scanned_metadata(
                 &uri,
                 entry,
                 workspace_root.as_ref(),
@@ -14700,6 +14953,8 @@ pub(crate) fn scan_workspace_reporting(
         }
     }
     drop(listings);
+    // Every file's metadata is final now, so its artifacts are computed once.
+    compute_entry_artifacts(entries.iter_mut().collect());
 
     log::info!("Scanned {} workspace files", entries.len());
 
@@ -14726,10 +14981,11 @@ pub(crate) fn scan_workspace_reporting(
     (entries, report)
 }
 
-/// The scan's last per-file stage: expand source batches, resolve selective
-/// imports, and compute artifacts. Returns the source batches that
-/// failed closed.
-fn finish_scanned_entry(
+/// The last stage that changes a scanned file's metadata: expand source batches
+/// and resolve selective imports. Returns the source batches that failed
+/// closed. The entry's artifacts are due after it
+/// ([`compute_entry_artifacts`]).
+fn settle_scanned_metadata(
     uri: &Url,
     entry: &mut crate::workspace_index::IndexEntry,
     workspace_root: Option<&Url>,
@@ -14749,20 +15005,6 @@ fn finish_scanned_entry(
         workspace_root,
         box_context,
     );
-    let analysis = entry.contents.to_string();
-    entry.artifacts = Arc::new(if file_type_from_uri(uri) == FileType::R {
-        match entry.tree.as_ref() {
-            Some(tree) => crate::cross_file::scope::compute_artifacts_with_metadata(
-                uri,
-                tree,
-                &analysis,
-                Some(entry.metadata.as_ref()),
-            ),
-            None => crate::cross_file::scope::ScopeArtifacts::default(),
-        }
-    } else {
-        crate::cross_file::scope::ScopeArtifacts::default()
-    });
     finalized.batch_failures
 }
 
@@ -14882,7 +15124,7 @@ fn admit_local_module_targets(
             continue;
         };
         failures.extend(
-            finish_scanned_entry(
+            settle_scanned_metadata(
                 &item.uri,
                 &mut item.entry,
                 workspace_root,
@@ -14901,6 +15143,15 @@ fn admit_local_module_targets(
             );
         }
         admitted.push(item.uri);
+    }
+    if !admitted.is_empty() {
+        let new: HashSet<_> = admitted.iter().collect();
+        compute_entry_artifacts(
+            entries
+                .iter_mut()
+                .filter(|(uri, _)| new.contains(uri))
+                .collect(),
+        );
     }
     admitted
 }
@@ -17021,6 +17272,141 @@ tarchetypes::tar_render(nested, "nested.Rmd")
         assert!(out[0].ends_with("real.R"), "got {out:?}");
     }
 
+    /// Every shape of directory entry, next to ordinary data files that are
+    /// passed over without a `stat`: links to files and directories, links
+    /// with and without an extension, special files, mixed-case extensions,
+    /// and a directory whose own name looks like a data file.
+    #[cfg(unix)]
+    #[test]
+    fn walk_finds_every_source_beside_data_files() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        let shared = temp.path().join("shared");
+        let dotted = temp.path().join("dotted");
+        for dir in ["data", "archive.csv", "node_modules/pkg", ".hidden"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir(&dotted).unwrap();
+        for dir in [&root, &root.join("data"), &shared, &dotted] {
+            for index in 0..20 {
+                fs::write(dir.join(format!("data{index}.csv")), "").unwrap();
+            }
+            for name in ["NAMESPACE", "DESCRIPTION", ".Rprofile", ".lintr"] {
+                fs::write(dir.join(name), "").unwrap();
+            }
+        }
+        for file in [
+            "main.R",
+            "lower.r",
+            "model.JAGS",
+            "model.Stan",
+            "data/helper.R",
+            "archive.csv/inside.R",
+            "node_modules/pkg/skipped.R",
+            ".hidden/skipped.R",
+        ] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        fs::write(shared.join("outside.R"), "").unwrap();
+        fs::write(dotted.join("versioned.R"), "").unwrap();
+        symlink(&shared, root.join("linked")).unwrap();
+        symlink(&dotted, root.join("linked.v2")).unwrap();
+        symlink(shared.join("outside.R"), root.join("link.R")).unwrap();
+        symlink(shared.join("data0.csv"), root.join("table.csv")).unwrap();
+        symlink("nowhere", root.join("dangling")).unwrap();
+        symlink("nowhere.R", root.join("dangling.R")).unwrap();
+        symlink("/dev/zero", root.join("device.R")).unwrap();
+        crate::bounded_read::tests::make_fifo(&root.join("fifo.R"));
+        crate::bounded_read::tests::make_fifo(&root.join("fifo.csv"));
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("s.R")).ok();
+
+        let mut found = Vec::new();
+        collect_files_matching(&root, &mut found, is_stat_model_extension);
+        let mut found: Vec<_> = found
+            .iter()
+            .map(|path| path.strip_prefix(&root).unwrap().to_str().unwrap())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                "archive.csv/inside.R",
+                "dangling.R",
+                "data/helper.R",
+                "link.R",
+                "linked.v2/versioned.R",
+                "linked/outside.R",
+                "lower.r",
+                "main.R",
+                "model.JAGS",
+                "model.Stan",
+            ]
+        );
+    }
+
+    /// Only links, directories, candidates, extensionless names and one entry
+    /// per folder are examined, so the count doesn't grow with the data files.
+    #[test]
+    fn walk_does_not_stat_each_data_file() {
+        let examined = |data_files: usize| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            for dir in ["a", "b"] {
+                fs::create_dir(root.join(dir)).unwrap();
+                fs::write(root.join(dir).join("script.R"), "").unwrap();
+                fs::write(root.join(dir).join("README"), "").unwrap();
+                for index in 0..data_files {
+                    fs::write(root.join(dir).join(format!("{index}.csv")), "").unwrap();
+                }
+            }
+            let before = crate::workspace_walk::EXAMINED_ENTRIES.get();
+            let mut found = Vec::new();
+            collect_files_matching(root, &mut found, is_stat_model_extension);
+            assert_eq!(found.len(), 2);
+            crate::workspace_walk::EXAMINED_ENTRIES.get() - before
+        };
+        // Two folders, each with a script and a README, plus at most one data
+        // file each, when the listing starts with it.
+        for data_files in [1, 500] {
+            let count = examined(data_files);
+            assert!((6..=8).contains(&count), "{data_files}: {count}");
+        }
+    }
+
+    /// A directory that lists its names but can't be searched is reported once,
+    /// even when it holds nothing but data files, whose types the listing
+    /// already gives.
+    #[cfg(unix)]
+    #[test]
+    fn walk_reports_an_unsearchable_directory_of_data_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let locked = temp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        for index in 0..5 {
+            fs::write(locked.join(format!("{index}.csv")), "").unwrap();
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        // Root searches the directory whatever its mode.
+        let blocked = fs::metadata(locked.join("0.csv")).is_err();
+        let mut found = Vec::new();
+        let errors = collect_files_matching_for_discovery_with_entry_errors(
+            temp.path(),
+            &mut found,
+            is_stat_model_extension,
+            &Default::default(),
+            None,
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        let errors: Vec<_> = errors.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(errors, if blocked { vec![locked] } else { vec![] });
+    }
+
     #[test]
     fn workspace_scan_skips_project_excluded_directory() {
         use serde_json::json;
@@ -17197,6 +17583,117 @@ tarchetypes::tar_render(nested, "nested.Rmd")
                 );
             }
         }
+    }
+
+    /// A context for [`derive_workspace_dependency_graph`] with nothing
+    /// configured beyond the workspace root.
+    fn plain_derivation_context(root: &Url) -> WorkspaceGraphDerivationContext {
+        WorkspaceGraphDerivationContext {
+            reuse_unchanged_artifacts: true,
+            workspace_root: Some(root.clone()),
+            max_depth: 20,
+            exclusions: Default::default(),
+            system_file_workspace_name: None,
+            system_file_workspace_root: None,
+            system_file_library_paths: Vec::new(),
+        }
+    }
+
+    /// Scanning a workspace and building its whole graph read a directory a
+    /// fixed number of times, however many of its files have a `source()` call
+    /// or a `# raven: sourced-by` line. One read per file made each step
+    /// quadratic in the size of the directory.
+    #[test]
+    fn whole_graph_builds_read_a_shared_directory_once() {
+        use crate::cross_file::path_resolve::dir_reads_for_test;
+
+        // Directory reads in the scan, the derivation and the build, for
+        // `files` scripts in one directory, each naming the next with `call`.
+        let reads = |files: usize, call: fn(usize) -> String| {
+            let tmp = tempfile::tempdir().unwrap();
+            let uri = |i: usize| Url::from_file_path(tmp.path().join(format!("s{i}.R"))).unwrap();
+            for i in 0..files {
+                let next = call((i + 1) % files);
+                fs::write(tmp.path().join(format!("s{i}.R")), next).unwrap();
+            }
+            let root = Url::from_directory_path(tmp.path()).unwrap();
+            let start = dir_reads_for_test();
+            let mut entries = scan_workspace(std::slice::from_ref(&root), 20);
+            let scanned = dir_reads_for_test();
+            // Half of the files are also open, which the derivation plans in
+            // a second loop.
+            let open: Vec<_> = (0..files / 2)
+                .map(|i| WorkspaceGraphOverlay {
+                    uri: uri(i),
+                    content: entries[&uri(i)].contents.clone(),
+                    chunk_kind: ChunkKind::R,
+                    metadata: Some(entries[&uri(i)].metadata.clone()),
+                    graph_roots: vec![uri(i)],
+                    excluded: false,
+                })
+                .collect();
+            let (graph, _) = derive_workspace_dependency_graph(
+                &mut entries,
+                None,
+                &open,
+                &plain_derivation_context(&root),
+                false,
+            );
+            let derived = dir_reads_for_test();
+            let mut state = WorldState::new();
+            state.workspace_folders = vec![root];
+            state.apply_workspace_index(entries);
+            let built = dir_reads_for_test();
+            for graph in [&graph, &state.cross_file_graph] {
+                for i in 0..files {
+                    assert_eq!(graph.get_dependencies(&uri(i)).len(), 1);
+                }
+            }
+            [scanned - start, derived - scanned, built - derived]
+        };
+
+        let source = |next| format!("source(\"s{next}.R\")\n");
+        assert_eq!(reads(10, source), [0, 1, 1]);
+        assert_eq!(reads(40, source), [0, 1, 1]);
+        // The scan and the derivation also resolve each directive for the
+        // directory it passes down, reading once per pass.
+        let sourced_by = |next| format!("# raven: sourced-by s{next}.R\n");
+        let few = reads(10, sourced_by);
+        assert_eq!(few[2], 1);
+        assert_eq!(reads(40, sourced_by), few);
+    }
+
+    /// The listings a whole-graph build caches end with it, so the next build
+    /// on the same thread sees a file created since.
+    #[test]
+    fn whole_graph_builds_do_not_keep_directory_listings() {
+        use crate::cross_file::path_resolve::dir_listing_scope_id;
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("main.R"), "source(\"util.R\")\n").unwrap();
+        let root = Url::from_directory_path(tmp.path()).unwrap();
+        let uri = |name: &str| Url::from_file_path(tmp.path().join(name)).unwrap();
+        let entries = scan_workspace(std::slice::from_ref(&root), 20);
+        // The targets both builds give `main.R`'s call.
+        let build = || {
+            let (graph, _) = derive_workspace_dependency_graph(
+                &mut entries.clone(),
+                None,
+                &[],
+                &plain_derivation_context(&root),
+                false,
+            );
+            assert_eq!(dir_listing_scope_id(), None);
+            let mut state = WorldState::new();
+            state.workspace_folders = vec![root.clone()];
+            state.apply_workspace_index(entries.clone());
+            assert_eq!(dir_listing_scope_id(), None);
+            [&graph, &state.cross_file_graph]
+                .map(|graph| graph.get_dependencies(&uri("main.R"))[0].to.clone())
+        };
+        assert_eq!(build(), [uri("util.R"), uri("util.R")]);
+        fs::write(tmp.path().join("Util.R"), "u <- 1\n").unwrap();
+        assert_eq!(build(), [uri("Util.R"), uri("Util.R")]);
     }
 
     /// A `list.files()` batch lists its directory relative to where its
@@ -19117,7 +19614,10 @@ tarchetypes::tar_render(nested, "nested.Rmd")
             "Prélude éééé prose_symbol éééé.\n\n```{r}\nchunk_symbol <- function(a) a + 1\n```\n";
         fs::write(&path, src).unwrap();
 
-        let processed = process_workspace_file(&path).expect("process_workspace_file must succeed");
+        let mut processed =
+            process_workspace_file(&path).expect("process_workspace_file must succeed");
+        // The scan computes artifacts once every file's metadata is settled.
+        compute_entry_artifacts(vec![(&processed.uri, &mut processed.entry)]);
 
         // Artifacts derive from the masked analysis text: the chunk symbol is
         // exported, the prose symbol is not.
