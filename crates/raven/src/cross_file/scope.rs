@@ -29,6 +29,10 @@ mod contributions;
 pub mod r6;
 use contributions::ScopeContributions;
 pub(crate) use contributions::{rprofile_prelude_applies, test_helper_sources_for_symbol};
+mod merged_exports;
+use merged_exports::MergedExports;
+mod visited;
+use visited::Visited;
 mod evaluation;
 pub(super) use evaluation::event_effect_position;
 use evaluation::{
@@ -2510,6 +2514,28 @@ fn bump_forward_child_compute_count() {
 #[inline(always)]
 fn bump_forward_child_compute_count() {}
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static ENTRIES_COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Entries this thread's scope resolutions copied between frames since the last
+/// call: visited files, and the symbols and files of reused child scopes. A
+/// budget test holds this to a few entries per caller of a hub.
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_entries_copied() -> u64 {
+    ENTRIES_COPIED.replace(0)
+}
+
+/// See `take_entries_copied`. Counts nothing in a build without test support.
+#[inline(always)]
+fn note_entries_copied(entries: usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    ENTRIES_COPIED.set(ENTRIES_COPIED.get() + entries as u64);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = entries;
+}
+
 /// At EOF only definitions from this timeline can reach a forward caller.
 /// Function frames are inactive and the forward merge drops inherited names.
 fn definitions_only(events: &[ScopeEvent]) -> bool {
@@ -2531,7 +2557,7 @@ fn definitions_only(events: &[ScopeEvent]) -> bool {
 fn forward_child_cycle_fingerprint(
     graph: &super::dependency::DependencyGraph,
     child_uri: &Url,
-    visited: &HashMap<Url, (u32, u32)>,
+    visited: &Visited,
 ) -> Option<u64> {
     if !graph.contains_cycle() {
         return Some(0);
@@ -2540,10 +2566,8 @@ fn forward_child_cycle_fingerprint(
     if graph.scope_cyclic_files().contains(child_uri) || visited.contains_key(child_uri) {
         return None;
     }
-    let mut positions: Vec<_> = visited.iter().collect();
-    positions.sort_unstable();
     let mut hash = DefaultHasher::new();
-    positions.hash(&mut hash);
+    visited.sorted().hash(&mut hash);
     Some(hash.finish())
 }
 
@@ -2576,6 +2600,9 @@ fn resolve_forward_child_memoized(
     packages_for_child: &HashSet<String>,
     attached_packages_for_child: &HashSet<String>,
     is_cancelled: &dyn Fn() -> bool,
+    // The enclosing parent walks when the caller is one of their frames, which
+    // merges only what those walks still lack of a memoized scope.
+    merged: Option<&MergedExports<'_>>,
     compute: impl FnOnce() -> ScopeAtPosition,
 ) -> ScopeAtPosition {
     let Some(cycle_fp) = cycle_fp.filter(|_| !forward_child_memo_disabled()) else {
@@ -2609,7 +2636,14 @@ fn resolve_forward_child_memoized(
         if let Some((arc, compute_depth)) = borrowed.entries.get(&key)
             && child_depth <= *compute_depth
         {
-            return (**arc).clone();
+            let scope = match merged {
+                Some(merged) => merged.remaining(arc),
+                None => arc.clone(),
+            };
+            note_entries_copied(
+                scope.symbols.len() + scope.chain.len() + scope.visible_positions.len(),
+            );
+            return Arc::unwrap_or_clone(scope);
         }
     }
     if let Some(scope) = sibling_cutoffs.as_ref().and_then(|map| map.get(&key)) {
@@ -8024,7 +8058,7 @@ where
         }
     }
 
-    let mut visited = HashMap::new();
+    let mut visited = Visited::default();
 
     // Build initial PathContext for the root file
     let meta = get_metadata(uri);
@@ -8066,6 +8100,7 @@ where
         None,
         &forward_child_memo,
         SourceBindingMerge::Ordinary,
+        None,
     )
 }
 
@@ -8386,7 +8421,7 @@ where
         if let Some(arc) = prefix_cache.entries.get(&(uri.clone(), inside)).cloned() {
             arc
         } else {
-            let mut visited = HashMap::new();
+            let mut visited = Visited::default();
             // Position-invariant seed: the cache slot `(uri, inside)` is
             // shared with `compute_or_get_cached_prefix` (the streaming
             // entry point), which seeds at `(MAX, MAX)` because the
@@ -8414,6 +8449,7 @@ where
                 is_cancelled,
                 &forward_child_memo,
                 SourceBindingMerge::Ordinary,
+                None,
             );
             let arc = Arc::new(computed);
             if forward_child_memo.borrow().frames.rejected() == rejected_before {
@@ -8436,7 +8472,7 @@ where
 
     // Hand the precomputed prefix to the recursive function so STEP 1 is
     // skipped at depth 0; STEP 2 runs as usual.
-    let mut visited = HashMap::new();
+    let mut visited = Visited::default();
     let empty_packages = HashSet::new();
     scope_at_position_with_graph_recursive(
         uri,
@@ -8467,6 +8503,7 @@ where
         None,
         &forward_child_memo,
         SourceBindingMerge::Ordinary,
+        None,
     )
 }
 
@@ -8614,7 +8651,7 @@ fn parent_prefix_at<F, G>(
     workspace_root: Option<&Url>,
     max_depth: usize,
     current_depth: usize,
-    visited: &mut HashMap<Url, (u32, u32)>,
+    visited: &mut Visited,
     base_exports: &HashSet<String>,
     hoist_globals: bool,
     backward_dep_mode: super::config::BackwardDependencyMode,
@@ -8624,6 +8661,8 @@ fn parent_prefix_at<F, G>(
     // (issue #472).
     forward_child_memo: &std::cell::RefCell<ForwardChildMemo>,
     merge_policy: SourceBindingMerge<'_>,
+    // Parent walks this one runs inside; see [`MergedExports`].
+    merged: Option<&MergedExports<'_>>,
 ) -> ParentPrefix
 where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
@@ -8807,6 +8846,7 @@ where
             })
     });
 
+    let exports = MergedExports::within(merged);
     for edge in parent_edges {
         if forward_child_memo.borrow().blocked(graph, &edge.from) {
             continue;
@@ -8884,7 +8924,7 @@ where
         let batch_visited_base = if edge.tar_source_ordinal.is_some() {
             visited.clone()
         } else {
-            HashMap::new()
+            Visited::default()
         };
         let mut parent_scope = scope_at_position_with_graph_recursive(
             &edge.from,
@@ -8943,6 +8983,7 @@ where
                 }),
             forward_child_memo,
             merge_policy,
+            (!merge_policy.is_execution_order()).then_some(&exports),
         );
 
         // A queried tar member sees the exact prefix of siblings executed
@@ -9097,6 +9138,7 @@ where
             &parent_scope.visible_positions,
         );
         prefix.depth_exceeded.extend(parent_scope.depth_exceeded);
+        exports.settle(&prefix);
 
         // NonInheriting destinations are a hard package barrier: unlike a
         // function-scoped CurrentFrame edge, their external/unknown environment
@@ -9466,7 +9508,7 @@ fn tar_member_inputs<F, G>(
     get_artifacts: &F,
     get_metadata: &G,
     graph: &super::dependency::DependencyGraph,
-    ancestor_visited: &HashMap<Url, (u32, u32)>,
+    ancestor_visited: &Visited,
     rolling_named_search_path: &NamedSearchPath,
 ) -> TarMemberInputs
 where
@@ -9497,7 +9539,7 @@ fn classify_tar_member_inputs<F, G>(
     get_artifacts: &F,
     get_metadata: &G,
     graph: &super::dependency::DependencyGraph,
-    ancestor_visited: &HashMap<Url, (u32, u32)>,
+    ancestor_visited: &Visited,
     rolling_named_search_path: &NamedSearchPath,
 ) -> TarMemberInputs
 where
@@ -9583,7 +9625,7 @@ fn resolve_tar_batch_contribution<F, G>(
     parent_path_ctx: Option<&super::path_resolve::PathContext>,
     max_depth: usize,
     current_depth: usize,
-    ancestor_visited: &HashMap<Url, (u32, u32)>,
+    ancestor_visited: &Visited,
     base_exports: &HashSet<String>,
     hoist_globals: bool,
     backward_dep_mode: super::config::BackwardDependencyMode,
@@ -9793,7 +9835,7 @@ where
             // the map only at its own revisit guard, so an empty map is
             // equivalent and spares a clone per member.
             let mut member_visited = if inputs == TarMemberInputs::Shared {
-                HashMap::new()
+                Visited::default()
             } else {
                 ancestor_visited.clone()
             };
@@ -9832,6 +9874,7 @@ where
                     None,
                     &member_forward_memo,
                     merge_policy,
+                    None,
                 ))
             };
             let resolved = match revisit_key {
@@ -10034,7 +10077,7 @@ fn scope_at_position_with_graph_recursive<F, G>(
     path_ctx: Option<super::path_resolve::PathContext>,
     max_depth: usize,
     current_depth: usize,
-    visited: &mut HashMap<Url, (u32, u32)>,
+    visited: &mut Visited,
     inherited_packages: &HashSet<String>,
     inherited_attached_packages: &HashSet<String>,
     // A real forward invocation supplies the caller's exact attachment state.
@@ -10104,6 +10147,9 @@ fn scope_at_position_with_graph_recursive<F, G>(
     // set)` is resolved once per top-level query. See [`ForwardChildMemo`].
     forward_child_memo: &std::cell::RefCell<ForwardChildMemo>,
     merge_policy: SourceBindingMerge<'_>,
+    // The parent walks this frame belongs to, or `None` for a queried file and
+    // for a forward child, whose complete scope can be memoized.
+    merged: Option<&MergedExports<'_>>,
 ) -> ScopeAtPosition
 where
     F: Fn(&Url) -> Option<Arc<ScopeArtifacts>>,
@@ -10136,6 +10182,11 @@ where
     // `ForwardChildMemo`. On a miss we record the key and store the
     // truncation-free result at the clean tail return below.
     //
+    // A frame of a parent walk (`merged`) never takes the hook: its child is a
+    // contributing file and is always in `visited`. Its scope can also leave out
+    // names the walk already holds (see `MergedExports`), so it must not be
+    // stored whatever the guard says.
+    //
     // The conditions are ordered cheapest-first: integer/`Option` checks, then
     // the per-query cache-context presence (absent ⇒ not the diagnostics path ⇒
     // no metadata lookup), then the metadata + acyclic + fingerprint/membership
@@ -10144,6 +10195,7 @@ where
         super::standalone_cache::StandaloneCacheCtx,
         super::standalone_cache::StandaloneScopeKey,
     )> = if !merge_policy.is_execution_order()
+        && merged.is_none()
         && line == u32::MAX
         && column == u32::MAX
         && current_depth >= 1
@@ -10435,6 +10487,7 @@ where
                     is_cancelled,
                     forward_child_memo,
                     merge_policy,
+                    merged,
                 );
 
                 scope
@@ -11001,6 +11054,7 @@ where
                             packages_for_child,
                             attached_packages_for_child,
                             is_cancelled,
+                            merged,
                             || {
                                 // Clone the ancestor snapshot taken before
                                 // STEP 1 (not the live `visited`), so cousin
@@ -11039,6 +11093,7 @@ where
                                     None,
                                     forward_child_memo,
                                     merge_policy,
+                                    None,
                                 )
                             },
                         )
@@ -11072,6 +11127,7 @@ where
                             None,
                             forward_child_memo,
                             merge_policy,
+                            None,
                         )
                     };
                     extend_visible_positions(
@@ -11822,7 +11878,7 @@ where
     resolution_depth: usize,
     /// Ancestor path inherited by a nested attachment projection. This keeps
     /// its child source resolution inside the owning invocation's cycle guard.
-    resolution_visited: HashMap<Url, (u32, u32)>,
+    resolution_visited: Visited,
     base_exports: &'a HashSet<String>,
     hoist_globals: bool,
     backward_dep_mode: super::config::BackwardDependencyMode,
@@ -12181,7 +12237,7 @@ where
             workspace_root,
             max_depth,
             resolution_depth: 0,
-            resolution_visited: HashMap::new(),
+            resolution_visited: Visited::default(),
             base_exports,
             hoist_globals,
             backward_dep_mode,
@@ -12226,7 +12282,7 @@ where
         prefix_cache: &'a std::cell::RefCell<ParentPrefixCache>,
         data_alias_provider: Option<&'a DataAliasProvider<'a>>,
         resolution_depth: usize,
-        visited: &HashMap<Url, (u32, u32)>,
+        visited: &Visited,
         attached_packages: &HashSet<String>,
         forward_child_memo: &std::cell::RefCell<ForwardChildMemo>,
     ) -> Option<Self> {
@@ -13489,7 +13545,7 @@ where
         // Revisits reused from the query would skip `get_artifacts` above, and
         // with it the record of a missing file.
         let creator_memo = ForwardChildMemo::isolated_with_own_revisits(&self.forward_child_memo);
-        let mut prefix_visited = HashMap::from([(uri.clone(), (u32::MAX, u32::MAX))]);
+        let mut prefix_visited = Visited::from((uri.clone(), (u32::MAX, u32::MAX)));
         let prefix = Arc::new(parent_prefix_at(
             uri,
             true,
@@ -13506,6 +13562,7 @@ where
             self.is_cancelled,
             &ForwardChildMemo::isolated(&creator_memo),
             merge_policy,
+            None,
         ));
         let metadata = get_metadata(uri);
         let path_ctx = metadata
@@ -13527,7 +13584,7 @@ where
             path_ctx,
             self.max_depth,
             0,
-            &mut HashMap::new(),
+            &mut Visited::default(),
             &HashSet::new(),
             &HashSet::new(),
             false,
@@ -13545,6 +13602,7 @@ where
             None,
             &ForwardChildMemo::isolated(&creator_memo),
             merge_policy,
+            None,
         );
         if unavailable.get()
             || self.forward_child_memo.borrow().frames.rejected() != rejected_before
@@ -14133,6 +14191,7 @@ where
             &empty_packages,
             &attached_packages_for_child,
             self.is_cancelled,
+            None,
             || {
                 scope_at_position_with_graph_recursive(
                     &child_uri,
@@ -14163,6 +14222,7 @@ where
                     None,
                     &self.forward_child_memo,
                     SourceBindingMerge::Ordinary,
+                    None,
                 )
             },
         );
@@ -14417,7 +14477,7 @@ where
     // Compute outside the borrow so `parent_prefix_at`'s recursive
     // `scope_at_position_with_graph_recursive` call doesn't transitively
     // try to re-enter the cache.
-    let mut visited = HashMap::new();
+    let mut visited = Visited::default();
     // Seed the visited map with the queried URI at `(MAX, MAX)` so the
     // STEP 1 walk doesn't revisit the queried URI on its own backward
     // edges. Both this streaming entry point and `scope_at_position_with_
@@ -14445,6 +14505,7 @@ where
         is_cancelled,
         prefix_forward_child_memo,
         SourceBindingMerge::Ordinary,
+        None,
     );
     let arc = Arc::new(computed);
     if owner.borrow().frames.rejected() != rejected_before {
@@ -18698,6 +18759,66 @@ source("child.R", local = TRUE)
              no poisoned/truncated entry was served; got: {:?}",
             scaller.symbols.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn standalone_cache_not_poisoned_by_a_parent_walk() {
+        // `z_main` is resolved at EOF as one of leaf's parents. By then the
+        // walk has merged the hub's exports from earlier callers, so z_main's
+        // frame leaves them out. If that scope were stored, a file sourcing
+        // `z_main` later would lose the hub's functions.
+        use crate::cross_file::standalone_cache::StandaloneScopeCache;
+        let root = Url::parse("file:///proj").unwrap();
+        let file = |name: &str| root.join(&format!("proj/{name}")).unwrap();
+        let caller = "source(\"hub.r\")\nsource(\"leaf.r\")\n";
+        let main = format!("# raven: standalone\n{caller}main_fn <- function() 1\n");
+        let (leaf, z_main, report) = (file("leaf.r"), file("z_main.r"), file("report.r"));
+        let (arts, metas, graph) = build_cache_scenario(
+            &root,
+            &[
+                (file("hub.r"), "hub_fn <- function() 2\nhub_var <- 3\n"),
+                (leaf.clone(), "leaf_fn <- function() hub_fn()\n"),
+                (file("a.r"), caller),
+                (file("b.r"), caller),
+                (file("c.r"), caller),
+                (z_main.clone(), &main),
+                (report.clone(), "source(\"z_main.r\")\n"),
+            ],
+        );
+        let cache = Arc::new(StandaloneScopeCache::new());
+        let rev = graph.edge_revision();
+        let mut prefix_cache = ParentPrefixCache::new();
+        scope_at_position_with_graph_cached_with_standalone_cache(
+            &leaf,
+            0,
+            24, // inside leaf_fn's body, so parents are queried at EOF
+            &|u: &Url| arts.get(u).cloned(),
+            &|u: &Url| metas.get(u).cloned(),
+            &graph,
+            Some(&root),
+            64,
+            &HashSet::new(),
+            true,
+            crate::cross_file::config::BackwardDependencyMode::Auto,
+            &|| false,
+            &mut prefix_cache,
+            None,
+            None,
+            Some(crate::cross_file::standalone_cache::StandaloneCacheCtx {
+                cache: cache.clone(),
+                edge_revision: rev,
+                package_config_generation: 0,
+            }),
+        );
+        assert_eq!(cache.len(), 0, "a parent-walk frame was stored");
+        let scope = resolve_eof_cached(&report, &arts, &metas, &graph, &root, &cache, rev, 0);
+        for name in ["main_fn", "leaf_fn", "hub_fn", "hub_var"] {
+            assert!(
+                scope.symbols.contains_key(name),
+                "{name} missing; got {:?}",
+                scope.symbols.keys().collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -40573,15 +40694,13 @@ mod package_contribution_tests {
         }
         let get_artifacts = |uri: &Url| artifacts.get(uri).cloned();
         let get_metadata = |uri: &Url| metadata.get(uri).cloned();
-        let parent_visited: HashMap<Url, (u32, u32)> = [(parent_uri.clone(), (u32::MAX, u32::MAX))]
-            .into_iter()
-            .collect();
+        let parent_visited = Visited::from((parent_uri.clone(), (u32::MAX, u32::MAX)));
         let mut revisit_visited = parent_visited.clone();
         for name in ["045.R", "09.R"] {
             let uri = Url::from_file_path(root.join("R").join(name)).unwrap();
             revisit_visited.insert(uri, (0, 0));
         }
-        let resolve = |visited: &HashMap<Url, (u32, u32)>| {
+        let resolve = |visited: &Visited| {
             let memo = std::cell::RefCell::new(ForwardChildMemo::default());
             resolve_tar_batch_contribution(
                 &parent_uri,

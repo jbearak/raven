@@ -52,9 +52,31 @@ Links to headings in the same document work. Clicking an external link does noth
 
 This toggle recolors the rendered document with your editor's background, foreground, and link colors. Code blocks and inline code use the theme's code-block shading. Syntax colors come from your theme's token colors, its semantic token colors that match one of Raven's roles, and your `editor.tokenColorCustomizations`.
 
-SVG plots are recolored too. When the YAML's HTML options don't set `dev`, Raven makes the preview's figures SVG so they can be themed; an explicit `dev` in the YAML or a chunk is still honored. Raster plots (`png`, `jpeg`, and so on) display normally but can't be recolored after knitting; set `dev: svg` if you choose a device and want themed plots.
+SVG plots are recolored too. When the YAML's HTML options don't set `dev`, Raven makes the preview's figures SVG so they can be themed; an explicit `dev` in the YAML or a chunk is still honored. Raster plots (`png`, `jpeg`, and so on) display normally but can't be recolored after knitting; set `dev: svg` if you choose a device and want themed plots. Very large plots aren't recolored either; see [Large plots](#large-plots).
 
 The toggle is remembered for later knits. The panel follows theme switches and changes to `editor.tokenColorCustomizations` and `editor.semanticTokenColorCustomizations` as they happen, without re-knitting. The button keeps its label and shows its state as a pressed button, because R Markdown output has no document theme to switch back to.
+
+### Large plots
+
+An SVG file stores every point, so a scatter plot of 50,000 points is about 20 MB, and a report with several of them is slow to show or too large to show at all. When Raven chose SVG for you and a plot's SVG is over 5 MB (about 13,000 points), Raven stores the plot as a PNG at twice the screen resolution instead. The PNG sits inside a small SVG file, so the plot keeps its size, file name, and caption. Three things change:
+
+- The theme toggle can't recolor the plot. It keeps the colors R drew.
+- It looks blurry if you zoom far in.
+- Dots drawn with `pch = "."` are finer, as on any of R's PNG devices.
+
+When a report's figures add up to more than 20 MB, the limit for each further plot drops to 250 KB.
+
+These plots stay SVG at any size:
+
+- Plots whose device you chose, with `dev` in the YAML, in a chunk, or in `knitr::opts_chunk$set()`. Set `dev: svg` to keep every plot SVG.
+- Plots made mostly of long lines, such as a time series with 300,000 values. They show quickly as SVG and take R very long to draw as PNG.
+- Animations, and chunks that set `fig.process` or `fig.showtext`.
+
+Exports made from the panel, and every HTML export, contain the same figures. In Word, a large plot is an ordinary PNG picture.
+
+This needs knitr 1.33 or later. With an older knitr, every plot stays SVG.
+
+If a report is still too large for the panel, the panel says so. Set `dev: png` under `html_document:` in the YAML, or `dev = "png"` on the chunks with the largest plots, and press Knit again.
 
 ## Exporting
 
@@ -77,7 +99,7 @@ Raven refuses to preview or export three kinds of document it doesn't support: S
 
 | Key | Where it's applied |
 |---|---|
-| `fig_width`, `fig_height`, `fig_retina`, `dpi`, `dev` | `knitr::opts_chunk$set` before knitting (preview and export). The preview uses `dev: svg` when you don't set `dev`, so the theme toggle can recolor plots; other devices are honored but can't be recolored. |
+| `fig_width`, `fig_height`, `fig_retina`, `dpi`, `dev` | `knitr::opts_chunk$set` before knitting (preview and export). The preview uses `dev: svg` when you don't set `dev`, so the theme toggle can recolor plots, except for [large plots](#large-plots); other devices are honored but can't be recolored. |
 | `toc`, `toc_depth` | Pandoc `--toc` / `--toc-depth` (export only) |
 | `number_sections` | Pandoc `--number-sections` (export only) |
 | `highlight` | Pandoc `--highlight-style` (export only; checked against the known styles) |
@@ -167,7 +189,7 @@ local({
 })
 ```
 
-The real expression also sets `base.dir` and a chunk `fig.path`, and writes the Markdown to a temporary file that replaces the old one only when knitting succeeds, so a failed render never overwrites a previous result. Raven also sets `options(knitr.graphics.rel_path = FALSE)` for this R process only, so `include_graphics()` with an absolute path doesn't fail the knit. If the output path can't be read from R's output, Raven reports "Knit succeeded (output path unknown)"; R's exit code decides success.
+The real expression also sets `base.dir` and a chunk `fig.path`, and writes the Markdown to a temporary file that replaces the old one only when knitting succeeds, so a failed render never overwrites a previous result. Raven also sets `options(knitr.graphics.rel_path = FALSE)` for this R process only, so `include_graphics()` with an absolute path doesn't fail the knit. When you don't set `dev`, it also loads `raven-large-figures.R`, the script that handles [large plots](#large-plots), from the preview's temp directory. If the output path can't be read from R's output, Raven reports "Knit succeeded (output path unknown)"; R's exit code decides success.
 
 </details>
 
@@ -192,6 +214,7 @@ The preview shows local images, both knitr's generated `figure/` plots and exist
   <basename>.md     intermediate Markdown knitr wrote
   <basename>.html   rendered HTML the panel reads
   figure/           knitr-generated plots
+  raven-*           helper scripts for large plots
 ```
 
 `<temp>` is the system temp directory and `<uid>` is your numeric user id (Windows uses `raven-knit`, since its temp directory is already per user). Raven creates the directory readable only by you and writes the rendered `.html` readable only by you, so other accounts on a shared machine can't read your reports. On macOS and Linux, if that directory already exists and is a symlink, belongs to another account, or is readable or writable by other users, Raven leaves it alone. It uses a new private directory for that window instead, and earlier previews aren't restored. The Raven: Knit output channel says when this happens. The workspace hash comes from the first workspace folder (or the document's folder when no workspace is open). The session id is new each time the extension starts, so two VS Code windows on the same workspace don't collide. The source hash comes from the document's absolute path.
@@ -208,7 +231,7 @@ Sessions older than 7 days are removed when the extension starts, regardless of 
 <details markdown="1">
 <summary>How the theme toggle maps colors</summary>
 
-- SVG plots in the preview's `figure/` folder are sanitized and recolored with the same background, text, and stroke rules as Raven's [plot viewer](plot-viewer.md#color-theme).
+- SVG plots in the preview's `figure/` folder, except [large plots](#large-plots), are sanitized and recolored with the same background, text, and stroke rules as Raven's [plot viewer](plot-viewer.md#color-theme).
 - Token colors map onto ten coarse roles: keyword, string, number, comment, function, type, variable, operator, punctuation, constant. Semantic-token selectors with modifiers (`function.declaration`, `*.defaultLibrary`) are not honored; only bare type names are. The result matches your editor's broad palette, not VS Code's exact code coloring.
 - If Raven can't read the active theme's colors (for example, the theme is in tmTheme XML format, has an `include` chain Raven can't follow, or isn't valid JSON), the toggle uses Raven's built-in GitHub light/dark palette and writes one line to the Raven: Knit output channel.
 - The GitHub palette follows the system color scheme when the file is opened in a browser, and VS Code's theme in the panel.
