@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tower_lsp::lsp_types::{FileEvent, Url};
+use tower_lsp::lsp_types::{FileChangeType, FileEvent, Url};
 
 pub(crate) struct WatchedLane {
     turn: Arc<Semaphore>,
@@ -44,10 +44,15 @@ struct Buffer {
 
 impl Buffer {
     /// Add an event. The type of an earlier event for the same file is
-    /// replaced: the batch reads the file from disk whichever it was.
+    /// replaced: the batch reads the file from disk whichever it was. But a new
+    /// file that is written again at once stays new, because scripts can be
+    /// waiting for it.
     fn push(&mut self, event: FileEvent) {
         if let Some(&position) = self.positions.get(&event.uri) {
-            self.events[position] = event;
+            let known = &mut self.events[position];
+            if known.typ != FileChangeType::CREATED || event.typ != FileChangeType::CHANGED {
+                *known = event;
+            }
         } else {
             self.positions.insert(event.uri.clone(), self.events.len());
             self.events.push(event);

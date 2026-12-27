@@ -53885,7 +53885,16 @@ mod project_config_initialize_tests {
                 if open {
                     open_doc(backend, &new, "r", 1, "b <- 1\n").await;
                 }
-                notify(backend, root, &["util/b.R"], FileChangeType::CREATED).await;
+                // A formatter can write a new file again at once.
+                let changes = [FileChangeType::CREATED, FileChangeType::CHANGED]
+                    .map(|typ| FileEvent {
+                        uri: new.clone(),
+                        typ,
+                    })
+                    .to_vec();
+                backend
+                    .did_change_watched_files(DidChangeWatchedFilesParams { changes })
+                    .await;
                 settle(backend).await;
                 let state = backend.state.read().await;
                 let linked = |script| has_dependency_edge(&state, &uri(root, script), &new);
