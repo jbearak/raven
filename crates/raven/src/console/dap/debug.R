@@ -28,6 +28,7 @@ base::local(envir = base::new.env(parent = base::baseenv()), {
         altrep_class = sym("raven_dbg_altrep_class"),
         nrow = sym("raven_dbg_nrow"),
         same = sym("raven_dbg_same"),
+        finds_base = sym("raven_dbg_finds_base"),
         set_rdebug = sym("raven_dbg_set_rdebug"),
         base_bind = sym("raven_dbg_base_bind")
     )
@@ -1009,9 +1010,13 @@ base::local(envir = base::new.env(parent = base::baseenv()), {
                  "local", "tryCatch", "withCallingHandlers", "try", "suppressWarnings", "suppressMessages",
                  "with", "within", "system.time", "invisible", "lapply", "sapply", "vapply", "Map", "Filter",
                  "Reduce", "do.call")
+    # Runs at every top-level prompt, `+` included, so several times for each
+    # expression sent from the editor. The native check settles the names
+    # nothing masks, usually all of them; the rest are looked up in R, which
+    # can tell an S4 generic or an equal copy from a real rebinding.
     masked_names <- function() {
         out <- character()
-        for (nm in watched) {
+        for (nm in watched[!.Call(N$finds_base, watched, globalenv())]) {
             expected <- get(nm, envir = baseenv())
             found <- lookup_fun(nm, globalenv())
             if (!isTRUE(found$ok) || !same_fun(found$value, expected)) out <- c(out, nm)
