@@ -14374,6 +14374,63 @@ async fn put_back_watched_file(state_arc: &Arc<RwLock<WorldState>>, uri: &Url) {
     }]);
 }
 
+/// Queue the files in ignored or hidden folders that `scripts` source and that
+/// aren't indexed.
+///
+/// The workspace scan reads such a file because a script sources it, but a
+/// closed script can also start to source it later, as after `git pull`, and
+/// then no event reports the file. What a queued file sources follows with its
+/// own batch.
+async fn queue_skipped_sources<'a>(
+    state_arc: &Arc<RwLock<WorldState>>,
+    scripts: impl Iterator<Item = &'a WatchedResyncItem>,
+) {
+    use crate::cross_file::file_cache::FileSnapshot;
+
+    let sources: std::collections::HashMap<Url, Option<FileSnapshot>> = {
+        let state = state_arc.read().await;
+        if !state.cross_file_config.on_demand_indexing_enabled {
+            return;
+        }
+        scripts
+            .flat_map(|script| state.cross_file_graph.iter_dependencies(&script.uri))
+            .map(|edge| &edge.to)
+            .filter(|uri| {
+                !state.workspace_index.contains_artifacts(uri)
+                    && !state.is_document_open_or_alias(uri)
+                    && (state.workspace_exclusions.is_gitignored_uri(uri)
+                        || state.is_bulk_discovery_pruned_uri(uri))
+            })
+            .map(|uri| (uri.clone(), state.tried_skipped_sources.get(uri).cloned()))
+            .collect()
+    };
+    let mut untried = Vec::new();
+    for (uri, tried) in sources {
+        let Ok(path) = uri.to_file_path() else {
+            continue;
+        };
+        if let Ok(data) = tokio::fs::metadata(&path).await
+            && data.is_file()
+        {
+            let current = FileSnapshot::from_metadata(&data);
+            if tried.is_none_or(|tried| !tried.matches_disk(&current)) {
+                untried.push((uri, current));
+            }
+        }
+    }
+    if untried.is_empty() {
+        return;
+    }
+    let mut state = state_arc.write().await;
+    state
+        .watched_lane
+        .put_back(untried.iter().map(|(uri, _)| FileEvent {
+            uri: uri.clone(),
+            typ: FileChangeType::CHANGED,
+        }));
+    state.tried_skipped_sources.extend(untried);
+}
+
 /// Commit one item from an invocation-owned traversal-budget fallback.
 ///
 /// A current generation has no arbitrary deadline: transient disk/read
@@ -14900,6 +14957,16 @@ async fn resync_file_from_disk(
             // the package DidClose that read the same bytes), skip for the
             // watched path (transient non-atomic writes).
             if undecodable_as_missing {
+                if state_arc
+                    .read()
+                    .await
+                    .tried_skipped_sources
+                    .contains_key(uri)
+                {
+                    // Read only because a script sources it. Nothing is stored
+                    // that a removal could take, only the script's link.
+                    return ResyncOutcome::Unreadable;
+                }
                 log::trace!("Disk resync removing undecodable file state {}: {}", uri, e);
                 let observation = match (
                     crate::bounded_read::read_regular_file_async(&path).await,
@@ -17159,6 +17226,8 @@ async fn run_watched_resync_batch_owned(
             }
         }
     }
+
+    queue_skipped_sources(&state_arc, uris_to_update.iter().chain(&deleted_uris)).await;
 
     if let Some(routing) = deferred_routing {
         let shutdown = routing_tasks.shutdown_token();
@@ -53872,6 +53941,95 @@ mod project_config_initialize_tests {
                 settle(backend).await;
                 assert!(indexed(backend, root, &used).await.is_some(), "{folder}");
             }
+        }
+
+        /// A closed script can start to source a file that the workspace scan
+        /// skips, and no event reports that file.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_skipped_file_is_read_once_a_closed_script_sources_it() {
+            // With a budget of 1, each file commits on its own. A changed
+            // `.gitignore` scans the workspace again first, and a script can be
+            // back by the time its deletion is handled.
+            for (budget, extra, typ) in [
+                (50_000, None, FileChangeType::CHANGED),
+                (1, None, FileChangeType::CHANGED),
+                (50_000, Some(".gitignore"), FileChangeType::CHANGED),
+                (50_000, None, FileChangeType::DELETED),
+            ] {
+                let (svc, tmp) = project(&[]).await;
+                let (backend, root) = (svc.inner(), tmp.path());
+                backend
+                    .state
+                    .write()
+                    .await
+                    .cross_file_config
+                    .max_transitive_dependents_visited = budget;
+                write(root, ".gitignore", "ignored/\n");
+                assert!(backend.refresh_discovery_policy().await);
+                for folder in ["ignored", ".hidden"] {
+                    fs::create_dir(root.join(folder)).unwrap();
+                }
+                write(root, "ignored/a.R", "source(\".hidden/b.R\")\n");
+                write(root, "ignored/unused.R", "x <- 1\n");
+                write(root, ".hidden/b.R", "b <- 1\n");
+                write(
+                    root,
+                    "main.R",
+                    "source(\"ignored/a.R\")\nsource(\"ignored/missing.R\")\n",
+                );
+                if let Some(name) = extra {
+                    write(root, name, "ignored/\n# changed\n");
+                }
+                let names: Vec<&str> = extra.into_iter().chain(["main.R"]).collect();
+                notify(backend, root, &names, typ).await;
+                settle(backend).await;
+                for (name, expected) in [
+                    ("ignored/a.R", true),
+                    (".hidden/b.R", true),
+                    ("ignored/unused.R", false),
+                    ("ignored/missing.R", false),
+                ] {
+                    let known = indexed(backend, root, name).await.is_some();
+                    assert_eq!(known, expected, "{budget} {extra:?} {typ:?} {name}");
+                }
+            }
+        }
+
+        /// The event of an ignored file that can't be read also brings the
+        /// `tar_source()` script that lists it. That must not queue it again.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_skipped_file_that_cannot_be_read_is_queued_once() {
+            let (svc, tmp) = project(&[]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            write(root, ".gitignore", "R/local*.R\n");
+            assert!(backend.refresh_discovery_policy().await);
+            fs::create_dir(root.join("R")).unwrap();
+            write(root, "R/a.R", "a <- 1\n");
+            for name in ["R/local1.R", "R/local2.R"] {
+                fs::write(root.join(name), b"x <- '\xe9'\n").unwrap();
+            }
+            write(root, "_targets.R", "library(targets)\ntar_source(\"R\")\n");
+            changed(backend, root, &["_targets.R", "R/a.R"]).await;
+            settle(backend).await;
+            let before = attempts(backend).await;
+            changed(backend, root, &["_targets.R", "R/a.R"]).await;
+            settle(backend).await;
+            let batches = attempts(backend).await - before;
+            assert!(batches <= 3, "{batches} batches for one notification");
+
+            // It keeps its link, and is read once it can be, although no event
+            // reports that.
+            let linked = async || {
+                let state = backend.state.read().await;
+                has_dependency_edge(&state, &uri(root, "_targets.R"), &uri(root, "R/local1.R"))
+            };
+            tokio::time::sleep(WATCHED_UNDECODABLE_RETRY_DELAY * 2).await;
+            settle(backend).await;
+            assert!(linked().await);
+            write(root, "R/local1.R", "readable <- 1\n");
+            changed(backend, root, &["_targets.R"]).await;
+            settle(backend).await;
+            assert!(indexed(backend, root, "R/local1.R").await.is_some());
         }
 
         /// Restricted Mode reads nothing outside the workspace, also when a

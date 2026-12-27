@@ -289,6 +289,7 @@ pub fn recompute_parsed_configs(state: &mut crate::state::WorldState) {
     let mut exclusions = compile_workspace_exclusions(&merged, workspace_roots);
     exclusions.inherit_gitignore(&state.workspace_exclusions);
     state.workspace_exclusions = exclusions;
+    state.tried_skipped_sources.clear();
 
     // This is the sole parsed-config writer. Advance the typed authority only
     // after every parsed analysis field and compiled exclusion has been
