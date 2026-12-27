@@ -21634,6 +21634,7 @@ impl LanguageServer for Backend {
         );
         let lane = Arc::clone(&self.state.read().await.watched_lane);
         let mut changes = params.changes;
+        self.respell_as_indexed(&mut changes).await;
         let turn = if let Some(turn) = lane.try_turn() {
             turn
         } else {
@@ -23036,6 +23037,30 @@ impl Backend {
         for open_uri in open_uris {
             self.reconcile_open_alias_topology(&open_uri).await;
         }
+    }
+
+    /// Write the URIs of `changes` the way the index does.
+    ///
+    /// A client can percent-encode more than `Url::from_file_path`. VS Code
+    /// encodes the parentheses in `Dropbox (Personal)`, `@`, `+`, `&` and others,
+    /// and the colon after a Windows drive letter. The index and the graph are
+    /// keyed by URIs made from paths, so such an event would name no file they
+    /// know. An open document keeps the client's spelling and has the other one
+    /// as an alias.
+    async fn respell_as_indexed(&self, changes: &mut [FileEvent]) {
+        let mut respelled = Vec::new();
+        for change in changes {
+            let indexed = change.uri.to_file_path().ok();
+            let indexed = indexed.and_then(|path| Url::from_file_path(path).ok());
+            if let Some(uri) = indexed
+                && uri != change.uri
+            {
+                respelled.push(change.clone());
+                change.uri = uri;
+            }
+        }
+        // This one looks for the client's spelling.
+        self.reconcile_open_aliases_of(&respelled).await;
     }
 
     /// Box a watched transaction and return before it is polled, so that its
@@ -53973,6 +53998,45 @@ mod project_config_initialize_tests {
                 assert!(linked("lib/a.R"), "{open:?} {was_there}");
                 assert!(!linked("other/c.R"), "{open:?} {was_there}");
             }
+        }
+
+        /// VS Code percent-encodes characters that the index doesn't.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_event_in_the_spelling_of_the_client_reaches_the_index() {
+            let (svc, tmp) = project(&[]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            let folder = root.join("R&D (new)");
+            fs::create_dir(&folder).unwrap();
+            let encoded = |name: &str| {
+                let base = Url::from_file_path(root).unwrap();
+                Url::parse(&format!("{base}/R%26D%20%28new%29/{name}")).unwrap()
+            };
+            let send = async |name: &str, typ| {
+                let changes = vec![FileEvent {
+                    uri: encoded(name),
+                    typ,
+                }];
+                backend
+                    .did_change_watched_files(DidChangeWatchedFilesParams { changes })
+                    .await;
+                settle(backend).await;
+            };
+            write(&folder, "a.R", "a <- 1\n");
+            assert_ne!(encoded("a.R"), uri(&folder, "a.R"));
+            send("a.R", FileChangeType::CREATED).await;
+            let text = async || indexed(backend, &folder, "a.R").await;
+            assert_eq!(text().await.as_deref(), Some("a <- 1\n"));
+
+            // An open file is not read, whichever way its name is written.
+            open_doc(backend, &encoded("a.R"), "r", 1, "typed <- 1\n").await;
+            write(&folder, "a.R", "on_disk <- 1\n");
+            send("a.R", FileChangeType::CHANGED).await;
+            assert_ne!(text().await.as_deref(), Some("on_disk <- 1\n"));
+            close_doc(backend, &encoded("a.R")).await;
+            settle(backend).await;
+            fs::remove_file(folder.join("a.R")).unwrap();
+            send("a.R", FileChangeType::DELETED).await;
+            assert_eq!(text().await, None);
         }
 
         /// A script and the file it sources can come back in one notification,
