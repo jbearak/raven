@@ -2237,33 +2237,52 @@ impl Backend {
         }
     }
 
-    async fn register_workspace_config_watchers(&self, folders: &[Url], replace: bool) {
+    /// Ask the client to report changes to the files at the workspace root that
+    /// Raven reads outside its source scan: the project config, and the package
+    /// files, which VS Code's own `synchronize.fileEvents` list doesn't cover.
+    async fn register_workspace_root_watchers(&self, folders: &[Url], replace: bool) {
+        const METHOD: &str = "workspace/didChangeWatchedFiles";
+        let registrations = [
+            (
+                "raven-config-files",
+                build_workspace_project_config_watchers(folders),
+            ),
+            (
+                "raven-package-files",
+                build_workspace_package_file_watchers(folders),
+            ),
+        ];
         if replace {
             let _ = self
                 .client
-                .unregister_capability(vec![Unregistration {
-                    id: "raven-config-files".into(),
-                    method: "workspace/didChangeWatchedFiles".into(),
-                }])
+                .unregister_capability(
+                    registrations
+                        .iter()
+                        .map(|(id, _)| Unregistration {
+                            id: (*id).into(),
+                            method: METHOD.into(),
+                        })
+                        .collect(),
+                )
                 .await;
         }
-        let watchers = build_workspace_project_config_watchers(folders);
-        if watchers.is_empty() {
-            return;
-        }
-        if let Err(error) = self
-            .client
-            .register_capability(vec![Registration {
-                id: "raven-config-files".into(),
-                method: "workspace/didChangeWatchedFiles".into(),
+        let registrations: Vec<_> = registrations
+            .into_iter()
+            .filter(|(_, watchers)| !watchers.is_empty())
+            .map(|(id, watchers)| Registration {
+                id: id.into(),
+                method: METHOD.into(),
                 register_options: Some(
                     serde_json::to_value(DidChangeWatchedFilesRegistrationOptions { watchers })
                         .unwrap(),
                 ),
-            }])
-            .await
-        {
-            log::warn!("dynamic config watch registration failed: {error}");
+            })
+            .collect();
+        if registrations.is_empty() {
+            return;
+        }
+        if let Err(error) = self.client.register_capability(registrations).await {
+            log::warn!("dynamic workspace-root watch registration failed: {error}");
         }
     }
 
@@ -3731,7 +3750,8 @@ fn is_package_source_dir(path: &std::path::Path, root: &std::path::Path) -> bool
     true
 }
 
-/// Whether `path` lives under the package's `data/` or `data-raw/` directories.
+/// Whether `path` is or lives under the package's `data/` or `data-raw/`
+/// directories.
 ///
 /// CREATED/CHANGED watched-file events for these directories must reach
 /// `package_state::event::translate`, which has dedicated handlers that rescan
@@ -3741,14 +3761,11 @@ fn is_package_source_dir(path: &std::path::Path, root: &std::path::Path) -> bool
 /// `data-raw/*.R` file would leave those symbol sets stale until an unrelated
 /// `R/` edit. (DELETE events already reach `translate` unconditionally.)
 ///
-/// The directory boundaries mirror `event.rs`'s own detection: a path strictly
-/// *under* `data/` or `data-raw/` (not the directory node itself). `Path::starts_with`
-/// is component-wise, so `data-raw/` does not match the `data/` prefix.
+/// A client may report a deleted directory only by its own path, so the
+/// directories themselves count too. `Path::starts_with` is component-wise, so
+/// `data-raw/` does not match the `data/` prefix.
 fn is_package_data_path(path: &std::path::Path, root: &std::path::Path) -> bool {
-    let data_dir = root.join("data");
-    let data_raw_dir = root.join("data-raw");
-    (path.starts_with(&data_dir) && path != data_dir)
-        || (path.starts_with(&data_raw_dir) && path != data_raw_dir)
+    path.starts_with(root.join("data")) || path.starts_with(root.join("data-raw"))
 }
 
 fn is_package_manifest_path(path: &std::path::Path, root: &std::path::Path) -> bool {
@@ -13773,8 +13790,12 @@ enum ResyncOutcome {
     /// Watched-file callers use this as the only signal that should schedule
     /// a delayed convergence retry.
     SkippedInvalidEncoding,
-    /// Nothing to resync: non-`file:` URI, the file exists but could not be
-    /// read for a non-encoding reason, a watched retry was superseded by a
+    /// The path exists but can't be read as a source file: a directory, a file
+    /// over the size limit, or one without read permission. No state was
+    /// mutated. Reading it again gives the same answer, so callers must not
+    /// retry; a later watcher event or reopen converges.
+    Unreadable,
+    /// Nothing to resync: non-`file:` URI, a watched retry was superseded by a
     /// newer watcher event, or a concurrent resync already committed a NEWER
     /// disk snapshot for this file (staleness veto). No state was mutated.
     Skipped,
@@ -14375,7 +14396,7 @@ async fn resync_invocation_fallback_item(
                 );
                 return true;
             }
-            ResyncOutcome::Vetoed => return true,
+            ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => return true,
             ResyncOutcome::Prepared { mutation, disk } => {
                 let mut disk_is_current = true;
                 if let Some(observation) = &disk
@@ -14437,15 +14458,6 @@ async fn resync_invocation_fallback_item(
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if !deletion
-                    && item
-                        .uri
-                        .to_file_path()
-                        .ok()
-                        .is_some_and(|path| path.is_dir())
-                {
-                    return true;
-                }
                 if !watched_file_resync_generation_matches(
                     &*state_arc.read().await,
                     &item.uri,
@@ -14460,6 +14472,12 @@ async fn resync_invocation_fallback_item(
             }
         }
     }
+}
+
+/// Whether `uri` names a directory now. A watched event can name one, which has
+/// nothing to read or index.
+fn is_directory_uri(uri: &Url) -> bool {
+    uri.to_file_path().is_ok_and(|path| path.is_dir())
 }
 
 fn expected_watched_generation_is_current(
@@ -14719,7 +14737,7 @@ async fn resync_file_from_disk(
                     (Ok(bytes), Ok(metadata)) => RemovalDiskObservation::Undecodable(
                         file_snapshot_with_bytes_hash(&metadata, &bytes),
                     ),
-                    _ => return ResyncOutcome::Skipped,
+                    _ => return ResyncOutcome::Unreadable,
                 };
                 return resync_missing_file(
                     state_arc,
@@ -14734,10 +14752,8 @@ async fn resync_file_from_disk(
             return ResyncOutcome::SkippedInvalidEncoding;
         }
         Err(e) => {
-            // Transient IO errors (permissions, interrupted reads): mutate
-            // nothing; a later watcher event or reopen converges.
             log::trace!("Failed to read file {}: {}", uri, e);
-            return ResyncOutcome::Skipped;
+            return ResyncOutcome::Unreadable;
         }
     };
 
@@ -14753,7 +14769,7 @@ async fn resync_file_from_disk(
             )
             .await;
         }
-        Err(_) => return ResyncOutcome::Skipped,
+        Err(_) => return ResyncOutcome::Unreadable,
     };
 
     // Mask Rmd/Quarto prose so directives/source()/library() come from chunk
@@ -15234,9 +15250,10 @@ async fn run_close_resync(
             put_back_watched_file(&state_arc, &uri).await;
             (Vec::new(), false, false)
         }
-        ResyncOutcome::Vetoed | ResyncOutcome::SkippedInvalidEncoding | ResyncOutcome::Skipped => {
-            (Vec::new(), false, false)
-        }
+        ResyncOutcome::Vetoed
+        | ResyncOutcome::Unreadable
+        | ResyncOutcome::SkippedInvalidEncoding
+        | ResyncOutcome::Skipped => (Vec::new(), false, false),
     };
     #[cfg(test)]
     {
@@ -16089,8 +16106,8 @@ async fn run_watched_resync_batch_owned(
     // writing, every attempt could be refused, so the last inline one commits
     // what it read. The change sends an event of its own, and while this batch
     // has the turn that event waits in the lane for the next one. Only a file
-    // that the client doesn't watch (VS Code: DESCRIPTION, NAMESPACE, data/)
-    // stays as read until the next package event, as after any change to it.
+    // that the client doesn't watch, such as `R/sysdata.rda`, stays as read
+    // until the next package event, as after any change to it.
     let accept_overtaken_disk =
         attempts_remaining == 0 && state_arc.read().await.watched_lane.is_taken();
     let full_retry_batch = WatchedResyncBatch {
@@ -16177,17 +16194,16 @@ async fn run_watched_resync_batch_owned(
                 }
             }
             ResyncOutcome::Vetoed => {}
+            ResyncOutcome::Unreadable => {
+                // A directory still matters to the package inputs.
+                if is_directory_uri(&item.uri) {
+                    eligible_update_indices.insert(item_index);
+                }
+            }
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if item
-                    .uri
-                    .to_file_path()
-                    .ok()
-                    .is_some_and(|path| path.is_dir())
-                {
-                    eligible_update_indices.insert(item_index);
-                } else if invocation_owned {
+                if invocation_owned {
                     invocation_retry_needed = true;
                 }
             }
@@ -16195,6 +16211,9 @@ async fn run_watched_resync_batch_owned(
     }
 
     for item in &deleted_uris {
+        if item.package_input_only {
+            continue;
+        }
         let old_meta = state_arc.read().await.get_enriched_metadata(&item.uri);
         match resync_file_from_disk(
             &state_arc,
@@ -16214,7 +16233,7 @@ async fn run_watched_resync_batch_owned(
             ResyncOutcome::Updated { effects, .. } | ResyncOutcome::Removed { effects } => {
                 reserved_tickets.extend(effects.revalidations);
             }
-            ResyncOutcome::Vetoed => {}
+            ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
@@ -16840,7 +16859,7 @@ async fn run_watched_resync_batch_owned(
                     ResyncOutcome::Prepared { .. } => {
                         unreachable!("sequential fallback uses immediate commits")
                     }
-                    ResyncOutcome::Vetoed => {}
+                    ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
                     ResyncOutcome::Overtaken => {
                         put_back_watched_file(&state_arc, &item.uri).await;
                     }
@@ -16863,6 +16882,9 @@ async fn run_watched_resync_batch_owned(
             for item in &deleted_uris {
                 if !invocation_commit_complete {
                     break;
+                }
+                if item.package_input_only {
+                    continue;
                 }
                 if invocation_owned {
                     if !resync_invocation_fallback_item(
@@ -16899,7 +16921,7 @@ async fn run_watched_resync_batch_owned(
                     ResyncOutcome::Prepared { .. } => {
                         unreachable!("sequential fallback uses immediate commits")
                     }
-                    ResyncOutcome::Vetoed => {}
+                    ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
                     ResyncOutcome::Overtaken => {
                         put_back_watched_file(&state_arc, &item.uri).await;
                     }
@@ -17425,6 +17447,9 @@ fn watched_change_admission_with_owned(
         }
         return WatchedChangeAdmission::Pruned;
     }
+    if watched_package_input_is_not_code(state, uri) {
+        return WatchedChangeAdmission::PackageInputOnly;
+    }
     if state.workspace_index.contains(uri)
         || state.workspace_index.contains_artifacts(uri)
         || !state.cross_file_graph.get_dependents(uri).is_empty()
@@ -17464,6 +17489,27 @@ fn watched_change_admission_with_owned(
     } else {
         WatchedChangeAdmission::Pruned
     }
+}
+
+/// Whether `uri` is `DESCRIPTION`, `NAMESPACE`, or a dataset that isn't an R
+/// script, and nothing sources it. The package inputs need its event, but the
+/// index must not read it: parsing a 5 MB CSV file as R took 12 seconds and
+/// 450 MB.
+fn watched_package_input_is_not_code(state: &WorldState, uri: &Url) -> bool {
+    let (Some(root), Ok(path)) = (
+        state
+            .workspace_folders
+            .first()
+            .and_then(|folder| folder.to_file_path().ok()),
+        uri.to_file_path(),
+    ) else {
+        return false;
+    };
+    let is_script = crate::state::is_stat_model_extension(&path)
+        || state.chunk_kind_for_closed_file(uri) != crate::chunks::ChunkKind::R;
+    (is_package_manifest_path(&path, &root) || is_package_data_path(&path, &root) && !is_script)
+        && !state.workspace_index.contains_artifacts(uri)
+        && state.cross_file_graph.get_dependents(uri).is_empty()
 }
 
 #[cfg(test)]
@@ -17639,7 +17685,7 @@ fn collect_watched_resync(
                 deletions.push(WatchedResyncItem {
                     uri: uri.clone(),
                     generation,
-                    package_input_only: false,
+                    package_input_only: watched_package_input_is_not_code(state, uri),
                 });
                 extend_with_watched_pre_update_dependents(
                     &mut affected,
@@ -18419,6 +18465,35 @@ fn build_workspace_project_config_watchers(workspace_folders: &[Url]) -> Vec<Fil
     dirs.into_iter()
         .flat_map(|dir| {
             project_config_watchers_for_dir(&dir, ProjectConfigWatcherPolicy::WorkspaceRoot)
+        })
+        .collect()
+}
+
+/// Watch the package files whose changes [`watched_items_touch_package_inputs`]
+/// acts on and that aren't R sources: `DESCRIPTION`, `NAMESPACE`, and the
+/// datasets, which R only looks for directly in `data/`.
+fn build_workspace_package_file_watchers(workspace_folders: &[Url]) -> Vec<FileSystemWatcher> {
+    workspace_folders
+        .iter()
+        .take(1)
+        .filter(|root| root.to_file_path().is_ok())
+        .flat_map(|root| {
+            let all = WatchKind::Create | WatchKind::Change | WatchKind::Delete;
+            [
+                ("DESCRIPTION", all),
+                ("NAMESPACE", all),
+                ("data/*", all),
+                // VS Code reports a deleted or renamed folder without the
+                // files in it.
+                ("data", WatchKind::Create | WatchKind::Delete),
+            ]
+            .map(|(pattern, kind)| FileSystemWatcher {
+                glob_pattern: GlobPattern::Relative(RelativePattern {
+                    base_uri: OneOf::Right(root.clone()),
+                    pattern: pattern.into(),
+                }),
+                kind: Some(kind),
+            })
         })
         .collect()
 }
@@ -20070,7 +20145,7 @@ impl LanguageServer for Backend {
                 )
             };
             let discovery_options = self.discovery_options_from_client_settings(&raw_client);
-            self.register_workspace_config_watchers(&workspace_folders, false)
+            self.register_workspace_root_watchers(&workspace_folders, false)
                 .await;
             self.register_external_project_config_watch(workspace_folders, discovery_options)
                 .await;
@@ -21171,8 +21246,7 @@ impl LanguageServer for Backend {
             .map(|root| crate::config_file::discover_and_load_with_options(&root, &options))
             .unwrap_or(crate::config_file::DiscoveredLoad::None);
         log_project_config_warnings(&layer);
-        self.register_workspace_config_watchers(&folders, true)
-            .await;
+        self.register_workspace_root_watchers(&folders, true).await;
         let Some(to_publish) = self
             .reload_config(ConfigReload {
                 prev: Some(previous),
@@ -33899,9 +33973,9 @@ mod tests {
                 &root.join("data").join("sub").join("x.rda"),
                 &root
             ));
-            // The directory nodes themselves are not data *files*.
-            assert!(!is_package_data_path(&root.join("data"), &root));
-            assert!(!is_package_data_path(&root.join("data-raw"), &root));
+            // A deleted directory can arrive without events for its files.
+            assert!(is_package_data_path(&root.join("data"), &root));
+            assert!(is_package_data_path(&root.join("data-raw"), &root));
             // Unrelated paths and sibling dirs with the `data` prefix must not match.
             assert!(!is_package_data_path(&root.join("R").join("foo.R"), &root));
             assert!(!is_package_data_path(
@@ -51794,6 +51868,23 @@ mod project_config_initialize_tests {
         assert_has_exact_watcher(&base_options.watchers, &root, "raven.toml");
         assert_has_exact_watcher(&base_options.watchers, &root, ".lintr");
 
+        let package_registration = registrations
+            .iter()
+            .find(|registration| registration.id == "raven-package-files")
+            .cloned()
+            .expect("initialized must register the package-file watchers");
+        let package_options = watcher_options(package_registration);
+        assert_eq!(package_options.watchers.len(), 4);
+        assert_all_watchers_cover_config_file_events(&package_options.watchers[..3]);
+        assert_eq!(
+            package_options.watchers[3].kind,
+            Some(WatchKind::Create | WatchKind::Delete)
+        );
+        assert_has_exact_watcher(&package_options.watchers, &root, "data");
+        assert_has_exact_watcher(&package_options.watchers, &root, "DESCRIPTION");
+        assert_has_exact_watcher(&package_options.watchers, &root, "NAMESPACE");
+        assert_has_exact_watcher(&package_options.watchers, &root, "data/*");
+
         let exact_registration = registrations
             .into_iter()
             .find(|registration| registration.id == "raven-active-project-config-file")
@@ -53230,6 +53321,66 @@ mod project_config_initialize_tests {
                 })
                 .await
             );
+        }
+
+        /// A path can stay unreadable: a file over the size limit, or a folder
+        /// that is back by the time its deletion arrives. With a config change
+        /// in the same notification, the handler waits for the batch, so a
+        /// batch that retried forever would stop the server.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_path_that_cannot_be_read_does_not_block_the_server() {
+            for (name, typ) in [
+                ("data", FileChangeType::DELETED),
+                ("scripts", FileChangeType::DELETED),
+                ("big.R", FileChangeType::CREATED),
+                ("big.R", FileChangeType::DELETED),
+            ] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                write(&root, "DESCRIPTION", "Package: demo\n");
+                for folder in ["data", "scripts"] {
+                    fs::create_dir(root.join(folder)).unwrap();
+                }
+                let (svc, _) = recorded(&root).await;
+                // Sparse, and over the size limit.
+                let big = fs::File::create(root.join("big.R")).unwrap();
+                big.set_len(1 << 30).unwrap();
+                write(&root, ".gitignore", "");
+                let changes = [(".gitignore", FileChangeType::CHANGED), (name, typ)]
+                    .map(|(name, typ)| FileEvent {
+                        uri: uri(&root, name),
+                        typ,
+                    })
+                    .to_vec();
+                tokio::time::timeout(
+                    LIMIT,
+                    svc.inner()
+                        .did_change_watched_files(DidChangeWatchedFilesParams { changes }),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{name} {typ:?}: the handler never returned"));
+            }
+        }
+
+        /// A dataset only names an object. Read as R code, a CSV file of a few
+        /// megabytes costs seconds.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn package_files_that_are_not_scripts_are_never_indexed() {
+            let (svc, tmp) = project(&["main.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            fs::create_dir(root.join("data")).unwrap();
+            let files = ["DESCRIPTION", "NAMESPACE", "data/set.csv", "data/make.R"];
+            for typ in [FileChangeType::CREATED, FileChangeType::DELETED] {
+                for name in files {
+                    write(root, name, "a <- 1\n");
+                }
+                notify(backend, root, &files, typ).await;
+                settle(backend).await;
+                let state = backend.state.read().await;
+                let known =
+                    files.map(|name| state.workspace_index.contains_artifacts(&uri(root, name)));
+                assert_eq!(known, [false, false, false, true], "{typ:?}");
+            }
         }
 
         /// Files can change more than once before their batch starts.

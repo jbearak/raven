@@ -9,9 +9,10 @@
  */
 
 import * as assert from 'assert';
+import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { activate, sleep } from './helper';
+import { activate, sleep, waitForDiagnosticsMatching } from './helper';
 
 const DEMO_PKG_ROOT = path.resolve(__dirname, '..', '..', '..', '..', 'demo', 'package-mode');
 
@@ -146,6 +147,58 @@ suite('package-mode integration', function (this: Mocha.Suite) {
             messages.some(m => m.includes('test_only_helper')),
             `test_only_helper SHOULD be flagged as undefined in R/ (boundary). ` +
             `Got: ${messages.join('; ')}`,
+        );
+    });
+});
+
+/**
+ * The extension's own watch list has no `DESCRIPTION` or `NAMESPACE`, so these
+ * changes reach the server only through the watchers it registers itself.
+ */
+suite('package files changed outside the editor', function (this: Mocha.Suite) {
+    this.timeout(120000);
+
+    const root = path.resolve(__dirname, '..', '..', 'src', 'test', 'fixtures');
+    const description = path.join(root, 'DESCRIPTION');
+    const namespace = path.join(root, 'NAMESPACE');
+    const rDir = path.join(root, 'R');
+    const source = path.join(rDir, 'package_file_watch.R');
+
+    suiteSetup(async () => {
+        await activate();
+        // A run that was interrupted leaves them behind.
+        for (const file of [description, namespace]) await fs.rm(file, { force: true });
+        await fs.mkdir(rDir, { recursive: true });
+        await fs.writeFile(source, 'fit <- function() mle(1)\n');
+    });
+
+    suiteTeardown(async () => {
+        await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+        for (const file of [description, namespace, source]) await fs.rm(file, { force: true });
+        await fs.rmdir(rDir);
+    });
+
+    test('diagnostics follow a NAMESPACE written by another program', async () => {
+        const uri = vscode.Uri.file(source);
+        const flagged = (diagnostics: vscode.Diagnostic[]): boolean =>
+            diagnostics.some(d => d.message.includes('mle'));
+        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri));
+        assert.ok(
+            flagged(await waitForDiagnosticsMatching(uri, flagged, 30000)),
+            'mle should be flagged before the package imports it',
+        );
+
+        await fs.writeFile(description, 'Package: watched\nVersion: 0.1\n');
+        await fs.writeFile(namespace, 'importFrom(stats4, mle)\n');
+        assert.ok(
+            !flagged(await waitForDiagnosticsMatching(uri, d => !flagged(d), 30000)),
+            'mle should not be flagged once NAMESPACE imports it',
+        );
+
+        await fs.writeFile(namespace, 'export(fit)\n');
+        assert.ok(
+            flagged(await waitForDiagnosticsMatching(uri, flagged, 30000)),
+            'mle should be flagged again once NAMESPACE no longer imports it',
         );
     });
 });

@@ -15242,7 +15242,7 @@ pub(crate) fn is_vendored_directory(dir_name: &str) -> bool {
         .any(|skip| dir_name.eq_ignore_ascii_case(skip))
 }
 
-fn is_stat_model_extension(path: &Path) -> bool {
+pub(crate) fn is_stat_model_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| {

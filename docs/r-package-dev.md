@@ -246,7 +246,7 @@ Inside your package's own files, the `[subset]` declaration applies without a `l
 
 ### Live updates
 
-Raven watches `DESCRIPTION` and `NAMESPACE`. After you run `devtools::document()` or edit these files, diagnostics update without restarting the editor.
+Raven watches `DESCRIPTION`, `NAMESPACE`, and the datasets in `data/`. After you run `devtools::document()`, save a dataset, or edit these files, diagnostics update without restarting the editor. This works in any editor that lets a language server register file watches, including VS Code.
 
 ## Build commands
 
