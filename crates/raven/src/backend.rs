@@ -29,6 +29,7 @@ use tower_lsp::lsp_types::*;
 use crate::content_provider::ContentProvider;
 use crate::handlers;
 use crate::indentation;
+use crate::startup_package_data::StartupLoad;
 use crate::state::{
     AnalysisBasis, AnalysisTransferCandidate, AnalysisTransferFinalization, AnalysisTransferHandle,
     AnalysisTransferRejection, DiagnosticsCoherenceGuard, DiagnosticsTrigger, IndentationSettings,
@@ -1998,6 +1999,9 @@ impl Drop for OpenTarSourceCoordinatorGuard {
 #[derive(Debug, Clone)]
 enum OpenTarSourceRefreshOutcome {
     Committed(Vec<crate::state::AnalysisRevalidationTicket>),
+    /// The parent was closed, so there is nothing left to refresh.
+    Closed,
+    /// Shutdown, or a refresh that could not be done.
     Cancelled,
 }
 
@@ -2043,10 +2047,10 @@ impl OpenTarSourceRefreshCompletions {
         }
     }
 
-    fn cancel_uri(&self, uri: &Url) {
+    fn close_uri(&self, uri: &Url) {
         let waiters = self.waiters.lock().unwrap().remove(uri);
         for (_, sender) in waiters.into_iter().flatten() {
-            let _ = sender.send(OpenTarSourceRefreshOutcome::Cancelled);
+            let _ = sender.send(OpenTarSourceRefreshOutcome::Closed);
         }
     }
 }
@@ -2529,6 +2533,8 @@ impl Backend {
                 Some(self.traversal_truncation.clone()),
             ));
 
+        start_startup_sysdata_load(PackageSeedTaskHandles::from_backend(self)).await;
+
         // Only the winning build surfaces its provider-load notes.
         self.surface_load_notes(&load_notes).await;
         PackageInitAttempt::Committed {
@@ -2569,8 +2575,9 @@ impl Backend {
             }
         }
         let _clear = ClearOnExit(Arc::clone(&self.startup_package_build_active));
+        let deadline = LibraryRoutingDeadline::foreground();
         let attempt = self
-            .coordinated_package_library_initialization(LibraryRoutingDeadline::foreground())
+            .coordinated_package_library_initialization(deadline)
             .await;
         let committed = match attempt {
             Some(PackageInitAttempt::Disabled) => {
@@ -2595,6 +2602,22 @@ impl Backend {
                 false
             }
         };
+
+        if !committed && deadline.is_elapsed() {
+            // R did not answer in the whole routing deadline. The reconcile
+            // coordinator keeps trying, but findings stop waiting for it. A
+            // build that only lost its commit race does not end up here: R
+            // works, and the coordinator's retry is about to install it.
+            let mut state = self.state.write().await;
+            if !state.package_library_ready {
+                log::warn!(
+                    "R did not answer during startup; reporting undefined variables without \
+                     package data"
+                );
+                state.finish_startup_load(StartupLoad::Library);
+                state.finish_startup_load(StartupLoad::Sysdata);
+            }
+        }
 
         if !committed {
             // A didOpen initialization may have won while the startup build was
@@ -2622,9 +2645,8 @@ impl Backend {
             }
         }
 
-        // R fallback for sysdata: when the AST scan found nothing AND
-        // R/sysdata.rda exists, try loading via an R subprocess.
-        schedule_current_sysdata_fallback(PackageSeedTaskHandles::from_backend(&self)).await;
+        // Another owner may have committed the library this build lost to.
+        start_startup_sysdata_load(PackageSeedTaskHandles::from_backend(&self)).await;
     }
 
     /// Install a freshly built package library under a Replacement routing
@@ -4522,6 +4544,12 @@ async fn prepare_workspace_scan(
     let retained_uris: std::collections::HashSet<_> = retained_entries.keys().cloned().collect();
     let mut scanned_uris: std::collections::HashSet<_> = scanned_entries.keys().cloned().collect();
     let mut complete_entries = retained_entries;
+    // A scanned entry's artifacts come from its own metadata, so the
+    // derivations below may keep them. The scan replaces what it read again;
+    // an entry it did not read can hold metadata that replaced the metadata
+    // its artifacts were computed from (`replace_complete_metadata`).
+    complete_entries.retain(|uri, _| !scanned_entries.contains_key(uri));
+    crate::state::compute_entry_artifacts(complete_entries.iter_mut().collect());
     complete_entries.extend(scanned_entries);
     let mut graph_entries = complete_entries.clone();
     for (uri, artifact) in retained_artifacts {
@@ -4540,7 +4568,7 @@ async fn prepare_workspace_scan(
     }
     let (workspace_name, package_workspace_root, library_paths) = basis.system_file_inputs();
     let context = WorkspaceGraphDerivationContext {
-        reuse_unchanged_artifacts: false,
+        reuse_unchanged_artifacts: true,
         workspace_root: inputs.basis.workspace_folders.first().cloned(),
         max_depth: inputs.basis.max_chain_depth,
         exclusions: inputs.exclusions.clone(),
@@ -4707,6 +4735,10 @@ async fn apply_workspace_scan_if_current(
         .ok()?
         .workspace_scan
 }
+
+#[cfg(test)]
+#[path = "backend_scan_artifacts_tests.rs"]
+mod scan_artifacts_tests;
 
 /// Attempts (disk scan + derivation + commit CAS) per scan intent before the
 /// driver gives up. Each attempt is a full re-scan, so the ceiling bounds the
@@ -7198,6 +7230,22 @@ async fn complete_startup_without_workspace_scan(
     root: Option<std::path::PathBuf>,
     exclusions: crate::config_file::CompiledWorkspaceExclusions,
 ) {
+    install_startup_package_inputs(handles, root, exclusions, true).await;
+}
+
+/// Install the package inputs from disk, without a workspace scan of this
+/// task's own, and republish the open documents.
+///
+/// `no_scan_is_coming` also ends the wait for the workspace scan. It is false
+/// when a newer scan superseded this task's: that scan ends its own wait, but
+/// the configuration change behind it installs a package seed only for the
+/// settings that need one, so this task still installs the first.
+async fn install_startup_package_inputs(
+    handles: &PackageSeedTaskHandles,
+    root: Option<std::path::PathBuf>,
+    exclusions: crate::config_file::CompiledWorkspaceExclusions,
+    no_scan_is_coming: bool,
+) {
     let package_seed = if let Some(root) = root.as_ref() {
         Some(
             PrecomputedPackageSeed::compute_from_state(&handles.state, root, &exclusions, true)
@@ -7207,7 +7255,10 @@ async fn complete_startup_without_workspace_scan(
         None
     };
 
-    handles.state.write().await.workspace_scan_complete = true;
+    let has_root = root.is_some();
+    if no_scan_is_coming {
+        handles.state.write().await.workspace_scan_complete = true;
+    }
     let (seeded_root, mut installed) = if let (Some(root), Some(seed)) = (root, package_seed) {
         let installed =
             install_package_seed_with_retry(handles, root.clone(), exclusions, true, Some(seed))
@@ -7229,8 +7280,13 @@ async fn complete_startup_without_workspace_scan(
         .await;
         retain_post_seed_refresh_outcome(seed, outcome);
     }
+    // Indexing can be turned off while startup scans, after the library is in.
+    warm_live_library_for_open_documents(&handles.state).await;
     let (tickets, deferred) = {
         let mut state = handles.state.write().await;
+        if !has_root || installed.is_some() {
+            state.finish_startup_load(StartupLoad::PackageInputs);
+        }
         let open_uris: Vec<_> = state.documents.keys().cloned().collect();
         let transfer_handles = installed
             .as_ref()
@@ -7278,6 +7334,7 @@ async fn complete_startup_without_workspace_scan(
     } else {
         tickets
     };
+    start_startup_sysdata_load(handles.clone()).await;
     Backend::publish_diagnostics_for_tickets_bounded(
         handles.state.clone(),
         handles.client.clone(),
@@ -7285,6 +7342,150 @@ async fn complete_startup_without_workspace_scan(
         Some(handles.traversal_truncation.clone()),
     )
     .await;
+}
+
+/// How long a check withheld at startup waits, counted from the end of the
+/// startup scan task, before it runs without the missing data.
+///
+/// Every load normally ends sooner. The scan task is finite, an unresponsive R
+/// ends the library wait at its 30-second routing deadline, and each R call has
+/// its own timeout. The allowance covers a first library build that lost its
+/// commit race plus a complete second one, and backs up the paths that leave a
+/// load to another owner or to nobody: a package seed that keeps losing to
+/// edits, or a scan that fails.
+const STARTUP_LOAD_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often to look for a package seed that another owner installed.
+const LATE_PACKAGE_SEED_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Recheck the documents whose undefined-variable check was withheld, each
+/// time startup finishes one of its loads, until all are finished (see
+/// [`crate::startup_package_data`]).
+///
+/// The commits that finish a load republish open documents too, but at most
+/// `maxRevalidationsPerTrigger` of them. A withheld document carries no
+/// undefined-variable findings at all, so every one of them needs this pass.
+/// Where both schedule the same document, the later supersedes the earlier
+/// within the debounce.
+///
+/// `scan_task` resolves when the startup scan task ends, however it ends. From
+/// then on the wait is bounded by [`STARTUP_LOAD_WAIT_LIMIT`].
+async fn recheck_documents_as_startup_loads(
+    handles: PackageSeedTaskHandles,
+    mut scan_task: tokio::sync::oneshot::Receiver<()>,
+) {
+    let released = handles.state.read().await.startup_package_data.released();
+    let shutdown = handles.routing_tasks.shutdown_token();
+    let mut give_up_at: Option<tokio::time::Instant> = None;
+    loop {
+        // Polled only once the scan task has ended.
+        let deadline = give_up_at.unwrap_or_else(tokio::time::Instant::now);
+        let wait_ended = tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = released.notified() => true,
+            _ = &mut scan_task, if give_up_at.is_none() => {
+                give_up_at = Some(tokio::time::Instant::now() + STARTUP_LOAD_WAIT_LIMIT);
+                false
+            }
+            () = tokio::time::sleep_until(deadline), if give_up_at.is_some() => {
+                log::warn!(
+                    "Startup package data is still incomplete; reporting undefined variables \
+                     without it"
+                );
+                let mut state = handles.state.write().await;
+                // Sysdata comes last: finishing the inputs can ask for it.
+                state.finish_startup_load(StartupLoad::PackageInputs);
+                state.finish_startup_load(StartupLoad::Library);
+                state.finish_startup_load(StartupLoad::Sysdata);
+                true
+            }
+            () = tokio::time::sleep(LATE_PACKAGE_SEED_POLL), if give_up_at.is_some() => {
+                // Warming the library can call R.
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep_until(deadline) => {}
+                    () = adopt_late_package_seed(&handles) => {}
+                }
+                false
+            }
+        };
+        if !wait_ended {
+            continue;
+        }
+        let (uris, finished) = {
+            let state = handles.state.read().await;
+            let uris: Vec<Url> = state
+                .startup_package_data
+                .take_withheld()
+                .into_iter()
+                .filter(|uri| state.documents.contains_key(uri))
+                .collect();
+            state
+                .diagnostics_gate
+                .mark_force_republish_many(uris.iter());
+            (uris, state.startup_package_data.is_finished())
+        };
+        handles
+            .routing_tasks
+            .spawn_child(Backend::publish_diagnostics_for_uris_bounded(
+                handles.state.clone(),
+                handles.client.clone(),
+                uris,
+                Some(handles.traversal_truncation.clone()),
+            ));
+        if finished {
+            return;
+        }
+    }
+}
+
+/// Finish the package-inputs load for a seed that the startup scan task did not
+/// install itself: the delayed seed retry, or the configuration change that
+/// superseded the scan.
+async fn adopt_late_package_seed(handles: &PackageSeedTaskHandles) {
+    {
+        let state = handles.state.read().await;
+        if !state
+            .startup_package_data
+            .awaits(StartupLoad::PackageInputs)
+            || !state.package_seed_is_installed()
+        {
+            return;
+        }
+    }
+    warm_live_library_for_open_documents(&handles.state).await;
+    handles
+        .state
+        .write()
+        .await
+        .finish_startup_load(StartupLoad::PackageInputs);
+    start_startup_sysdata_load(handles.clone()).await;
+}
+
+/// Whether the workspace has any file that becomes a package input (see
+/// [`crate::startup_package_data::StartupPackageData::begin`]).
+fn workspace_has_package_inputs(
+    root: &std::path::Path,
+    package_mode: crate::cross_file::config::PackageMode,
+) -> bool {
+    package_mode == crate::cross_file::config::PackageMode::Enabled
+        || ["DESCRIPTION", ".Rprofile", "tests"]
+            .iter()
+            .any(|name| root.join(name).exists())
+}
+
+/// Cache the exports of every package an open document can see in the live
+/// library, if there is one. A library that replaces it meanwhile was warmed
+/// for the same state by its own commit.
+async fn warm_live_library_for_open_documents(state_arc: &Arc<RwLock<WorldState>>) {
+    let library = {
+        let state = state_arc.read().await;
+        (state.cross_file_config.packages_enabled && state.package_library_ready)
+            .then(|| state.package_library.clone())
+    };
+    if let Some(library) = library {
+        prefetch_packages_for_open_documents(state_arc, &library).await;
+    }
 }
 
 /// Package-input lifecycle observed immediately before a detached seed begins
@@ -7465,6 +7666,9 @@ struct PackageSeedProjectionCapture {
     package_state: crate::package_state::PackageState,
     indexed_r_files:
         std::collections::BTreeMap<std::path::PathBuf, crate::package_state::RFileInput>,
+    /// The index entries `indexed_r_files` came from, whose analysis the
+    /// derivation can use instead of repeating it.
+    index_entries: HashMap<Url, crate::workspace_index::IndexEntry>,
     open_events: Vec<crate::package_state::event::HandlerEvent>,
     rprofile_open: bool,
     open_records: std::collections::BTreeMap<Url, crate::open_document_store::OpenRecordToken>,
@@ -7557,6 +7761,26 @@ impl PrecomputedPackageSeed {
         .await
     }
 
+    /// [`Self::compute_from_state`], but keep a seed that a file change has
+    /// overtaken while it was computed. The seed still comes from one read of
+    /// each file. Only for a caller that will handle the event of whatever
+    /// changed, as a watched batch on its last attempt does.
+    async fn compute_overtaken_from_state(
+        state_arc: &Arc<RwLock<WorldState>>,
+        root: &std::path::Path,
+        exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+    ) -> std::result::Result<Self, PackageSeedComputeError> {
+        Self::compute_from_state_checked(
+            state_arc,
+            root,
+            exclusions,
+            true,
+            false,
+            Self::compute_install,
+        )
+        .await
+    }
+
     async fn compute_from_state_with<F>(
         state_arc: &Arc<RwLock<WorldState>>,
         root: &std::path::Path,
@@ -7576,8 +7800,49 @@ impl PrecomputedPackageSeed {
             + Send
             + 'static,
     {
+        Self::compute_from_state_checked(
+            state_arc,
+            root,
+            exclusions,
+            scan_r_files,
+            true,
+            compute_install,
+        )
+        .await
+    }
+
+    async fn compute_from_state_checked<F>(
+        state_arc: &Arc<RwLock<WorldState>>,
+        root: &std::path::Path,
+        exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+        scan_r_files: bool,
+        require_unchanged_disk: bool,
+        compute_install: F,
+    ) -> std::result::Result<Self, PackageSeedComputeError>
+    where
+        F: FnOnce(
+                &std::path::Path,
+                &crate::config_file::CompiledWorkspaceExclusions,
+                &crate::package_state::preamble::PreambleTextOverrides,
+                bool,
+                crate::cross_file::config::PackageMode,
+                bool,
+            ) -> PackageSeedInstall
+            + Send
+            + 'static,
+    {
         let (preamble_overrides, input_snapshot, package_mode, model_rprofile, projection_capture) = {
             let state = state_arc.read().await;
+            let indexed_r_files =
+                hydrate_package_r_files_from_state(&state, root, Default::default());
+            let index_entries = indexed_r_files
+                .keys()
+                .filter_map(|path| {
+                    let uri = Url::from_file_path(path).ok()?;
+                    let entry = state.workspace_index.get(&uri)?;
+                    Some((uri, entry))
+                })
+                .collect();
             (
                 snapshot_preamble_text_overrides(&state),
                 PackageSeedInputSnapshot::capture(&state, exclusions),
@@ -7587,11 +7852,8 @@ impl PrecomputedPackageSeed {
                     basis: state.capture_package_projection_basis(),
                     inputs: state.package_inputs.clone(),
                     package_state: state.package_state.clone(),
-                    indexed_r_files: hydrate_package_r_files_from_state(
-                        &state,
-                        root,
-                        Default::default(),
-                    ),
+                    indexed_r_files,
+                    index_entries,
                     open_events: snapshot_open_package_input_events(&state, root),
                     rprofile_open: authoritative_open_rprofile_uris(&state, root)
                         .next()
@@ -7641,14 +7903,15 @@ impl PrecomputedPackageSeed {
                         ),
                     });
                 }
-                let stable_projection = capture_package_seed_disk_projection(
-                    &compute_root,
-                    disk_projection.recursive_roots.clone(),
-                    disk_projection.exact_paths.clone(),
-                    disk_projection.ignored_open_paths.clone(),
-                    &compute_exclusions,
-                );
-                if stable_projection != disk_projection {
+                if require_unchanged_disk
+                    && capture_package_seed_disk_projection(
+                        &compute_root,
+                        disk_projection.recursive_roots.clone(),
+                        disk_projection.exact_paths.clone(),
+                        disk_projection.ignored_open_paths.clone(),
+                        &compute_exclusions,
+                    ) != disk_projection
+                {
                     return Err(PackageSeedComputeError {
                         message: format!(
                             "package seed disk inputs changed while scanning {}",
@@ -9383,6 +9646,7 @@ fn prepare_package_seed_projection(
         mut inputs,
         package_state,
         indexed_r_files,
+        index_entries,
         open_events,
         rprofile_open,
         open_records: _,
@@ -9416,10 +9680,11 @@ fn prepare_package_seed_projection(
     let preamble_scan = (inputs.package_mode != crate::cross_file::config::PackageMode::Disabled)
         .then_some(install.preamble_scan.clone());
     let _ = crate::package_state::event::apply_preamble_scan(&mut inputs, preamble_scan);
-    let derived = crate::package_state::derive_package_state(
+    let derived = crate::package_state::derive_package_state_with_index(
         &package_state,
         &inputs,
         &crate::package_state::PackageInputDelta::Initial,
+        &|uri| index_entries.get(uri).cloned(),
     );
     (basis, PreparedPackageProjection::new_seed(inputs, derived))
 }
@@ -9589,7 +9854,7 @@ fn install_package_seed(
 /// r-lib/cli). Single-sourced here so the LSP startup path and `raven check`
 /// cannot drift on when the fallback fires.
 ///
-/// Never in a restricted workspace: the fallback asks R to deserialize a
+/// Never in a restricted workspace: the fallback can ask R to deserialize a
 /// workspace file (see [`crate::workspace_trust`]).
 pub(crate) fn sysdata_r_fallback_needed(state: &WorldState) -> bool {
     if !state.workspace_trust.is_trusted() {
@@ -9934,6 +10199,7 @@ async fn schedule_sysdata_fallback(handles: PackageSeedTaskHandles, owner: Sysda
                     deferred_sysdata_observation_has_settled(&owner, observation)
                 })
             {
+                finish_startup_sysdata_load(&handles).await;
                 complete_sysdata_fallback_without_commit(
                     &handles,
                     &owner,
@@ -9962,6 +10228,7 @@ async fn schedule_sysdata_fallback(handles: PackageSeedTaskHandles, owner: Sysda
                     candidates,
                     routing_owner,
                 } => {
+                    finish_startup_sysdata_load(&handles).await;
                     finish_sysdata_fallback_commit(handles.clone(), candidates, routing_owner)
                         .await;
                     handles
@@ -9973,6 +10240,7 @@ async fn schedule_sysdata_fallback(handles: PackageSeedTaskHandles, owner: Sysda
                     return;
                 }
                 SysdataFallbackAttempt::NotApplicable | SysdataFallbackAttempt::Failed => {
+                    finish_startup_sysdata_load(&handles).await;
                     complete_sysdata_fallback_without_commit(
                         &handles,
                         &owner,
@@ -10012,7 +10280,33 @@ async fn schedule_current_sysdata_fallback(handles: PackageSeedTaskHandles) {
     };
     if let Some(owner) = owner {
         schedule_sysdata_fallback(handles, owner).await;
+    } else {
+        finish_startup_sysdata_load(&handles).await;
     }
+}
+
+/// Load the names in `R/sysdata.rda` through R, if startup needs them and both
+/// the package seed and a library are in. Every path that can be the last of
+/// the two calls this; one of them starts the load.
+async fn start_startup_sysdata_load(handles: PackageSeedTaskHandles) {
+    let claimed = {
+        let mut state = handles.state.write().await;
+        let library_ready = state.package_library_ready;
+        state.startup_package_data.claim_sysdata_load(library_ready)
+    };
+    if claimed {
+        schedule_current_sysdata_fallback(handles).await;
+    }
+}
+
+/// Startup stops waiting for `R/sysdata.rda`: its names are in, or there is
+/// nothing more to wait for.
+async fn finish_startup_sysdata_load(handles: &PackageSeedTaskHandles) {
+    handles
+        .state
+        .write()
+        .await
+        .finish_startup_load(StartupLoad::Sysdata);
 }
 
 #[cfg(test)]
@@ -13431,6 +13725,10 @@ enum ResyncOutcome {
     /// newer watcher event, or a concurrent resync already committed a NEWER
     /// disk snapshot for this file (staleness veto). No state was mutated.
     Skipped,
+    /// Another commit changed state this resync was derived from, so its own
+    /// was refused. No state was mutated, and no event will report the file
+    /// again: the caller must hand it to the watched lane.
+    Overtaken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13741,7 +14039,9 @@ fn snapshot_watched_closed_batch_overlay(
         entries,
         open_overlays,
         context: WorkspaceGraphDerivationContext {
-            reuse_unchanged_artifacts: false,
+            // Only the batch's own artifacts are read back, and
+            // `resync_file_from_disk` computed each from its own metadata.
+            reuse_unchanged_artifacts: true,
             workspace_root: state.workspace_folders.first().cloned(),
             max_depth: state.cross_file_config.max_chain_depth,
             exclusions: state.workspace_exclusions.clone(),
@@ -13755,6 +14055,13 @@ fn snapshot_watched_closed_batch_overlay(
 }
 
 /// Re-derive every watched candidate against the same all-member overlay.
+///
+/// The whole workspace settles, because any file can pass a working directory
+/// on, but only the candidates are read back: no graph is built, and a
+/// candidate carries the text of just the parents its backward directives
+/// name, which is all the commit's `DependencyGraph::update_file` asks for.
+/// Giving each candidate every other candidate's text is quadratic in the
+/// batch, and a 1,000-file branch switch then needs gigabytes.
 fn rederive_watched_closed_batch_overlay(
     mut overlay: WatchedClosedBatchOverlay,
     mutations: &mut [crate::state::PreparedClosedMutation],
@@ -13766,20 +14073,37 @@ fn rederive_watched_closed_batch_overlay(
             crate::state::PreparedClosedMutation::Remove { uri, .. } => uri.clone(),
         })
         .collect();
-    let (_, open_metadata) = derive_workspace_dependency_graph(
+    let open_metadata = crate::state::settle_workspace_metadata(
         &mut overlay.entries,
-        None,
         &overlay.open_overlays,
         &overlay.context,
         false,
     );
-    let peer_content: HashMap<_, _> = overlay
-        .entries
-        .iter()
-        .filter(|(uri, _)| targets.contains(*uri))
-        .map(|(uri, entry)| (uri.clone(), entry.contents.to_string()))
-        .collect();
+    let refresh_parent_content =
+        |uri: &Url,
+         metadata: &crate::cross_file::CrossFileMetadata,
+         parent_content: &mut std::collections::HashMap<Url, String>| {
+            let (fresh, named) = collect_backward_parent_content_with(
+                uri,
+                overlay.context.workspace_root.as_ref(),
+                metadata,
+                |parent| {
+                    targets
+                        .contains(parent)
+                        .then(|| overlay.entries.get(parent))
+                        .flatten()
+                        .map(|entry| entry.contents.to_string())
+                },
+            );
+            // A named parent the batch removes has no text any more.
+            for parent in named.iter().filter(|parent| targets.contains(*parent)) {
+                parent_content.remove(parent);
+            }
+            parent_content.extend(fresh);
+        };
 
+    // With exclusion patterns set, each file's paths are resolved again here.
+    let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
     for mutation in mutations {
         let crate::state::PreparedClosedMutation::Upsert(prepared) = mutation else {
             continue;
@@ -13797,15 +14121,11 @@ fn rederive_watched_closed_batch_overlay(
             )
             .into_owned(),
         );
-        for target in &targets {
-            if let Some(content) = peer_content.get(target) {
-                prepared
-                    .parent_content
-                    .insert(target.clone(), content.clone());
-            } else {
-                prepared.parent_content.remove(target);
-            }
-        }
+        refresh_parent_content(
+            &prepared.uri,
+            &prepared.graph_metadata,
+            &mut prepared.parent_content,
+        );
         for projection in &mut prepared.additional_graph {
             if let Some(metadata) = open_metadata.get(&projection.uri) {
                 projection.metadata = Arc::new(
@@ -13818,15 +14138,11 @@ fn rederive_watched_closed_batch_overlay(
                     .into_owned(),
                 );
             }
-            for target in &targets {
-                if let Some(content) = peer_content.get(target) {
-                    projection
-                        .parent_content
-                        .insert(target.clone(), content.clone());
-                } else {
-                    projection.parent_content.remove(target);
-                }
-            }
+            refresh_parent_content(
+                &projection.uri,
+                &projection.metadata,
+                &mut projection.parent_content,
+            );
         }
         prepared.wd_children.extend(
             crate::cross_file::revalidation::detect_parent_wd_change_affected_children(
@@ -13922,6 +14238,48 @@ fn watched_resync_batch_generations_are_current(
         .iter()
         .chain(deletions)
         .all(|item| watched_file_resync_generation_matches(state, &item.uri, item.generation))
+}
+
+/// Whether the batch still owns every one of its files. When a close or a
+/// module refresh has taken some, the batch must stop without committing. The
+/// new owner carries only its own files, so the events of the others go back
+/// to the [`WatchedLane`](crate::watched_lane::WatchedLane) for the next batch;
+/// without that, their changes would be lost.
+async fn watched_batch_owns_its_files(
+    state_arc: &Arc<RwLock<WorldState>>,
+    updates: &[WatchedResyncItem],
+    deletions: &[WatchedResyncItem],
+) -> bool {
+    let state = state_arc.read().await;
+    if watched_resync_batch_generations_are_current(&state, updates, deletions) {
+        return true;
+    }
+    let events = |items: &[WatchedResyncItem], typ| -> Vec<FileEvent> {
+        items
+            .iter()
+            .filter(|item| {
+                watched_file_resync_generation_matches(&state, &item.uri, item.generation)
+            })
+            .map(|item| FileEvent {
+                uri: item.uri.clone(),
+                typ,
+            })
+            .collect()
+    };
+    let mut rest = events(updates, FileChangeType::CHANGED);
+    rest.extend(events(deletions, FileChangeType::DELETED));
+    state.watched_lane.put_back(rest);
+    false
+}
+
+/// Give a closed file whose own resync could not commit to the next watched
+/// batch. The caller, or whoever has the lane's turn, starts the drainer.
+async fn put_back_watched_file(state_arc: &Arc<RwLock<WorldState>>, uri: &Url) {
+    let state = state_arc.read().await;
+    state.watched_lane.put_back([FileEvent {
+        uri: uri.clone(),
+        typ: FileChangeType::CHANGED,
+    }]);
 }
 
 /// Commit one item from an invocation-owned traversal-budget fallback.
@@ -14023,7 +14381,9 @@ async fn resync_invocation_fallback_item(
                     }
                 }
             }
-            ResyncOutcome::SkippedInvalidEncoding | ResyncOutcome::Skipped => {
+            ResyncOutcome::SkippedInvalidEncoding
+            | ResyncOutcome::Skipped
+            | ResyncOutcome::Overtaken => {
                 if !deletion
                     && item
                         .uri
@@ -14622,6 +14982,7 @@ async fn resync_file_from_disk(
         log::trace!("Disk resync snapshot changed before commit: {}", uri);
         return ResyncOutcome::Skipped;
     }
+    let commit_mtime = commit_snapshot.mtime;
     let effects = {
         let mut state = state_arc.write().await;
         match state.try_commit_analysis(crate::state::PreparedAnalysisCommit::Upsert(Box::new(
@@ -14632,8 +14993,18 @@ async fn resync_file_from_disk(
                 log::trace!("Disk resync transaction rejected as stale: {}", uri);
                 return if state.is_document_open_or_alias(uri) {
                     ResyncOutcome::Vetoed
-                } else {
+                } else if !expected_watched_generation_is_current(
+                    &state,
+                    uri,
+                    expected_watched_generation,
+                ) || state
+                    .cross_file_file_cache
+                    .get_snapshot(uri)
+                    .is_some_and(|committed| committed.mtime > commit_mtime)
+                {
                     ResyncOutcome::Skipped
+                } else {
+                    ResyncOutcome::Overtaken
                 };
             }
         }
@@ -14804,6 +15175,12 @@ async fn run_close_resync(
         ResyncOutcome::Prepared { .. } => {
             unreachable!("close resync uses immediate commit mode")
         }
+        ResyncOutcome::Overtaken => {
+            // The graph still has the closed buffer's edges. A watched batch
+            // reads the file again and retries until it commits.
+            put_back_watched_file(&state_arc, &uri).await;
+            (Vec::new(), false, false)
+        }
         ResyncOutcome::Vetoed | ResyncOutcome::SkippedInvalidEncoding | ResyncOutcome::Skipped => {
             (Vec::new(), false, false)
         }
@@ -14959,6 +15336,11 @@ fn spawn_watched_undecodable_retry(
             () = tokio::time::sleep(WATCHED_UNDECODABLE_RETRY_DELAY) => {}
             () = shutdown.cancelled() => return,
         }
+        let lane = Arc::clone(&state_arc.read().await.watched_lane);
+        let turn = tokio::select! {
+            turn = lane.turn() => turn,
+            () = shutdown.cancelled() => return,
+        };
 
         {
             let state = state_arc.read().await;
@@ -15007,7 +15389,7 @@ fn spawn_watched_undecodable_retry(
             },
         )
         .await;
-        refresh_open_children_after_detached_retry(open_wd_refresh).await;
+        finish_detached_retry(turn, open_wd_refresh).await;
     }) {
         log::debug!("Shutdown rejected delayed undecodable watched retry");
     }
@@ -15017,10 +15399,15 @@ fn spawn_watched_undecodable_retry(
 /// (see [`WatchedResyncCompletion::Detached`]). Called outside every state and
 /// publish guard, after the batch returns and not between its commits. The
 /// batch may have handed its work to a further retry and committed nothing;
-/// that retry drains again when it finishes.
-async fn refresh_open_children_after_detached_retry(open_wd_refresh: Option<Box<Backend>>) {
+/// that retry drains again when it finishes. The retry's turn ends after that,
+/// as it does for a batch a handler started.
+async fn finish_detached_retry(
+    turn: crate::watched_lane::WatchedTurn,
+    open_wd_refresh: Option<Box<Backend>>,
+) {
     if let Some(backend) = open_wd_refresh {
         backend.refresh_open_children_after_parent_change().await;
+        backend.finish_watched_turn(turn);
     }
 }
 
@@ -15154,7 +15541,11 @@ fn spawn_watched_package_retry(
     let completion_lifecycle = retry_lifecycle.clone();
     let worker_receipt = completion_receipt.clone();
     let admitted = admission.spawn(&routing_tasks, async move {
+        // A detached retry takes its own turn. An invocation-owned one must
+        // not: its handler keeps the turn while it waits for the receipt.
+        let mut turn = None;
         {
+            let detached = worker_receipt.is_none();
             let mut completion_guard = OpenSourceBatchCompletionGuard::new(worker_receipt);
             let _retry_owner = LibraryRoutingRetryOwner {
                 lifecycle: retry_lifecycle,
@@ -15164,6 +15555,26 @@ fn spawn_watched_package_retry(
                 () = tokio::time::sleep(PACKAGE_SEED_RETRY_DELAY) => {}
                 () = token.cancelled() => return,
                 () = shutdown.cancelled() => return,
+            }
+            if detached {
+                let lane = Arc::clone(&state_arc.read().await.watched_lane);
+                turn = Some(tokio::select! {
+                    turn = lane.turn() => turn,
+                    () = token.cancelled() => return,
+                    () = shutdown.cancelled() => return,
+                });
+                // Batches that ran meanwhile can have linked these files to
+                // open documents that this commit unlinks again.
+                let state = state_arc.read().await;
+                let mut listed = batch.affected.iter().cloned().collect();
+                for item in batch.updates.iter().chain(&batch.deletions) {
+                    extend_with_watched_pre_update_dependents(
+                        &mut batch.affected,
+                        &mut listed,
+                        &state,
+                        &item.uri,
+                    );
+                }
             }
             if state_arc.read().await.routing_is_shutdown() {
                 return;
@@ -15182,7 +15593,9 @@ fn spawn_watched_package_retry(
             )
             .await;
         }
-        refresh_open_children_after_detached_retry(open_wd_refresh).await;
+        if let Some(turn) = turn {
+            finish_detached_retry(turn, open_wd_refresh).await;
+        }
     });
     if !admitted {
         refusal_token.cancel();
@@ -15617,6 +16030,15 @@ async fn run_watched_resync_batch_owned(
         matches!(completion, WatchedResyncCompletion::InvocationOwned { .. })
             || (matches!(mode, WatchedResyncBatchMode::Immediate) && uris_to_update.is_empty());
     let invocation_owned = matches!(completion, WatchedResyncCompletion::InvocationOwned { .. });
+    // A batch is refused when a file it read has changed since, so that a
+    // half-written file is read again. While a formatter or an agent keeps
+    // writing, every attempt could be refused, so the last inline one commits
+    // what it read. The change sends an event of its own, and while this batch
+    // has the turn that event waits in the lane for the next one. Only a file
+    // that the client doesn't watch (VS Code: DESCRIPTION, NAMESPACE, data/)
+    // stays as read until the next package event, as after any change to it.
+    let accept_overtaken_disk =
+        attempts_remaining == 0 && state_arc.read().await.watched_lane.is_taken();
     let full_retry_batch = WatchedResyncBatch {
         updates: uris_to_update.clone(),
         affected: affected_for_async.clone(),
@@ -15701,7 +16123,9 @@ async fn run_watched_resync_batch_owned(
                 }
             }
             ResyncOutcome::Vetoed => {}
-            ResyncOutcome::SkippedInvalidEncoding | ResyncOutcome::Skipped => {
+            ResyncOutcome::SkippedInvalidEncoding
+            | ResyncOutcome::Skipped
+            | ResyncOutcome::Overtaken => {
                 if item
                     .uri
                     .to_file_path()
@@ -15737,7 +16161,9 @@ async fn run_watched_resync_batch_owned(
                 reserved_tickets.extend(effects.revalidations);
             }
             ResyncOutcome::Vetoed => {}
-            ResyncOutcome::SkippedInvalidEncoding | ResyncOutcome::Skipped => {
+            ResyncOutcome::SkippedInvalidEncoding
+            | ResyncOutcome::Skipped
+            | ResyncOutcome::Overtaken => {
                 if invocation_owned {
                     invocation_retry_needed = true;
                 }
@@ -15746,11 +16172,7 @@ async fn run_watched_resync_batch_owned(
     }
 
     if invocation_undecodable_retry_needed {
-        if !watched_resync_batch_generations_are_current(
-            &*state_arc.read().await,
-            &uris_to_update,
-            &deleted_uris,
-        ) {
+        if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris).await {
             return;
         }
         transfer_watched_invocation_undecodable_retry(
@@ -15770,11 +16192,7 @@ async fn run_watched_resync_batch_owned(
     }
 
     if invocation_retry_needed {
-        if !watched_resync_batch_generations_are_current(
-            &*state_arc.read().await,
-            &uris_to_update,
-            &deleted_uris,
-        ) {
+        if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris).await {
             return;
         }
         if attempts_remaining > 0 {
@@ -15856,6 +16274,9 @@ async fn run_watched_resync_batch_owned(
             Err(PackageSeedComputeError {
                 message: "forced watched package compute failure".to_string(),
             })
+        } else if accept_overtaken_disk {
+            PrecomputedPackageSeed::compute_overtaken_from_state(&state_arc, &root, &exclusions)
+                .await
         } else {
             PrecomputedPackageSeed::compute_from_state(&state_arc, &root, &exclusions, true).await
         };
@@ -15864,11 +16285,9 @@ async fn run_watched_resync_batch_owned(
                 Some(candidate) => Some(candidate),
                 None => {
                     log::trace!("Watched package preparation produced no detached projection");
-                    if !watched_resync_batch_generations_are_current(
-                        &*state_arc.read().await,
-                        &uris_to_update,
-                        &deleted_uris,
-                    ) {
+                    if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris)
+                        .await
+                    {
                         return;
                     }
                     if attempts_remaining > 0 {
@@ -15906,11 +16325,7 @@ async fn run_watched_resync_batch_owned(
             },
             Err(error) => {
                 log::trace!("Watched package preparation failed: {error}");
-                if !watched_resync_batch_generations_are_current(
-                    &*state_arc.read().await,
-                    &uris_to_update,
-                    &deleted_uris,
-                ) {
+                if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris).await {
                     return;
                 }
                 if attempts_remaining > 0 {
@@ -16011,23 +16426,21 @@ async fn run_watched_resync_batch_owned(
                     pause.pause().await;
                 }
             }
-            let mut watched_closed_disk_is_current = true;
-            for observation in &watched_disk_observations {
-                if !observation.is_current().await {
-                    watched_closed_disk_is_current = false;
-                    break;
+            let mut disk_is_current = true;
+            if !accept_overtaken_disk {
+                for observation in &watched_disk_observations {
+                    if !observation.is_current().await {
+                        disk_is_current = false;
+                        break;
+                    }
                 }
+                disk_is_current = disk_is_current
+                    && watched_package
+                        .as_ref()
+                        .is_none_or(|candidate| candidate.disk_projection.is_current());
             }
-            if !watched_closed_disk_is_current
-                || watched_package
-                    .as_ref()
-                    .is_some_and(|candidate| !candidate.disk_projection.is_current())
-            {
-                if !watched_resync_batch_generations_are_current(
-                    &*state_arc.read().await,
-                    &uris_to_update,
-                    &deleted_uris,
-                ) {
+            if !disk_is_current {
+                if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris).await {
                     return;
                 }
                 if attempts_remaining > 0 {
@@ -16122,11 +16535,9 @@ async fn run_watched_resync_batch_owned(
                     }
                 }
                 Err(_) if attempts_remaining > 0 => {
-                    if !watched_resync_batch_generations_are_current(
-                        &*state_arc.read().await,
-                        &uris_to_update,
-                        &deleted_uris,
-                    ) {
+                    if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris)
+                        .await
+                    {
                         return;
                     }
                     log::trace!("Retrying watched closed batch from a fresh authority snapshot");
@@ -16143,11 +16554,9 @@ async fn run_watched_resync_batch_owned(
                     return;
                 }
                 Err(_) => {
-                    if !watched_resync_batch_generations_are_current(
-                        &*state_arc.read().await,
-                        &uris_to_update,
-                        &deleted_uris,
-                    ) {
+                    if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris)
+                        .await
+                    {
                         return;
                     }
                     let (retry_lifecycle, generation, token) =
@@ -16190,13 +16599,10 @@ async fn run_watched_resync_batch_owned(
             // only the closed-file half loses whole-overlay atomicity in this
             // explicitly bounded fallback.
             if let Some(candidate) = watched_package.take() {
-                if !candidate.disk_projection.is_current()
-                    || !watched_resync_batch_generations_are_current(
-                        &*state_arc.read().await,
-                        &uris_to_update,
-                        &deleted_uris,
-                    )
-                {
+                if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris).await {
+                    return;
+                }
+                if !accept_overtaken_disk && !candidate.disk_projection.is_current() {
                     if attempts_remaining > 0 {
                         completion_guard.disarm();
                         Box::pin(run_watched_resync_batch_owned(
@@ -16281,11 +16687,9 @@ async fn run_watched_resync_batch_owned(
                         }
                     }
                     Err(_) if attempts_remaining > 0 => {
-                        if !watched_resync_batch_generations_are_current(
-                            &*state_arc.read().await,
-                            &uris_to_update,
-                            &deleted_uris,
-                        ) {
+                        if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris)
+                            .await
+                        {
                             return;
                         }
                         completion_guard.disarm();
@@ -16301,11 +16705,9 @@ async fn run_watched_resync_batch_owned(
                         return;
                     }
                     Err(_) => {
-                        if !watched_resync_batch_generations_are_current(
-                            &*state_arc.read().await,
-                            &uris_to_update,
-                            &deleted_uris,
-                        ) {
+                        if !watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris)
+                            .await
+                        {
                             return;
                         }
                         let (retry_lifecycle, generation, token) =
@@ -16385,6 +16787,9 @@ async fn run_watched_resync_batch_owned(
                         unreachable!("sequential fallback uses immediate commits")
                     }
                     ResyncOutcome::Vetoed => {}
+                    ResyncOutcome::Overtaken => {
+                        put_back_watched_file(&state_arc, &item.uri).await;
+                    }
                     ResyncOutcome::SkippedInvalidEncoding | ResyncOutcome::Skipped => {}
                 }
             }
@@ -16441,8 +16846,17 @@ async fn run_watched_resync_batch_owned(
                         unreachable!("sequential fallback uses immediate commits")
                     }
                     ResyncOutcome::Vetoed => {}
+                    ResyncOutcome::Overtaken => {
+                        put_back_watched_file(&state_arc, &item.uri).await;
+                    }
                     ResyncOutcome::SkippedInvalidEncoding | ResyncOutcome::Skipped => {}
                 }
+            }
+
+            if !invocation_commit_complete {
+                // The break left later files unread. This returns their events
+                // when a newer owner caused it, and nothing at shutdown.
+                watched_batch_owns_its_files(&state_arc, &uris_to_update, &deleted_uris).await;
             }
 
             if let Some(mut routing) = ordered_fallback_routing.take() {
@@ -16718,6 +17132,49 @@ async fn run_watched_resync_batch_owned(
     if let Some(completion) = final_handoff_completion {
         completion.finish();
     }
+}
+
+/// An ordinary watched batch, collected but not run. See
+/// [`Backend::run_detached_watched_work`].
+struct DetachedWatchedWork {
+    collected: CollectedWatchedResync,
+    refresh_sysdata_fallback: bool,
+    #[cfg(test)]
+    final_handoff_test_capture:
+        Option<crate::state::FinalHandoffClaimLineage<crate::state::WatchedFinalHandoffForTest>>,
+}
+
+/// Whether a watched file belongs to the configuration flow (`raven.toml`,
+/// `.lintr`, `.gitignore`) rather than the source-file flow.
+fn is_watched_config_file(uri: &Url) -> bool {
+    uri.to_file_path().is_ok_and(|path| {
+        is_project_config_file(&path) || path.file_name().is_some_and(|name| name == ".gitignore")
+    })
+}
+
+/// Make detached work that read the filesystem before these events stale, and
+/// return the source-batch parents they may affect.
+fn record_watched_events(state: &mut WorldState, changes: &[FileEvent]) -> Vec<Url> {
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    state.advance_workspace_scan_generation();
+    if changes
+        .iter()
+        .any(|change| state.is_box_profile_uri(&change.uri))
+    {
+        state.advance_box_search_generation();
+    }
+    if changes.iter().any(|change| {
+        change.uri.to_file_path().is_ok_and(|path| {
+            state
+                .workspace_exclusions
+                .gitignore_event_affects_discovery(&path)
+        })
+    }) {
+        state.begin_discovery_refresh();
+    }
+    state.record_tar_source_filesystem_events(changes.iter().map(|change| change.uri.clone()))
 }
 
 struct CollectedWatchedResync {
@@ -18026,6 +18483,10 @@ struct ConfigChangeSnapshot {
 }
 
 #[cfg(test)]
+#[path = "backend_startup_tests.rs"]
+mod startup_tests;
+
+#[cfg(test)]
 #[path = "backend_discovery_tests.rs"]
 mod discovery_tests;
 
@@ -18550,14 +19011,15 @@ async fn did_open_transactional(
 }
 
 async fn spawn_open_close_continuation(
-    state: Arc<RwLock<WorldState>>,
-    client: Client,
-    traversal: Arc<TraversalTruncationState>,
-    close_resync_permits: Arc<tokio::sync::Semaphore>,
+    backend: Backend,
     effects: crate::state::AnalysisCommitEffects,
     close: OpenCloseCommitOutcome,
     test_captures: DidCloseTestCaptures,
 ) {
+    let state = backend.state.clone();
+    let client = backend.client.clone();
+    let traversal = backend.traversal_truncation.clone();
+    let close_resync_permits = backend.close_resync_permits.clone();
     #[cfg(test)]
     let final_handoff_completion = if let Some(capture) = &test_captures.final_handoff {
         capture
@@ -18659,6 +19121,7 @@ async fn spawn_open_close_continuation(
             )
             .await;
         }
+        backend.start_watched_drainer_if_due().await;
         #[cfg(test)]
         if let Some(phase) = &test_captures.resync_phase {
             phase.finish();
@@ -18688,7 +19151,7 @@ async fn did_close_transactional(backend: &Backend, uri: &Url) {
     let (mut intent, test_captures) = {
         let mut state = backend.state.write().await;
         state.open_tar_source_refreshes.cancel(uri);
-        backend.open_tar_source_refresh_completions.cancel_uri(uri);
+        backend.open_tar_source_refresh_completions.close_uri(uri);
         #[cfg(test)]
         let test_captures = DidCloseTestCaptures {
             final_handoff: state.did_close_final_handoff_test_capture.claim(),
@@ -18909,7 +19372,7 @@ async fn did_close_transactional(backend: &Backend, uri: &Url) {
         drop(publish_guard);
         // Closing a parent whose buffer ran its children in a different
         // directory than its file on disk queues them; the continuation
-        // below has no backend to drain the queue with.
+        // below does not drain that queue.
         backend.refresh_open_children_after_parent_change().await;
 
         let close = effects
@@ -18920,23 +19383,13 @@ async fn did_close_transactional(backend: &Backend, uri: &Url) {
             match try_finalize_open_package_routing(&backend.state, routing).await {
                 Ok(tickets) => effects.revalidations = tickets,
                 Err(routing) => {
-                    let state = backend.state.clone();
-                    let client = backend.client.clone();
-                    let traversal = backend.traversal_truncation.clone();
-                    let close_resync_permits = backend.close_resync_permits.clone();
-                    if !backend.routing_tasks.spawn_root(async move {
+                    let backend = backend.clone();
+                    let routing_tasks = backend.routing_tasks.clone();
+                    if !routing_tasks.spawn_root(async move {
                         let mut effects = effects;
-                        effects.revalidations = await_open_package_routing(&state, routing).await;
-                        spawn_open_close_continuation(
-                            state,
-                            client,
-                            traversal,
-                            close_resync_permits,
-                            effects,
-                            close,
-                            test_captures,
-                        )
-                        .await;
+                        effects.revalidations =
+                            await_open_package_routing(&backend.state, routing).await;
+                        spawn_open_close_continuation(backend, effects, close, test_captures).await;
                     }) {
                         log::debug!("Shutdown drain retired deferred didClose package routing");
                     }
@@ -18944,16 +19397,7 @@ async fn did_close_transactional(backend: &Backend, uri: &Url) {
                 }
             }
         }
-        spawn_open_close_continuation(
-            backend.state.clone(),
-            backend.client.clone(),
-            backend.traversal_truncation.clone(),
-            backend.close_resync_permits.clone(),
-            effects,
-            close,
-            test_captures,
-        )
-        .await;
+        spawn_open_close_continuation(backend.clone(), effects, close, test_captures).await;
         return;
     }
 
@@ -19232,12 +19676,32 @@ impl LanguageServer for Backend {
             let mut state = self.state.write().await;
             establish_package_event_translation_state(&mut state, root);
         }
+        // No document is open yet, so every check sees what startup awaits.
+        {
+            let package_mode = self.state.read().await.cross_file_config.package_mode;
+            let workspace_has_inputs = root_for_pkg_inputs
+                .as_deref()
+                .is_some_and(|root| workspace_has_package_inputs(root, package_mode));
+            let mut state = self.state.write().await;
+            let awaits_library = state.cross_file_config.packages_enabled;
+            state
+                .startup_package_data
+                .begin(awaits_library, workspace_has_inputs);
+        }
+        // Dropped when the scan below ends, however it ends.
+        let (scan_task, scan_task_ended) = tokio::sync::oneshot::channel::<()>();
+        self.routing_tasks
+            .spawn_root(recheck_documents_as_startup_loads(
+                PackageSeedTaskHandles::from_backend(self),
+                scan_task_ended,
+            ));
         let client_clone = self.client.clone();
         let traversal_truncation = self.traversal_truncation.clone();
         let routing_tasks = self.routing_tasks.clone();
         if index_workspace {
             let scan_routing_tasks = routing_tasks.clone();
             routing_tasks.spawn_root(async move {
+                let _scan_task = scan_task;
                 match run_workspace_scan_transaction(&state_clone).await {
                     WorkspaceScanRunOutcome::Committed(applied_scan) => {
                         let root_for_pkg_inputs = applied_scan.workspace_root;
@@ -19364,6 +19828,12 @@ impl LanguageServer for Backend {
                         // deliberately created no markers or workers.
                         let (tickets, deferred) = {
                             let mut state = state_clone.write().await;
+                            // The seed is in, and the live library is warm for
+                            // it: warmed just now, or by its own commit if it
+                            // landed since.
+                            if root_for_pkg_inputs.is_none() || package_seed_installed.is_some() {
+                                state.finish_startup_load(StartupLoad::PackageInputs);
+                            }
                             let mut handles = vec![applied_scan.transfer.handle];
                             if let Some(transfer) = package_seed_installed
                                 .as_ref()
@@ -19419,6 +19889,13 @@ impl LanguageServer for Backend {
                         } else {
                             tickets
                         };
+                        start_startup_sysdata_load(PackageSeedTaskHandles {
+                            state: state_clone.clone(),
+                            client: client_clone.clone(),
+                            traversal_truncation: traversal_truncation.clone(),
+                            routing_tasks: scan_routing_tasks.clone(),
+                        })
+                        .await;
                         scan_routing_tasks.spawn_child(
                             Backend::publish_diagnostics_for_tickets_bounded(
                             state_clone.clone(),
@@ -19454,6 +19931,31 @@ impl LanguageServer for Backend {
                     }
                     WorkspaceScanRunOutcome::Superseded => {
                         log::debug!("Background workspace scan superseded by a newer scan");
+                        let (root, exclusions, seeded) = {
+                            let state = state_clone.read().await;
+                            (
+                                state
+                                    .workspace_folders
+                                    .first()
+                                    .and_then(|uri| uri.to_file_path().ok()),
+                                state.workspace_exclusions.clone(),
+                                state.package_seed_is_installed(),
+                            )
+                        };
+                        if !seeded {
+                            install_startup_package_inputs(
+                                &PackageSeedTaskHandles {
+                                    state: state_clone.clone(),
+                                    client: client_clone.clone(),
+                                    traversal_truncation: traversal_truncation.clone(),
+                                    routing_tasks: scan_routing_tasks.clone(),
+                                },
+                                root,
+                                exclusions,
+                                false,
+                            )
+                            .await;
+                        }
                     }
                     WorkspaceScanRunOutcome::RetryExhausted => {
                         log::warn!(
@@ -19473,6 +19975,7 @@ impl LanguageServer for Backend {
                 workspace_exclusions,
             )
             .await;
+            drop(scan_task);
         }
 
         // Task B: build the PackageLibrary in the background. It spawns R,
@@ -19639,7 +20142,13 @@ impl LanguageServer for Backend {
                 // `.Rprofile` edited, `.libPaths(new, ...)` called) are picked
                 // up. `clear_cache` alone would leave the stale libpath
                 // snapshot in place and the refresh would re-populate with the
-                // same wrong paths.
+                // same wrong paths. For the same reason, forget what R
+                // answered in earlier runs: a refresh asks it everything again.
+                let trust = self.state.read().await.workspace_trust;
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::r_answer_cache::AnswerCache::clear_for_user(trust);
+                })
+                .await;
                 let (new_lib, ready) = try_rebuild_package_library(&self.state, routing_deadline)
                     .await
                     .map_err(|_| refresh_not_committed("package build deadline"))?;
@@ -20559,6 +21068,12 @@ impl LanguageServer for Backend {
             for uri in &removed {
                 remove_file_from_cross_file_state(&mut state, uri);
             }
+            // An event still waiting for its turn would index the file again.
+            state.watched_lane.retain(|uri| {
+                inside(uri, &state.workspace_folders)
+                    || !inside(uri, &previous.prev_workspace_folders)
+                    || !restricted && owned.contains(uri)
+            });
             state.recompute_open_neighborhood_pins();
             (
                 previous,
@@ -20711,482 +21226,52 @@ impl LanguageServer for Backend {
             "Received watched files change: {} changes",
             params.changes.len()
         );
-        #[cfg(test)]
-        let (final_handoff_test_capture, mut config_reload_publish_test_capture) = {
-            let state = self.state.read().await;
-            (
-                state
-                    .watched_final_handoff_test_capture
-                    .claim()
-                    .map(crate::state::FinalHandoffClaimLineage::new),
-                state.config_reload_publish_test_capture.claim(),
-            )
-        };
-        let profile_changed = {
-            let state = self.state.read().await;
-            params
-                .changes
-                .iter()
-                .any(|change| state.is_box_profile_uri(&change.uri))
-        };
-        let mut notification_receipt = if profile_changed {
-            let receipt = OpenSourceBatchCompletionReceipt::new();
-            receipt.install_diagnostics_coherence_guard(
-                begin_diagnostics_coherence(&self.state).await,
-            );
-            Some(receipt)
+        let lane = Arc::clone(&self.state.read().await.watched_lane);
+        let mut changes = params.changes;
+        let turn = if let Some(turn) = lane.try_turn() {
+            turn
         } else {
-            None
-        };
-        let tar_source_parents = if params.changes.is_empty() {
-            Vec::new()
-        } else {
-            let event_uris: Vec<_> = params
-                .changes
-                .iter()
-                .map(|change| change.uri.clone())
-                .collect();
-            let mut state = self.state.write().await;
-            state.advance_workspace_scan_generation();
-            if event_uris.iter().any(|uri| state.is_box_profile_uri(uri)) {
-                state.advance_box_search_generation();
-            }
-            if event_uris.iter().any(|uri| {
-                uri.to_file_path().is_ok_and(|path| {
-                    state
-                        .workspace_exclusions
-                        .gitignore_event_affects_discovery(&path)
-                })
-            }) {
-                state.begin_discovery_refresh();
-            }
-            state.record_tar_source_filesystem_events(event_uris)
-        };
-
-        let (project_root, raw_client): (Option<std::path::PathBuf>, serde_json::Value) = {
-            let state = self.state.read().await;
-            (
-                state
-                    .workspace_folders
-                    .first()
-                    .and_then(|u| u.to_file_path().ok()),
-                state.raw_client_settings.clone(),
-            )
-        };
-        let discovery_options = self.discovery_options_from_client_settings(&raw_client);
-
-        // Detect raven.toml / .lintr events. These files are never part of
-        // the source-file flow; only the subset that lies on the active
-        // discovery walk triggers a config-layer reload.
-        let config_file_change_uris: std::collections::HashSet<Url> = params
-            .changes
-            .iter()
-            .filter(|c| {
-                let Ok(p) = c.uri.to_file_path() else {
-                    return false;
-                };
-                is_project_config_file(&p) || p.file_name().is_some_and(|name| name == ".gitignore")
-            })
-            .map(|c| c.uri.clone())
-            .collect();
-        let project_config_changed = params.changes.iter().any(|c| {
-            if !config_file_change_uris.contains(&c.uri) {
-                return false;
-            }
-            let Ok(p) = c.uri.to_file_path() else {
-                return false;
-            };
-            config_file_event_affects_project_config(
-                &p,
-                project_root.as_deref(),
-                &discovery_options,
-            )
-        });
-        let gitignore_changed = {
-            let state = self.state.read().await;
-            state.workspace_exclusions.respect_gitignore()
-                && params.changes.iter().any(|event| {
-                    event.uri.to_file_path().is_ok_and(|path| {
-                        state
-                            .workspace_exclusions
-                            .gitignore_event_affects_discovery(&path)
-                    })
-                })
-        };
-        let has_non_config_changes = params
-            .changes
-            .iter()
-            .any(|change| !config_file_change_uris.contains(&change.uri));
-        let mut deferred_config_publish = Vec::new();
-
-        if project_config_changed || gitignore_changed {
-            // Step 1 (lock-free I/O): snapshot the workspace root, then run
-            // discovery + config-file loading off-lock. Holding the write lock across
-            // disk I/O violates the locking-discipline invariant in
-            // CLAUDE.md.
-            let project_layer = project_root
-                .as_deref()
-                .map(|root| {
-                    crate::config_file::discover_and_load_with_options(root, &discovery_options)
-                })
-                .unwrap_or(crate::config_file::DiscoveredLoad::None);
-            log_project_config_warnings(&project_layer);
-            if has_non_config_changes && notification_receipt.is_none() {
-                let receipt = OpenSourceBatchCompletionReceipt::new();
-                receipt.install_diagnostics_coherence_guard(
-                    begin_diagnostics_coherence(&self.state).await,
-                );
-                notification_receipt = Some(receipt);
-            }
-
-            // Step 2: apply the reload. A `.gitignore`-only event re-runs no
-            // project-file layer; `reload_config` still recomputes and
-            // rebuilds the discovery policy.
-            let Some(to_publish) = self
-                .reload_config(ConfigReload {
-                    project_layer: project_config_changed.then_some(project_layer),
-                    refresh_discovery: gitignore_changed,
-                    ..Default::default()
-                })
-                .await
-            else {
+            // A batch is running. Configuration is reloaded now, as in a
+            // notification of its own.
+            let (config, source) = changes
+                .into_iter()
+                .partition(|change| is_watched_config_file(&change.uri));
+            changes = source;
+            self.reload_config_during_watched_batch(config).await;
+            if changes.is_empty() {
                 return;
-            };
-
-            // Config diagnostics share the notification's completion boundary
-            // with any source-file events. This prevents a config marker from
-            // publishing against artifacts that the same notification has not
-            // committed yet.
-            if has_non_config_changes {
-                deferred_config_publish = to_publish;
-            } else {
-                self.publish_config_reload_diagnostics(
-                    to_publish,
-                    #[cfg(test)]
-                    config_reload_publish_test_capture.take(),
-                )
-                .await;
             }
-        }
-
-        // If every change was a config file, the source-file flow below has
-        // nothing to do. Otherwise, build a filtered `params` containing
-        // only the non-config events and continue.
-        let remaining_changes: Vec<FileEvent> = params
-            .changes
-            .iter()
-            .filter(|c| !config_file_change_uris.contains(&c.uri))
-            .cloned()
-            .collect();
-        let mut params = DidChangeWatchedFilesParams {
-            changes: remaining_changes,
+            if !self.watched_changes_need_dispatch_order(&changes).await {
+                self.reconcile_open_aliases_of(&changes).await;
+                lane.hold(changes);
+                self.start_watched_drainer(lane.start_draining());
+                return;
+            }
+            lane.turn().await
         };
-        let mut positions = std::collections::HashMap::new();
-        let mut normalized = Vec::new();
-        for change in params.changes.drain(..) {
-            if let Some(index) = positions.get(&change.uri).copied() {
-                normalized[index] = change;
-            } else {
-                positions.insert(change.uri.clone(), normalized.len());
-                normalized.push(change);
-            }
-        }
-        params.changes = normalized;
-        // A watcher notification for the exact spelling the client opened is
-        // also the filesystem signal that a symlink/case alias topology may
-        // have changed. Reconcile before the ordinary open-document skip so
-        // the skip consults the newly committed authority map. Exact document
-        // keys are unique, hence each event affects at most one open record.
-        let alias_reconcile_uris: Vec<Url> = {
-            let state = self.state.read().await;
-            params
-                .changes
-                .iter()
-                .filter(|change| state.documents.contains_key(&change.uri))
-                .map(|change| change.uri.clone())
-                .collect()
-        };
-        for open_uri in alias_reconcile_uris {
-            self.reconcile_open_alias_topology(&open_uri).await;
-        }
-        let (open_tar_source_authorities, open_tar_source_parents): (
-            std::collections::HashSet<Url>,
-            Vec<Url>,
-        ) = {
-            let state = self.state.read().await;
-            let mut authorities = std::collections::HashSet::new();
-            let mut exact = Vec::new();
-            for uri in &tar_source_parents {
-                if let Some(open_uri) = state.open_document_uri_for_authoritative_uri(uri) {
-                    authorities.insert(uri.clone());
-                    exact.push(open_uri);
-                }
-            }
-            exact.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
-            exact.dedup();
-            (authorities, exact)
-        };
-        for parent in tar_source_parents {
-            if open_tar_source_authorities.contains(&parent)
-                || params.changes.iter().any(|change| change.uri == parent)
-            {
-                continue;
-            }
-            params.changes.push(FileEvent {
-                uri: parent,
-                typ: FileChangeType::CHANGED,
-            });
-        }
-
-        let box_candidate_importers = {
-            let state = self.state.read().await;
-            box_candidate_importers_for_changes(&state, &params.changes)
-        };
-        let box_candidate_importers = enrich_box_candidate_importers(box_candidate_importers);
-        if profile_changed {
-            self.refresh_box_path_watches().await;
-        }
-
-        // A marker can expose existing modules outside the workspace scan without
-        // any R-file event. Load their artifacts before publishing the refreshed
-        // importer, including transitive reexports. The ordinary watched batch
-        // only loads files named in the notification and unchanged closed importers.
-        if !box_candidate_importers.is_empty() {
-            let (on_demand, max_depth, workspace_root) = {
-                let state = self.state.read().await;
-                (
-                    state.cross_file_config.on_demand_indexing_enabled,
-                    state.cross_file_config.max_forward_depth,
-                    state.workspace_folders.first().cloned(),
-                )
-            };
-            if on_demand {
-                let mut targets: Vec<Url> = box_candidate_importers
-                    .iter()
-                    .flat_map(|importer| importer.metadata.box_imports.iter())
-                    .filter_map(|import| import.resolved_source())
-                    .filter_map(|source| source.local_module_uri().cloned())
-                    .collect();
-                targets.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
-                targets.dedup();
-                for target in targets {
-                    let needs_indexing = {
-                        let state = self.state.read().await;
-                        !state.is_document_open_or_alias(&target)
-                            && !state.workspace_index.is_complete(&target)
-                    };
-                    if needs_indexing {
-                        self.index_file_on_demand(&target).await;
-                    }
-                    self.index_forward_chain(
-                        &target,
-                        max_depth.saturating_sub(1),
-                        workspace_root.as_ref(),
-                    )
-                    .await;
-                }
-            }
-        }
-
-        if !open_tar_source_parents.is_empty() {
-            let source_sysdata_event = project_root
-                .as_ref()
-                .is_some_and(|root| has_sysdata_fallback_watcher_event(root, &params.changes));
-            let source_batch = {
-                let mut state = self.state.write().await;
-                collect_watched_resync(&mut state, &params.changes, box_candidate_importers)
-            };
-            let receipt = if let Some(receipt) = notification_receipt.take() {
-                receipt
-            } else {
-                let receipt = OpenSourceBatchCompletionReceipt::new();
-                receipt.install_diagnostics_coherence_guard(
-                    begin_diagnostics_coherence(&self.state).await,
-                );
-                receipt
-            };
-            run_watched_resync_batch_owned(
-                self.state.clone(),
-                self.client.clone(),
-                self.traversal_truncation.clone(),
-                self.routing_tasks.clone(),
-                WatchedTaskAdmission::UntrackedBoundary,
-                WatchedResyncBatch {
-                    updates: source_batch.updates,
-                    affected: source_batch.affected,
-                    deletions: source_batch.deletions,
-                    reserved_tickets: Vec::new(),
-                    transfer_handles: Vec::new(),
-                    completion: WatchedResyncCompletion::InvocationOwned {
-                        post_commit: Some(Box::new(OpenSourceBatchPostCommit {
-                            backend: self.clone(),
-                            parents: open_tar_source_parents,
-                            refresh_sysdata_fallback: source_sysdata_event,
-                        })),
-                        receipt: receipt.clone(),
-                        boundary_waiter: true,
-                    },
-                    // A source-batch parent must never publish against stale
-                    // artifacts. Invalid member bytes therefore fail closed in
-                    // this exact transaction instead of leaving the old member
-                    // installed during a delayed retry.
-                    mode: WatchedResyncBatchMode::DelayedUndecodableRetry,
-                    attempts_remaining: 2,
-                    #[cfg(test)]
-                    final_handoff_test_capture: final_handoff_test_capture.clone(),
-                },
-            )
+        lane.hold(changes);
+        let work = self
+            .handle_watched_changes(lane.take(), WatchedTaskAdmission::UntrackedBoundary)
             .await;
-            self.refresh_open_children_after_parent_change().await;
-            let source_committed = receipt.committed();
-            if !deferred_config_publish.is_empty() {
-                if source_committed {
-                    self.publish_config_reload_diagnostics(
-                        deferred_config_publish,
-                        #[cfg(test)]
-                        config_reload_publish_test_capture.take(),
-                    )
-                    .await;
-                } else {
-                    self.retire_config_reload_diagnostics(&deferred_config_publish)
+        match work {
+            Some(work) if !work.collected.updates.is_empty() => {
+                let backend = self.clone();
+                if !self.routing_tasks.spawn_root(async move {
+                    backend
+                        .run_detached_watched_work(work, WatchedTaskAdmission::TrackedParent)
+                        .await;
+                    backend.finish_watched_turn(turn);
+                }) {
+                    log::debug!("Shutdown retired watched-resync routing work before spawn");
+                }
+            }
+            work => {
+                // A deletion-only batch finishes before the handler returns.
+                if let Some(work) = work {
+                    self.run_detached_watched_work(work, WatchedTaskAdmission::UntrackedBoundary)
                         .await;
                 }
-            }
-            return;
-        }
-        let sysdata_fallback_watcher_event = project_root
-            .as_ref()
-            .is_some_and(|root| has_sysdata_fallback_watcher_event(root, &params.changes));
-        let CollectedWatchedResync {
-            updates: uris_to_update,
-            affected: affected_open_docs,
-            deletions: deleted_uris,
-        } = {
-            let mut state = self.state.write().await;
-            collect_watched_resync(&mut state, &params.changes, box_candidate_importers)
-        };
-
-        if let Some(receipt) = notification_receipt.take() {
-            run_watched_resync_batch_owned(
-                self.state.clone(),
-                self.client.clone(),
-                self.traversal_truncation.clone(),
-                self.routing_tasks.clone(),
-                WatchedTaskAdmission::UntrackedBoundary,
-                WatchedResyncBatch {
-                    updates: uris_to_update,
-                    affected: affected_open_docs,
-                    deletions: deleted_uris,
-                    reserved_tickets: Vec::new(),
-                    transfer_handles: Vec::new(),
-                    completion: WatchedResyncCompletion::InvocationOwned {
-                        post_commit: None,
-                        receipt: receipt.clone(),
-                        boundary_waiter: true,
-                    },
-                    mode: WatchedResyncBatchMode::Immediate,
-                    attempts_remaining: 2,
-                    #[cfg(test)]
-                    final_handoff_test_capture,
-                },
-            )
-            .await;
-            self.refresh_open_children_after_parent_change().await;
-            if receipt.committed() {
-                if sysdata_fallback_watcher_event {
-                    schedule_current_sysdata_fallback(PackageSeedTaskHandles::from_backend(self))
-                        .await;
-                }
-                self.publish_config_reload_diagnostics(
-                    deferred_config_publish,
-                    #[cfg(test)]
-                    config_reload_publish_test_capture.take(),
-                )
-                .await;
-            } else {
-                self.retire_config_reload_diagnostics(&deferred_config_publish)
-                    .await;
-            }
-            return;
-        }
-
-        // Schedule async disk reads to update workspace index for changed files.
-        // CREATED/CHANGED graph mutations happen inside the spawned task, so
-        // diagnostic publishes for `affected_open_docs` must be deferred to
-        // run *after* the graph is up to date — otherwise the debounced
-        // diagnostic pass can race the async update and emit results from
-        // the pre-update graph (Codex review #2).
-        if !uris_to_update.is_empty() {
-            let state_arc = self.state.clone();
-            let client = self.client.clone();
-            let traversal_truncation = self.traversal_truncation.clone();
-            let routing_tasks = self.routing_tasks.clone();
-            let spawn_owner = routing_tasks.clone();
-            let backend = self.clone();
-            if !spawn_owner.spawn_root(async move {
-                run_watched_resync_batch_owned(
-                    state_arc.clone(),
-                    client.clone(),
-                    traversal_truncation.clone(),
-                    routing_tasks.clone(),
-                    WatchedTaskAdmission::TrackedParent,
-                    WatchedResyncBatch {
-                        updates: uris_to_update,
-                        affected: affected_open_docs,
-                        deletions: deleted_uris,
-                        reserved_tickets: Vec::new(),
-                        transfer_handles: Vec::new(),
-                        completion: WatchedResyncCompletion::Detached {
-                            open_wd_refresh: Some(Box::new(backend.clone())),
-                        },
-                        mode: WatchedResyncBatchMode::Immediate,
-                        attempts_remaining: 2,
-                        #[cfg(test)]
-                        final_handoff_test_capture,
-                    },
-                )
-                .await;
-                backend.refresh_open_children_after_parent_change().await;
-                if sysdata_fallback_watcher_event {
-                    schedule_current_sysdata_fallback(PackageSeedTaskHandles {
-                        state: state_arc,
-                        client,
-                        traversal_truncation,
-                        routing_tasks,
-                    })
-                    .await;
-                }
-            }) {
-                log::debug!("Shutdown retired watched-resync routing work before spawn");
-            }
-        } else {
-            // Preserve the synchronous delete-only handler contract while
-            // routing all removals through the same atomic closed batch.
-            run_watched_resync_batch_owned(
-                self.state.clone(),
-                self.client.clone(),
-                self.traversal_truncation.clone(),
-                self.routing_tasks.clone(),
-                WatchedTaskAdmission::UntrackedBoundary,
-                WatchedResyncBatch {
-                    updates: Vec::new(),
-                    affected: affected_open_docs,
-                    deletions: deleted_uris,
-                    reserved_tickets: Vec::new(),
-                    transfer_handles: Vec::new(),
-                    completion: WatchedResyncCompletion::Detached {
-                        open_wd_refresh: Some(Box::new(self.clone())),
-                    },
-                    mode: WatchedResyncBatchMode::Immediate,
-                    attempts_remaining: 2,
-                    #[cfg(test)]
-                    final_handoff_test_capture,
-                },
-            )
-            .await;
-            self.refresh_open_children_after_parent_change().await;
-            if sysdata_fallback_watcher_event {
-                schedule_current_sysdata_fallback(PackageSeedTaskHandles::from_backend(self)).await;
+                self.finish_watched_turn(turn);
             }
         }
     }
@@ -21906,6 +21991,8 @@ impl Backend {
             collect_watched_resync(&mut state, &[], importers)
         };
         self.run_box_search_refresh_batch(batch, coherence).await;
+        // It runs without a turn, so nobody else looks at events it put back.
+        self.start_watched_drainer_if_due().await;
     }
 
     /// Keep on-demand parse/index futures out of the refresh poll frame, including
@@ -22121,6 +22208,522 @@ impl Backend {
                 .send_notification::<RavenProjectConfigLoaded>(payload)
                 .await;
         });
+    }
+
+    /// Handle one notification's watched events, or those of several merged by
+    /// the [`WatchedLane`](crate::watched_lane::WatchedLane). The caller has
+    /// the lane's turn.
+    ///
+    /// Configuration reloads, and batches that must finish before anything
+    /// else sees their files (an open source-batch parent, a box profile, a
+    /// config change in the same notification), run to completion here. An
+    /// ordinary batch is returned for the caller to run, so that a handler can
+    /// return before it. Boxed for the reason [`Self::watched_transaction`] is.
+    fn handle_watched_changes(
+        &self,
+        changes: Vec<FileEvent>,
+        admission: WatchedTaskAdmission,
+    ) -> Pin<Box<dyn Future<Output = Option<DetachedWatchedWork>> + Send + '_>> {
+        Box::pin(self.handle_watched_changes_unboxed(changes, admission))
+    }
+
+    async fn handle_watched_changes_unboxed(
+        &self,
+        changes: Vec<FileEvent>,
+        admission: WatchedTaskAdmission,
+    ) -> Option<DetachedWatchedWork> {
+        #[cfg(test)]
+        let (final_handoff_test_capture, mut config_reload_publish_test_capture) = {
+            let state = self.state.read().await;
+            (
+                state
+                    .watched_final_handoff_test_capture
+                    .claim()
+                    .map(crate::state::FinalHandoffClaimLineage::new),
+                state.config_reload_publish_test_capture.claim(),
+            )
+        };
+        let profile_changed = {
+            let state = self.state.read().await;
+            changes
+                .iter()
+                .any(|change| state.is_box_profile_uri(&change.uri))
+        };
+        let mut notification_receipt = if profile_changed {
+            let receipt = OpenSourceBatchCompletionReceipt::new();
+            receipt.install_diagnostics_coherence_guard(
+                begin_diagnostics_coherence(&self.state).await,
+            );
+            Some(receipt)
+        } else {
+            None
+        };
+        let tar_source_parents = record_watched_events(&mut *self.state.write().await, &changes);
+
+        let project_root = {
+            let state = self.state.read().await;
+            state
+                .workspace_folders
+                .first()
+                .and_then(|uri| uri.to_file_path().ok())
+        };
+        // Config files are never part of the source-file flow below.
+        let (config_changes, source_changes): (Vec<_>, Vec<_>) = changes
+            .into_iter()
+            .partition(|change| is_watched_config_file(&change.uri));
+        let has_non_config_changes = !source_changes.is_empty();
+        let mut deferred_config_publish = Vec::new();
+
+        if let Some(reload) = self.watched_config_reload(&config_changes).await {
+            if has_non_config_changes && notification_receipt.is_none() {
+                let receipt = OpenSourceBatchCompletionReceipt::new();
+                receipt.install_diagnostics_coherence_guard(
+                    begin_diagnostics_coherence(&self.state).await,
+                );
+                notification_receipt = Some(receipt);
+            }
+
+            let Some(to_publish) = self.reload_config(reload).await else {
+                // The reload stopped half way. The source files still changed.
+                let state = self.state.read().await;
+                state.watched_lane.put_back(source_changes);
+                return None;
+            };
+
+            // Config diagnostics share the notification's completion boundary
+            // with any source-file events. This prevents a config marker from
+            // publishing against artifacts that the same notification has not
+            // committed yet.
+            if has_non_config_changes {
+                deferred_config_publish = to_publish;
+            } else {
+                self.publish_config_reload_diagnostics(
+                    to_publish,
+                    #[cfg(test)]
+                    config_reload_publish_test_capture.take(),
+                )
+                .await;
+            }
+        }
+
+        let mut changes = source_changes;
+        self.reconcile_open_aliases_of(&changes).await;
+        let (open_tar_source_authorities, open_tar_source_parents): (
+            std::collections::HashSet<Url>,
+            Vec<Url>,
+        ) = {
+            let state = self.state.read().await;
+            let mut authorities = std::collections::HashSet::new();
+            let mut exact = Vec::new();
+            for uri in &tar_source_parents {
+                if let Some(open_uri) = state.open_document_uri_for_authoritative_uri(uri) {
+                    authorities.insert(uri.clone());
+                    exact.push(open_uri);
+                }
+            }
+            exact.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+            exact.dedup();
+            (authorities, exact)
+        };
+        for parent in tar_source_parents {
+            if open_tar_source_authorities.contains(&parent)
+                || changes.iter().any(|change| change.uri == parent)
+            {
+                continue;
+            }
+            changes.push(FileEvent {
+                uri: parent,
+                typ: FileChangeType::CHANGED,
+            });
+        }
+
+        let box_candidate_importers = {
+            let state = self.state.read().await;
+            box_candidate_importers_for_changes(&state, &changes)
+        };
+        let box_candidate_importers = enrich_box_candidate_importers(box_candidate_importers);
+        if profile_changed {
+            self.refresh_box_path_watches().await;
+        }
+
+        // A marker can expose existing modules outside the workspace scan without
+        // any R-file event. Load their artifacts before publishing the refreshed
+        // importer, including transitive reexports. The ordinary watched batch
+        // only loads files named in the notification and unchanged closed importers.
+        if !box_candidate_importers.is_empty() {
+            let (on_demand, max_depth, workspace_root) = {
+                let state = self.state.read().await;
+                (
+                    state.cross_file_config.on_demand_indexing_enabled,
+                    state.cross_file_config.max_forward_depth,
+                    state.workspace_folders.first().cloned(),
+                )
+            };
+            if on_demand {
+                let mut targets: Vec<Url> = box_candidate_importers
+                    .iter()
+                    .flat_map(|importer| importer.metadata.box_imports.iter())
+                    .filter_map(|import| import.resolved_source())
+                    .filter_map(|source| source.local_module_uri().cloned())
+                    .collect();
+                targets.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+                targets.dedup();
+                for target in targets {
+                    let needs_indexing = {
+                        let state = self.state.read().await;
+                        !state.is_document_open_or_alias(&target)
+                            && !state.workspace_index.is_complete(&target)
+                    };
+                    if needs_indexing {
+                        self.index_file_on_demand(&target).await;
+                    }
+                    self.index_forward_chain(
+                        &target,
+                        max_depth.saturating_sub(1),
+                        workspace_root.as_ref(),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if !open_tar_source_parents.is_empty() {
+            let source_sysdata_event = project_root
+                .as_ref()
+                .is_some_and(|root| has_sysdata_fallback_watcher_event(root, &changes));
+            let source_batch = {
+                let mut state = self.state.write().await;
+                collect_watched_resync(&mut state, &changes, box_candidate_importers)
+            };
+            let receipt = if let Some(receipt) = notification_receipt.take() {
+                receipt
+            } else {
+                let receipt = OpenSourceBatchCompletionReceipt::new();
+                receipt.install_diagnostics_coherence_guard(
+                    begin_diagnostics_coherence(&self.state).await,
+                );
+                receipt
+            };
+            self.watched_transaction(
+                admission,
+                WatchedResyncBatch {
+                    updates: source_batch.updates,
+                    affected: source_batch.affected,
+                    deletions: source_batch.deletions,
+                    reserved_tickets: Vec::new(),
+                    transfer_handles: Vec::new(),
+                    completion: WatchedResyncCompletion::InvocationOwned {
+                        post_commit: Some(Box::new(OpenSourceBatchPostCommit {
+                            backend: self.clone(),
+                            parents: open_tar_source_parents,
+                            refresh_sysdata_fallback: source_sysdata_event,
+                        })),
+                        receipt: receipt.clone(),
+                        boundary_waiter: true,
+                    },
+                    // A source-batch parent must never publish against stale
+                    // artifacts. Invalid member bytes therefore fail closed in
+                    // this exact transaction instead of leaving the old member
+                    // installed during a delayed retry.
+                    mode: WatchedResyncBatchMode::DelayedUndecodableRetry,
+                    attempts_remaining: 2,
+                    #[cfg(test)]
+                    final_handoff_test_capture: final_handoff_test_capture.clone(),
+                },
+            )
+            .await;
+            self.refresh_open_children_after_parent_change().await;
+            let source_committed = receipt.committed();
+            if !deferred_config_publish.is_empty() {
+                if source_committed {
+                    self.publish_config_reload_diagnostics(
+                        deferred_config_publish,
+                        #[cfg(test)]
+                        config_reload_publish_test_capture.take(),
+                    )
+                    .await;
+                } else {
+                    self.retire_config_reload_diagnostics(&deferred_config_publish)
+                        .await;
+                }
+            }
+            return None;
+        }
+        let sysdata_fallback_watcher_event = project_root
+            .as_ref()
+            .is_some_and(|root| has_sysdata_fallback_watcher_event(root, &changes));
+        let collected = {
+            let mut state = self.state.write().await;
+            collect_watched_resync(&mut state, &changes, box_candidate_importers)
+        };
+
+        if let Some(receipt) = notification_receipt.take() {
+            self.watched_transaction(
+                admission,
+                WatchedResyncBatch {
+                    updates: collected.updates,
+                    affected: collected.affected,
+                    deletions: collected.deletions,
+                    reserved_tickets: Vec::new(),
+                    transfer_handles: Vec::new(),
+                    completion: WatchedResyncCompletion::InvocationOwned {
+                        post_commit: None,
+                        receipt: receipt.clone(),
+                        boundary_waiter: true,
+                    },
+                    mode: WatchedResyncBatchMode::Immediate,
+                    attempts_remaining: 2,
+                    #[cfg(test)]
+                    final_handoff_test_capture,
+                },
+            )
+            .await;
+            self.refresh_open_children_after_parent_change().await;
+            if receipt.committed() {
+                if sysdata_fallback_watcher_event {
+                    schedule_current_sysdata_fallback(PackageSeedTaskHandles::from_backend(self))
+                        .await;
+                }
+                self.publish_config_reload_diagnostics(
+                    deferred_config_publish,
+                    #[cfg(test)]
+                    config_reload_publish_test_capture.take(),
+                )
+                .await;
+            } else {
+                self.retire_config_reload_diagnostics(&deferred_config_publish)
+                    .await;
+            }
+            return None;
+        }
+
+        Some(DetachedWatchedWork {
+            collected,
+            refresh_sysdata_fallback: sysdata_fallback_watcher_event,
+            #[cfg(test)]
+            final_handoff_test_capture,
+        })
+    }
+
+    /// The configuration reload that watched events call for, if any: for a
+    /// project config file on the active discovery walk, or for a `.gitignore`
+    /// that discovery reads. Reads the files without a state lock.
+    async fn watched_config_reload(&self, changes: &[FileEvent]) -> Option<ConfigReload> {
+        let (project_root, raw_client, gitignore_changed) = {
+            let state = self.state.read().await;
+            (
+                state
+                    .workspace_folders
+                    .first()
+                    .and_then(|u| u.to_file_path().ok()),
+                state.raw_client_settings.clone(),
+                changes.iter().any(|event| {
+                    event.uri.to_file_path().is_ok_and(|path| {
+                        state
+                            .workspace_exclusions
+                            .gitignore_event_affects_discovery(&path)
+                    })
+                }),
+            )
+        };
+        let discovery_options = self.discovery_options_from_client_settings(&raw_client);
+        let project_config_changed = changes.iter().any(|change| {
+            is_watched_config_file(&change.uri)
+                && change.uri.to_file_path().is_ok_and(|path| {
+                    config_file_event_affects_project_config(
+                        &path,
+                        project_root.as_deref(),
+                        &discovery_options,
+                    )
+                })
+        });
+        if !project_config_changed && !gitignore_changed {
+            return None;
+        }
+        let project_layer = project_root
+            .as_deref()
+            .map(|root| {
+                crate::config_file::discover_and_load_with_options(root, &discovery_options)
+            })
+            .unwrap_or(crate::config_file::DiscoveredLoad::None);
+        log_project_config_warnings(&project_layer);
+        // A `.gitignore`-only event re-runs no project-file layer;
+        // `reload_config` still recomputes and rebuilds the discovery policy.
+        Some(ConfigReload {
+            project_layer: project_config_changed.then_some(project_layer),
+            refresh_discovery: gitignore_changed,
+            ..Default::default()
+        })
+    }
+
+    /// Reload configuration for events that arrived while a watched batch has
+    /// the turn. The batch notices through its commit basis and derives again
+    /// under the new settings.
+    async fn reload_config_during_watched_batch(&self, changes: Vec<FileEvent>) {
+        if changes.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        let capture = self
+            .state
+            .read()
+            .await
+            .config_reload_publish_test_capture
+            .claim();
+        record_watched_events(&mut *self.state.write().await, &changes);
+        let Some(reload) = self.watched_config_reload(&changes).await else {
+            return;
+        };
+        if let Some(to_publish) = self.reload_config(reload).await {
+            self.publish_config_reload_diagnostics(
+                to_publish,
+                #[cfg(test)]
+                capture,
+            )
+            .await;
+        }
+    }
+
+    /// Whether these events must be handled before the next message, so that
+    /// their handler waits for the lane instead of leaving them to the
+    /// drainer: a box profile, or a member of an open file's source batch.
+    async fn watched_changes_need_dispatch_order(&self, changes: &[FileEvent]) -> bool {
+        let paths: Vec<_> = changes
+            .iter()
+            .filter_map(|change| change.uri.to_file_path().ok())
+            .collect();
+        let state = self.state.read().await;
+        changes
+            .iter()
+            .any(|change| state.is_box_profile_uri(&change.uri))
+            || state
+                .source_batch_parents_for_events(&paths)
+                .iter()
+                .any(|parent| {
+                    state
+                        .open_document_uri_for_authoritative_uri(parent)
+                        .is_some()
+                })
+    }
+
+    /// Reconcile the aliases of open documents that watched events name.
+    ///
+    /// A watcher notification for the exact spelling the client opened is
+    /// also the filesystem signal that a symlink/case alias topology may have
+    /// changed. Reconcile before the ordinary open-document skip so the skip
+    /// consults the newly committed authority map. Exact document keys are
+    /// unique, hence each event affects at most one open record.
+    async fn reconcile_open_aliases_of(&self, changes: &[FileEvent]) {
+        let open_uris: Vec<Url> = {
+            let state = self.state.read().await;
+            changes
+                .iter()
+                .filter(|change| state.documents.contains_key(&change.uri))
+                .map(|change| change.uri.clone())
+                .collect()
+        };
+        for open_uri in open_uris {
+            self.reconcile_open_alias_topology(&open_uri).await;
+        }
+    }
+
+    /// Box a watched transaction and return before it is polled, so that its
+    /// construction temporaries stay out of the nested poll frames of the
+    /// handler or drainer that awaits it.
+    fn watched_transaction(
+        &self,
+        admission: WatchedTaskAdmission,
+        batch: WatchedResyncBatch,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(run_watched_resync_batch_owned(
+            self.state.clone(),
+            self.client.clone(),
+            self.traversal_truncation.clone(),
+            self.routing_tasks.clone(),
+            admission,
+            batch,
+        ))
+    }
+
+    /// Run one ordinary watched batch and what follows its commit. The caller
+    /// keeps the lane's turn until this returns, which includes publishing:
+    /// diagnostics of one batch then finish before the next batch replaces
+    /// them, so a steady trickle of events cannot cancel them forever.
+    async fn run_detached_watched_work(
+        &self,
+        work: DetachedWatchedWork,
+        admission: WatchedTaskAdmission,
+    ) {
+        self.watched_transaction(
+            admission,
+            WatchedResyncBatch {
+                updates: work.collected.updates,
+                affected: work.collected.affected,
+                deletions: work.collected.deletions,
+                reserved_tickets: Vec::new(),
+                transfer_handles: Vec::new(),
+                completion: WatchedResyncCompletion::Detached {
+                    open_wd_refresh: Some(Box::new(self.clone())),
+                },
+                mode: WatchedResyncBatchMode::Immediate,
+                attempts_remaining: 2,
+                #[cfg(test)]
+                final_handoff_test_capture: work.final_handoff_test_capture,
+            },
+        )
+        .await;
+        self.refresh_open_children_after_parent_change().await;
+        if work.refresh_sysdata_fallback {
+            schedule_current_sysdata_fallback(PackageSeedTaskHandles::from_backend(self)).await;
+        }
+    }
+
+    /// End a watched turn and see to the events that arrived during it.
+    fn finish_watched_turn(&self, turn: crate::watched_lane::WatchedTurn) {
+        self.start_watched_drainer(turn.finish());
+    }
+
+    /// For work that put events back without having the turn.
+    async fn start_watched_drainer_if_due(&self) {
+        let lane = Arc::clone(&self.state.read().await.watched_lane);
+        self.start_watched_drainer(lane.start_draining());
+    }
+
+    fn start_watched_drainer(&self, drainer: Option<crate::watched_lane::WatchedDrainer>) {
+        if let Some(drainer) = drainer
+            && !self
+                .routing_tasks
+                .spawn_root(self.clone().drain_watched_events(drainer))
+        {
+            log::debug!("Shutdown retired buffered watched events");
+        }
+    }
+
+    /// Handle buffered watched events until none are left, one batch per turn.
+    /// Boxed behind a named type because it can start its own successor.
+    fn drain_watched_events(
+        self,
+        mut drainer: crate::watched_lane::WatchedDrainer,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let shutdown = self.routing_tasks.shutdown_token();
+            loop {
+                let turn = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    turn = drainer.lane().turn() => turn,
+                };
+                let Some(changes) = drainer.next() else {
+                    return;
+                };
+                log::trace!("Handling {} buffered watched changes", changes.len());
+                let admission = WatchedTaskAdmission::TrackedParent;
+                if let Some(work) = self.handle_watched_changes(changes, admission).await {
+                    self.run_detached_watched_work(work, admission).await;
+                }
+                drop(turn);
+            }
+        })
     }
 
     /// Apply one configuration reload and return the open URIs to republish,
@@ -23204,6 +23807,12 @@ impl Backend {
         Some(receipt)
     }
 
+    /// Refresh the open source-batch parents of a committed watched batch.
+    ///
+    /// `None` when one of them could not be refreshed, which makes the caller
+    /// give up the diagnostics of the whole batch. A parent that was closed
+    /// meanwhile is no reason for that: the batch's other files are committed,
+    /// and nothing would publish their diagnostics later.
     async fn finish_open_source_batch_post_commit(
         &self,
         parents: Vec<Url>,
@@ -23230,6 +23839,7 @@ impl Backend {
                 OpenTarSourceRefreshOutcome::Committed(refresh_tickets) => {
                     tickets.extend(refresh_tickets);
                 }
+                OpenTarSourceRefreshOutcome::Closed => {}
                 OpenTarSourceRefreshOutcome::Cancelled => committed = false,
             }
         }
@@ -23301,7 +23911,7 @@ impl Backend {
                     self.open_tar_source_refresh_completions.complete_through(
                         uri,
                         generation,
-                        OpenTarSourceRefreshOutcome::Cancelled,
+                        OpenTarSourceRefreshOutcome::Closed,
                     );
                     continue;
                 };
@@ -23551,6 +24161,11 @@ impl Backend {
                 let effects = match outcome {
                     ResyncOutcome::Updated { effects, .. } | ResyncOutcome::Removed { effects } => {
                         Some(effects)
+                    }
+                    ResyncOutcome::Overtaken => {
+                        put_back_watched_file(&self.state, &closed_root).await;
+                        self.start_watched_drainer_if_due().await;
+                        None
                     }
                     _ => None,
                 };
@@ -39264,6 +39879,64 @@ mod project_config_initialize_tests {
         );
     }
 
+    /// The graph build reads each directory once, so it does not see a file
+    /// created after it read the directory. The watcher event for that file
+    /// rejects the build, and the retry finds it. `util.R` is stored as
+    /// `Util.R`, so only a fresh listing gives the edge its real target.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_created_during_the_graph_build_is_found_by_the_retry() {
+        use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("main.R"),
+            "source(\"other.R\")\nsource(\"util.R\")\n",
+        )
+        .unwrap();
+        fs::write(tmp.path().join("other.R"), "o <- 1\n").unwrap();
+        let uri = |name: &str| Url::from_file_path(tmp.path().join(name)).unwrap();
+        let (svc, _socket) = tower_lsp::LspService::new(Backend::new);
+        let backend = svc.inner();
+        let state = backend.state.clone();
+        state.write().await.workspace_folders = vec![Url::from_file_path(tmp.path()).unwrap()];
+        let pause = state
+            .read()
+            .await
+            .workspace_scan_pre_commit_test_pause
+            .arm(Url::parse(WORKSPACE_SCAN_PRE_COMMIT_PAUSE_URI).unwrap());
+        let task_state = state.clone();
+        let scan = tokio::spawn(async move { run_workspace_scan_transaction(&task_state).await });
+        tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait_arrived())
+            .await
+            .expect("the first build reaches its commit");
+
+        fs::write(tmp.path().join("Util.R"), "u <- 1\n").unwrap();
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: uri("Util.R"),
+                    typ: FileChangeType::CREATED,
+                }],
+            })
+            .await;
+        pause.release();
+        tokio::time::timeout(std::time::Duration::from_secs(60), scan)
+            .await
+            .expect("the scan finishes")
+            .unwrap()
+            .expect_committed();
+
+        let state = state.read().await;
+        let targets: Vec<_> = state
+            .cross_file_graph
+            .get_dependencies(&uri("main.R"))
+            .iter()
+            .map(|edge| edge.to.clone())
+            .collect();
+        assert_eq!(targets, [uri("other.R"), uri("Util.R")]);
+        assert!(state.workspace_index.contains(&uri("Util.R")));
+    }
+
     /// Drive one scan intent through `lost_races` CAS rejections: each attempt
     /// is paused at its pre-commit barrier, the scan-input generation is
     /// advanced (as any closed/open commit would), and the attempt released so
@@ -51735,6 +52408,10 @@ mod project_config_initialize_tests {
             })
             .await
         );
+        // A deletion that arrives while the update batch still publishes would
+        // wait in the lane instead of keeping its handler.
+        let lane = Arc::clone(&backend.state.read().await.watched_lane);
+        drop(lane.turn().await);
 
         fs::remove_file(&child_path).unwrap();
         let delete_pause = backend
@@ -51965,6 +52642,835 @@ mod project_config_initialize_tests {
             0,
             "deferred delete-only diagnostics must publish before the handler returns"
         );
+    }
+
+    /// Bursts of watched events around the lane that runs one batch at a time
+    /// (`watched_lane.rs`). The order of events is fixed with the pause before
+    /// a batch's commit, never with sleeps.
+    mod watched_bursts {
+        use super::*;
+        use std::path::Path;
+        use std::time::Duration;
+        use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+
+        const LIMIT: Duration = Duration::from_secs(20);
+
+        fn uri(root: &Path, name: &str) -> Url {
+            Url::from_file_path(root.join(name)).unwrap()
+        }
+
+        fn write(root: &Path, name: &str, text: &str) {
+            fs::write(root.join(name), text).unwrap();
+        }
+
+        /// One notification for `names`, handled to the end of its handler.
+        async fn notify(backend: &Backend, root: &Path, names: &[&str], typ: FileChangeType) {
+            backend
+                .did_change_watched_files(DidChangeWatchedFilesParams {
+                    changes: names
+                        .iter()
+                        .map(|name| FileEvent {
+                            uri: uri(root, name),
+                            typ,
+                        })
+                        .collect(),
+                })
+                .await;
+        }
+
+        async fn changed(backend: &Backend, root: &Path, names: &[&str]) {
+            notify(backend, root, names, FileChangeType::CHANGED).await;
+        }
+
+        /// Arm the pause that the next batch attempt reaches before its commit.
+        async fn pause_next_commit(
+            backend: &Backend,
+        ) -> crate::cross_file::revalidation::PauseHandle {
+            backend
+                .state
+                .read()
+                .await
+                .watched_package_pre_commit_test_pause
+                .arm(Url::parse(WATCHED_PACKAGE_PRE_COMMIT_PAUSE_URI).unwrap())
+        }
+
+        async fn arrived(pause: &crate::cross_file::revalidation::PauseHandle) {
+            tokio::time::timeout(LIMIT, pause.wait_arrived())
+                .await
+                .expect("a batch reaches its commit");
+        }
+
+        /// Wait until no watched batch runs, is due, or waits for its retry.
+        async fn settle(backend: &Backend) {
+            let lane = Arc::clone(&backend.state.read().await.watched_lane);
+            tokio::time::timeout(LIMIT, async {
+                loop {
+                    drop(lane.turn().await);
+                    if lane.is_idle()
+                        && !backend
+                            .state
+                            .read()
+                            .await
+                            .watched_package_retry
+                            .has_pending()
+                    {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("watched work settles");
+        }
+
+        async fn indexed(backend: &Backend, root: &Path, name: &str) -> Option<String> {
+            backend
+                .state
+                .read()
+                .await
+                .workspace_index
+                .get(&uri(root, name))
+                .map(|entry| entry.contents.to_string())
+        }
+
+        async fn attempts(backend: &Backend) -> usize {
+            backend
+                .state
+                .read()
+                .await
+                .watched_batch_test_commit_attempts
+        }
+
+        /// A script project with one unrelated open file.
+        async fn project(names: &[&str]) -> (tower_lsp::LspService<Backend>, TempDir) {
+            let tmp = TempDir::new().unwrap();
+            for name in names {
+                write(tmp.path(), name, "old <- 1\n");
+            }
+            write(tmp.path(), "open.R", "x <- 1\n");
+            let (svc, _) = open_in_quiescent_workspace(&tmp, "open.R", "r", "x <- 1\n").await;
+            (svc, tmp)
+        }
+
+        type Published = Arc<std::sync::Mutex<HashMap<Url, Vec<String>>>>;
+
+        /// A scanned script project whose client keeps the messages of the
+        /// last diagnostics that were published for each file.
+        async fn recorded(root: &Path) -> (tower_lsp::LspService<Backend>, Published) {
+            use futures_util::StreamExt;
+            use tower::{Service, ServiceExt};
+
+            let (mut svc, mut socket) = tower_lsp::LspService::new(Backend::new);
+            let published = Published::default();
+            let client = published.clone();
+            tokio::spawn(async move {
+                while let Some(message) = socket.next().await {
+                    if message.method() == "textDocument/publishDiagnostics" {
+                        let params: tower_lsp::lsp_types::PublishDiagnosticsParams =
+                            serde_json::from_value(message.params().unwrap().clone()).unwrap();
+                        let found = params.diagnostics.into_iter().map(|d| d.message).collect();
+                        client.lock().unwrap().insert(params.uri, found);
+                    }
+                }
+            });
+            let params = InitializeParams {
+                workspace_folders: Some(vec![WorkspaceFolder {
+                    uri: Url::from_file_path(root).unwrap(),
+                    name: "w".to_string(),
+                }]),
+                initialization_options: Some(serde_json::json!({
+                    "crossFile": { "revalidationDebounceMs": 0 },
+                    "packages": { "enabled": false },
+                })),
+                ..Default::default()
+            };
+            let initialize = tower_lsp::jsonrpc::Request::build("initialize")
+                .id(1)
+                .params(serde_json::to_value(params).unwrap())
+                .finish();
+            svc.ready().await.unwrap().call(initialize).await.unwrap();
+            run_workspace_scan_transaction(&svc.inner().state)
+                .await
+                .expect_committed();
+            (svc, published)
+        }
+
+        async fn eventually_published(published: &Published, uri: &Url, expected: &[&str]) {
+            let last = || published.lock().unwrap().get(uri).cloned();
+            let start = std::time::Instant::now();
+            while last().is_none_or(|found| found != expected) {
+                assert!(
+                    start.elapsed() < LIMIT,
+                    "{uri}: {:?}, not {expected:?}",
+                    last()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// A buffered batch refreshes the source-batch parents that are open by
+        /// the time it runs. Closing such a parent during its refresh must not
+        /// cost the other open files their diagnostics: neither the ones the
+        /// batch changed, nor the ones that waited for it to finish.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn closing_a_source_batch_parent_keeps_the_diagnostics_of_other_files() {
+            for close in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                let root = root.as_path();
+                fs::create_dir(root.join("R")).unwrap();
+                let parent = "targets::tar_source(\"R\")\n";
+                let main = "source(\"util.R\")\nprint(u_new)\n";
+                for (name, text) in [
+                    ("R/m.R", "m_old <- 1\n"),
+                    ("a.R", "a <- 1\n"),
+                    ("util.R", "u_old <- 1\n"),
+                    ("_targets.R", parent),
+                    ("main.R", main),
+                    ("typed.R", "x <- 1\n"),
+                ] {
+                    write(root, name, text);
+                }
+                let (svc, published) = recorded(root).await;
+                let backend = svc.inner();
+                let [main_uri, typed, parent_uri] =
+                    ["main.R", "typed.R", "_targets.R"].map(|name| uri(root, name));
+                open_doc(backend, &main_uri, "r", 1, main).await;
+                open_doc(backend, &typed, "r", 1, "x <- 1\n").await;
+                eventually_published(&published, &main_uri, &["u_new is not defined"]).await;
+                eventually_published(&published, &typed, &[]).await;
+
+                let pause = pause_next_commit(backend).await;
+                write(root, "a.R", "a <- 2\n");
+                changed(backend, root, &["a.R"]).await;
+                arrived(&pause).await;
+                // Buffered, since the parent isn't open yet.
+                write(root, "R/m.R", "m_new <- 1\n");
+                write(root, "util.R", "u_new <- 1\n");
+                changed(backend, root, &["R/m.R", "util.R"]).await;
+                open_doc(backend, &parent_uri, "r", 1, parent).await;
+                let refresh = backend
+                    .state
+                    .read()
+                    .await
+                    .open_tar_source_refresh_pre_commit_test_pause
+                    .arm(parent_uri.clone());
+                pause.release();
+                tokio::time::timeout(LIMIT, refresh.wait_arrived())
+                    .await
+                    .expect("the batch refreshes the parent");
+                change_doc(backend, &typed, 2, "print(zz_typed)\n").await;
+                if close {
+                    close_doc(backend, &parent_uri).await;
+                }
+                refresh.release();
+                settle(backend).await;
+                eventually_published(&published, &main_uri, &[]).await;
+                eventually_published(&published, &typed, &["zz_typed is not defined"]).await;
+            }
+        }
+
+        /// The notifications that arrive while a batch runs are one more
+        /// batch, however many there are.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_burst_costs_the_batch_in_flight_plus_one() {
+            let names: Vec<String> = (0..20).map(|i| format!("f{i}.R")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let (svc, tmp) = project(&names).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            let before = attempts(backend).await;
+
+            let pause = pause_next_commit(backend).await;
+            for (i, name) in names.iter().enumerate() {
+                write(root, name, "new <- 2\n");
+                changed(backend, root, &[name]).await;
+                if i == 0 {
+                    arrived(&pause).await;
+                }
+            }
+            pause.release();
+            settle(backend).await;
+
+            assert_eq!(attempts(backend).await - before, 2);
+            for name in names {
+                assert_eq!(indexed(backend, root, name).await.unwrap(), "new <- 2\n");
+            }
+        }
+
+        /// A second event for one file must not lose the update of the file
+        /// that changed with it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_newer_event_keeps_the_rest_of_the_batch() {
+            let (svc, tmp) = project(&["a.R", "b.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            let pause = pause_next_commit(backend).await;
+            write(root, "a.R", "a <- 2\n");
+            write(root, "b.R", "b <- 2\n");
+            changed(backend, root, &["a.R", "b.R"]).await;
+            arrived(&pause).await;
+            write(root, "a.R", "a <- 3\n");
+            changed(backend, root, &["a.R"]).await;
+            pause.release();
+            settle(backend).await;
+            assert_eq!(indexed(backend, root, "a.R").await.unwrap(), "a <- 3\n");
+            assert_eq!(indexed(backend, root, "b.R").await.unwrap(), "b <- 2\n");
+        }
+
+        /// Opening a file while its batch runs leaves the buffer in charge of
+        /// it, and closing it again hands it to the close. Either way the
+        /// other files of the batch still update.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_file_opened_mid_batch_does_not_hold_back_the_others() {
+            for close in [false, true] {
+                let (svc, tmp) = project(&["a.R", "b.R"]).await;
+                let (backend, root) = (svc.inner(), tmp.path());
+                let pause = pause_next_commit(backend).await;
+                write(root, "a.R", "source(\"b.R\")\n");
+                write(root, "b.R", "b <- 2\n");
+                changed(backend, root, &["a.R", "b.R"]).await;
+                arrived(&pause).await;
+                open_doc(backend, &uri(root, "a.R"), "r", 1, "buffer <- 1\n").await;
+                if close {
+                    close_doc(backend, &uri(root, "a.R")).await;
+                }
+                pause.release();
+                settle(backend).await;
+                assert_eq!(
+                    indexed(backend, root, "b.R").await.unwrap(),
+                    "b <- 2\n",
+                    "closed again: {close}"
+                );
+                let sources_b = |state: &WorldState| {
+                    state
+                        .cross_file_graph
+                        .get_dependencies(&uri(root, "a.R"))
+                        .iter()
+                        .any(|edge| edge.to == uri(root, "b.R"))
+                };
+                assert!(
+                    wait_for_state(backend, 10_000, |state| sources_b(state) == close).await,
+                    "the graph follows the buffer while it is open and the disk after"
+                );
+            }
+        }
+
+        /// A close reads its file from disk, which can have changed while the
+        /// buffer was open. When a batch commits first, that read is refused,
+        /// and no event will ask for another one.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_close_that_a_batch_overtakes_still_reads_the_disk() {
+            let (svc, tmp) = project(&["a.R", "b.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            changed(backend, root, &["a.R"]).await;
+            settle(backend).await;
+            open_doc(backend, &uri(root, "a.R"), "r", 1, "unsaved <- 1\n").await;
+            write(root, "a.R", "source(\"b.R\")\n");
+            changed(backend, root, &["a.R"]).await;
+            settle(backend).await;
+            let resync = backend
+                .state
+                .read()
+                .await
+                .close_resync_pre_commit_test_pause
+                .arm(uri(root, "a.R"));
+            close_doc(backend, &uri(root, "a.R")).await;
+            tokio::time::timeout(LIMIT, resync.wait_arrived())
+                .await
+                .expect("the close reads the file again");
+            write(root, "b.R", "source(\"open.R\")\n");
+            changed(backend, root, &["b.R"]).await;
+            settle(backend).await;
+            resync.release();
+            assert!(
+                wait_for_state(backend, 10_000, |state| {
+                    state
+                        .cross_file_graph
+                        .get_dependencies(&uri(root, "a.R"))
+                        .iter()
+                        .any(|edge| edge.to == uri(root, "b.R"))
+                })
+                .await
+            );
+        }
+
+        /// Files can change more than once before their batch starts.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_last_event_of_a_burst_decides() {
+            let (svc, tmp) = project(&["first.R", "gone.R", "back.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            changed(backend, root, &["gone.R", "back.R"]).await;
+            settle(backend).await;
+            assert!(indexed(backend, root, "gone.R").await.is_some());
+
+            let pause = pause_next_commit(backend).await;
+            changed(backend, root, &["first.R"]).await;
+            arrived(&pause).await;
+            write(root, "gone.R", "gone <- 2\n");
+            changed(backend, root, &["gone.R"]).await;
+            fs::remove_file(root.join("gone.R")).unwrap();
+            notify(backend, root, &["gone.R"], FileChangeType::DELETED).await;
+            fs::remove_file(root.join("back.R")).unwrap();
+            notify(backend, root, &["back.R"], FileChangeType::DELETED).await;
+            write(root, "back.R", "back <- 2\n");
+            notify(backend, root, &["back.R"], FileChangeType::CREATED).await;
+            pause.release();
+            settle(backend).await;
+            assert_eq!(indexed(backend, root, "gone.R").await, None);
+            assert_eq!(
+                indexed(backend, root, "back.R").await.unwrap(),
+                "back <- 2\n"
+            );
+        }
+
+        /// The package root, which only a full startup sets.
+        async fn with_package_root(backend: &Backend, root: &Path) {
+            let mut state = backend.state.write().await;
+            state.package_inputs.workspace_root = Some(root.to_path_buf());
+            state.package_inputs.model_rprofile = true;
+        }
+
+        /// Let the attempt that waits at `pause` go on, and stop the next one.
+        async fn next_attempt(
+            backend: &Backend,
+            pause: crate::cross_file::revalidation::PauseHandle,
+        ) -> crate::cross_file::revalidation::PauseHandle {
+            backend
+                .state
+                .read()
+                .await
+                .watched_package_pre_commit_test_pause
+                .rearm_before_release(
+                    Url::parse(WATCHED_PACKAGE_PRE_COMMIT_PAUSE_URI).unwrap(),
+                    pause,
+                )
+        }
+
+        /// A file that changes during every attempt must not keep its batch
+        /// from committing. In a package any `R/` file can do that, because
+        /// the package state is derived from all of them.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_steady_trickle_cannot_starve_a_batch() {
+            for (package, first_batch) in [
+                (false, vec!["R/keep.R", "R/busy.R"]),
+                (true, vec!["R/keep.R"]),
+            ] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path();
+                fs::create_dir(root.join("R")).unwrap();
+                write(root, "R/busy.R", "busy <- 0\n");
+                write(root, "R/keep.R", "keep <- 1\n");
+                write(root, "open.R", "x <- 1\n");
+                let (svc, _) = if package {
+                    write(root, "DESCRIPTION", "Package: trickle\n");
+                    open_in_synthetic_package_workspace(&tmp, "open.R", "r", "x <- 1\n").await
+                } else {
+                    open_in_quiescent_workspace(&tmp, "open.R", "r", "x <- 1\n").await
+                };
+                let backend = svc.inner();
+                if package {
+                    with_package_root(backend, root).await;
+                }
+                let before = attempts(backend).await;
+
+                let mut pause = pause_next_commit(backend).await;
+                changed(backend, root, &first_batch).await;
+                for round in 1..=3 {
+                    arrived(&pause).await;
+                    assert_eq!(attempts(backend).await - before, round);
+                    assert_eq!(indexed(backend, root, "R/keep.R").await, None);
+                    write(root, "R/busy.R", &format!("busy <- {round}\n"));
+                    changed(backend, root, &["R/busy.R"]).await;
+                    pause = next_attempt(backend, pause).await;
+                }
+                // The fourth attempt is the next batch's first.
+                arrived(&pause).await;
+                assert_eq!(
+                    indexed(backend, root, "R/keep.R").await.as_deref(),
+                    Some("keep <- 1\n"),
+                    "the third attempt commits; package: {package}"
+                );
+                pause.release();
+                settle(backend).await;
+                assert_eq!(
+                    indexed(backend, root, "R/busy.R").await.as_deref(),
+                    Some("busy <- 3\n"),
+                    "package: {package}"
+                );
+            }
+        }
+
+        /// Package files that change during a batch reach the package state,
+        /// and configuration does not wait for the batch.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn package_and_config_files_change_mid_burst() {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            fs::create_dir(root.join("R")).unwrap();
+            write(root, "R/a.R", "a <- 1\n");
+            write(root, "DESCRIPTION", "Package: oldpkg\n");
+            write(root, "NAMESPACE", "");
+            write(root, "open.R", "x <- 1\n");
+            let (svc, _) =
+                open_in_synthetic_package_workspace(&tmp, "open.R", "r", "x <- 1\n").await;
+            let backend = svc.inner();
+            with_package_root(backend, root).await;
+
+            let pause = pause_next_commit(backend).await;
+            write(root, "R/a.R", "a <- 2\n");
+            changed(backend, root, &["R/a.R"]).await;
+            arrived(&pause).await;
+            write(root, "DESCRIPTION", "Package: newpkg\n");
+            changed(backend, root, &["DESCRIPTION"]).await;
+            write(root, "NAMESPACE", "export(a)\n");
+            changed(backend, root, &["NAMESPACE"]).await;
+            write(root, "raven.toml", "[crossFile]\nmaxChainDepth = 7\n");
+            notify(backend, root, &["raven.toml"], FileChangeType::CREATED).await;
+            assert_eq!(
+                backend.state.read().await.cross_file_config.max_chain_depth,
+                7,
+                "the reload is done when its handler returns"
+            );
+            // A box profile is handled in message order: its handler waits.
+            write(root, ".Rprofile", "from_profile <- 1\n");
+            let profile = {
+                let (backend, root) = (backend.clone(), root.to_path_buf());
+                tokio::spawn(async move {
+                    notify(&backend, &root, &[".Rprofile"], FileChangeType::CREATED).await;
+                })
+            };
+            pause.release();
+            tokio::time::timeout(LIMIT, profile).await.unwrap().unwrap();
+            assert!(
+                backend
+                    .state
+                    .read()
+                    .await
+                    .package_state
+                    .scope_contribution()
+                    .rprofile_symbols
+                    .contains("from_profile")
+            );
+            settle(backend).await;
+
+            let state = backend.state.read().await;
+            assert_eq!(state.package_state.workspace().unwrap().name, "newpkg");
+            assert!(
+                state
+                    .package_inputs
+                    .namespace
+                    .as_ref()
+                    .is_some_and(|namespace| namespace.text.contains("export(a)"))
+            );
+            drop(state);
+            assert_eq!(indexed(backend, root, "R/a.R").await.unwrap(), "a <- 2\n");
+        }
+
+        /// A new member of an open `tar_source()` parent is still handled
+        /// before the next message, and takes nothing from the batch it finds.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_source_batch_member_waits_for_the_batch_in_flight() {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            fs::create_dir(root.join("R")).unwrap();
+            write(root, "R/old.R", "old <- 1\n");
+            write(root, "a.R", "a <- 1\n");
+            write(root, "b.R", "b <- 1\n");
+            let parent = "targets::tar_source(\"R\")\n";
+            write(root, "_targets.R", parent);
+            let (svc, parent_uri) =
+                open_in_quiescent_workspace(&tmp, "_targets.R", "r", parent).await;
+            let backend = svc.inner();
+            let has_member = |state: &WorldState| {
+                state
+                    .documents
+                    .get_record(&parent_uri)
+                    .unwrap()
+                    .metadata()
+                    .sources
+                    .iter()
+                    .any(|source| source.resolved_uri.as_ref() == Some(&uri(root, "R/new.R")))
+            };
+
+            let pause = pause_next_commit(backend).await;
+            write(root, "a.R", "a <- 2\n");
+            changed(backend, root, &["a.R"]).await;
+            arrived(&pause).await;
+            write(root, "b.R", "b <- 2\n");
+            changed(backend, root, &["b.R"]).await;
+            write(root, "R/new.R", "new <- 1\n");
+            let member =
+                spawn_watched_file_change(backend, uri(root, "R/new.R"), FileChangeType::CREATED);
+            assert!(!has_member(&*backend.state.read().await));
+            pause.release();
+            tokio::time::timeout(LIMIT, member).await.unwrap().unwrap();
+            assert!(
+                has_member(&*backend.state.read().await),
+                "the parent is refreshed when the handler returns"
+            );
+            settle(backend).await;
+            assert_eq!(indexed(backend, root, "a.R").await.unwrap(), "a <- 2\n");
+            assert_eq!(indexed(backend, root, "b.R").await.unwrap(), "b <- 2\n");
+        }
+
+        /// A batch that runs out of attempts retries later. Batches that run
+        /// before that must not lose its files, nor it theirs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_delayed_retry_takes_its_turn() {
+            let (svc, tmp) = project(&["a.R", "b.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            backend
+                .state
+                .write()
+                .await
+                .watched_batch_test_reject_remaining = 3;
+            write(root, "a.R", "a <- 2\n");
+            changed(backend, root, &["a.R"]).await;
+            write(root, "b.R", "b <- 2\n");
+            changed(backend, root, &["b.R"]).await;
+            settle(backend).await;
+            assert_eq!(indexed(backend, root, "a.R").await.unwrap(), "a <- 2\n");
+            assert_eq!(indexed(backend, root, "b.R").await.unwrap(), "b <- 2\n");
+        }
+
+        /// Shutdown during a burst waits for the batch in flight and drops
+        /// what is buffered.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_drops_buffered_events() {
+            let (svc, tmp) = project(&["a.R", "b.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            let before = attempts(backend).await;
+            let pause = pause_next_commit(backend).await;
+            changed(backend, root, &["a.R"]).await;
+            arrived(&pause).await;
+            changed(backend, root, &["b.R"]).await;
+            let shutdown = {
+                let backend = backend.clone();
+                tokio::spawn(async move { backend.shutdown().await })
+            };
+            tokio::time::timeout(
+                LIMIT,
+                backend.routing_tasks.shutdown_token().cancelled_owned(),
+            )
+            .await
+            .expect("shutdown begins");
+            pause.release();
+            tokio::time::timeout(LIMIT, shutdown)
+                .await
+                .expect("shutdown ends")
+                .unwrap()
+                .unwrap();
+            assert_eq!(attempts(backend).await - before, 1);
+            assert_eq!(indexed(backend, root, "b.R").await, None);
+        }
+
+        /// A small deterministic generator, so that a failing seed repeats.
+        struct Random(u64);
+
+        impl Random {
+            fn below(&mut self, limit: u64) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (self.0 >> 33) % limit
+            }
+        }
+
+        const SCRIPTS: u64 = 12;
+
+        fn script(i: u64) -> String {
+            format!("s{i:02}.R")
+        }
+
+        /// Whether a script may be deleted. No other script refers to these:
+        /// deleting a file drops the edges closed files have to it, and creating
+        /// it again restores none, after one quiet event as after a burst.
+        fn deletable(i: u64) -> bool {
+            i.is_multiple_of(3)
+        }
+
+        /// Script `i` with random `source()` calls and a random backward
+        /// directive. None sets `# raven: cd`, and the directives give their
+        /// line. A closed child reads its parent's directory and call site only
+        /// when it changes itself, again after one quiet event as after a burst.
+        fn random_script(i: u64, revision: u64, random: &mut Random) -> String {
+            let mut lines = Vec::new();
+            let parent = random.below(i.max(1));
+            if i > 0 && !deletable(parent) && random.below(2) == 0 {
+                lines.push(format!("# raven: sourced-by {} line=1", script(parent)));
+            }
+            for _ in 0..random.below(3) {
+                let child = i + 1 + random.below(SCRIPTS - i);
+                if child < SCRIPTS && !deletable(child) {
+                    lines.push(format!("source(\"{}\")", script(child)));
+                }
+            }
+            lines.push(format!("v{i}_{revision} <- {i}"));
+            let used = random.below(SCRIPTS);
+            lines.push(format!("print(v{used}_{})", random.below(2)));
+            lines.join("\n") + "\n"
+        }
+
+        async fn scanned_project(root: &Path, open: &[String]) -> tower_lsp::LspService<Backend> {
+            let svc = service_in_workspace_with_options_at(
+                root,
+                Some(serde_json::json!({
+                    "crossFile": { "indexWorkspace": true, "revalidationDebounceMs": 0 },
+                    "packages": { "enabled": false }
+                })),
+            )
+            .await;
+            let backend = svc.inner();
+            run_workspace_scan_transaction(&backend.state)
+                .await
+                .expect_committed();
+            for name in open {
+                let text = fs::read_to_string(root.join(name)).unwrap();
+                open_doc(backend, &uri(root, name), "r", 1, &text).await;
+            }
+            svc
+        }
+
+        /// What the server knows about each script: the text and interface it
+        /// indexed, the edges it drew, and the diagnostics of open files.
+        async fn knowledge(backend: &Backend, root: &Path, open: &[String]) -> Vec<String> {
+            let state = backend.state.read().await;
+            let mut known = Vec::new();
+            for i in 0..SCRIPTS {
+                let uri = uri(root, &script(i));
+                let text = state
+                    .workspace_index
+                    .get(&uri)
+                    .map(|entry| entry.contents.to_string());
+                let interface = state
+                    .workspace_index
+                    .get_artifacts(&uri)
+                    .map(|artifacts| artifacts.interface_hash);
+                let mut edges: Vec<_> = state
+                    .cross_file_graph
+                    .get_dependencies(&uri)
+                    .iter()
+                    .map(|edge| {
+                        format!(
+                            "{} {:?} {:?} {}",
+                            edge.to, edge.call_site_line, edge.call_site_column, edge.is_directive
+                        )
+                    })
+                    .collect();
+                edges.sort();
+                known.push(format!("{} {text:?} {interface:?} {edges:?}", script(i)));
+            }
+            for name in open {
+                let mut found: Vec<_> = snapshot_diagnostics(&state, &uri(root, name))
+                    .into_iter()
+                    .map(|diagnostic| format!("{:?} {}", diagnostic.range, diagnostic.message))
+                    .collect();
+                found.sort();
+                known.push(format!("{name} {found:?}"));
+            }
+            known
+        }
+
+        /// After a random burst the server knows what a server started on the
+        /// same files knows. Some notifications arrive at rest, others while a
+        /// batch is stopped before its commit, some of those with a file that
+        /// is opened and closed again meanwhile.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_random_burst_ends_where_a_fresh_server_starts() {
+            for seed in 0..12 {
+                let mut random = Random(seed * 7919 + 1);
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                let root = root.as_path();
+                for i in 0..SCRIPTS {
+                    write(root, &script(i), &random_script(i, 0, &mut random));
+                }
+                let open = vec![script(2), script(7), script(11)];
+                let svc = scanned_project(root, &open).await;
+                let backend = svc.inner();
+
+                for _ in 0..6 {
+                    let pause = pause_next_commit(backend).await;
+                    let mut paused = false;
+                    for _ in 0..1 + random.below(6) {
+                        let mut changes = Vec::new();
+                        for _ in 0..1 + random.below(3) {
+                            let i = random.below(SCRIPTS);
+                            let name = script(i);
+                            if open.contains(&name) {
+                                continue;
+                            }
+                            let path = root.join(&name);
+                            // A deletion alone is handled before its handler
+                            // returns, so it cannot start the batch that waits.
+                            let typ = if paused
+                                && deletable(i)
+                                && path.exists()
+                                && random.below(3) == 0
+                            {
+                                fs::remove_file(&path).unwrap();
+                                FileChangeType::DELETED
+                            } else {
+                                write(root, &name, &random_script(i, 1, &mut random));
+                                FileChangeType::CHANGED
+                            };
+                            changes.push(FileEvent {
+                                uri: uri(root, &name),
+                                typ,
+                            });
+                        }
+                        if changes.is_empty() {
+                            continue;
+                        }
+                        let touched = file_name(&changes[0].uri);
+                        backend
+                            .did_change_watched_files(DidChangeWatchedFilesParams { changes })
+                            .await;
+                        if !paused {
+                            arrived(&pause).await;
+                            paused = true;
+                        }
+                        if random.below(4) == 0 {
+                            open_doc(backend, &uri(root, &touched), "r", 1, "unsaved <- 1\n").await;
+                            close_doc(backend, &uri(root, &touched)).await;
+                        }
+                    }
+                    pause.release();
+                    if random.below(2) == 0 {
+                        settle(backend).await;
+                    }
+                }
+                settle(backend).await;
+
+                let fresh = scanned_project(root, &open).await;
+                let expected = knowledge(fresh.inner(), root, &open).await;
+                // A closed file's own resync ends outside the lane.
+                let deadline = tokio::time::Instant::now() + LIMIT;
+                loop {
+                    let known = knowledge(backend, root, &open).await;
+                    if known == expected {
+                        break;
+                    }
+                    if tokio::time::Instant::now() > deadline {
+                        let differences: Vec<_> = known
+                            .iter()
+                            .zip(&expected)
+                            .filter(|(known, expected)| known != expected)
+                            .collect();
+                        panic!("seed {seed}: (burst, fresh) {differences:#?}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+
+        fn file_name(uri: &Url) -> String {
+            uri.path_segments()
+                .unwrap()
+                .next_back()
+                .unwrap()
+                .to_string()
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -60476,8 +61982,14 @@ infixContinuationStyle = "aligned"
             let mut state = backend.state.write().await;
             bump_watched_file_resync_generation(&mut state, &old_uri);
         }
+        // Queue for the lane, so that the events this batch puts back wait
+        // until the assertions about the batch itself are done.
+        let lane = Arc::clone(&backend.state.read().await.watched_lane);
+        let mut next_turn = Box::pin(lane.turn());
+        assert!(futures_util::poll!(&mut next_turn).is_pending());
         fallback_pause.release();
         handler.await.unwrap();
+        let turn = next_turn.await;
         diagnostic_pause.release();
         foreign_diagnostic.await.unwrap();
 
@@ -60513,6 +62025,24 @@ infixContinuationStyle = "aligned"
                 .force_republish_count_for_test(&parent_uri),
             markers_before,
             "a worker captured before the cancelled transition must not consume its marker against partial state"
+        );
+        drop(state);
+
+        // The batch put back the event of the file it still owned.
+        drop(turn);
+        assert!(
+            wait_for_state(backend, 10_000, |state| {
+                state
+                    .documents
+                    .get_record(&parent_uri)
+                    .unwrap()
+                    .metadata()
+                    .sources
+                    .iter()
+                    .any(|source| source.resolved_uri.as_ref() == Some(&new_uri))
+            })
+            .await,
+            "the next batch refreshes the parent"
         );
     }
 
@@ -65797,6 +67327,156 @@ infixContinuationStyle = "aligned"
         );
     }
 
+    /// A batch reads back only its own files, so re-deriving one changed file
+    /// must not build other files' edges or recompute their artifacts.
+    #[test]
+    fn watched_overlay_does_no_per_file_work_for_unchanged_files() {
+        let mut state = WorldState::new();
+        let root = Url::parse("file:///workspace/").unwrap();
+        state.workspace_folders = vec![root.clone()];
+        let record = |uri: &Url, text: &str| {
+            let (mut entry, snapshot, content) = analyzed_test_record(text);
+            let tree = crate::parser_pool::parse_r(text).unwrap();
+            entry.artifacts = Arc::new(crate::cross_file::scope::compute_artifacts_with_metadata(
+                uri,
+                &tree,
+                text,
+                Some(entry.metadata.as_ref()),
+            ));
+            entry.tree = Some(tree);
+            (entry, snapshot, content)
+        };
+        for i in 0..20 {
+            let uri = root.join(&format!("s{i}.R")).unwrap();
+            let (entry, _, _) = record(&uri, &format!("source(\"s{}.R\")\nv{i} <- 1\n", i + 1));
+            state.workspace_index.insert(uri, entry);
+        }
+        let changed = root.join("s3.R").unwrap();
+        let text = "source(\"s4.R\")\nnew_v3 <- 1\n";
+        let (entry, snapshot, content) = record(&changed, text);
+        let metadata = entry.metadata.clone();
+        let mut mutations = vec![crate::state::PreparedClosedMutation::Upsert(Box::new(
+            crate::state::PreparedClosedAnalysis::new(
+                state.capture_closed_removal_analysis_basis(&changed),
+                changed.clone(),
+                entry,
+                snapshot,
+                content,
+                metadata,
+                Some(root),
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ))];
+
+        let plans = || crate::cross_file::dependency::plan::EDGE_PLAN_COUNT.with(|c| c.get());
+        let artifacts = || crate::cross_file::scope::ARTIFACT_COMPUTE_COUNT.with(|c| c.get());
+        let (plans_before, artifacts_before) = (plans(), artifacts());
+        let overlay = snapshot_watched_closed_batch_overlay(&state, &mutations).unwrap();
+        rederive_watched_closed_batch_overlay(overlay, &mut mutations);
+        assert_eq!(plans() - plans_before, 0, "no graph is read back");
+        assert_eq!(
+            artifacts() - artifacts_before,
+            0,
+            "nothing changed metadata"
+        );
+
+        state
+            .try_commit_analysis(watched_closed_commit(mutations))
+            .expect("the re-derived file commits");
+        let committed = state.workspace_index.get_artifacts(&changed).unwrap();
+        assert!(
+            committed
+                .exported_interface
+                .keys()
+                .any(|name| &**name == "new_v3")
+        );
+        assert_eq!(state.cross_file_graph.get_dependencies(&changed).len(), 1);
+    }
+
+    /// A record carries the text of the batch's files only where a backward
+    /// directive names one. Every other pairing would make a large batch's
+    /// memory quadratic.
+    #[test]
+    fn watched_overlay_copies_only_the_parents_a_directive_names() {
+        let mut state = WorldState::new();
+        let root = Url::parse("file:///workspace/").unwrap();
+        state.workspace_folders = vec![root.clone()];
+        let uri = |name: &str| root.join(name).unwrap();
+        for name in ["parent.R", "gone.R"] {
+            let (entry, _, _) = analyzed_test_record("old <- 1\n");
+            state.workspace_index.insert(uri(name), entry);
+        }
+        let child_text = "# raven: sourced-by parent.R\n# raven: sourced-by gone.R\nchild <- 1\n";
+        let mut mutations = vec![
+            observed_test_upsert(
+                &state,
+                &uri("child.R"),
+                child_text,
+                vec![uri("parent.R"), uri("gone.R")],
+            ),
+            observed_test_upsert(
+                &state,
+                &uri("parent.R"),
+                "one <- 1\nsource(\"child.R\")\n",
+                Vec::new(),
+            ),
+            crate::state::PreparedClosedMutation::Remove {
+                basis: Box::new(state.capture_closed_removal_analysis_basis(&uri("gone.R"))),
+                uri: uri("gone.R"),
+            },
+        ];
+        for i in 0..5 {
+            mutations.push(observed_test_upsert(
+                &state,
+                &uri(&format!("other{i}.R")),
+                "other <- 1\n",
+                Vec::new(),
+            ));
+        }
+        // What the child's own resync read before the batch was assembled.
+        let crate::state::PreparedClosedMutation::Upsert(child) = &mut mutations[0] else {
+            unreachable!()
+        };
+        child.parent_content = HashMap::from([
+            (uri("parent.R"), "old <- 1\n".to_string()),
+            (uri("gone.R"), "old <- 1\n".to_string()),
+        ]);
+
+        let overlay = snapshot_watched_closed_batch_overlay(&state, &mutations).unwrap();
+        rederive_watched_closed_batch_overlay(overlay, &mut mutations);
+        for mutation in &mutations {
+            let crate::state::PreparedClosedMutation::Upsert(prepared) = mutation else {
+                continue;
+            };
+            let expected = if prepared.uri == uri("child.R") {
+                HashMap::from([(
+                    uri("parent.R"),
+                    "one <- 1\nsource(\"child.R\")\n".to_string(),
+                )])
+            } else {
+                HashMap::new()
+            };
+            assert_eq!(prepared.parent_content, expected, "{}", prepared.uri);
+        }
+
+        state
+            .try_commit_analysis(watched_closed_commit(mutations))
+            .expect("the batch commits");
+        let call_line = state
+            .cross_file_graph
+            .get_dependencies(&uri("parent.R"))
+            .iter()
+            .find(|edge| edge.to == uri("child.R"))
+            .and_then(|edge| edge.call_site_line);
+        assert_eq!(
+            call_line,
+            Some(1),
+            "the call site comes from the parent's new text"
+        );
+    }
+
     #[test]
     fn watched_overlay_preserves_raw_only_old_wd_child_invalidation() {
         let mut state = WorldState::new();
@@ -65865,6 +67545,54 @@ infixContinuationStyle = "aligned"
             vec![&child],
             "WatchedBatch reports collect-only fanout to the outer finalizer"
         );
+    }
+
+    /// Committing a batch of changed files (a branch switch) reads a directory
+    /// they share a fixed number of times, not once per file. The commit runs
+    /// under the `WorldState` write lock.
+    #[test]
+    fn a_watched_batch_reads_a_shared_directory_a_fixed_number_of_times() {
+        use crate::cross_file::path_resolve::dir_reads_for_test;
+
+        let reads = |files: usize| {
+            let tmp = TempDir::new().unwrap();
+            let uri = |i: usize| Url::from_file_path(tmp.path().join(format!("s{i}.R"))).unwrap();
+            let text = |i: usize| format!("source(\"s{}.R\")\n", (i + 1) % files);
+            for i in 0..files {
+                fs::write(tmp.path().join(format!("s{i}.R")), text(i)).unwrap();
+            }
+            let mut state = WorldState::new();
+            state.workspace_folders = vec![Url::from_directory_path(tmp.path()).unwrap()];
+            // With a pattern set, every path is also resolved to test it.
+            state.workspace_exclusions = crate::config_file::compile_workspace_exclusions(
+                &serde_json::json!({ "workspace": { "exclude": ["archive/**"] } }),
+                [tmp.path().to_path_buf()],
+            );
+            assert!(!state.workspace_exclusions.is_empty());
+            let mut mutations: Vec<_> = (0..files)
+                .map(|i| observed_test_upsert(&state, &uri(i), &text(i), Vec::new()))
+                .collect();
+            let start = dir_reads_for_test();
+            let overlay = snapshot_watched_closed_batch_overlay(&state, &mutations).unwrap();
+            rederive_watched_closed_batch_overlay(overlay, &mut mutations);
+            let rederived = dir_reads_for_test();
+            state
+                .try_commit_analysis(watched_closed_commit(mutations))
+                .expect("nothing changed since the basis");
+            let committed = dir_reads_for_test();
+            for i in 0..files {
+                assert_eq!(
+                    state.cross_file_graph.get_dependencies(&uri(i))[0].to,
+                    uri((i + 1) % files)
+                );
+            }
+            [rederived - start, committed - rederived]
+        };
+        // At most one for the derivation and one for the exclusion test; then
+        // one for the commit.
+        let few_files = reads(5);
+        assert!(few_files[0] <= 2 && few_files[1] <= 1, "{few_files:?}");
+        assert_eq!(reads(20), few_files);
     }
 
     #[test]

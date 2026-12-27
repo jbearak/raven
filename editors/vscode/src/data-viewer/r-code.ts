@@ -57,8 +57,9 @@ import type { ColumnSchema } from './arrow-reader';
 import type { FilterEntry, FilterPredicate, FilterState, SortState, StringOrder } from './messages';
 import { keyKind } from './sort';
 import {
-    dateBoundMs, int64Intervals, int64SetKey, isInt64Type, isNumberLike, numBoundValue, type IntInterval,
+    dateBoundMs, int64Intervals, int64SetKey, isNumberLike, numBoundValue, type IntInterval,
 } from './filter';
+import { isInt64Type } from './int64-type';
 
 export type CodeFlavor = 'dplyr' | 'base' | 'data.table';
 

@@ -266,6 +266,14 @@ impl DirectiveCoverage {
     }
 }
 
+// Test-only counter of files whose edges were planned on this thread. Planning
+// resolves every `source()` path in a file, so it stands for graph-building
+// work.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EDGE_PLAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Plan the edges `update_file` inserts for `uri`, without touching the graph.
 ///
 /// `meta` is the graph metadata (after exclusion filtering); `excluded` is
@@ -280,6 +288,8 @@ pub(crate) fn plan_file_edges<F>(
 where
     F: Fn(&Url) -> Option<String>,
 {
+    #[cfg(test)]
+    EDGE_PLAN_COUNT.with(|count| count.set(count.get() + 1));
     // Every source in the file resolves against the same few directories.
     let _listings = DirListingScope::enter();
     // Forward sources and directives resolve with the file's `# raven: cd`

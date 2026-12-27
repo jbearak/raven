@@ -157,6 +157,10 @@ pub struct RSubprocess {
 pub(crate) struct LibraryPathDiscovery {
     pub(crate) active: Vec<PathBuf>,
     pub(crate) renv_transition: Option<RenvLibraryPathTransition>,
+    /// `active` is exactly the `.libPaths()` that every later `R --vanilla` call
+    /// searches. False for an activated renv project, whose library those calls
+    /// don't see, for guessed fallback paths, and when a reported path was dropped.
+    pub(crate) searched_by_vanilla_r: bool,
 }
 
 /// Diagnostic-only renv transition. Callers must reduce `outside_paths` to
@@ -327,6 +331,15 @@ impl RSubprocess {
     /// Get the path to the R executable
     pub fn r_path(&self) -> &PathBuf {
         &self.r_path
+    }
+
+    /// The on-disk cache of this R's answers. `None` in a restricted workspace,
+    /// which must neither read nor write it (see [`crate::workspace_trust`]).
+    pub(crate) fn answer_cache(&self) -> Option<crate::r_answer_cache::AnswerCache> {
+        if self.private_dir.is_some() {
+            return None;
+        }
+        crate::r_answer_cache::AnswerCache::for_user()
     }
 
     pub(crate) fn runtime_identity(&self) -> RRuntimeIdentity {
@@ -680,6 +693,11 @@ impl RSubprocess {
         path: &PathBuf,
         probe_dir: Option<&std::path::Path>,
     ) -> Result<bool> {
+        // Not in a restricted workspace, which passes a `probe_dir` and mustn't
+        // use the cache.
+        if probe_dir.is_none() && crate::r_library_paths::known_to_run(path) {
+            return Ok(true);
+        }
         let mut command = Command::new(path);
         command.args(["--version"]);
         if let Some(dir) = probe_dir {
@@ -919,12 +937,36 @@ impl RSubprocess {
     ///
     /// A subprocess with a private working directory (a restricted workspace,
     /// see [`crate::workspace_trust`]) never sources `activate.R`.
+    ///
+    /// Outside an renv project the answer may come from an earlier run; see
+    /// `r_library_paths` for when that is safe.
     pub(crate) async fn discover_lib_paths(&self) -> Result<LibraryPathDiscovery> {
         let renv_candidate = self.private_dir.is_none()
             && self
                 .working_dir
                 .as_ref()
                 .is_some_and(|root| root.join("renv").join("activate.R").is_file());
+        let mut remembering = None;
+        if !renv_candidate && let Some(cache) = self.answer_cache() {
+            let r_path = self.r_path.clone();
+            let looked_up = tokio::task::spawn_blocking(move || {
+                let question = crate::r_library_paths::LibraryPathsQuestion::new(&r_path)?;
+                let answer = question.remembered_answer(&cache);
+                Some((question, cache, answer))
+            })
+            .await;
+            match looked_up {
+                Ok(Some((_, _, Some(active)))) => {
+                    return Ok(LibraryPathDiscovery {
+                        active,
+                        renv_transition: None,
+                        searched_by_vanilla_r: true,
+                    });
+                }
+                Ok(Some((question, cache, None))) => remembering = Some((question, cache)),
+                Ok(None) | Err(_) => {}
+            }
+        }
         let r_code = if renv_candidate {
             // Hex encoding makes the line protocol unambiguous for paths that
             // contain tabs, newlines, or marker-looking text.
@@ -951,19 +993,34 @@ impl RSubprocess {
   for (x in raven_after) base::cat("A\t", raven_hex(x), "\n", sep="")
   base::cat("__RAVEN_LIB_PATHS_V1_END__\n")
 })"#
+        } else if remembering.is_some() {
+            crate::r_library_paths::REPORTING_CODE
         } else {
             r#"cat(.libPaths(), sep="\n")"#
         };
 
+        let asked_at = std::time::SystemTime::now();
         match self.execute_r_code(r_code).await {
             Ok(output) => {
                 let discovery = if renv_candidate {
                     parse_renv_lib_paths_output(&output, self.working_dir.as_deref())
                 } else {
-                    let active = parse_lib_paths_output(&output);
+                    let (output, report) =
+                        crate::r_library_paths::StartupReport::split_from(&output);
+                    let active = parse_lib_paths_output(output);
+                    if let (Some((question, cache)), Some(report)) = (remembering, report) {
+                        let active = active.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            question.remember(&cache, &report, &active, asked_at);
+                        })
+                        .await;
+                    }
+                    let reported = output.lines().filter(|line| !line.trim().is_empty());
+                    let searched_by_vanilla_r = active.len() == reported.count();
                     (!active.is_empty()).then_some(LibraryPathDiscovery {
                         active,
                         renv_transition: None,
+                        searched_by_vanilla_r,
                     })
                 };
                 if let Some(discovery) = discovery {
@@ -973,6 +1030,7 @@ impl RSubprocess {
                     Ok(LibraryPathDiscovery {
                         active: get_fallback_lib_paths(),
                         renv_transition: None,
+                        searched_by_vanilla_r: false,
                     })
                 }
             }
@@ -985,6 +1043,7 @@ impl RSubprocess {
                 Ok(LibraryPathDiscovery {
                     active: get_fallback_lib_paths(),
                     renv_transition: None,
+                    searched_by_vanilla_r: false,
                 })
             }
         }
@@ -1106,8 +1165,26 @@ impl RSubprocess {
         &self,
         packages: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>> {
-        self.query_package_batches(packages, multi_exports_code, parse_multi_exports_output)
-            .await
+        let loaded = self.load_packages_for_exports(packages).await?;
+        Ok(loaded
+            .into_iter()
+            .map(|(name, package)| (name, package.exports))
+            .collect())
+    }
+
+    /// [`Self::get_multiple_package_exports`], with the directory R loaded each
+    /// package from.
+    pub(crate) async fn load_packages_for_exports(
+        &self,
+        packages: &[String],
+    ) -> Result<std::collections::HashMap<String, LoadedPackage>> {
+        let lines = self
+            .query_package_batches(packages, multi_exports_code, parse_multi_exports_output)
+            .await?;
+        Ok(lines
+            .into_iter()
+            .map(|(name, lines)| (name, LoadedPackage::from_lines(lines)))
+            .collect())
     }
 
     /// Enumerate dataset objects for multiple packages via
@@ -1330,8 +1407,34 @@ pub(crate) fn package_name_batches(
     batches
 }
 
-/// R code for [`RSubprocess::get_multiple_package_exports`], given the quoted,
-/// comma-joined name vector body.
+/// One package's answer from [`RSubprocess::load_packages_for_exports`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LoadedPackage {
+    /// Empty when the package could not be loaded.
+    pub(crate) exports: Vec<String>,
+    /// Where R found it. `None` when it could not be loaded.
+    pub(crate) path: Option<PathBuf>,
+}
+
+/// Starts the line that reports a package's directory among its exports.
+const PACKAGE_PATH_MARKER: &str = "__RAVEN_PKG_PATH__:";
+
+impl LoadedPackage {
+    fn from_lines(lines: Vec<String>) -> Self {
+        let mut package = Self::default();
+        for line in lines {
+            match line.strip_prefix(PACKAGE_PATH_MARKER) {
+                Some(path) => package.path = Some(PathBuf::from(path)),
+                None => package.exports.push(line),
+            }
+        }
+        package
+    }
+}
+
+/// R code for [`RSubprocess::load_packages_for_exports`], given the quoted,
+/// comma-joined name vector body. `find.package()` returns the directory a loaded
+/// package came from.
 fn multi_exports_code(packages_vector: &str) -> String {
     format!(
         r#"
@@ -1339,10 +1442,10 @@ pkgs <- c({packages_vector})
 cat("__RAVEN_MULTI_EXPORTS__\n")
 for (pkg in pkgs) {{
     cat(paste0("__PKG:", pkg, "__\n"))
-    tryCatch(
-        cat(getNamespaceExports(asNamespace(pkg)), sep="\n"),
-        error = function(e) {{}}
-    )
+    tryCatch({{
+        cat(getNamespaceExports(asNamespace(pkg)), sep="\n")
+        cat("\n{PACKAGE_PATH_MARKER}", find.package(pkg), "\n", sep="")
+    }}, error = function(e) {{}})
 }}
 cat("__RAVEN_END__\n")
 "#
@@ -1449,7 +1552,8 @@ fn parse_multi_package_output<T>(
     Ok(result)
 }
 
-/// Parse the output of `get_multiple_package_exports()` into a HashMap.
+/// Parse the output of [`multi_exports_code`] into each package's lines, for
+/// [`LoadedPackage::from_lines`].
 fn parse_multi_exports_output(
     output: &str,
 ) -> Result<std::collections::HashMap<String, Vec<String>>> {
@@ -1475,7 +1579,7 @@ pub struct DataObject {
 }
 
 /// Parse one `Item` line from `data(package=)$results` into a [`DataObject`].
-fn parse_data_item(line: &str) -> Option<DataObject> {
+pub(crate) fn parse_data_item(line: &str) -> Option<DataObject> {
     let line = line.trim();
     if line.is_empty() {
         return None;
@@ -1655,6 +1759,7 @@ fn parse_renv_lib_paths_output(
     Some(LibraryPathDiscovery {
         active: frame.active,
         renv_transition,
+        searched_by_vanilla_r: false,
     })
 }
 
