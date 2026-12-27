@@ -55473,6 +55473,7 @@ result <- add(1, 2)"#;
             RFileKind,
         };
         const ATTACHES_DPLYR: &str = "tests/testthat/test-b.R";
+        const VIGNETTE: &str = "vignettes/b.R";
         let root = std::path::PathBuf::from("/work/demo");
         let mut state = state_with_default_packages().await;
         state.workspace_folders = vec![Url::from_file_path(&root).unwrap()];
@@ -55515,6 +55516,12 @@ result <- add(1, 2)"#;
             ("importFrom(dplyr, filter)", other, "R/a.R", "filter(...)"),
             ("", "", ATTACHES_DPLYR, "filter(.data, ...)"),
             ("import(stats)", "", ATTACHES_DPLYR, "filter(x, filter)"),
+            (
+                "importFrom(stats, filter)",
+                "",
+                VIGNETTE,
+                "filter(.data, ...)",
+            ),
         ] {
             state.package_inputs.namespace = Some(NamespaceInput {
                 text: namespace.into(),
@@ -55533,7 +55540,7 @@ result <- add(1, 2)"#;
             }
             state.apply_package_event(&PackageInputDelta::Initial);
             let uri = Url::from_file_path(root.join(file)).unwrap();
-            let attach = if file == ATTACHES_DPLYR {
+            let attach = if [ATTACHES_DPLYR, VIGNETTE].contains(&file) {
                 "library(dplyr);"
             } else {
                 ""
