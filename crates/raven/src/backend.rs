@@ -14376,6 +14376,46 @@ async fn put_back_watched_file(state_arc: &Arc<RwLock<WorldState>>, uri: &Url) {
     }]);
 }
 
+/// Queue the files in ignored or hidden folders that the scripts of a committed
+/// batch source and that aren't indexed. The workspace scan reads such a file
+/// because a script sources it, but a closed script can also start to source it
+/// later, as after `git pull`, and then no event reports the file. What a queued
+/// file sources follows with its own batch.
+async fn queue_unreported_sources(
+    state_arc: &Arc<RwLock<WorldState>>,
+    scripts: &[WatchedResyncItem],
+) {
+    let sources: std::collections::BTreeSet<Url> = {
+        let state = state_arc.read().await;
+        if !state.cross_file_config.on_demand_indexing_enabled {
+            return;
+        }
+        scripts
+            .iter()
+            .flat_map(|script| state.cross_file_graph.iter_dependencies(&script.uri))
+            .map(|edge| &edge.to)
+            .filter(|uri| {
+                !state.workspace_index.contains_artifacts(uri)
+                    && !state.is_document_open_or_alias(uri)
+                    && (state.workspace_exclusions.is_gitignored_uri(uri)
+                        || state.is_bulk_discovery_pruned_uri(uri))
+            })
+            .cloned()
+            .collect()
+    };
+    for uri in sources {
+        let Ok(path) = uri.to_file_path() else {
+            continue;
+        };
+        if tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|data| data.is_file())
+        {
+            put_back_watched_file(state_arc, &uri).await;
+        }
+    }
+}
+
 /// Commit one item from an invocation-owned traversal-budget fallback.
 ///
 /// A current generation has no arbitrary deadline: transient disk/read
@@ -16766,6 +16806,7 @@ async fn run_watched_resync_batch_owned(
                     committed_outer_batch = true;
                     reserved_tickets.extend(effects.revalidations);
                     package_transfer_candidates = exact_package_candidates;
+                    queue_unreported_sources(&state_arc, &uris_to_update).await;
                     if let Some(routing) = effects.package_routing {
                         match run_system_file_convergence_transaction_for_routing_owner(
                             &state_arc,
@@ -53780,6 +53821,38 @@ mod project_config_initialize_tests {
                 notify(backend, root, &[&used], FileChangeType::CREATED).await;
                 settle(backend).await;
                 assert!(indexed(backend, root, &used).await.is_some(), "{folder}");
+            }
+        }
+
+        /// A closed script can start to source a file that the workspace scan
+        /// skips, and no event reports that file.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_skipped_file_is_read_once_a_closed_script_sources_it() {
+            let (svc, tmp) = project(&[]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            write(root, ".gitignore", "ignored/\n");
+            assert!(backend.refresh_discovery_policy().await);
+            for folder in ["ignored", ".hidden"] {
+                fs::create_dir(root.join(folder)).unwrap();
+            }
+            write(root, "ignored/a.R", "source(\".hidden/b.R\")\n");
+            write(root, "ignored/unused.R", "x <- 1\n");
+            write(root, ".hidden/b.R", "b <- 1\n");
+            write(
+                root,
+                "main.R",
+                "source(\"ignored/a.R\")\nsource(\"ignored/missing.R\")\n",
+            );
+            changed(backend, root, &["main.R"]).await;
+            settle(backend).await;
+            for (name, expected) in [
+                ("ignored/a.R", true),
+                (".hidden/b.R", true),
+                ("ignored/unused.R", false),
+                ("ignored/missing.R", false),
+            ] {
+                let known = indexed(backend, root, name).await.is_some();
+                assert_eq!(known, expected, "{name}");
             }
         }
 
