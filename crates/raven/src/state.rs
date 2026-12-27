@@ -9723,7 +9723,8 @@ impl WorldState {
     fn reserve_analysis_revalidations(&mut self, mut affected: Vec<Url>) -> AnalysisCommitEffects {
         // One shared activity-aware cap is applied after every transfer and
         // collect-only candidate has been unioned. URI order breaks equal
-        // activity scores deterministically; cap-dropped URIs are never marked.
+        // activity scores deterministically; URIs over the cap are postponed,
+        // and marked only when their turn comes.
         affected.sort_by(|left, right| {
             self.cross_file_activity
                 .priority_score(left)

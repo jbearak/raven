@@ -1320,8 +1320,8 @@ file's neighborhood with that set, which needs no scope resolution. Only when on
 is cold does it resolve which packages reach the file. A cold package that
 doesn't reach the file, such as one that a parent loads after the `source()`
 call, is not loaded, so each edit repeats that resolution, though not the
-diagnostics pass. When nothing was loaded, the task still publishes an edited file that the
-commit left unscheduled (deferred routing).
+diagnostics pass. When nothing was loaded, the task still publishes an edited
+file that the commit left unscheduled (deferred routing).
 
 A commit schedules at most `maxRevalidationsPerTrigger` files, so that an edit to
 a file with many open dependents doesn't recheck all of them on every key. The
