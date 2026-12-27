@@ -2237,33 +2237,52 @@ impl Backend {
         }
     }
 
-    async fn register_workspace_config_watchers(&self, folders: &[Url], replace: bool) {
+    /// Ask the client to report changes to the files at the workspace root that
+    /// Raven reads outside its source scan: the project config, and the package
+    /// files, which VS Code's own `synchronize.fileEvents` list doesn't cover.
+    async fn register_workspace_root_watchers(&self, folders: &[Url], replace: bool) {
+        const METHOD: &str = "workspace/didChangeWatchedFiles";
+        let registrations = [
+            (
+                "raven-config-files",
+                build_workspace_project_config_watchers(folders),
+            ),
+            (
+                "raven-package-files",
+                build_workspace_package_file_watchers(folders),
+            ),
+        ];
         if replace {
             let _ = self
                 .client
-                .unregister_capability(vec![Unregistration {
-                    id: "raven-config-files".into(),
-                    method: "workspace/didChangeWatchedFiles".into(),
-                }])
+                .unregister_capability(
+                    registrations
+                        .iter()
+                        .map(|(id, _)| Unregistration {
+                            id: (*id).into(),
+                            method: METHOD.into(),
+                        })
+                        .collect(),
+                )
                 .await;
         }
-        let watchers = build_workspace_project_config_watchers(folders);
-        if watchers.is_empty() {
-            return;
-        }
-        if let Err(error) = self
-            .client
-            .register_capability(vec![Registration {
-                id: "raven-config-files".into(),
-                method: "workspace/didChangeWatchedFiles".into(),
+        let registrations: Vec<_> = registrations
+            .into_iter()
+            .filter(|(_, watchers)| !watchers.is_empty())
+            .map(|(id, watchers)| Registration {
+                id: id.into(),
+                method: METHOD.into(),
                 register_options: Some(
                     serde_json::to_value(DidChangeWatchedFilesRegistrationOptions { watchers })
                         .unwrap(),
                 ),
-            }])
-            .await
-        {
-            log::warn!("dynamic config watch registration failed: {error}");
+            })
+            .collect();
+        if registrations.is_empty() {
+            return;
+        }
+        if let Err(error) = self.client.register_capability(registrations).await {
+            log::warn!("dynamic workspace-root watch registration failed: {error}");
         }
     }
 
@@ -16040,8 +16059,8 @@ async fn run_watched_resync_batch_owned(
     // writing, every attempt could be refused, so the last inline one commits
     // what it read. The change sends an event of its own, and while this batch
     // has the turn that event waits in the lane for the next one. Only a file
-    // that the client doesn't watch (VS Code: DESCRIPTION, NAMESPACE, data/)
-    // stays as read until the next package event, as after any change to it.
+    // that the client doesn't watch, such as `R/sysdata.rda`, stays as read
+    // until the next package event, as after any change to it.
     let accept_overtaken_disk =
         attempts_remaining == 0 && state_arc.read().await.watched_lane.is_taken();
     let full_retry_batch = WatchedResyncBatch {
@@ -18373,6 +18392,26 @@ fn build_workspace_project_config_watchers(workspace_folders: &[Url]) -> Vec<Fil
         .collect()
 }
 
+/// Watch the package files whose changes [`watched_items_touch_package_inputs`]
+/// acts on and that aren't R sources: `DESCRIPTION`, `NAMESPACE`, and the
+/// datasets, which R only looks for directly in `data/`.
+fn build_workspace_package_file_watchers(workspace_folders: &[Url]) -> Vec<FileSystemWatcher> {
+    workspace_folders
+        .iter()
+        .take(1)
+        .filter(|root| root.to_file_path().is_ok())
+        .flat_map(|root| {
+            ["DESCRIPTION", "NAMESPACE", "data/*"].map(|pattern| FileSystemWatcher {
+                glob_pattern: GlobPattern::Relative(RelativePattern {
+                    base_uri: OneOf::Right(root.clone()),
+                    pattern: pattern.into(),
+                }),
+                kind: Some(WatchKind::Create | WatchKind::Change | WatchKind::Delete),
+            })
+        })
+        .collect()
+}
+
 fn is_inside_active_project_workspace(path: &std::path::Path, workspace_folders: &[Url]) -> bool {
     workspace_folders.iter().take(1).any(|workspace| {
         workspace
@@ -20016,7 +20055,7 @@ impl LanguageServer for Backend {
                 )
             };
             let discovery_options = self.discovery_options_from_client_settings(&raw_client);
-            self.register_workspace_config_watchers(&workspace_folders, false)
+            self.register_workspace_root_watchers(&workspace_folders, false)
                 .await;
             self.register_external_project_config_watch(workspace_folders, discovery_options)
                 .await;
@@ -21121,8 +21160,7 @@ impl LanguageServer for Backend {
             .map(|root| crate::config_file::discover_and_load_with_options(&root, &options))
             .unwrap_or(crate::config_file::DiscoveredLoad::None);
         log_project_config_warnings(&layer);
-        self.register_workspace_config_watchers(&folders, true)
-            .await;
+        self.register_workspace_root_watchers(&folders, true).await;
         let Some(to_publish) = self
             .reload_config(ConfigReload {
                 prev: Some(previous),
@@ -51741,6 +51779,18 @@ mod project_config_initialize_tests {
         assert_all_watchers_cover_config_file_events(&base_options.watchers);
         assert_has_exact_watcher(&base_options.watchers, &root, "raven.toml");
         assert_has_exact_watcher(&base_options.watchers, &root, ".lintr");
+
+        let package_registration = registrations
+            .iter()
+            .find(|registration| registration.id == "raven-package-files")
+            .cloned()
+            .expect("initialized must register the package-file watchers");
+        let package_options = watcher_options(package_registration);
+        assert_eq!(package_options.watchers.len(), 3);
+        assert_all_watchers_cover_config_file_events(&package_options.watchers);
+        assert_has_exact_watcher(&package_options.watchers, &root, "DESCRIPTION");
+        assert_has_exact_watcher(&package_options.watchers, &root, "NAMESPACE");
+        assert_has_exact_watcher(&package_options.watchers, &root, "data/*");
 
         let exact_registration = registrations
             .into_iter()
