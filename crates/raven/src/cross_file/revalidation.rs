@@ -93,6 +93,13 @@ impl CrossFileRevalidationState {
         self.pending.read().unwrap().contains_key(uri)
     }
 
+    /// Test-only: how many times [`Self::schedule`] has run, for tests that
+    /// count the passes one trigger causes.
+    #[cfg(test)]
+    pub fn scheduled_count_for_test(&self) -> u64 {
+        self.next_generation.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub fn pending_generation_for_test(&self, uri: &Url) -> Option<u64> {
         self.pending

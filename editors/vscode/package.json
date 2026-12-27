@@ -1299,9 +1299,9 @@
         },
         "raven.crossFile.editedFileDebounceMs": {
           "type": "number",
-          "default": 50,
+          "default": 200,
           "minimum": 0,
-          "description": "Debounce delay in milliseconds before re-running diagnostics on the actively-edited file. Lower values give faster feedback; higher values (e.g. 200) wait until you pause typing before showing new squiggles."
+          "description": "Debounce delay in milliseconds before re-running diagnostics on the actively-edited file. Lower values (e.g. 50) give faster feedback but can mark a name while you are still typing it; higher values (e.g. 300) wait for a longer pause."
         },
         "raven.crossFile.missingFileSeverity": {
           "type": "string",

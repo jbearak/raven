@@ -108,8 +108,9 @@ pub struct CrossFileConfig {
     pub max_revalidations_per_trigger: usize,
     /// Debounce delay for cross-file diagnostics fanout in milliseconds
     pub revalidation_debounce_ms: u64,
-    /// Debounce delay for the actively-edited file in milliseconds.
-    /// Lower than revalidation_debounce_ms for near-instant feedback.
+    /// Debounce delay for the actively-edited file in milliseconds. Long enough
+    /// that few half-typed names get a squiggle: people type with roughly 100 to
+    /// 300 ms between keys, so a shorter delay publishes in the middle of a word.
     pub edited_file_debounce_ms: u64,
     /// Severity for undefined variable diagnostics (None = disabled)
     pub undefined_variable_severity: Option<DiagnosticSeverity>,
@@ -270,7 +271,7 @@ impl Default for CrossFileConfig {
             index_workspace: true,
             max_revalidations_per_trigger: 10,
             revalidation_debounce_ms: 200,
-            edited_file_debounce_ms: 50,
+            edited_file_debounce_ms: 200,
             undefined_variable_severity: Some(DiagnosticSeverity::WARNING),
             undefined_variable_in_call_arguments: true,
             undefined_variable_in_bracket_indices: true,
@@ -413,7 +414,7 @@ mod tests {
         assert!(config.index_workspace);
         assert_eq!(config.max_revalidations_per_trigger, 10);
         assert_eq!(config.revalidation_debounce_ms, 200);
-        assert_eq!(config.edited_file_debounce_ms, 50);
+        assert_eq!(config.edited_file_debounce_ms, 200);
         assert!(!config.jags_diagnostics_enabled);
         assert!(!config.stan_diagnostics_enabled);
         assert_eq!(
