@@ -26213,17 +26213,20 @@ impl Backend {
                     && (sources.any(|source| is_named(&source.path))
                         || parents.any(|directive| is_named(&directive.path)))
             });
-            // A disk refresh brings back the links that a file had when it was
-            // removed, without reading the scripts: hundreds can source one
-            // file. An open file isn't refreshed.
-            let gets_link_back = |script: &Url, new: &Url| {
-                !state.is_document_open_or_alias(new)
-                    && state.linked_when_removed.get(new).is_some_and(|linked| {
-                        linked
-                            .binary_search_by(|known| known.as_str().cmp(script.as_str()))
-                            .is_ok()
-                    })
-            };
+            // By script, the new files it gets its link to back: a disk refresh
+            // restores the links that a file had when it was removed, without
+            // reading the scripts, because hundreds can source one file. An open
+            // file isn't refreshed.
+            let mut links_back: HashMap<&Url, Vec<&Url>> = HashMap::new();
+            for new in &created {
+                if let Some(scripts) = state.linked_when_removed.get(new)
+                    && !state.is_document_open_or_alias(new)
+                {
+                    for script in scripts {
+                        links_back.entry(script).or_default().push(new);
+                    }
+                }
+            }
             let graph = &state.cross_file_graph;
             let candidates: Vec<_> = candidates
                 .into_iter()
@@ -26237,12 +26240,8 @@ impl Backend {
                         .filter(|linked| !created.contains(linked))
                         .cloned()
                         .collect();
-                    settled.extend(
-                        created
-                            .iter()
-                            .filter(|new| gets_link_back(&script, new))
-                            .map(|new| (*new).clone()),
-                    );
+                    let back = links_back.get(&script).into_iter().flatten();
+                    settled.extend(back.map(|new| (*new).clone()));
                     (script, metadata, settled)
                 })
                 .collect();
