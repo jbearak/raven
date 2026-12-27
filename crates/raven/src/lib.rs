@@ -66,6 +66,7 @@ mod r_serialize;
 pub mod r_subprocess;
 pub mod roxygen;
 pub mod selective_import;
+pub mod signature_cache;
 pub mod stan_builtins;
 pub(crate) mod startup_package_data;
 pub mod utf16;
