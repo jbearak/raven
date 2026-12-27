@@ -436,6 +436,11 @@ impl CrossFileMetadata {
             )
     }
 
+    /// Whether the file loads, imports from, or names (`pkg::name`) any package.
+    pub(crate) fn names_a_package(&self) -> bool {
+        !self.namespace_references.is_empty() || self.referenced_packages().next().is_some()
+    }
+
     /// Central syntax-independent lowering iterator used by scope and graph
     /// consumers. Surface-specific path and call parsing stays in its dialect.
     pub fn selective_import_requests<'a>(

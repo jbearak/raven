@@ -12,6 +12,8 @@
 //! / `--runiverse-bioc` accept that file, or a legacy per-package JSON directory).
 //! `--runiverse-{cran,bioc}-min` carry the `/api/ls` floor that gates coverage.
 
+mod runiverse_host;
+
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +30,7 @@ use crate::package_db::renv_lock::read_renv_lock_package_names;
 use crate::package_db::runiverse::ingest_runiverse_path;
 use crate::r_subprocess::is_valid_package_name;
 use crate::workspace_trust::WorkspaceTrust;
+use runiverse_host::{FetchLimits, HostAnswer, RuniverseHost};
 
 const DEFAULT_NAMES_DB_RELEASE_BASE: &str =
     "https://github.com/jbearak/raven/releases/download/names-db";
@@ -547,8 +550,16 @@ fn write_repo_db_file_atomic(path: &std::path::Path, db: &RepoDb) -> Result<(), 
 
 /// Fetch package metadata from r-universe, following transitive dependencies.
 pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), String> {
+    run_fetch_with(args, trust, FetchLimits::default()).await
+}
+
+async fn run_fetch_with(
+    args: FetchArgs,
+    trust: WorkspaceTrust,
+    limits: FetchLimits,
+) -> Result<(), String> {
     use crate::package_db::renv_lock::read_renv_lock_package_versions;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let root = resolve_packages_workspace(args.workspace.as_deref())?;
@@ -560,7 +571,10 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
         Err(crate::package_db::json_db::RepoDbError::Absent) => Vec::new(),
         Err(e) => return Err(e.to_string()),
     };
-    let existing_names: HashSet<String> = existing_records.iter().map(|r| r.name.clone()).collect();
+    let existing_depends: HashMap<&str, &[String]> = existing_records
+        .iter()
+        .map(|r| (r.name.as_str(), r.depends.as_slice()))
+        .collect();
 
     // Step 3: base packages
     let base = embedded_base_packages();
@@ -586,20 +600,31 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
                 .is_some_and(|o| o.library.package_exists(name))
     };
 
-    // Step 5: used packages (non-base, deduped)
-    let mut used_nonbase: Vec<String> = collect_used_package_names(&root, PackageScan::Fetch)?
-        .into_iter()
-        .filter(|name| !base.contains(name))
-        .collect();
-    used_nonbase.sort();
-    used_nonbase.dedup();
+    // Step 5: what `names` need and the file lacks. It looks through the
+    // dependencies of packages the file has, because a network failure can have
+    // saved a package without them. Asks for each package once.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut still_missing = |mut names: Vec<String>| {
+        let mut missing: Vec<String> = Vec::new();
+        while let Some(name) = names.pop() {
+            if name == "R" || base.contains(&name) || !seen.insert(name.clone()) {
+                continue;
+            }
+            if is_installed(&name) {
+                continue;
+            }
+            match existing_depends.get(name.as_str()) {
+                Some(depends) => names.extend_from_slice(depends),
+                None => missing.push(name),
+            }
+        }
+        missing.sort();
+        missing
+    };
 
     // Step 6: initial fetch set
-    let to_fetch: Vec<String> = used_nonbase
-        .iter()
-        .filter(|n| !existing_names.contains(*n) && !is_installed(n))
-        .cloned()
-        .collect();
+    let used = collect_used_package_names(&root, PackageScan::Fetch)?;
+    let to_fetch = still_missing(used.into_iter().collect());
 
     // Step 7: inform
     if !to_fetch.is_empty() {
@@ -611,49 +636,42 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
     }
 
     // Step 8: BFS waves
-    let mut seen: HashSet<String> = to_fetch.iter().cloned().collect();
     let mut found_names: HashSet<String> = HashSet::new();
     let mut fetched_records: Vec<PackageRecord> = Vec::new();
     let mut found_count: usize = 0;
-    let mut transport_count: usize = 0;
-    let mut sample_transport: Option<String> = None;
+    // Packages no host could be asked about properly, and why.
+    let mut failed: BTreeMap<String, String> = BTreeMap::new();
+    let hosts: std::sync::Arc<[RuniverseHost]> = args
+        .base_urls
+        .iter()
+        .map(|base| RuniverseHost::new(base, limits))
+        .collect();
     let mut queue = to_fetch;
 
     while !queue.is_empty() {
-        let results = fetch_packages_wave(std::mem::take(&mut queue), &args.base_urls).await;
+        let results = fetch_packages_wave(std::mem::take(&mut queue), &hosts).await;
         let mut next_queue: Vec<String> = Vec::new();
         for (name, outcome) in results {
             match outcome {
                 PackageFetchOutcome::Found(rec) => {
                     found_count += 1;
                     found_names.insert(name);
-                    for dep in &rec.depends {
-                        if dep != "R"
-                            && !base.contains(dep)
-                            && !existing_names.contains(dep)
-                            && !is_installed(dep)
-                            && seen.insert(dep.clone())
-                        {
-                            next_queue.push(dep.clone());
-                        }
-                    }
+                    next_queue.extend_from_slice(&rec.depends);
                     fetched_records.push(rec);
                 }
                 PackageFetchOutcome::NotFound => {}
                 PackageFetchOutcome::Transport(msg) => {
-                    transport_count += 1;
-                    if sample_transport.is_none() {
-                        sample_transport = Some(msg);
-                    }
+                    failed.insert(name, msg);
                 }
             }
         }
-        queue = next_queue;
+        queue = still_missing(next_queue);
     }
 
     // Step 9: hard error when infrastructure failure prevented any successful fetch.
-    if found_count == 0 && transport_count > 0 {
-        let sample = sample_transport.unwrap_or_default();
+    if found_count == 0
+        && let Some(sample) = failed.values().next()
+    {
         return Err(format!(
             "could not reach any r-universe host (network down or curl missing): {sample}. \
              Install the packages and use `raven packages freeze` for an offline, version-exact \
@@ -670,14 +688,18 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
     // Step 11: resolved-nowhere warnings
     let mut resolved_nowhere: Vec<String> = seen
         .iter()
-        .filter(|n| !existing_names.contains(*n) && !is_installed(n) && !found_names.contains(*n))
+        .filter(|n| {
+            !existing_depends.contains_key(n.as_str())
+                && !is_installed(n)
+                && !found_names.contains(*n)
+        })
         .cloned()
         .collect();
     resolved_nowhere.sort();
-    for p in &resolved_nowhere {
+    for p in resolved_nowhere.iter().filter(|p| !failed.contains_key(*p)) {
         eprintln_escaped!(
             "warning: package '{p}' could not be resolved from r-universe; it may be \
-             GitHub-only, internal, not yet on r-universe, a typo, or the host was unreachable"
+             GitHub-only, internal, not yet on r-universe, or a typo"
         );
     }
 
@@ -715,7 +737,21 @@ pub async fn run_fetch(args: FetchArgs, trust: WorkspaceTrust) -> Result<(), Str
         eprintln_escaped!("Wrote {} packages to {}", db.packages.len(), out.display());
     }
 
-    // Step 13: fail-on-missing exit
+    // Step 13: name what a network failure left out, last so it isn't missed.
+    // Not an error by itself: the file is still useful, a rerun adds the rest,
+    // and `--fail-on-missing` is there for jobs that want to stop.
+    if let Some(reason) = failed.values().next() {
+        eprintln_escaped!(
+            "warning: {} package(s) could not be downloaded from r-universe and are missing from \
+             {}: {}. Raven may report their functions as undefined; run `raven packages fetch` \
+             again to add them. ({reason})",
+            failed.len(),
+            out.display(),
+            failed.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    // Step 14: fail-on-missing exit
     if args.fail_on_missing && !resolved_nowhere.is_empty() {
         return Err(format!(
             "{} package(s) could not be resolved from r-universe; failing because \
@@ -848,7 +884,8 @@ pub async fn run_freeze(args: FreezeArgs, trust: WorkspaceTrust) -> Result<(), S
     Ok(())
 }
 
-enum PackageScan {
+#[derive(Clone, Copy)]
+pub(crate) enum PackageScan {
     Fetch,
     Freeze,
 }
@@ -878,28 +915,56 @@ fn embedded_base_packages() -> std::collections::HashSet<String> {
 /// args ∪ the `::`/`:::` namespace LHS. A single tree walk
 /// ([`collect_referenced_packages`]) collects both — covering `requireNamespace`
 /// directly rather than relying on `Document::loaded_packages` (whose detector
-/// omits it). Conditional loaders share one cyclic scope budget per file.
-/// Fetch needs a confirmed attachment. Freeze can keep uncertain candidates
-/// because its `package_exists` gate drops anything not installed.
-fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan) -> Vec<String> {
+/// omits it).
+///
+/// Every such name can be read from its own file's syntax tree, so the files
+/// are parsed in parallel and no cross-file index is built. The exception is a
+/// bare `p_load()`, which loads packages only where `pacman` is attached,
+/// possibly by another file. When any file has one, the index is built to
+/// settle those calls ([`activated_conditional_packages`]).
+pub(crate) fn scan_workspace_referenced_packages(
+    root: &std::path::Path,
+    scan: PackageScan,
+) -> Vec<String> {
     use tower_lsp::lsp_types::Url;
     let Ok(workspace_url) = Url::from_file_path(root) else {
         return Vec::new();
     };
-    let index = crate::state::scan_workspace(std::slice::from_ref(&workspace_url), 0);
+    let per_file =
+        crate::state::map_workspace_trees(std::slice::from_ref(&workspace_url), |tree, text| {
+            let mut names = std::collections::BTreeSet::new();
+            let conditional = collect_referenced_packages(tree, text, &mut names);
+            (names, conditional)
+        });
+    let mut names = std::collections::BTreeSet::new();
+    let mut any_conditional = false;
+    for (file_names, conditional) in per_file {
+        names.extend(file_names);
+        any_conditional |= conditional;
+    }
+    if any_conditional {
+        names.extend(activated_conditional_packages(&workspace_url, scan));
+    }
+    names.into_iter().collect()
+}
+
+/// The packages named by conditional loaders (a bare `p_load()`) whose
+/// prerequisite is attached at the call, judged over the whole workspace's
+/// source graph. Conditional loaders share one cyclic scope budget per file.
+/// Fetch needs a confirmed attachment. Freeze can keep uncertain candidates
+/// because its `package_exists` gate drops anything not installed.
+fn activated_conditional_packages(
+    workspace_url: &tower_lsp::lsp_types::Url,
+    scan: PackageScan,
+) -> std::collections::BTreeSet<String> {
+    let index = crate::state::scan_workspace(std::slice::from_ref(workspace_url), 0);
     let mut graph = crate::cross_file::dependency::DependencyGraph::new();
     for (uri, doc) in &index {
-        graph.update_file(uri, &doc.metadata, Some(&workspace_url), |target| {
+        graph.update_file(uri, &doc.metadata, Some(workspace_url), |target| {
             index.get(target).map(|entry| entry.contents.to_string())
         });
     }
     let mut names = std::collections::BTreeSet::new();
-    for doc in index.values() {
-        if let Some(tree) = &doc.tree {
-            let text = doc.contents.to_string();
-            collect_referenced_packages(tree, &text, &mut names);
-        }
-    }
     let get_artifacts =
         |uri: &tower_lsp::lsp_types::Url| index.get(uri).map(|entry| entry.artifacts.clone());
     let get_metadata =
@@ -923,7 +988,7 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
                     &get_artifacts,
                     &get_metadata,
                     &graph,
-                    Some(&workspace_url),
+                    Some(workspace_url),
                     10,
                     &std::collections::HashSet::new(),
                     true,
@@ -956,7 +1021,7 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
             }
         }
     }
-    names.into_iter().collect()
+    names
 }
 
 /// Collect every referenced package name from one parsed tree (decision #10):
@@ -968,20 +1033,26 @@ fn scan_workspace_referenced_packages(root: &std::path::Path, scan: PackageScan)
 /// - a string literal statically matched to `requireNamespace()`'s `package`
 ///   formal.
 ///
+/// Returns whether the file has a conditional loader, whose packages are left
+/// out because one file can't tell whether its prerequisite is attached.
+///
 /// Iterate siblings with a cursor to avoid quadratic scans of wide recovery
 /// nodes. Reversing just the new stack entries preserves left-to-right preorder.
 pub(crate) fn collect_referenced_packages(
     tree: &tree_sitter::Tree,
     text: &str,
     out: &mut std::collections::BTreeSet<String>,
-) {
+) -> bool {
     let detected_loads = crate::cross_file::source_detect::detect_library_calls(tree, text);
+    let mut has_conditional_loader = false;
     for call in detected_loads {
         // Conditional bare p_load calls require graph-aware scope at the call
-        // site. The workspace pass below adds only the active ones; a flat
-        // per-file fold would let a function-body library(pacman) enable an
-        // unrelated top-level call merely because it appears earlier in text.
+        // site. `activated_conditional_packages` adds only the active ones; a
+        // flat per-file fold would let a function-body library(pacman) enable
+        // an unrelated top-level call merely because it appears earlier in
+        // text.
         if call.requires_attached.is_some() {
+            has_conditional_loader = true;
             continue;
         }
         if is_valid_package_name(&call.package) {
@@ -1026,6 +1097,7 @@ pub(crate) fn collect_referenced_packages(
         stack.extend(node.children(&mut cursor));
         stack[start..].reverse();
     }
+    has_conditional_loader
 }
 
 fn static_require_namespace_package(arguments: tree_sitter::Node, text: &str) -> Option<String> {
@@ -1268,13 +1340,25 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
             )
         })?;
     let expected = expected_sha256(&checksums, "names.db")?;
-    let names_bytes = download_asset(&args.base_url, "names.db", MAX_ASSET_BYTES).await?;
-    verify_sha256(&names_bytes, &expected)?;
-    let installed = install_downloaded_sidecars(&dest_dir, names_bytes)?;
-    eprintln_escaped!(
-        "Installed names.db to {}",
-        installed.names_db_path.display()
-    );
+    let installed = match installed_if_current(&dest_dir, &expected) {
+        Some(installed) => {
+            eprintln_escaped!(
+                "names.db is already up to date at {}",
+                installed.names_db_path.display()
+            );
+            installed
+        }
+        None => {
+            let names_bytes = download_asset(&args.base_url, "names.db", MAX_ASSET_BYTES).await?;
+            verify_sha256(&names_bytes, &expected)?;
+            let installed = install_downloaded_sidecars(&dest_dir, names_bytes)?;
+            eprintln_escaped!(
+                "Installed names.db to {}",
+                installed.names_db_path.display()
+            );
+            installed
+        }
+    };
     eprintln_escaped!(
         "names.db source: {}; snapshot: {}; packages: {}",
         installed.names_db_provenance.source,
@@ -1282,6 +1366,24 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
         installed.names_db_provenance.package_count
     );
     Ok(())
+}
+
+/// The `names.db` already in `dest_dir`, when it is byte for byte the published
+/// one (`expected` is that file's SHA-256) and this Raven can read it, so
+/// downloading it again would change nothing. `None` for a missing, damaged,
+/// older, or unreadable file, which `update` then replaces.
+///
+/// The digest covers the bytes `open` read, so the provenance reported to the
+/// user belongs to the file that matched even if another `update` replaces it
+/// meanwhile. An interrupted write can't match either: it changes the digest.
+fn installed_if_current(dest_dir: &Path, expected: &str) -> Option<InstalledSidecars> {
+    let names_db_path = dest_dir.join("names.db");
+    let db = ShippedDb::open(&names_db_path).ok()?;
+    verify_sha256(db.bytes(), expected).ok()?;
+    Some(InstalledSidecars {
+        names_db_path,
+        names_db_provenance: db.provenance().clone(),
+    })
 }
 
 /// The file `build-names-db.yml` publishes next to `names.db`: `sha256sum`
@@ -1418,40 +1520,43 @@ fn curl_url_config(url: &str) -> String {
     format!("url = \"{escaped}\"\n")
 }
 
-/// Run curl with the shared arg list. Both `download_asset_blocking` and
-/// `fetch_one_package_blocking` use this to avoid arg-list drift.
-fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> {
+/// curl with the options every download shares, waiting to read `url` from its
+/// standard input ([`send_curl_config`]), which keeps mirror credentials out of
+/// its process arguments.
+fn curl_command(url: &str, max_bytes: u64) -> std::io::Result<Command> {
     let protocols = curl_protocols(url).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "only http:// and https:// URLs are supported",
         )
     })?;
-    // Keep mirror credentials out of curl's process arguments.
-    let child = Command::new("curl")
-        .args([
-            "--globoff",
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--proto",
-            protocols,
-            "--proto-redir",
-            protocols,
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "300",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut curl = Command::new("curl");
+    curl.args([
+        "--globoff",
+        "--location",
+        "--silent",
+        "--show-error",
+        "--proto",
+        protocols,
+        "--proto-redir",
+        protocols,
+        "--connect-timeout",
+        "20",
+        "--max-time",
+        "300",
+        "--max-filesize",
+        &max_bytes.to_string(),
+        "--config",
+        "-",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    Ok(curl)
+}
+
+fn run_curl(url: &str, max_bytes: u64) -> std::io::Result<std::process::Output> {
+    let child = curl_command(url, max_bytes)?.arg("--fail").spawn()?;
     send_curl_config(child, url)
 }
 
@@ -1513,68 +1618,32 @@ enum PackageFetchOutcome {
     /// Task 3. Only a true not-found qualifies; a 5xx is a transient outage and
     /// is treated as `Transport` so it can't silently drop a real package.
     NotFound,
-    /// curl could not run, could not reach any base (spawn failure / DNS /
-    /// connection refused / timeout), or every base returned a *server* error
-    /// (5xx) — i.e. an infrastructure failure, surfaced so the command can
-    /// report it rather than silently dropping the package. Carries a message.
+    /// curl could not run, or a base could not be reached or kept failing after
+    /// the retries [`RuniverseHost`] makes — i.e. an infrastructure failure,
+    /// surfaced so the command can report it rather than silently dropping the
+    /// package. Carries a message.
     Transport(String),
 }
 
-/// Whether a curl `--fail` HTTP error (exit 22) is a genuine "not found".
-///
-/// curl with `--show-error` emits `curl: (22) The requested URL returned error:
-/// NNN ...` on stderr. A 404/410 means the package is not served by this host
-/// (soft `NotFound`); any other status — notably a 5xx during an r-universe
-/// outage — must escalate to `Transport` so a transient failure can't silently
-/// write a database that drops a real package. When the status can't be parsed
-/// we conservatively return `false` (treat as `Transport`, the loud direction).
-fn curl_http_error_is_not_found(stderr: &str) -> bool {
-    stderr
-        .split("returned error:")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|code| code.parse::<u16>().ok())
-        .is_some_and(|code| code == 404 || code == 410)
-}
-
-/// Fetch one package's r-universe JSON, trying each `{base}/api/packages/{pkg}`
-/// in order (CRAN then Bioc). Returns Found on the first base that serves a
-/// parseable record; NotFound when every base returned a genuine HTTP not-found
-/// (404/410); Transport when curl could not reach any base, or a base failed
-/// with a non-not-found error (5xx, parse failure, spawn failure).
-fn fetch_one_package_blocking(pkg: &str, base_urls: &[String]) -> PackageFetchOutcome {
+/// Fetch one package's r-universe JSON, asking each host in order (CRAN then
+/// Bioc). Returns Found on the first host that serves a parseable record;
+/// NotFound when every host returned a genuine HTTP not-found (404/410);
+/// Transport when any host failed for another reason (unreachable, 5xx, parse
+/// failure, curl missing).
+fn fetch_one_package_blocking(pkg: &str, hosts: &[RuniverseHost]) -> PackageFetchOutcome {
     use crate::package_db::runiverse::parse_runiverse_json;
 
     let mut saw_http_not_found = false;
     let mut last_error: Option<String> = None;
 
-    for base in base_urls {
-        let url = format!("{}/api/packages/{}", base.trim_end_matches('/'), pkg);
-        match run_curl(&url, MAX_ASSET_BYTES) {
-            Err(e) => {
-                last_error = Some(format!("failed to run curl for {}: {e}", redact_url(&url)));
-            }
-            Ok(output) if output.status.success() => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                match parse_runiverse_json(&text) {
-                    Ok(rec) => return PackageFetchOutcome::Found(rec),
-                    Err(e) => {
-                        last_error = Some(format!("parse error for {}: {e}", redact_url(&url)));
-                    }
-                }
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if output.status.code() == Some(22) && curl_http_error_is_not_found(&stderr) {
-                    saw_http_not_found = true;
-                } else {
-                    last_error = Some(curl_failure_message(
-                        &url,
-                        &output.status.to_string(),
-                        stderr.trim(),
-                    ));
-                }
-            }
+    for host in hosts {
+        match host.ask(pkg) {
+            HostAnswer::Record(text) => match parse_runiverse_json(&text) {
+                Ok(rec) => return PackageFetchOutcome::Found(rec),
+                Err(e) => last_error = Some(format!("parse error for {pkg} from {host}: {e}")),
+            },
+            HostAnswer::NotFound => saw_http_not_found = true,
+            HostAnswer::Failed(reason) => last_error = Some(reason),
         }
     }
 
@@ -1599,25 +1668,28 @@ const MAX_CONCURRENT_FETCHES: usize = 8;
 /// outcome (order not guaranteed).
 async fn fetch_packages_wave(
     names: Vec<String>,
-    base_urls: &[String],
+    hosts: &std::sync::Arc<[RuniverseHost]>,
 ) -> Vec<(String, PackageFetchOutcome)> {
     use std::sync::Arc;
     use tokio::sync::Semaphore;
     use tokio::task::JoinSet;
 
+    for host in hosts.iter() {
+        host.start_round();
+    }
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
-    let urls: Arc<Vec<String>> = Arc::new(base_urls.to_vec());
     let mut set = JoinSet::new();
 
     for name in names {
         let sem = Arc::clone(&sem);
-        let urls = Arc::clone(&urls);
+        let hosts = Arc::clone(hosts);
         set.spawn(async move {
             let _permit = sem.acquire().await.unwrap();
             let n = name.clone();
-            let result = tokio::task::spawn_blocking(move || fetch_one_package_blocking(&n, &urls))
-                .await
-                .unwrap();
+            let result =
+                tokio::task::spawn_blocking(move || fetch_one_package_blocking(&n, &hosts))
+                    .await
+                    .unwrap();
             (name, result)
         });
     }
@@ -1873,7 +1945,9 @@ fn emit_embedded_base_source(pkgs: &[EmbeddedPkgCapture], r_version: &str) -> St
     let mut out = String::from(
         "// @generated by `raven packages build-embedded-base` — DO NOT EDIT BY HAND.\n",
     );
-    out.push_str(&format!("// Reference R version: {r_version}\n"));
+    out.push_str(&format!(
+        "static EMBEDDED_BASE_R_VERSION: &str = {r_version:?};\n"
+    ));
     out.push_str("static EMBEDDED_BASE_PACKAGES: &[EmbeddedBasePackage] = &[\n");
     for (name, exports, datasets, depends) in pkgs {
         out.push_str(&format!(
@@ -2119,7 +2193,8 @@ pub fn print_update_help() {
         "raven packages update — download Raven's package symbol database\n\n\
          Usage: raven packages update [YYYY-MM-DD | --base-url URL] [OPTIONS]\n\n\
          Downloads names.db, Raven's broad CRAN/Bioconductor package symbol database,\n\
-         and checks it against the checksums.sha256 published next to it.\n\
+         and checks it against the checksums.sha256 published next to it. When the\n\
+         installed copy already matches, only checksums.sha256 is downloaded.\n\
          Use this in CI or local installs when R packages are not installed but Raven\n\
          should still recognize exported package symbols.\n\n\
          Options:\n  \
@@ -2173,6 +2248,7 @@ pub fn print_validate_shipped_db_help() {
 
 #[cfg(test)]
 mod tests {
+    use super::runiverse_host::tests::QUICK;
     use crate::package_db::binary_db::{ShippedDb, ShippedDbProvenance, write_shipped_db};
     use crate::package_db::json_db::{
         REPO_DB_SCHEMA_VERSION, RepoDb, RepoDbProvenance, read_repo_db_file, write_repo_db_file,
@@ -2361,6 +2437,115 @@ mod tests {
             !packages.contains(&"function_false_pkg".to_string()),
             "{packages:?}"
         );
+    }
+
+    /// Write `files` under a new directory and return the names fetch and
+    /// freeze scan from it, which these cases expect to agree, and how many
+    /// cross-file indexes one scan built.
+    fn scanned_names(files: &[(&str, &str)]) -> (Vec<String>, u64) {
+        let root = tempfile::tempdir().expect("temporary workspace");
+        for (path, text) in files {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let before = crate::state::workspace_index_builds();
+        let fetch =
+            super::scan_workspace_referenced_packages(root.path(), super::PackageScan::Fetch);
+        let builds = crate::state::workspace_index_builds() - before;
+        let freeze =
+            super::scan_workspace_referenced_packages(root.path(), super::PackageScan::Freeze);
+        assert_eq!(fetch, freeze);
+        (fetch, builds)
+    }
+
+    #[test]
+    fn package_scan_builds_no_index_without_a_conditional_loader() {
+        let (names, builds) = scanned_names(&[
+            (
+                "main.R",
+                "library(pacman)\nsource(\"R/child.R\")\npacman::p_load(alpha)\n",
+            ),
+            (
+                "R/child.R",
+                "require(beta) # nolint\ngamma::f() # raven: ignore\n\
+                 requireNamespace(\"delta\")\nloadNamespace(\"epsilon\")\n\
+                 sapply(c(\"zeta\", \"eta\"), library, character.only = TRUE)\n",
+            ),
+            (
+                "_targets.R",
+                "library(targets)\ntar_option_set(packages = c(\"theta\", \"iota\"))\n",
+            ),
+            // The parser recovers around the error, so both names count.
+            (
+                "broken.R",
+                "library(kappa)\nlambda::x()\nf <- function( {\n",
+            ),
+            ("report.Rmd", "```{r}\nlibrary(rmarkdownonly)\n```\n"),
+        ]);
+        assert_eq!(
+            names,
+            [
+                "alpha", "beta", "delta", "epsilon", "eta", "gamma", "iota", "kappa", "lambda",
+                "pacman", "targets", "theta", "zeta",
+            ]
+        );
+        assert_eq!(builds, 0, "syntax alone names every package here");
+    }
+
+    #[test]
+    fn package_scan_settles_a_bare_p_load_from_the_whole_source_graph() {
+        // `pacman` is attached in the same file, by a parent, by a grandparent,
+        // by a file sourced earlier, and by a declared parent.
+        for files in [
+            &[("a.R", "library(pacman)\np_load(loaded)\n")][..],
+            &[
+                (
+                    "a.R",
+                    "if (!require(\"pacman\")) install.packages(\"pacman\")\n",
+                ),
+                ("b.R", "source(\"a.R\")\np_load(loaded)\n"),
+            ],
+            &[
+                ("main.R", "library(pacman)\nsource(\"R/child.R\")\n"),
+                ("R/child.R", "p_load(loaded)\n"),
+            ],
+            &[
+                ("main.R", "library(pacman)\nsource(\"mid.R\")\n"),
+                ("mid.R", "source(\"leaf.R\")\n"),
+                ("leaf.R", "p_load(char = c(\"loaded\"))\n"),
+            ],
+            &[
+                ("a.R", "# raven: sourced-by b.R\np_load(loaded)\n"),
+                ("b.R", "library(pacman)\n"),
+            ],
+        ] {
+            let (names, builds) = scanned_names(files);
+            assert_eq!(names, ["loaded", "pacman"], "{files:?}");
+            assert_eq!(builds, 1, "{files:?}");
+        }
+
+        // `pacman` is attached too late, only when a function runs, only in a
+        // file that has no path to the call, or not at all.
+        for files in [
+            &[("a.R", "p_load(unloaded)\nlibrary(pacman)\n")][..],
+            &[("a.R", "f <- function() library(pacman)\np_load(unloaded)\n")],
+            &[("a.R", "p_load(unloaded)\n"), ("b.R", "library(pacman)\n")],
+            &[
+                ("a.R", "p_load(unloaded)\n"),
+                ("b.R", "loadNamespace(\"pacman\")\n"),
+            ],
+        ] {
+            let (names, _) = scanned_names(files);
+            assert_eq!(names, ["pacman"], "{files:?}");
+        }
+
+        // The fallback adds to what the other files name, and never drops it.
+        let (names, _) = scanned_names(&[
+            ("a.R", "p_load(unloaded)\nown::f()\n"),
+            ("b.R", "library(other)\n"),
+        ]);
+        assert_eq!(names, ["other", "own"]);
     }
 
     #[test]
@@ -2834,9 +3019,9 @@ mod tests {
 
     #[test]
     fn fetch_error_redacts_mirror_credentials() {
-        let bases = ["ftp://alice:S3CRET@example.invalid".to_string()];
+        let hosts = hosts(&["ftp://alice:S3CRET@example.invalid".to_string()]);
         let super::PackageFetchOutcome::Transport(err) =
-            super::fetch_one_package_blocking("dplyr", &bases)
+            super::fetch_one_package_blocking("dplyr", &hosts)
         else {
             panic!("expected an unsupported protocol error");
         };
@@ -3230,11 +3415,18 @@ mod tests {
         );
     }
 
+    fn hosts(base_urls: &[String]) -> std::sync::Arc<[super::RuniverseHost]> {
+        base_urls
+            .iter()
+            .map(|base| super::RuniverseHost::new(base, QUICK))
+            .collect()
+    }
+
     #[test]
     fn fetch_one_package_found() {
         let server = TestServer::start(false);
-        let bases = vec![server.base_url()];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[server.base_url()]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         match result {
             super::PackageFetchOutcome::Found(rec) => {
                 assert_eq!(rec.name, "dplyr");
@@ -3263,8 +3455,8 @@ mod tests {
     fn fetch_one_package_cran_miss_bioc_fallback() {
         let server_404 = TestServer::start(true);
         let server_ok = TestServer::start(false);
-        let bases = vec![server_404.base_url(), server_ok.base_url()];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[server_404.base_url(), server_ok.base_url()]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         match result {
             super::PackageFetchOutcome::Found(rec) => {
                 assert_eq!(rec.name, "dplyr");
@@ -3277,8 +3469,8 @@ mod tests {
     #[test]
     fn fetch_one_package_not_found_on_all_bases() {
         let server = TestServer::start(false);
-        let bases = vec![server.base_url()];
-        let result = super::fetch_one_package_blocking("nonexistent_pkg_xyz", &bases);
+        let hosts = hosts(&[server.base_url()]);
+        let result = super::fetch_one_package_blocking("nonexistent_pkg_xyz", &hosts);
         assert!(
             matches!(result, super::PackageFetchOutcome::NotFound),
             "expected NotFound, got {result:?}"
@@ -3291,34 +3483,12 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let bases = vec![format!("http://127.0.0.1:{}", addr.port())];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[format!("http://127.0.0.1:{}", addr.port())]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         assert!(
             matches!(result, super::PackageFetchOutcome::Transport(_)),
             "expected Transport, got {result:?}"
         );
-    }
-
-    #[test]
-    fn curl_http_error_distinguishes_not_found_from_server_error() {
-        // curl --fail emits "curl: (22) The requested URL returned error: NNN".
-        // Only 404/410 are a genuine not-found (soft); a 5xx outage must NOT be.
-        assert!(super::curl_http_error_is_not_found(
-            "curl: (22) The requested URL returned error: 404"
-        ));
-        assert!(super::curl_http_error_is_not_found(
-            "curl: (22) The requested URL returned error: 410 Gone"
-        ));
-        assert!(!super::curl_http_error_is_not_found(
-            "curl: (22) The requested URL returned error: 500"
-        ));
-        assert!(!super::curl_http_error_is_not_found(
-            "curl: (22) The requested URL returned error: 503 Service Unavailable"
-        ));
-        // Unparseable stderr conservatively returns false (treated as Transport).
-        assert!(!super::curl_http_error_is_not_found(
-            "curl: (22) something odd"
-        ));
     }
 
     #[test]
@@ -3327,8 +3497,8 @@ mod tests {
         // it must be Transport (hard) so run_fetch can refuse rather than write
         // a database that silently drops the package.
         let server = TestServer::start_mode(ServerMode::ServerError);
-        let bases = vec![server.base_url()];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[server.base_url()]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         assert!(
             matches!(result, super::PackageFetchOutcome::Transport(_)),
             "expected Transport for a 5xx, got {result:?}"
@@ -3343,8 +3513,8 @@ mod tests {
         // could silently drop a real package.
         let outage = TestServer::start_mode(ServerMode::ServerError);
         let not_found = TestServer::start_mode(ServerMode::NotFound);
-        let bases = vec![outage.base_url(), not_found.base_url()];
-        let result = super::fetch_one_package_blocking("dplyr", &bases);
+        let hosts = hosts(&[outage.base_url(), not_found.base_url()]);
+        let result = super::fetch_one_package_blocking("dplyr", &hosts);
         assert!(
             matches!(result, super::PackageFetchOutcome::Transport(_)),
             "expected Transport when one base 5xx'd, got {result:?}"
@@ -3354,13 +3524,13 @@ mod tests {
     #[tokio::test]
     async fn fetch_packages_wave_fetches_all() {
         let server = TestServer::start(false);
-        let bases = vec![server.base_url()];
+        let hosts = hosts(&[server.base_url()]);
         let names = vec![
             "dplyr".to_string(),
             "ggplot2".to_string(),
             "bogus_nonexistent".to_string(),
         ];
-        let results = super::fetch_packages_wave(names, &bases).await;
+        let results = super::fetch_packages_wave(names, &hosts).await;
         let map: std::collections::HashMap<&str, &super::PackageFetchOutcome> =
             results.iter().map(|(n, o)| (n.as_str(), o)).collect();
 
@@ -3901,7 +4071,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![format!("http://127.0.0.1:{}", addr.port())],
         };
-        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
+        let result = super::run_fetch_with(args, WorkspaceTrust::Trusted, QUICK).await;
         assert!(
             result.is_err(),
             "expected hard error on total transport failure"
@@ -3931,7 +4101,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
+        let result = super::run_fetch_with(args, WorkspaceTrust::Trusted, QUICK).await;
         assert!(
             result.is_err(),
             "expected hard error when no records were fetched and any request hit transport failure"
@@ -3961,7 +4131,7 @@ mod tests {
             workspace: Some(root.to_path_buf()),
             base_urls: vec![server.base_url()],
         };
-        let result = super::run_fetch(args, WorkspaceTrust::Trusted).await;
+        let result = super::run_fetch_with(args, WorkspaceTrust::Trusted, QUICK).await;
         assert!(result.is_err(), "expected hard error on a 5xx outage");
         assert!(
             !root.join(".raven/packages.json").exists(),
@@ -4014,7 +4184,7 @@ mod tests {
         ];
         let src = super::emit_embedded_base_source(&pkgs, "R 4.4.0");
         assert!(src.contains("// @generated"));
-        assert!(src.contains("Reference R version: R 4.4.0"));
+        assert!(src.contains(r#"static EMBEDDED_BASE_R_VERSION: &str = "R 4.4.0";"#));
         assert!(
             src.contains(r#""%in%""#),
             "operator export emitted as a string literal"
@@ -4027,13 +4197,22 @@ mod tests {
 
     /// Serves fixed files over HTTP; anything else is a 404.
     fn serve_assets(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        serve_assets_recorded(files).0
+    }
+
+    /// [`serve_assets`], also returning the path of each request as it arrives.
+    fn serve_assets_recorded(
+        files: Vec<(&'static str, Vec<u8>)>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let files = std::sync::Arc::new(files);
+        let (sender, requests) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let files = files.clone();
+                let sender = sender.clone();
                 std::thread::spawn(move || {
                     use std::io::{BufRead, BufReader, Write};
                     let mut request = String::new();
@@ -4041,6 +4220,7 @@ mod tests {
                         return;
                     }
                     let path = request.split_whitespace().nth(1).unwrap_or("");
+                    let _ = sender.send(path.to_owned());
                     match files.iter().find(|(p, _)| *p == path) {
                         Some((_, body)) => {
                             let _ = write!(
@@ -4060,7 +4240,7 @@ mod tests {
                 });
             }
         });
-        format!("http://127.0.0.1:{}", addr.port())
+        (format!("http://127.0.0.1:{}", addr.port()), requests)
     }
 
     fn names_db_bytes(version: &str) -> Vec<u8> {
@@ -4094,15 +4274,19 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         let existing = dest.path().join("names.db");
         std::fs::write(&existing, b"existing").unwrap();
+        let result = update_into(base_url, dest.path());
+        (result, std::fs::read(&existing).unwrap())
+    }
+
+    fn update_into(base_url: String, dest_dir: &std::path::Path) -> Result<(), String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let result = rt.block_on(super::run_update(super::UpdateArgs {
+        rt.block_on(super::run_update(super::UpdateArgs {
             base_url,
-            dest_dir: Some(dest.path().to_path_buf()),
-        }));
-        (result, std::fs::read(&existing).unwrap())
+            dest_dir: Some(dest_dir.to_path_buf()),
+        }))
     }
 
     #[test]
@@ -4115,6 +4299,77 @@ mod tests {
         let (result, installed) = update_from(base);
         result.unwrap();
         assert_eq!(installed, db);
+    }
+
+    /// Installing over nothing downloads the database once; running `update`
+    /// again asks only for the checksum and leaves the file alone.
+    #[test]
+    fn update_downloads_nothing_when_the_installed_names_db_matches() {
+        let db = names_db_bytes("1.1.4");
+        let (base, requests) = serve_assets_recorded(vec![
+            ("/names.db", db.clone()),
+            ("/checksums.sha256", sha256_line(&db)),
+        ]);
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("names.db");
+
+        update_into(base.clone(), dest.path()).unwrap();
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            ["/checksums.sha256", "/names.db"]
+        );
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        update_into(base, dest.path()).unwrap();
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            ["/checksums.sha256"]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), db);
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(after, written);
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
+
+        // What `update` prints about the file comes from the file itself.
+        let expected = super::expected_sha256(&sha256_line(&db), "names.db").unwrap();
+        let current = super::installed_if_current(dest.path(), &expected).unwrap();
+        assert_eq!(current.names_db_path, path);
+        assert_eq!(current.names_db_provenance.source, "t");
+        assert_eq!(current.names_db_provenance.snapshot_date, "2026-06-01");
+        assert_eq!(current.names_db_provenance.package_count, 1);
+    }
+
+    /// Any difference from the published file means a fresh download, however
+    /// plausible the installed file looks.
+    #[test]
+    fn update_replaces_a_damaged_or_outdated_names_db() {
+        let db = names_db_bytes("1.1.4");
+        let mut flipped = db.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let mut extended = db.clone();
+        extended.push(0);
+        for (case, installed) in [
+            ("one bit flipped", flipped),
+            ("trailing byte", extended),
+            ("truncated", db[..db.len() - 1].to_vec()),
+            ("empty", Vec::new()),
+            ("an older database", names_db_bytes("1.1.3")),
+        ] {
+            let (base, requests) = serve_assets_recorded(vec![
+                ("/names.db", db.clone()),
+                ("/checksums.sha256", sha256_line(&db)),
+            ]);
+            let dest = tempfile::tempdir().unwrap();
+            let path = dest.path().join("names.db");
+            std::fs::write(&path, installed).unwrap();
+            update_into(base, dest.path()).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), db, "{case}");
+            assert_eq!(
+                requests.try_iter().collect::<Vec<_>>(),
+                ["/checksums.sha256", "/names.db"],
+                "{case}"
+            );
+        }
     }
 
     /// A well-formed database that isn't the one the checksum names (a

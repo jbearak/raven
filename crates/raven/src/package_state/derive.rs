@@ -22,10 +22,25 @@ use crate::package_namespace::parse_dcf_field_pub;
 pub fn derive_package_state(
     prev: &PackageState,
     inputs: &PackageInputs,
+    delta: &PackageInputDelta,
+) -> PackageState {
+    derive_package_state_with_index(prev, inputs, delta, &|_| None)
+}
+
+/// [`derive_package_state`], taking what it can from the workspace index
+/// instead of parsing and analyzing the same files again.
+///
+/// The result is the same: an index entry is used only where it describes the
+/// input's exact text (see [`r_file_facts`]). `indexed` runs on rayon's
+/// workers.
+pub(crate) fn derive_package_state_with_index(
+    prev: &PackageState,
+    inputs: &PackageInputs,
     _delta: &PackageInputDelta,
+    indexed: &IndexLookup<'_>,
 ) -> PackageState {
     let workspace = effective_workspace(inputs);
-    let r_file_facts = derive_r_file_facts(&prev.r_file_facts, &inputs.r_files);
+    let r_file_facts = derive_r_file_facts(&prev.r_file_facts, &inputs.r_files, indexed);
     let namespace_model = if workspace.is_some() {
         Some(merge_namespace_model(
             inputs.namespace.as_ref(),
@@ -341,50 +356,122 @@ fn merge_namespace_model(
     model
 }
 
+/// How many files with no reusable facts it takes to derive them on rayon.
+///
+/// Fewer run on the calling thread. An edit re-derives one file, often under
+/// the `WorldState` write lock, and a workspace scan can keep every rayon
+/// thread busy for seconds; the edit must not wait behind it.
+const PARALLEL_FACTS_MIN_FILES: usize = 8;
+
+/// The workspace index's entry for a file, if it has one.
+pub(crate) type IndexLookup<'a> =
+    dyn Fn(&tower_lsp::lsp_types::Url) -> Option<crate::workspace_index::IndexEntry> + Sync + 'a;
+
 fn derive_r_file_facts(
     prev: &BTreeMap<PathBuf, RFileFacts>,
     inputs: &BTreeMap<PathBuf, RFileInput>,
+    indexed: &IndexLookup<'_>,
 ) -> BTreeMap<PathBuf, RFileFacts> {
+    use rayon::prelude::*;
+
     let mut out = BTreeMap::new();
+    let mut stale = Vec::new();
     for (path, file) in inputs {
         // Reuse only when both digest AND kind match. `kind` is derived
         // from path shape, so in practice it never flips for a given path,
         // but we still compare it so cached facts can never drift from
         // the classification carried in `RFileInput`.
-        let reuse = prev.get(path).filter(|cached| {
+        match prev.get(path).filter(|cached| {
             cached.content_digest == file.content_digest && cached.kind == file.kind
-        });
-        let facts = match reuse {
-            Some(cached) => cached.clone(),
-            None => {
-                let (top_level_defs, r6) = tower_lsp::lsp_types::Url::from_file_path(path)
-                    .ok()
-                    .map(|uri| crate::roxygen::extract_top_level_facts(&uri, &file.text))
-                    .unwrap_or_default();
-                RFileFacts {
-                    r6,
-                    kind: file.kind,
-                    roxygen_namespace: crate::roxygen::extract_roxygen_namespace_tags(&file.text),
-                    top_level_defs: Arc::new(top_level_defs),
-                    onload_bindings: Arc::new(
-                        crate::package_state::sysdata::extract_onload_bindings(&file.text),
-                    ),
-                    // Only Test-kind files can contribute testthat-preamble attaches;
-                    // skip the extra parse for Source files (their `library()` calls
-                    // are handled by the standard position-aware scope path).
-                    attached_packages: match file.kind {
-                        RFileKind::Test => Arc::new(
-                            crate::cross_file::source_detect::extract_attached_packages(&file.text),
-                        ),
-                        RFileKind::Source => Arc::new(BTreeSet::new()),
-                    },
-                    content_digest: file.content_digest,
-                }
+        }) {
+            Some(cached) => {
+                out.insert(path.clone(), cached.clone());
             }
-        };
-        out.insert(path.clone(), facts);
+            None => stale.push((path, file)),
+        }
+    }
+    let derive =
+        |(path, file): (&PathBuf, &RFileInput)| (path.clone(), r_file_facts(path, file, indexed));
+    // A file's facts depend on that file alone, and the map orders them.
+    if stale.len() < PARALLEL_FACTS_MIN_FILES {
+        out.extend(stale.into_iter().map(derive));
+    } else {
+        out.extend(stale.into_par_iter().map(derive).collect::<Vec<_>>());
     }
     out
+}
+
+/// Derive one file's facts, from its index entry or else from a single parse of
+/// its text.
+fn r_file_facts(path: &Path, file: &RFileInput, indexed: &IndexLookup<'_>) -> RFileFacts {
+    use crate::cross_file::scope;
+
+    // The file URI matters: R6 declarations keep it as the place an inherited
+    // member is defined.
+    let uri = tower_lsp::lsp_types::Url::from_file_path(path).ok();
+    let entry = uri
+        .as_ref()
+        .and_then(indexed)
+        .filter(|entry| analyzes_text(entry, &file.text));
+    let (tree, artifacts) = match entry {
+        Some(entry) => (entry.tree, Some(entry.artifacts)),
+        None => {
+            let tree = crate::parser_pool::parse_r(&file.text).ok();
+            let artifacts = tree
+                .as_ref()
+                .zip(uri.as_ref())
+                .map(|(tree, uri)| Arc::new(scope::compute_artifacts(uri, tree, &file.text)));
+            (tree, artifacts)
+        }
+    };
+    let onload_bindings = tree
+        .as_ref()
+        .map(|tree| crate::package_state::sysdata::onload_bindings(tree, &file.text))
+        .unwrap_or_default();
+    // Only Test-kind files can contribute testthat-preamble attaches; skip the
+    // extra walk for Source files (their `library()` calls are handled by the
+    // standard position-aware scope path).
+    let attached_packages = tree
+        .as_ref()
+        .filter(|_| file.kind == RFileKind::Test)
+        .map(|tree| crate::cross_file::source_detect::attached_packages(tree, &file.text))
+        .unwrap_or_default();
+    RFileFacts {
+        r6: artifacts
+            .as_ref()
+            .map(|artifacts| artifacts.r6.clone())
+            .unwrap_or_default(),
+        kind: file.kind,
+        roxygen_namespace: crate::roxygen::extract_roxygen_namespace_tags(&file.text),
+        top_level_defs: Arc::new(
+            artifacts
+                .map(|artifacts| {
+                    scope::live_top_level_exports(&artifacts)
+                        .into_iter()
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+        onload_bindings: Arc::new(onload_bindings),
+        attached_packages: Arc::new(attached_packages),
+        content_digest: file.content_digest,
+    }
+}
+
+/// Whether `entry`'s tree and artifacts are what analyzing `text` as plain R
+/// would give.
+///
+/// The entry can hold other text (the input came from an open buffer or a
+/// later read), a tree parsed from a report's masked text (the editor called
+/// the file R Markdown; masking removes bytes, so that tree is shorter), or
+/// artifacts with names and imports that package facts leave out.
+fn analyzes_text(entry: &crate::workspace_index::IndexEntry, text: &str) -> bool {
+    entry
+        .tree
+        .as_ref()
+        .is_some_and(|tree| tree.root_node().end_byte() == text.len())
+        && entry.contents == *text
+        && crate::cross_file::scope::definitions_come_from_syntax(&entry.artifacts, &entry.metadata)
 }
 
 fn effective_workspace(inputs: &PackageInputs) -> Option<PackageWorkspace> {
@@ -450,6 +537,177 @@ mod tests {
         let mut i = empty_inputs(mode);
         i.description = Some(DescriptionInput { text: text.into() });
         i
+    }
+
+    /// An index entry for `text`, as a workspace scan would make it.
+    fn index_entry(
+        uri: &tower_lsp::lsp_types::Url,
+        text: &str,
+        kind: crate::chunks::ChunkKind,
+    ) -> crate::workspace_index::IndexEntry {
+        let document =
+            crate::state::Document::new_with_kind(text, None, crate::file_type::FileType::R, kind);
+        let metadata = document.cross_file_metadata();
+        crate::workspace_index::IndexEntry {
+            contents: document.contents.clone(),
+            tree: document.tree.clone(),
+            loaded_packages: Vec::new(),
+            data_packages: Vec::new(),
+            snapshot: crate::cross_file::file_cache::FileSnapshot {
+                mtime: std::time::SystemTime::UNIX_EPOCH,
+                size: text.len() as u64,
+                content_hash: None,
+            },
+            artifacts: Arc::new(document.cross_file_artifacts(uri, &metadata)),
+            metadata: Arc::new(metadata),
+            indexed_at_version: 0,
+        }
+    }
+
+    /// Facts for `files`, taken from `index` where it helps, and how often each
+    /// file's artifacts were computed for them.
+    fn facts_with_index(
+        root: &Path,
+        files: &[(&str, RFileKind, &str)],
+        index: &std::collections::HashMap<
+            tower_lsp::lsp_types::Url,
+            crate::workspace_index::IndexEntry,
+        >,
+    ) -> (BTreeMap<PathBuf, RFileFacts>, BTreeMap<String, usize>) {
+        let mut inputs = with_description(PackageMode::Auto, "Package: pkg\n");
+        inputs.workspace_root = Some(root.to_path_buf());
+        inputs.r_files = files
+            .iter()
+            .map(|(name, kind, text)| {
+                let input = RFileInput {
+                    kind: *kind,
+                    text: Arc::from(*text),
+                    content_digest: ContentDigest::of(text),
+                };
+                (root.join(name), input)
+            })
+            .collect();
+        let computed = crate::test_utils::artifact_computations::ArtifactComputations::watch(root);
+        let state = derive_package_state_with_index(
+            &PackageState::default(),
+            &inputs,
+            &PackageInputDelta::Initial,
+            &|uri| index.get(uri).cloned(),
+        );
+        (state.r_file_facts, computed.counts())
+    }
+
+    /// Facts taken from the workspace index are the facts of the file's text,
+    /// including for files whose directives and imports the index records but
+    /// package facts leave out.
+    #[test]
+    fn facts_from_the_index_match_facts_from_the_text() {
+        use RFileKind::{Source, Test};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // (file, kind, text, whether the index entry answers it)
+        let r6 = "library(R6)\nA <- R6Class(\"A\", public = list(go = function() 1))\n";
+        let r6_import = format!("import::from(dplyr, filter)\n{r6}");
+        let r6_directive = format!("# raven: source setup.R\n{r6}");
+        let cases = [
+            (
+                "R/a.R",
+                Source,
+                "#' @export\nf <- function(x) x\ng <- 1\nrm(g)\n",
+                true,
+            ),
+            ("R/b.R", Source, r6, true),
+            ("R/c.R", Source, r6_import.as_str(), false),
+            ("R/d.R", Source, r6_directive.as_str(), false),
+            (
+                "R/e.R",
+                Source,
+                "# raven: var made_up\n# raven: func made_f\nx <- 1\n",
+                false,
+            ),
+            (
+                "R/f.R",
+                Source,
+                "if (exists(\"opt\")) y <- opt\nsource(\"a.R\")\n",
+                true,
+            ),
+            (
+                "R/g.R",
+                Source,
+                "box::use(dplyr[mutate])\nz <- mutate\n",
+                false,
+            ),
+            ("R/h.R", Source, "f <- function( {\n  é <- \"ü\"\n", true),
+            ("R/i.R", Source, "", true),
+            (
+                "R/zzz.R",
+                Source,
+                ".onLoad <- function(libname, pkgname) {\n  assign(\"made\", 1, envir = topenv())\n}\n",
+                true,
+            ),
+            (
+                "tests/testthat/helper-x.R",
+                Test,
+                "library(withr)\nhelper <- function() library(nested)\n",
+                true,
+            ),
+        ];
+        let files: Vec<_> = cases
+            .iter()
+            .map(|(name, kind, text, _)| (*name, *kind, *text))
+            .collect();
+        assert!(files.len() >= PARALLEL_FACTS_MIN_FILES);
+        let index = files
+            .iter()
+            .map(|(name, _, text)| {
+                let uri = tower_lsp::lsp_types::Url::from_file_path(root.join(name)).unwrap();
+                let entry = index_entry(&uri, text, crate::chunks::ChunkKind::R);
+                (uri, entry)
+            })
+            .collect();
+
+        let (expected, computed) = facts_with_index(root, &files, &Default::default());
+        assert!(computed.values().all(|count| *count == 1), "{computed:?}");
+        assert_eq!(computed.len(), files.len());
+        assert!(!expected[&root.join("R/b.R")].r6.is_empty());
+        assert_eq!(expected[&root.join("R/zzz.R")].onload_bindings.len(), 1);
+
+        let (facts, computed) = facts_with_index(root, &files, &index);
+        assert_eq!(facts, expected);
+        for (name, _, _, indexed) in &cases {
+            assert_eq!(!computed.contains_key(*name), *indexed, "{name}");
+        }
+        // A few files run on the calling thread, with the same result.
+        for file in &files {
+            let (facts, _) = facts_with_index(root, std::slice::from_ref(file), &index);
+            let path = root.join(file.0);
+            assert_eq!(facts[&path], expected[&path], "{}", file.0);
+        }
+    }
+
+    /// An entry that holds other text, or whose tree covers only the file's R
+    /// chunks, says nothing about the input.
+    #[test]
+    fn facts_ignore_an_index_entry_for_another_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let text = "```{r}\nin_chunk <- 1\n```\nin_prose <- 2\n";
+        let files = [("R/a.R", RFileKind::Source, text)];
+        let uri = tower_lsp::lsp_types::Url::from_file_path(root.join("R/a.R")).unwrap();
+        let (expected, _) = facts_with_index(root, &files, &Default::default());
+        for (other, kind) in [
+            // The same length, so only the text itself tells them apart.
+            (
+                text.replace("in_chunk", "in_other"),
+                crate::chunks::ChunkKind::R,
+            ),
+            (text.to_string(), crate::chunks::ChunkKind::Rmd),
+        ] {
+            let index = [(uri.clone(), index_entry(&uri, &other, kind))].into();
+            let (facts, computed) = facts_with_index(root, &files, &index);
+            assert_eq!(facts, expected);
+            assert_eq!(computed["R/a.R"], 1);
+        }
     }
 
     #[test]

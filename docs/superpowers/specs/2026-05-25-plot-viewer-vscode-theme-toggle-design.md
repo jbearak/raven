@@ -592,9 +592,9 @@ export function sanitize_svg(text: string): string {
     return DOMPurify.sanitize(text, {
         USE_PROFILES: { svg: true, svgFilters: true },
         // DOMPurify's SVG profile already forbids <script>, event handlers,
-        // and javascript: URLs. We additionally forbid three tags the
+        // and javascript: URLs. We additionally forbid the tags the
         // profile permits but httpgd doesn't emit:
-        //   - <use> and <image>: can reference external resources via href
+        //   - <use>: can reference external resources via href
         //     (e.g. `<use href="http://evil/track">`). CSP would likely
         //     block the fetch, but defense-in-depth.
         //   - <a>: has SVG-specific event semantics around xlink:href that
@@ -602,7 +602,6 @@ export function sanitize_svg(text: string): string {
         //     on the host div.
         FORBID_TAGS: [
             'use',    // can reference external resources via href.
-            'image',  // ditto.
             'a',      // interferes with right-click → Copy contextmenu.
             // <style> inside SVG is the second-class CSS-exfil channel
             // (the first is inline `style=` attrs, covered by FORBID_ATTR
@@ -645,6 +644,8 @@ export function sanitize_svg(text: string): string {
     });
 }
 ```
+
+**Amended 2026-12-25:** `<image>` was forbidden here too, but httpgd draws every raster image with it (`rasterImage()`, `geom_raster()`, legend color bars, maps), so those were missing. It is now allowed with an embedded PNG as its address, `img-src` allows `data:` and no web address, and a hook removes every address outside the document from any attribute. See `stays_in_document` in `sanitize.ts`.
 
 Add `dompurify` (pinned to the latest stable release as of implementation time — record the exact version in a doc comment AND in `AGENTS.md` under "Learnings → Environment / tooling" since security deps deserve explicit pins) as a dep to `editors/vscode/package.json` (the VS Code extension's `package.json`, not the root). Do NOT also add `@types/dompurify` — the `dompurify` package now ships its own types and `@types/dompurify` is a deprecated stub (npm warns "you do not need this installed"). The webview is bundled via the Svelte build, so DOMPurify ships as part of the webview chunk.
 
