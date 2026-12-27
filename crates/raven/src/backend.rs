@@ -14613,11 +14613,15 @@ fn scripts_behind_changed_paths(
 fn is_no_file(metadata: &std::io::Result<std::fs::Metadata>) -> bool {
     match metadata {
         Ok(data) => data.is_dir(),
-        Err(error) => matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-        ),
+        Err(error) => is_not_found(error),
     }
+}
+
+fn is_not_found(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 fn expected_watched_generation_is_current(
@@ -14870,9 +14874,14 @@ async fn resync_file_from_disk(
     }
 
     let read = crate::state::read_source_async(&path).await;
-    if matches!(read, Err(crate::state::SourceReadError::Io(_)))
-        && is_no_file(&tokio::fs::metadata(&path).await)
-    {
+    // The removal looks again and is skipped, not dropped, if the file is back.
+    let is_gone = match &read {
+        Err(crate::state::SourceReadError::Io(error)) => {
+            is_not_found(error) || is_no_file(&tokio::fs::metadata(&path).await)
+        }
+        _ => false,
+    };
+    if is_gone {
         return resync_missing_file(
             state_arc,
             uri,
