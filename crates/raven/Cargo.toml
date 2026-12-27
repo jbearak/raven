@@ -43,7 +43,7 @@ tree-sitter-r = { git = "https://github.com/r-lib/tree-sitter-r", rev = "8ac99ed
 tree-sitter-stan = { path = "../tree-sitter-stan" }
 url = "2.4.1"
 walkdir = "2"
-dashmap = "5.4.0"
+dashmap = "6.2.1"
 indexmap = "2.2"
 regex = "1.10.0"
 rayon = "1.10"
