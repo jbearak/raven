@@ -347,9 +347,11 @@ describe.skipIf(!KNITR)('large figures in a real knit', () => {
     it('shrinks only the large figures and keeps their size', async () => {
         const { raster, before, after } = await compare(DATA
             + chunk('small', 'plot(cars)')
-            + chunk('certain', 'plot(x, y)', 'fig.width=5, fig.height=3, fig.cap="A caption"') // counted, SVG never written
+            + chunk('certain', 'plot(x, y, col = factor(x > 0))', 'fig.width=5, fig.height=3, fig.cap="A caption"') // counted, SVG never written
             + chunk('measured', 'plot(x[1:20000], y[1:20000])', 'out.width="50%"')               // SVG written, then replaced
             + chunk('zoomed', 'plot(x, y, xlim = c(3, 4))')                                    // many points, few drawn
+            + chunk('faint', 'plot(x, y, col = ifelse(x > 3, "red", NA))')                      // the same
+            + chunk('clear', 'grid::grid.points(x, y, gp = grid::gpar(alpha = 0))')
             + chunk('hidden', 'plot(x, y)', 'fig.show="hide"')
             // The second plot is sized by text and drawn right after a PNG, when
             // R may still have the PNG's text size (see `forget_text_size`).

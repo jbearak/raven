@@ -161,15 +161,22 @@ export const LARGE_FIGURES_R = `# Written by Raven for one knit. It draws very l
             at <- as.numeric(at)
             !is.na(at) & at >= min(lim) & at <= max(lim)
         }
-        count <- function(x, y, pch) {
-            if (!anyNA(c(xlim, ylim, pch))) dots <<- dots + sum(inside(x, xlim) & inside(y, ylim))
+        # Points in an invisible color aren't drawn. One is enough to doubt all.
+        visible <- function(col, alpha) {
+            if (is.factor(col)) col <- as.integer(col)
+            isTRUE(all(grDevices::col2rgb(col, alpha = TRUE)["alpha", ] > 0, alpha > 0))
+        }
+        count <- function(x, y, pch, col, alpha = 1) {
+            if (!anyNA(c(xlim, ylim, pch)) && visible(col, alpha)) {
+                dots <<- dots + sum(inside(x, xlim) & inside(y, ylim))
+            }
         }
         walk <- function(part) {
             if (is.atomic(part)) {
                 other <<- other + length(part)
             } else if (inherits(part, "points") && inherits(part, "grob")) {
                 xlim <<- ylim <<- 0:1
-                count(part$x, part$y, part$pch)
+                count(part$x, part$y, part$pch, part$gp$col, part$gp$alpha)
             } else if (is.list(part) || is.pairlist(part)) {
                 part <- as.list(unclass(part))
                 call <- if (length(part) && inherits(part[[1]], "NativeSymbolInfo")) part[[1]]$name else ""
@@ -178,7 +185,7 @@ export const LARGE_FIGURES_R = `# Written by Raven for one knit. It draws very l
                     ylim <<- part[[3]]
                 }
                 if (call == "C_plotXY" && identical(part[[3]], "p")) {
-                    count(part[[2]]$x, part[[2]]$y, part[[4]])
+                    count(part[[2]]$x, part[[2]]$y, part[[4]], part[[6]])
                 } else for (p in part) walk(p)
             }
         }
