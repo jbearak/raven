@@ -1320,10 +1320,16 @@ file's neighborhood with that set, which needs no scope resolution. Only when on
 is cold does it resolve which packages reach the file. A cold package that
 doesn't reach the file, such as one that a parent loads after the `source()`
 call, is not loaded, so each edit repeats that resolution, though not the
-diagnostics pass. The task keeps two of its old duties when nothing was loaded:
-it publishes an edited file that the commit left unscheduled (deferred routing),
-and when the commit reached `maxRevalidationsPerTrigger` it still refreshes open
-files that name the same packages.
+diagnostics pass. When nothing was loaded, the task still publishes an edited file that the
+commit left unscheduled (deferred routing).
+
+A commit schedules at most `maxRevalidationsPerTrigger` files, so that an edit to
+a file with many open dependents doesn't recheck all of them on every key. The
+files it leaves out go to `WorldState::postponed_revalidations`, and
+`backend::revalidate_postponed_documents` rechecks them in batches of the same
+size once nothing has been postponed for `revalidationDebounceMs`. Any new place
+that applies the limit must postpone what it leaves out. Before this queue, those
+files kept outdated diagnostics until their next edit.
 
 For deterministic race tests, `WorldState::diagnostics_test_pause`
 (test/test-support builds only) can park a diagnostics worker in the
