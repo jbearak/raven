@@ -1044,12 +1044,12 @@ impl SysdataFileObservation {
     }
 }
 
-/// R fallback: load `R/sysdata.rda` via an R subprocess and return `ls()` of
-/// the loaded environment. Called only when AST scanning found nothing AND
-/// `R/sysdata.rda` exists. Caches by file digest; fail-soft (returns empty on
-/// any failure).
+/// The object names in `R/sysdata.rda`, read from the file or, when it is in a
+/// form Raven can't read, by loading it in an R subprocess. Called only when AST
+/// scanning found nothing AND `R/sysdata.rda` exists. Caches by file digest;
+/// fail-soft (returns empty on any failure).
 ///
-/// # Safety invariants (per `r_subprocess` module doc)
+/// # Safety invariants of the R path (per `r_subprocess` module doc)
 /// - No user-controlled input is interpolated into the R code.
 /// - Runs through `execute_r_code_with_timeout` (10s), so the R-subprocess
 ///   concurrency-semaphore permit is acquired outside the timeout and the call
@@ -1067,9 +1067,11 @@ pub async fn load_sysdata_via_r(
         .unwrap_or_default()
 }
 
-/// Load an immutable byte snapshot through R.
+/// The object names in an immutable byte snapshot of `sysdata.rda`.
 ///
-/// The temporary file ensures the subprocess cannot observe a rewrite of the
+/// Reads them with [`crate::r_metadata::saved_object_symbols`], which starts no
+/// process and runs nothing from the file, and falls back to R. There, the
+/// temporary file ensures the subprocess cannot observe a rewrite of the
 /// workspace path between capture and `load()`. Callers must still revalidate
 /// their original [`SysdataFileObservation`] immediately before committing the
 /// derived package projection.
@@ -1086,6 +1088,19 @@ pub(crate) async fn load_frozen_sysdata_via_r(
         && *cached_digest == digest
     {
         return Ok(cached_symbols.clone());
+    }
+
+    let remember = |symbols: &BTreeSet<String>| {
+        if let Ok(mut guard) = SYSDATA_R_CACHE.lock() {
+            *guard = Some((runtime_identity.clone(), digest, symbols.clone()));
+        }
+    };
+
+    let owned: std::sync::Arc<[u8]> = bytes.into();
+    let read = tokio::task::spawn_blocking(move || crate::r_metadata::saved_object_symbols(&owned));
+    if let Ok(Some(symbols)) = read.await {
+        remember(&symbols);
+        return Ok(symbols);
     }
 
     use std::io::Write;
@@ -1136,11 +1151,7 @@ pub(crate) async fn load_frozen_sysdata_via_r(
         .filter(|s| !s.is_empty())
         .collect();
 
-    // Update cache
-    if let Ok(mut guard) = SYSDATA_R_CACHE.lock() {
-        *guard = Some((runtime_identity, digest, symbols.clone()));
-    }
-
+    remember(&symbols);
     Ok(symbols)
 }
 
