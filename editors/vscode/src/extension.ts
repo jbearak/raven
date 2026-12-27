@@ -237,6 +237,37 @@ function sendActivityNotification() {
     });
 }
 
+/**
+ * Report every deleted path to the server.
+ *
+ * When a folder is deleted, VS Code reports only the folder, which the
+ * language client's R file watchers don't match. The server looks up which of
+ * its files were in there and ignores the rest.
+ */
+function watchDeletedPaths(): vscode.Disposable {
+    const watcher = vscode.workspace.createFileSystemWatcher('**/*', true, true, false);
+    let uris: string[] = [];
+    let timer: NodeJS.Timeout | undefined;
+    const listener = watcher.onDidDelete((uri) => {
+        // Every Git command creates and deletes lock files.
+        if (uri.path.includes('/.git/')) return;
+        uris.push(uri.toString());
+        timer ??= setTimeout(() => {
+            timer = undefined;
+            const deleted = uris;
+            uris = [];
+            if (client?.isRunning()) {
+                void client.sendNotification('raven/pathsDeleted', { uris: deleted });
+            }
+        }, 100);
+    });
+    return new vscode.Disposable(() => {
+        clearTimeout(timer);
+        listener.dispose();
+        watcher.dispose();
+    });
+}
+
 /** Resend all editor-owned document state after a language-client start. */
 function synchronizeClientDocumentState() {
     sendDocumentIndentUnitsNotification();
@@ -370,6 +401,8 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
         serverOptions,
         clientOptions
     );
+
+    context.subscriptions.push(watchDeletedPaths());
 
     // The listener survives vscode-languageclient's internal crash cleanup.
     // `Running` fires before start() resolves, so the helper waits for that

@@ -222,6 +222,13 @@ struct ActiveDocumentsChangedParams {
     timestamp_ms: u64,
 }
 
+/// Parameters for the raven/pathsDeleted notification: every file or folder
+/// that was deleted in the workspace, of any kind.
+#[derive(Debug, Deserialize)]
+struct PathsDeletedParams {
+    uris: Vec<Url>,
+}
+
 #[cfg(test)]
 const OPEN_LIFECYCLE_PRE_COMMIT_PAUSE_URI: &str = "raven-test://open-lifecycle/pre-commit";
 #[cfg(test)]
@@ -25812,6 +25819,43 @@ impl Backend {
         }
     }
 
+    /// Handle the raven/pathsDeleted notification.
+    ///
+    /// VS Code reports a deleted folder without the files in it, and Raven's
+    /// file watchers match R files, so the server would never hear about them.
+    /// This turns a deleted folder into a delete event for each indexed file
+    /// under it. Paths with no indexed file under them, which is nearly all
+    /// (build output, Git's lock files), end here: they must not reach the
+    /// watched-file batches, which would invalidate a running workspace scan.
+    /// A deleted R file also ends here, because its own watcher reports it.
+    async fn handle_paths_deleted(&self, params: PathsDeletedParams) {
+        let deleted: std::collections::HashSet<std::path::PathBuf> = params
+            .uris
+            .iter()
+            .filter_map(|uri| uri.to_file_path().ok())
+            .collect();
+        let indexed = self.state.read().await.workspace_index.artifact_uris();
+        let changes: Vec<FileEvent> = indexed
+            .into_iter()
+            .filter(|uri| {
+                uri.to_file_path().is_ok_and(|path| {
+                    path.ancestors()
+                        .skip(1)
+                        .any(|folder| deleted.contains(folder))
+                })
+            })
+            .map(|uri| FileEvent {
+                uri,
+                typ: FileChangeType::DELETED,
+            })
+            .collect();
+        if !changes.is_empty() {
+            log::trace!("{} indexed files were in deleted folders", changes.len());
+            self.did_change_watched_files(DidChangeWatchedFilesParams { changes })
+                .await;
+        }
+    }
+
     /// Handle the raven/activeDocumentsChanged notification (Requirement 15)
     async fn handle_active_documents_changed(&self, params: ActiveDocumentsChangedParams) {
         // Arrival order, not the client timestamp, owns this transition. Mint
@@ -26310,6 +26354,7 @@ pub async fn start_lsp(startup_trust: WorkspaceTrust) -> anyhow::Result<()> {
         "raven/documentIndentUnitsChanged",
         Backend::handle_document_indent_units_changed,
     )
+    .custom_method("raven/pathsDeleted", Backend::handle_paths_deleted)
     .custom_method(
         "raven/semanticTokensForRString",
         Backend::handle_semantic_tokens_for_r_string,
@@ -53288,6 +53333,41 @@ mod project_config_initialize_tests {
                 })
                 .await
             );
+        }
+
+        /// A deleted folder comes without events for the files in it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_deleted_folder_takes_its_files_with_it() {
+            let (svc, tmp) = project(&["main.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            fs::create_dir_all(root.join("utils/deep")).unwrap();
+            let files = ["utils/a.R", "utils/deep/b.R", "utils2.R"];
+            for name in files {
+                write(root, name, "x <- 1\n");
+            }
+            changed(backend, root, &files).await;
+            settle(backend).await;
+            let known = || async {
+                let index = &backend.state.read().await.workspace_index;
+                files.map(|name| index.contains_artifacts(&uri(root, name)))
+            };
+            assert_eq!(known().await, [true; 3]);
+
+            let deleted = async |names: &[&str]| {
+                let uris = names.iter().map(|name| uri(root, name)).collect();
+                backend
+                    .handle_paths_deleted(PathsDeletedParams { uris })
+                    .await;
+                settle(backend).await;
+            };
+            let before = attempts(backend).await;
+            deleted(&[".git/index.lock", "node_modules", "util", "utils2.R"]).await;
+            assert_eq!(known().await, [true; 3]);
+            assert_eq!(attempts(backend).await, before, "no batch for these");
+
+            fs::remove_dir_all(root.join("utils")).unwrap();
+            deleted(&["utils"]).await;
+            assert_eq!(known().await, [false, false, true]);
         }
 
         /// Files can change more than once before their batch starts.
