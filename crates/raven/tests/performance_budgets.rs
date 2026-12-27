@@ -4046,3 +4046,34 @@ fn budget_check_broken_handlers() {
     );
     assert_within_budget("check_broken_handlers", large, 5_000);
 }
+
+/// The workspace scan must not `stat` the data files beside the scripts: a
+/// project can hold hundreds of thousands, and on a network drive each call is
+/// a round trip. Counts the calls, from both the file walk and the
+/// `.gitignore` pass, rather than timing them.
+#[test]
+fn budget_workspace_scan_stats_do_not_grow_with_data_files() {
+    let examined = |data_files: usize| {
+        let temp = tempfile::tempdir().unwrap();
+        for folder in 0..4 {
+            let folder = temp.path().join(format!("folder{folder}"));
+            std::fs::create_dir(&folder).unwrap();
+            for index in 0..5 {
+                std::fs::write(folder.join(format!("script{index}.R")), "x <- 1\n").unwrap();
+            }
+            for index in 0..data_files {
+                std::fs::write(folder.join(format!("table{index}.csv")), "").unwrap();
+            }
+        }
+        let root = Url::from_file_path(temp.path()).unwrap();
+        let (entries, examined) = raven::state::scan_workspace_counting_stats(&[root], 20);
+        assert_eq!(entries.len(), 20);
+        examined
+    };
+    // The file walk examines each folder, each script, and at most one data
+    // file per folder; the `.gitignore` pass examines each folder.
+    for data_files in [0, 1_000] {
+        let count = examined(data_files);
+        assert!((28..=32).contains(&count), "{data_files}: {count} stats");
+    }
+}

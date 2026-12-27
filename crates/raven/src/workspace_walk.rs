@@ -148,6 +148,40 @@ impl ScanRoot {
     }
 }
 
+/// `stat` a directory entry a discovery walk met, following links. Both walks
+/// ([`crate::state`]'s file walk and the `.gitignore` pass in
+/// [`crate::discovery`]) go through here, so tests can count the calls.
+pub(crate) fn examine_entry(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(any(test, feature = "test-support"))]
+    EXAMINED_ENTRIES.with(|count| count.set(count.get() + 1));
+    std::fs::metadata(path)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// [`examine_entry`] calls on this thread. The walks are serial, so a test
+    /// reads the difference across a call.
+    pub(crate) static EXAMINED_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the directory listing alone shows that `entry` is a regular file.
+/// A walk passes over such a file without [`examine_entry`] when it wouldn't
+/// read it: a data folder can hold hundreds of thousands, and on a network
+/// drive each `stat` is a round trip.
+///
+/// `false` means "examine it", which covers links, special files, and an entry
+/// whose type can't be read. Where the filesystem doesn't report types, `std`
+/// falls back to an `lstat`, so the answer still holds, at the old cost.
+///
+/// A name without an extension is always examined, because a listing can be
+/// wrong: Linux's SMB client lists a link as a regular file on a share mounted
+/// with `mfsymlinks`. A link to a directory must still be followed, and its
+/// name seldom has an extension, while a data file's nearly always does.
+pub(crate) fn is_listed_file(entry: &std::fs::DirEntry) -> bool {
+    Path::new(&entry.file_name()).extension().is_some()
+        && entry.file_type().is_ok_and(|kind| kind.is_file())
+}
+
 /// Restricted Mode keeps discovery to the files it would read anyway. A
 /// walk reads no file whose canonical path lies outside every root, whether
 /// a file link or a directory link on its path led there; and a link that

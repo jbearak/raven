@@ -378,8 +378,12 @@ impl GitignoreSnapshot {
                     && let Ok(entries) = fs::read_dir(&directory)
                 {
                     for entry in entries.flatten() {
+                        // Only directories matter here.
+                        if crate::workspace_walk::is_listed_file(&entry) {
+                            continue;
+                        }
                         let child = entry.path();
-                        let Ok(metadata) = child.metadata() else {
+                        let Ok(metadata) = crate::workspace_walk::examine_entry(&child) else {
                             continue;
                         };
                         if !metadata.is_dir()
@@ -723,6 +727,24 @@ mod tests {
         let snapshot = GitignoreSnapshot::build(&[temp.path().into(), inner.clone()]);
         assert!(snapshot.is_ignored(&temp.path().join("a.R"), false));
         assert!(!snapshot.is_ignored(&inner.join("a.R"), false));
+    }
+
+    /// The pass looks for directories, so it examines no data file, and still
+    /// finds rules in a directory whose name has an extension.
+    #[test]
+    fn ignore_pass_does_not_stat_each_data_file() {
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..500 {
+            write(temp.path(), &format!("data/{index}.csv"), "");
+        }
+        write(temp.path(), "data/archive.csv/.gitignore", "hidden.R\n");
+        let before = crate::workspace_walk::EXAMINED_ENTRIES.get();
+        let snapshot = GitignoreSnapshot::build(&[temp.path().into()]);
+        // `data`, `data/archive.csv`, and the ignore file, which has no
+        // extension.
+        assert_eq!(crate::workspace_walk::EXAMINED_ENTRIES.get() - before, 3);
+        assert!(snapshot.is_ignored(&temp.path().join("data/archive.csv/hidden.R"), false));
+        assert!(!snapshot.is_ignored(&temp.path().join("data/hidden.R"), false));
     }
 
     #[cfg(unix)]
