@@ -88,6 +88,9 @@ local({
   fresh <- loadedNamespaces()
   render <- function(topic, pkg) {
     files <- help(topic, package = (pkg))
+    # R searches the packages that aren't loaded only when it is given none.
+    if (!length(files) && identical(pkg, fresh) &&
+        isTRUE(getOption("help.try.all.packages"))) files <- help(topic)
     for (dir in unique(dirname(files))) {
       rdb <- file.path(dir, paste0(basename(dirname(dir)), ".rdb"))
       try(.Internal(lazyLoadDBflush(rdb)), silent = TRUE)
@@ -536,10 +539,12 @@ impl HelpProcess {
     }
 
     fn start(&self, state: &mut State, runtime: &HelpRuntime, warm_up: bool) {
+        // In this order: a `close` after the second read has yet to bump the
+        // count, so the lookup that waits for this R sees that it was stopped.
+        let stops = self.shared.stops.load(Ordering::Acquire);
         if self.shared.closed.load(Ordering::Acquire) {
             return;
         }
-        let stops = self.shared.stops.load(Ordering::Acquire);
         match Running::start(runtime, stops, warm_up) {
             Ok(running) => {
                 let (shared, started) = (Arc::downgrade(&self.shared), running.started);
@@ -995,6 +1000,39 @@ echo "$$" >> '{log}.ended'"#
                     && topic != "fréquence",
                 "{topic}"
             );
+        }
+    }
+
+    /// A startup file can tell R to search the packages that aren't loaded too.
+    #[test]
+    fn a_topic_without_a_package_honors_help_try_all_packages() {
+        let Some(r) = crate::r_subprocess::RSubprocess::new(None) else {
+            eprintln!("skip: no R");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile.R");
+        let body = format!(
+            "R_PROFILE_USER='{}' exec '{}' \"$@\"",
+            profile.display(),
+            r.r_path().display()
+        );
+        let runtime = HelpRuntime::trusted(script(dir.path(), &body));
+        for search_all in [false, true] {
+            let option = if search_all { "TRUE" } else { "FALSE" };
+            // R skips a last line that has no newline.
+            let line = format!("options(help.try.all.packages = {option})\n");
+            std::fs::write(&profile, line).unwrap();
+            let process = HelpProcess::new();
+            // From splines, which R installs but doesn't load.
+            let reply = process.query("interpSpline", None, &runtime, LONG);
+            let Some(Reply::Text(text)) = reply else {
+                panic!("{option}: {reply:?}");
+            };
+            let text = Some(String::from_utf8(text).unwrap()).filter(|text| !text.is_empty());
+            assert_eq!(text.is_some(), search_all, "{option}");
+            let one_shot = super::super::get_help("interpSpline", None, &runtime);
+            assert_eq!(text, one_shot, "{option}");
         }
     }
 
