@@ -1541,6 +1541,19 @@ pub struct WorldState {
     /// dependency mode, undefined variable diagnostics are deferred for files
     /// without explicit backward directives until this flag is true.
     pub workspace_scan_complete: bool,
+    /// For each closed file that was removed while other files were linked to
+    /// it, those whose own text makes the link: files that source it, and files
+    /// that name it in a backward directive. Removing a file removes its edges,
+    /// and nothing derives those files again when it comes back, as after
+    /// switching branches and back. So its next disk refresh derives their edges too
+    /// (`additional_graph`), from the text they have by then. Until that commit
+    /// it counts as sourced, which decides whether a file in a hidden or ignored
+    /// folder is indexed.
+    pub(crate) linked_when_removed: HashMap<Url, Vec<Url>>,
+    /// The paths that `raven/pathsChanged` named while the startup scan ran.
+    /// `None` when it isn't running. The scan may have read files in a folder
+    /// that is gone by now, and only its commit makes them known.
+    pub(crate) paths_changed_during_startup_scan: Option<Vec<Url>>,
     /// Container for all derived R package mode state. See package_state/mod.rs.
     pub package_state: crate::package_state::PackageState,
     /// Exact generation of the derived package-state record.
@@ -7248,9 +7261,12 @@ impl WorldState {
 
     /// Ignored closed files need an eligible or open owner. Reverse ownership
     /// follows forward callers and backward-directive children, never arbitrary
-    /// neighbors or self-sustaining ignored cycles.
+    /// neighbors or self-sustaining ignored cycles. A file that comes back had
+    /// its owner before it was removed; its commit restores the edges, and only
+    /// then is ownership known.
     pub(crate) fn is_unreferenced_gitignored_uri(&self, uri: &Url) -> bool {
         self.workspace_exclusions.is_gitignored_uri(uri)
+            && !self.linked_when_removed.contains_key(uri)
             && !self.discovery_owned_uris().contains(uri)
     }
 
@@ -7989,6 +8005,8 @@ impl WorldState {
             #[cfg(any(test, feature = "test-support"))]
             tar_source_watch_parent_check_count: 0,
             workspace_scan_complete: false,
+            linked_when_removed: HashMap::new(),
+            paths_changed_during_startup_scan: None,
             package_state: crate::package_state::PackageState::new(),
             package_state_record_generation: 0,
             package_inputs: crate::package_state::PackageInputs::default(),
@@ -11206,6 +11224,24 @@ impl WorldState {
         }
 
         let previous_r6_parent_context = self.r6_creator_parent_context(None);
+        // Read from the old graph too: when a script and what it sources go
+        // together, removing the first one drops the edge to the other.
+        let links_to_removed: Vec<(Url, Vec<Url>)> = mutations
+            .iter()
+            .filter_map(|mutation| match mutation {
+                PreparedClosedMutation::Remove { uri, .. } => {
+                    Some((uri.clone(), self.cross_file_graph.files_that_link_to(uri)))
+                }
+                PreparedClosedMutation::Upsert(_) => None,
+            })
+            .filter(|(_, linked)| !linked.is_empty())
+            .collect();
+        for (uri, linked) in links_to_removed {
+            let known = self.linked_when_removed.entry(uri).or_default();
+            known.extend(linked);
+            known.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+            known.dedup();
+        }
         // Removal fanout must be derived from the old graph. Collect every
         // target before applying the first mutation so a multi-file batch is
         // all-or-none both for authority mutation and fanout ownership.
@@ -11269,6 +11305,13 @@ impl WorldState {
                     );
                     let observed =
                         matches!(&prepared.basis.subject, AnalysisSubjectBasis::Observed(_));
+                    // Only a disk refresh brings the links back; an open script
+                    // can read the file on demand before that. An ignored file was
+                    // let in because it had links. If they are gone, the cleanup
+                    // below has to see it.
+                    if observed {
+                        graph_changed |= self.linked_when_removed.remove(&prepared.uri).is_some();
+                    }
                     let new_metadata = prepared.entry.metadata.clone();
                     let reserve_fanout = reserve_closed_fanout
                         && matches!(&prepared.basis.subject, AnalysisSubjectBasis::Observed(_));

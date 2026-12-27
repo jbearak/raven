@@ -276,6 +276,38 @@ async fn imports_are_not_reported_before_the_package_seed_is_in() {
         .await;
 }
 
+/// The scan reads a folder that is deleted before the scan is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_deleted_during_the_startup_scan_is_not_indexed() {
+    let startup = Startup::new(&[("main.R", "x <- 1\n"), ("utils/a.R", "a <- 1\n")]).await;
+    let pause = {
+        let state = startup.backend().state.read().await;
+        state
+            .workspace_scan_pre_commit_test_pause
+            .arm(Url::parse(WORKSPACE_SCAN_PRE_COMMIT_PAUSE_URI).unwrap())
+    };
+    startup.backend().initialized(InitializedParams {}).await;
+    tokio::time::timeout(BOUND, pause.wait_arrived())
+        .await
+        .expect("the scan reaches its commit");
+    std::fs::remove_dir_all(startup.work().join("utils")).unwrap();
+    let uris = vec![startup.uri("utils")];
+    startup
+        .backend()
+        .handle_paths_changed(PathsChangedParams { uris })
+        .await;
+    pause.release();
+
+    let (main, gone) = (startup.uri("main.R"), startup.uri("utils/a.R"));
+    startup
+        .until("the scan is in without the deleted folder", |state| {
+            state.workspace_scan_complete
+                && state.workspace_index.contains_artifacts(&main)
+                && !state.workspace_index.contains_artifacts(&gone)
+        })
+        .await;
+}
+
 /// Some editors push settings right after startup. A setting that needs a new
 /// scan supersedes the startup scan, which must not take the package seed with
 /// it: without one, every import stays unknown for the whole session.

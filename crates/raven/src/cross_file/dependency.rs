@@ -1454,6 +1454,35 @@ impl DependencyGraph {
         self.forward.get(uri).into_iter().flatten()
     }
 
+    /// The files whose own text links them to `uri`: those that source it, and
+    /// those that name it in a backward directive.
+    pub(crate) fn files_that_link_to(&self, uri: &Url) -> Vec<Url> {
+        let parents = self
+            .iter_dependents(uri)
+            .filter(|edge| !edge.is_backward_directive)
+            .map(|edge| &edge.from);
+        let children = self
+            .iter_dependencies(uri)
+            .filter(|edge| edge.is_backward_directive)
+            .map(|edge| &edge.to);
+        let mut linked: Vec<Url> = parents
+            .chain(children)
+            .filter(|linked| *linked != uri)
+            .cloned()
+            .collect();
+        linked.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+        linked.dedup();
+        linked
+    }
+
+    /// Every file that another file sources, whether it exists or not.
+    pub(crate) fn depended_on_uris(&self) -> impl Iterator<Item = &Url> {
+        self.backward
+            .iter()
+            .filter(|(_, edges)| !edges.is_empty())
+            .map(|(uri, _)| uri)
+    }
+
     /// Borrow incoming edges so bounded callers need not allocate the whole adjacency list.
     pub(crate) fn iter_dependents(&self, uri: &Url) -> impl Iterator<Item = &DependencyEdge> {
         self.backward.get(uri).into_iter().flatten()

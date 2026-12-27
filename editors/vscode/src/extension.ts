@@ -237,6 +237,40 @@ function sendActivityNotification() {
     });
 }
 
+/**
+ * Report every created and deleted path to the server.
+ *
+ * When a folder is deleted or renamed, VS Code reports only the folder, which
+ * the language client's R file watchers don't match. The server looks at what
+ * each path is now, and ignores those without any scripts.
+ */
+function watchChangedPaths(): vscode.Disposable {
+    const watcher = vscode.workspace.createFileSystemWatcher('**/*', false, true, false);
+    let uris: string[] = [];
+    let timer: NodeJS.Timeout | undefined;
+    const report = (uri: vscode.Uri) => {
+        // Every Git command creates and deletes lock files.
+        if (/(^|\/)\.git\//.test(vscode.workspace.asRelativePath(uri, false))) return;
+        uris.push(uri.toString());
+        // Later than the language client's own file events (250 ms), so that
+        // the server has usually handled those already.
+        timer ??= setTimeout(() => {
+            timer = undefined;
+            const changed = uris;
+            uris = [];
+            if (client?.isRunning()) {
+                void client.sendNotification('raven/pathsChanged', { uris: changed });
+            }
+        }, 500);
+    };
+    const listeners = [watcher.onDidCreate(report), watcher.onDidDelete(report)];
+    return new vscode.Disposable(() => {
+        clearTimeout(timer);
+        for (const listener of listeners) listener.dispose();
+        watcher.dispose();
+    });
+}
+
 /** Resend all editor-owned document state after a language-client start. */
 function synchronizeClientDocumentState() {
     sendDocumentIndentUnitsNotification();
@@ -370,6 +404,8 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
         serverOptions,
         clientOptions
     );
+
+    context.subscriptions.push(watchChangedPaths());
 
     // The listener survives vscode-languageclient's internal crash cleanup.
     // `Running` fires before start() resolves, so the helper waits for that
