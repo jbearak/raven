@@ -788,6 +788,13 @@ echo "$$" >> '{log}.ended'"#
                 if ready {
                     assert_eq!(ask(&process, &r, "mean"), answer("mean"));
                 }
+                // A busy machine can take longer to launch the script than
+                // `close` waits before it kills R.
+                let launched = Instant::now();
+                while starts(dir.path()).is_empty() {
+                    assert!(launched.elapsed() < LONG);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 let start = Instant::now();
                 if close {
                     process.close()

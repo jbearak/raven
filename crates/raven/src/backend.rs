@@ -7444,6 +7444,59 @@ async fn recheck_documents_as_startup_loads(
     }
 }
 
+/// Recheck the open files that `maxRevalidationsPerTrigger` left out, for as
+/// long as the server runs (see
+/// [`crate::cross_file::PostponedRevalidations`]).
+///
+/// Waits until no file has been postponed for `revalidationDebounceMs`, so
+/// that typing in a file with many open dependents rechecks only the usual
+/// batch per edit. Then publishes the postponed files in batches of the same
+/// size, and starts waiting again whenever a change postpones more.
+async fn revalidate_postponed_documents(handles: PackageSeedTaskHandles) {
+    use futures_util::FutureExt as _;
+
+    let added = handles.state.read().await.postponed_revalidations.added();
+    let shutdown = handles.routing_tasks.shutdown_token();
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = added.notified() => {}
+        }
+        let mut paused = false;
+        loop {
+            if !paused {
+                let pause = std::time::Duration::from_millis(
+                    handles
+                        .state
+                        .read()
+                        .await
+                        .cross_file_config
+                        .revalidation_debounce_ms,
+                );
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = added.notified() => continue,
+                    () = tokio::time::sleep(pause) => {}
+                }
+            }
+            let tickets = handles.state.read().await.reserve_postponed_revalidations();
+            if tickets.is_empty() {
+                break;
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = Backend::publish_diagnostics_for_tickets_bounded(
+                    handles.state.clone(),
+                    handles.client.clone(),
+                    tickets,
+                    Some(handles.traversal_truncation.clone()),
+                ) => {}
+            }
+            paused = added.notified().now_or_never().is_none();
+        }
+    }
+}
+
 /// Finish the package-inputs load for a seed that the startup scan task did not
 /// install itself: the delayed seed retry, or the configuration change that
 /// superseded the scan.
@@ -12310,11 +12363,6 @@ fn capture_open_close_analysis(
             root,
         );
         package_fanout_uris.retain(|candidate| candidate != &uri);
-        cap_watched_file_revalidations(
-            &mut package_fanout_uris,
-            &state.cross_file_activity,
-            state.cross_file_config.max_revalidations_per_trigger,
-        );
     }
     let rprofile_fanout_uris = package_workspace_root
         .as_deref()
@@ -15237,11 +15285,12 @@ async fn run_close_resync(
         // reopen to inherit (`did_close` clears the gate only at ITS close).
         affected.retain(|u| state.documents.contains_key(u));
         if !affected.is_empty() {
-            cap_watched_file_revalidations(
+            let left_out = cap_watched_file_revalidations(
                 &mut affected,
                 &state.cross_file_activity,
                 state.cross_file_config.max_revalidations_per_trigger,
             );
+            state.postponed_revalidations.postpone(left_out);
             state
                 .diagnostics_gate
                 .mark_force_republish_many(affected.iter());
@@ -17616,16 +17665,17 @@ fn cap_watched_file_revalidations(
     affected: &mut Vec<Url>,
     activity: &crate::cross_file::revalidation::CrossFileActivityState,
     max_revalidations: usize,
-) {
+) -> Vec<Url> {
     affected.sort_by_cached_key(|u| activity.priority_score(u).saturating_add(1));
-    if affected.len() > max_revalidations {
-        log::trace!(
-            "Watched-files revalidation cap exceeded: {} affected, scheduling {}",
-            affected.len(),
-            max_revalidations
-        );
-        affected.truncate(max_revalidations);
+    if affected.len() <= max_revalidations {
+        return Vec::new();
     }
+    log::trace!(
+        "Watched-files revalidation cap exceeded: {} affected, scheduling {}",
+        affected.len(),
+        max_revalidations
+    );
+    affected.split_off(max_revalidations)
 }
 
 /// Merge post-update neighbors into the existing scheduled `prev_uris` set,
@@ -19704,6 +19754,10 @@ impl LanguageServer for Backend {
                 PackageSeedTaskHandles::from_backend(self),
                 scan_task_ended,
             ));
+        self.routing_tasks
+            .spawn_root(revalidate_postponed_documents(
+                PackageSeedTaskHandles::from_backend(self),
+            ));
         let client_clone = self.client.clone();
         let traversal_truncation = self.traversal_truncation.clone();
         let routing_tasks = self.routing_tasks.clone();
@@ -20869,7 +20923,7 @@ impl LanguageServer for Backend {
             tokio::spawn(async move {
                 // Snapshot under the lock, release it, then decide outside it:
                 // the decision may need scope resolution.
-                let (probe, same_library, dependents_capped) = {
+                let (probe, same_library) = {
                     let state = state_arc.read().await;
                     let Some(document) = state.documents.get(&revalidation_uri) else {
                         return; // Document was closed
@@ -20879,8 +20933,6 @@ impl LanguageServer for Backend {
                         state
                             .build_package_scope_snapshot(&[(revalidation_uri.clone(), last_line)]),
                         warm_at_commit.describes(&state.package_library),
-                        scheduled_uris.len()
-                            >= state.cross_file_config.max_revalidations_per_trigger,
                     )
                 }; // read lock released
 
@@ -20898,10 +20950,8 @@ impl LanguageServer for Backend {
                 // An edited file the commit did not schedule (deferred routing)
                 // still needs this one.
                 let republish_edited = !all_warm || !scheduled_uris.contains(&revalidation_uri);
-                // Siblings change only after a load too, but a commit that hit
-                // `max_revalidations_per_trigger` left dependents out, and this
-                // refresh reaches those that name the same packages.
-                let republish_siblings = !all_warm || dependents_capped;
+                // Siblings change only after a load too.
+                let republish_siblings = !all_warm;
                 if !republish_edited && !republish_siblings {
                     return;
                 }
@@ -33562,8 +33612,9 @@ mod tests {
                 active_post_update.clone(),
             ];
 
-            cap_watched_file_revalidations(&mut affected, &activity, 2);
+            let left_out = cap_watched_file_revalidations(&mut affected, &activity, 2);
 
+            assert_eq!(left_out, vec![uri("pre_b.R")]);
             assert_eq!(affected.len(), 2);
             assert!(affected.contains(&active_post_update));
             assert!(affected.contains(&stale_pre_update_a));
@@ -33574,9 +33625,10 @@ mod tests {
             let mut affected = vec![uri("a.R"), uri("b.R")];
             let activity = CrossFileActivityState::new();
 
-            cap_watched_file_revalidations(&mut affected, &activity, 0);
+            let left_out = cap_watched_file_revalidations(&mut affected, &activity, 0);
 
             assert!(affected.is_empty());
+            assert_eq!(left_out.len(), 2);
         }
     }
 
@@ -66796,41 +66848,62 @@ infixContinuationStyle = "aligned"
         }
 
         /// The commit schedules at most `max_revalidations_per_trigger` files.
-        /// The package task's sibling refresh reaches some of the rest, and must
-        /// keep doing so when there is nothing to load.
+        /// The rest are rechecked once edits pause, each of them once.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn capped_edit_still_refreshes_siblings_that_name_its_packages() {
+        async fn capped_edit_rechecks_every_dependent_it_left_out() {
             let tmp = TempDir::new().unwrap();
-            let (svc, uri) = open_subject(&tmp, &["ownpkg"], &[], "library(ownpkg)\n").await;
+            let (svc, uri) = open_subject(&tmp, &[], &[], "x <- 1\n").await;
             let backend = svc.inner();
-            let dependent = Url::from_file_path(tmp.path().join("dependent.R")).unwrap();
             {
                 let mut state = backend.state.write().await;
                 state.cross_file_config.max_revalidations_per_trigger = 1;
                 state.cross_file_config.revalidation_debounce_ms = EDITED_MS;
             }
-            open_doc(
-                backend,
-                &dependent,
-                "r",
-                1,
-                "source(\"subject.R\")\nownpkg::ownpkg_fn()\nadded()\n",
-            )
-            .await;
-            settle(backend, &dependent, 1).await;
+            let dependents = ["a.R", "b.R", "c.R"]
+                .map(|name| Url::from_file_path(tmp.path().join(name)).unwrap());
+            for dependent in &dependents {
+                let text = "source(\"subject.R\")\nadded()\n";
+                open_doc(backend, dependent, "r", 1, text).await;
+                settle(backend, dependent, 1).await;
+            }
+            // Opening them postponed some rechecks too. Start from none.
+            {
+                let state = backend.state.read().await;
+                let activity = &state.cross_file_activity;
+                state
+                    .postponed_revalidations
+                    .take(usize::MAX, activity, |_| true);
+            }
+            let postponed = tokio::spawn(revalidate_postponed_documents(
+                PackageSeedTaskHandles::from_backend(backend),
+            ));
 
-            let text = "library(ownpkg)\nadded <- function() 1\n";
-            assert_eq!(edit(backend, &uri, 2, text).await, 2);
-            settle(backend, &dependent, 1).await;
+            let before = passes(backend).await;
+            change_doc(backend, &uri, 2, "added <- function() 1\n").await;
             assert_eq!(
                 backend
                     .state
                     .read()
                     .await
                     .did_change_reservation_snapshot_for_test,
-                vec![(uri, EDITED_MS)],
-                "precondition: the cap left the dependent out of the commit"
+                vec![(uri.clone(), EDITED_MS)],
+                "precondition: the cap left every dependent out of the commit"
             );
+            assert!(
+                wait_for_state(backend, 5_000, |state| {
+                    state.cross_file_revalidation.scheduled_count_for_test() == before + 4
+                })
+                .await,
+                "the edited file and its three dependents each need a pass"
+            );
+            for (file, version) in
+                std::iter::once((&uri, 2)).chain(dependents.iter().map(|d| (d, 1)))
+            {
+                settle(backend, file, version).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(3 * EDITED_MS)).await;
+            assert_eq!(passes(backend).await, before + 4, "nothing is left to do");
+            postponed.abort();
         }
 
         /// Without a pass from the commit, the package task's is the only one.
