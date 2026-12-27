@@ -4,10 +4,13 @@
         bg_for_fetch,
         initial_state,
         pick_current_svg,
+        plot_status_text,
         reduce,
+        refetch_delay_ms,
         svg_cache_key,
+        svg_size,
     } from './state';
-    import type { ViewerState, SvgEntry } from './state';
+    import type { ViewerState, ShownPlot } from './state';
     import {
         create_httpgd_client,
         plot_url,
@@ -84,6 +87,15 @@
     // comparing URLs lets us preserve the in-flight controller across
     // such cases.
     let last_fetcher_url: string | null = null;
+    // A fetch can settle without the version the panel needs: the connection
+    // dropped, or httpgd 3 sent the old size because R was busy. Until the
+    // right one is cached the panel shows an unfinished copy, so the fetch
+    // effect must run again on its own: `refetch_tick` is what re-runs it.
+    let refetch_tick = $state(0);
+    let refetch_timer: ReturnType<typeof setTimeout> | null = null;
+    let refetch_url: string | null = null;
+    let refetch_attempts = 0;
+    let failed_fetches = $state(0);
 
     function dispatch(action: import('./state').ViewerAction) {
         state = reduce(state, action);
@@ -91,8 +103,8 @@
 
     function refresh_plots() {
         if (!client) return;
-        client.fetchPlotIds().then(ids => {
-            dispatch({ type: 'SET_PLOT_IDS', plotIds: ids });
+        client.fetchPlotIds().then(({ ids, upid }) => {
+            dispatch({ type: 'SET_PLOT_IDS', plotIds: ids, upid });
         }).catch(err => {
             vscode.postMessage({
                 type: 'report-error',
@@ -233,6 +245,7 @@
     onDestroy(() => {
         client?.close();
         last_fetcher?.abort();
+        cancel_refetch();
         if (resize_timer) {
             clearTimeout(resize_timer);
             resize_timer = null;
@@ -531,6 +544,27 @@
         void copy_current();
     }
 
+    function cancel_refetch() {
+        if (refetch_timer) clearTimeout(refetch_timer);
+        refetch_timer = null;
+    }
+
+    // Called when a fetch that nothing superseded has settled. The fetch
+    // effect decides again from the state it then finds, so a refetch that
+    // is no longer needed costs nothing.
+    function settle_fetch(outcome: 'done' | 'other-size' | 'failed') {
+        cancel_refetch();
+        failed_fetches = outcome === 'failed' ? failed_fetches + 1 : 0;
+        if (outcome === 'done') {
+            refetch_attempts = 0;
+            return;
+        }
+        refetch_timer = setTimeout(() => {
+            refetch_timer = null;
+            refetch_tick += 1;
+        }, refetch_delay_ms(refetch_attempts++));
+    }
+
     // The fetch effect resolves the live plot's SVG into the cache. On
     // cache hit (already fetched for this plotId/upid/dimensions), it
     // returns without doing network work; on cache miss, it aborts the
@@ -549,6 +583,7 @@
         const upid = session?.upid ?? 0;
         const w = dimensions.width;
         const h = dimensions.height;
+        void refetch_tick;
         if (!session || !plotId) return;
         if (state.sessionEnded) return; // post-quit: no fetch, draw from cache only
 
@@ -557,12 +592,13 @@
         // fetcher; we want that fetch to complete and populate the
         // cache (the user navigated away then back; the bytes are
         // still wanted).
-        const cacheKey = svg_cache_key(session.sessionId, plotId, w, h);
-        const cached = state.svgCache.get(cacheKey);
+        const wantedKey = svg_cache_key(session.sessionId, plotId, w, h);
+        const cached = state.svgCache.get(wantedKey);
         if (cached && cached.upid === upid) return;
 
         const capturedUpid = upid;
         const capturedSessionId = session.sessionId;
+        let outcome: 'done' | 'other-size' | 'failed' = 'failed';
 
         const url = plot_url(session.httpgdBaseUrl, session.httpgdToken, plotId, {
             format: 'svg',
@@ -577,13 +613,19 @@
         // spurious effect runs (toggle flip on a cold cache today
         // re-fires the effect because `bg_for_fetch` is read as a dep;
         // the URL is identical so we let the original fetch finish).
-        // `last_fetcher_url` is cleared after success/error inside the
-        // `.then`/`.catch` chain so a re-fetch of the same URL (e.g.
-        // after FIFO eviction at cap 50 plots) is not silently skipped.
+        // `last_fetcher_url` is cleared once the fetch settles, so a
+        // re-fetch of the same URL (a retry, or after FIFO eviction at cap
+        // 50 plots) is not silently skipped.
         if (last_fetcher && last_fetcher_url === url && !last_fetcher.signal.aborted) {
             return;
         }
         last_fetcher?.abort();
+        cancel_refetch();
+        if (url !== refetch_url) {
+            refetch_url = url;
+            refetch_attempts = 0;
+            failed_fetches = 0;
+        }
         const controller = new AbortController();
         last_fetcher = controller;
         last_fetcher_url = url;
@@ -611,6 +653,13 @@
                 // flight (TOCTOU on single-bump cases).
                 if (state.activeSession?.sessionId !== capturedSessionId) return;
                 if (state.activeSession?.upid !== capturedUpid) return;
+                // Cache it under the size it was drawn at, which isn't
+                // always the size asked for (see `svg_size`).
+                const drawn = svg_size(text) ?? { width: w, height: h };
+                const cacheKey = svg_cache_key(
+                    capturedSessionId, plotId, drawn.width, drawn.height,
+                );
+                if (cacheKey !== wantedKey) outcome = 'other-size';
                 // Freshness re-check: skip if a same-or-newer entry
                 // already exists in the cache (defends against the
                 // narrower race where two concurrent fetches for the
@@ -637,8 +686,8 @@
             })
             .catch(() => {
                 // Aborted or transport error — leave the cache alone;
-                // the viewport falls back to the placeholder via
-                // `pick_current_svg() === null`.
+                // the viewport keeps the copy it has, or the placeholder,
+                // until a refetch succeeds.
             })
             .finally(() => {
                 // Clear the in-flight tracker so a future re-fetch of
@@ -649,10 +698,20 @@
                 // controller — a superseded fetch's cleanup doesn't
                 // disturb its successor.
                 clear_fetcher();
+                // A superseded fetch says nothing about its successor.
+                if (controller.signal.aborted) return;
+                if (state.svgCache.get(wantedKey)?.upid === capturedUpid) outcome = 'done';
+                settle_fetch(outcome);
             });
     });
 
-    let currentSvg: SvgEntry | null = $derived(pick_current_svg(state, dimensions));
+    let currentSvg: ShownPlot | null = $derived(pick_current_svg(state, dimensions));
+    // One failure in a row is not worth a message: the first retry is quick.
+    let plotStatus: string | null = $derived(
+        currentSvg && !state.sessionEnded
+            ? plot_status_text(currentSvg, failed_fetches > 1)
+            : null,
+    );
 </script>
 
 <main>
@@ -736,7 +795,11 @@
     </div>
 
     {#if state.sessionEnded && currentSvg}
-        <div class="banner">R session ended. Showing last plot.</div>
+        <div class="banner">
+            {currentSvg.outdated
+                ? 'R session ended before this plot was updated. It may lack the latest changes.'
+                : 'R session ended. Showing last plot.'}
+        </div>
     {/if}
 
     <div class="viewport" bind:this={viewportEl}>
@@ -752,23 +815,31 @@
                  carry an alternative-text label and a right-click →
                  Copy gesture. The aria-label uses the same "Plot N"
                  form the prior <img alt> carried. -->
-            <div class="plot-host"
-                 class:apply-vscode-theme={state.themeApplied}
+            <div class={['plot-host', {
+                     'apply-vscode-theme': state.themeApplied,
+                     scaled: currentSvg.scaled,
+                     outdated: currentSvg.outdated && !state.sessionEnded,
+                 }]}
                  role="img"
                  aria-label={`Plot ${state.currentIndex + 1}`}
                  draggable="false"
                  oncontextmenu={on_plot_context_menu}>
-                {@html currentSvg.svgText}
+                {@html currentSvg.entry.svgText}
             </div>
+            {#if plotStatus}
+                <!-- An outdated copy is dimmed and labelled at once, so it
+                     is never taken for the current plot. A scaled one is
+                     the right plot, so its label waits half a second and
+                     an ordinary resize doesn't flash it. -->
+                <div class={['plot-status', { delayed: !currentSvg.outdated }]}
+                     role="status">{plotStatus}</div>
+            {/if}
         {:else if state.phase === 'viewing'}
-            <!-- viewing phase with no cached SVG yet — fetch is
-                 in-flight or the cache was just invalidated (upid bump
-                 between the host's state-update arriving and
-                 refresh_plots completing). Showing a placeholder
-                 prevents the blank-viewport flash that the
-                 `only_upid_changed` reducer branch would otherwise
-                 expose on every plot update. -->
-            <div class="placeholder">Loading plot…</div>
+            <!-- A plot this panel has never fetched, so there is no copy
+                 to show meanwhile. -->
+            <div class="placeholder">
+                {failed_fetches > 1 ? "Couldn't load this plot, retrying…" : 'Loading plot…'}
+            </div>
         {/if}
         {#if copy_status === 'copied'}
             <div class="toast">Copied</div>
@@ -801,6 +872,25 @@
     .plot-host :global(svg) {
         max-width: 100%;
         max-height: 100%;
+    }
+
+    /* Drawn for another panel size: fill the panel, keeping the aspect ratio
+     * (the SVG has a viewBox), until httpgd's redraw arrives. */
+    .plot-host.scaled,
+    .plot-host.scaled :global(svg) {
+        width: 100%;
+        height: 100%;
+    }
+
+    /* May lack the latest change: visibly not the finished plot. The short
+     * fade keeps an update that takes a few milliseconds from flickering. */
+    .plot-host.outdated {
+        opacity: 0.4;
+        animation: raven-plot-dim 150ms ease-out;
+    }
+
+    @keyframes raven-plot-dim {
+        from { opacity: 1; }
     }
 
     .plot-host.apply-vscode-theme :global(svg.httpgd text) {
