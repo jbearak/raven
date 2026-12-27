@@ -265,7 +265,7 @@ On a `bit64::integer64` column, a bound is compared as you typed it, digit for d
 
 For factor columns, the editor shows a searchable checklist of levels when the levels are available to the panel; columns with very many levels fall back to a free-text value list. For labelled numeric columns, the editor defaults to a searchable checklist of the labelled values, each shown as label plus code, and also offers the numeric predicates in the condition dropdown.
 
-A date-time you type in a filter is read in the time zone the column is shown in (the one in its type line), so `09:00` matches the cells that show `09:00`.
+A date-time you type in a filter is read in the time zone the column is shown in (the one in its type line), so `09:00` matches the cells that show `09:00`. A cell that reads `<out of range>` counts as earlier or later than every date-time you can type.
 
 `matches regex` uses JavaScript regular-expression syntax, not PCRE or R regex syntax. A Case sensitive toggle controls whether all character predicates match case-sensitively.
 
