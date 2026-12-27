@@ -166,6 +166,8 @@ suite('package files changed outside the editor', function (this: Mocha.Suite) {
 
     suiteSetup(async () => {
         await activate();
+        // A run that was interrupted leaves them behind.
+        for (const file of [description, namespace]) await fs.rm(file, { force: true });
         await fs.mkdir(rDir, { recursive: true });
         await fs.writeFile(source, 'fit <- function() mle(1)\n');
     });
