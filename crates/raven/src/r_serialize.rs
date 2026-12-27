@@ -23,6 +23,8 @@
 //!   [`BUFFER_BYTES`] buffer.
 //! - **A length in the file is never allocated on trust.** It is checked against
 //!   the remaining budget, and vectors grow as their elements arrive.
+//! - **What is kept has limits of its own.** A back reference takes a few bytes to
+//!   repeat a long name, so the budget doesn't bound it.
 //! - **Checksums are verified.** The whole stream is read to its end, so gzip's
 //!   and bzip2's checksums reject a damaged file instead of giving a wrong answer.
 //!
@@ -37,8 +39,10 @@ const BUFFER_BYTES: usize = 64 * 1024;
 const MAX_PENDING: usize = 1 << 20;
 /// Most entries in the table of back-referenced symbols and environments.
 const MAX_REFERENCES: usize = 1 << 20;
-/// Most strings and list elements [`read_rds`] keeps from one file.
+/// Most names, strings and list elements kept from one file.
 const MAX_KEPT: usize = 1 << 20;
+/// Most text in the names [`saved_object_names`] keeps from one file.
+const MAX_NAME_BYTES: usize = 16 << 20;
 /// Nesting depth to which [`read_rds`] keeps values. The metadata files it is
 /// used on nest at most 5 deep; anything deeper than this is skipped.
 const MAX_KEPT_DEPTH: usize = 12;
@@ -173,13 +177,20 @@ pub(crate) fn saved_object_names(bytes: &[u8], budget: u64) -> Option<Vec<String
     }
     let mut reader = Reader::new(input)?;
     let mut names = Vec::new();
+    let mut name_bytes = 0;
     // `save()` writes one pairlist, tagged with the object names.
     loop {
         let flags = reader.flags()?;
         match flags.kind() {
             code::NULL => break,
             code::PAIRLIST if flags.has_tag() && !flags.has_attributes() => {
-                names.push(reader.tag()??);
+                let name = reader.tag()??;
+                reader.keep = reader.keep.checked_sub(1)?;
+                name_bytes += name.len();
+                if name_bytes > MAX_NAME_BYTES {
+                    return None;
+                }
+                names.push(name);
                 reader.skip_items(1)?;
             }
             _ => return None,
@@ -310,7 +321,7 @@ struct Reader<'a> {
     /// Everything later items can refer back to. A symbol keeps its name if the
     /// name's text is certain; environments and the rest are `None`.
     references: Vec<Option<Box<str>>>,
-    /// Strings and list elements [`Self::value`] may still keep.
+    /// Names, strings and list elements that may still be kept.
     keep: usize,
 }
 
