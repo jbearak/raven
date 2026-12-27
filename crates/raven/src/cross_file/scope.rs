@@ -28,6 +28,7 @@ use crate::selective_import::{ImportSource, SelectiveImportRequest};
 mod contributions;
 pub mod r6;
 use contributions::ScopeContributions;
+pub(crate) use contributions::{NamespaceBinding, namespace_binding};
 pub(crate) use contributions::{rprofile_prelude_applies, test_helper_sources_for_symbol};
 mod evaluation;
 pub(super) use evaluation::event_effect_position;

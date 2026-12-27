@@ -424,14 +424,14 @@ pub fn resolve(
             let export = crate::cross_file::scope::package_export_from_uri(&symbol.source_uri);
             // An import that names the export means that package's own.
             let owner = match export {
-                Some(_) => package.to_string(),
-                None => package_symbol_owner(state, &scope, package, lookup_key),
+                Some(_) => Some(package.to_string()),
+                None => package_symbol_owner(state, &scope, current_uri, package, lookup_key),
             };
             let exported = export.map_or_else(|| lookup_key.to_string(), |name| name.into_owned());
-            Some((owner, exported))
+            Some(owner.map(|owner| (owner, exported)))
         });
     let (package, exported) = package_symbol
-        .or_else(|| {
+        .unwrap_or_else(|| {
             // Resolve the true owner package (issue #407) so formals come from
             // the package that actually defines the function (e.g. `dplyr` for
             // a `mutate` made visible through `library(tidyverse)`, not the
@@ -920,6 +920,7 @@ fn get_scope(
 }
 
 /// The package that defines `name`, for a scope symbol that points at `package`.
+/// `None` when it is no package's, or it isn't clear whose it is.
 ///
 /// Scope seeds the exports of every default package under `package:base`, so
 /// `base` alone says nothing about the owner (issue #592): `lm` belongs to
@@ -932,15 +933,22 @@ fn get_scope(
 /// name, the scope doesn't record which came last, and the alphabetically
 /// first is used.
 ///
+/// Code of the package under development finds its own functions first, and
+/// then its imports. Scope keeps them as names only, behind the default
+/// packages' exports.
+///
 /// The result can be the `load_all()` sentinel, which must not reach R.
 pub(crate) fn package_symbol_owner(
     state: &WorldState,
     scope: &ScopeAtPosition,
+    uri: &Url,
     package: &str,
     name: &str,
-) -> String {
+) -> Option<String> {
+    use crate::cross_file::scope::{NamespaceBinding, namespace_binding};
+
     if package != "base" {
-        return package.to_string();
+        return Some(package.to_string());
     }
     let mut attached: Vec<String> = scope.attached_packages.iter().cloned().collect();
     attached.sort_unstable();
@@ -950,13 +958,34 @@ pub(crate) fn package_symbol_owner(
             .find_package_owner_for_symbol(name, packages)
             .filter(|owner| !library.base_packages().contains(owner))
     };
-    masking_owner(&attached)
-        .or_else(|| {
-            attached
+    let first_masking_owner = |packages: &[String]| {
+        masking_owner(packages).or_else(|| {
+            packages
                 .iter()
                 .find_map(|package| masking_owner(std::slice::from_ref(package)))
         })
-        .unwrap_or_else(|| library.resolve_default_attached_owner(name))
+    };
+    match namespace_binding(uri, state.package_state.scope_contribution(), name) {
+        Some(NamespaceBinding::Own) => return None,
+        Some(NamespaceBinding::ImportedFrom(packages)) => {
+            let mut packages = packages.iter();
+            return packages
+                .next()
+                .filter(|_| packages.next().is_none())
+                .cloned();
+        }
+        Some(NamespaceBinding::PerhapsFrom(packages)) => {
+            let packages: Vec<String> = packages.iter().cloned().collect();
+            if let Some(owner) = first_masking_owner(&packages) {
+                return Some(owner);
+            }
+        }
+        None => {}
+    }
+    Some(
+        first_masking_owner(&attached)
+            .unwrap_or_else(|| library.resolve_default_attached_owner(name)),
+    )
 }
 
 /// Collect all packages available at the cursor position.

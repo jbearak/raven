@@ -275,6 +275,39 @@ impl<'a> ScopeContributions<'a> {
     }
 }
 
+/// What a file of the package under development sees ahead of R's default
+/// packages, for a name that those export too.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NamespaceBinding<'a> {
+    /// Defined in the package's own code.
+    Own,
+    /// Named by `importFrom()`, for each of these packages.
+    ImportedFrom(&'a BTreeSet<String>),
+    /// Not found by name. These packages are imported whole.
+    PerhapsFrom(&'a BTreeSet<String>),
+}
+
+/// `None` for a file that isn't evaluated in the package's namespace. Uses the
+/// gate of [`ScopeContributions::new`] for internal and imported names.
+pub(crate) fn namespace_binding<'a>(
+    uri: &Url,
+    contribution: &'a PackageScopeContribution,
+    name: &str,
+) -> Option<NamespaceBinding<'a>> {
+    let imported = ScopeContributions::new(uri, Some(contribution)).imported_names?;
+    let own = [
+        &contribution.r_internal_symbols,
+        &contribution.onload_symbols,
+    ];
+    Some(if own.iter().any(|names| names.contains(name)) {
+        NamespaceBinding::Own
+    } else if let Some(packages) = imported.get(name) {
+        NamespaceBinding::ImportedFrom(packages)
+    } else {
+        NamespaceBinding::PerhapsFrom(&contribution.full_imports)
+    })
+}
+
 /// Candidate origins for an already-resolved synthetic helper binding, newest
 /// first. Shares the contribution selector's directory, own-file, source-order,
 /// and hoisting gates. Names remain location-free on diagnostic hot paths;
