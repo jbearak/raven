@@ -55,19 +55,24 @@ describe('generate_profile_source', () => {
         expect(src).toMatch(/silent = TRUE/);
     });
 
-    test('reads endpoint via httpgd::hgd_details()', () => {
-        expect(src).toMatch(/httpgd::hgd_details\(\)/);
-    });
-
     test('installs an addTaskCallback that POSTs plot-available', () => {
         expect(src).toMatch(/addTaskCallback/);
         expect(src).toMatch(/plot-available/);
-        expect(src).toMatch(/httpgd::hgd_url\(endpoint = "state"\)/);
     });
 
-    test('uses httpgd::hgd_url for state polling (not hgd_state which was removed in httpgd 2.0)', () => {
-        expect(src).toMatch(/httpgd::hgd_url\(endpoint = "state"\)/);
-        expect(src).not.toMatch(/hgd_state/);
+    test('every httpgd and unigd call is one known not to crash R', () => {
+        const code = src.replace(/^\s*#.*$/gm, '');
+        const calls = [...code.matchAll(/\b(?:httpgd|unigd)::[\w.]+\([^)]*\)/g)].map(m => m[0]);
+        // hgd_details() and hgd_url() crash R (httpgd 2.x) when the current
+        // device isn't httpgd's, so a device call must pass `dev`, which
+        // .raven_unigd_device() returned. ugd_state() can return freed memory
+        // (unigd 0.x), and hgd_url() is for HTTP, which goes through proxies.
+        expect(calls).toEqual([
+            'httpgd::hgd_details(dev)',
+            'httpgd::hgd(host = "127.0.0.1", port = 0, token = TRUE, silent = TRUE)',
+            'unigd::ugd_id(which = dev, state = TRUE)',
+        ]);
+        expect(code).not.toMatch(/\burl\(/);
     });
 
     test('POSTs session-ready', () => {
