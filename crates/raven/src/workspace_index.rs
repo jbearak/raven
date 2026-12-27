@@ -630,6 +630,28 @@ impl WorkspaceIndex {
             .unwrap_or(false)
     }
 
+    /// The metadata of the files that `keep` picks, without copying the rest.
+    pub(crate) fn metadata_where(
+        &self,
+        keep: impl Fn(&Url, &CrossFileMetadata) -> bool,
+    ) -> Vec<(Url, Arc<CrossFileMetadata>)> {
+        self.inner
+            .read()
+            .map(|guard| {
+                guard
+                    .artifacts
+                    .iter()
+                    .filter_map(|(uri, slot)| match slot {
+                        ArtifactSlot::Complete(entry) if keep(uri, &entry.metadata) => {
+                            Some((uri.clone(), entry.metadata.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Every artifact-tier URI with the disk snapshot its record was made from.
     pub(crate) fn artifact_snapshots(&self) -> Vec<(Url, FileSnapshot)> {
         self.inner

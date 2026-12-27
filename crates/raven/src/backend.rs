@@ -22739,6 +22739,11 @@ impl Backend {
                 typ: FileChangeType::CHANGED,
             });
         }
+        let scripts = self.closed_scripts_that_lead_to_new_files(&changes).await;
+        changes.extend(scripts.into_iter().map(|uri| FileEvent {
+            uri,
+            typ: FileChangeType::CHANGED,
+        }));
 
         let box_candidate_importers = {
             let state = self.state.read().await;
@@ -26101,6 +26106,80 @@ impl Backend {
             PostSeedRefreshOutcome::NotApplicable => Vec::new(),
             PostSeedRefreshOutcome::Deferred(_) => Vec::new(),
         }
+    }
+
+    /// The closed scripts that aren't in `changes` and have a `source()` path or
+    /// a backward directive that leads to a file which `changes` creates, but no
+    /// link to it. They have to be read again.
+    ///
+    /// Paths are resolved when a script is read. One that is relative to the
+    /// workspace root leads there only if the file exists
+    /// (`resolve_path_with_workspace_fallback`), so a script that was read before
+    /// that isn't linked to the file. The new file can be open in the editor.
+    async fn closed_scripts_that_lead_to_new_files(&self, changes: &[FileEvent]) -> Vec<Url> {
+        use crate::cross_file::path_resolve;
+
+        let file_name = |path: &str| {
+            let name = std::path::Path::new(path).file_name()?;
+            Some(name.to_str()?.to_ascii_lowercase())
+        };
+        let mut created: HashMap<String, Vec<&Url>> = HashMap::new();
+        for change in changes {
+            if change.typ == FileChangeType::CREATED
+                && let Ok(path) = change.uri.to_file_path()
+                && let Some(name) = path.to_str().and_then(file_name)
+            {
+                created.entry(name).or_default().push(&change.uri);
+            }
+        }
+        if created.is_empty() {
+            return Vec::new();
+        }
+        let changed: std::collections::HashSet<&Url> =
+            changes.iter().map(|change| &change.uri).collect();
+        let (candidates, workspace_root) = {
+            let state = self.state.read().await;
+            let candidates = state.workspace_index.metadata_where(|script, metadata| {
+                let paths = (metadata.sources.iter().map(|source| &source.path))
+                    .chain(metadata.sourced_by.iter().map(|directive| &directive.path));
+                !changed.contains(script)
+                    && !state.is_document_open_or_alias(script)
+                    && paths
+                        .filter_map(|path| created.get(&file_name(path)?))
+                        .flatten()
+                        .any(|new| {
+                            let graph = &state.cross_file_graph;
+                            !(graph.iter_dependencies(script).any(|edge| edge.to == **new)
+                                || graph.iter_dependents(script).any(|edge| edge.from == **new))
+                        })
+            });
+            (candidates, state.workspace_folders.first().cloned())
+        };
+        let _listings = path_resolve::DirListingScope::enter();
+        candidates
+            .into_iter()
+            .filter(|(script, metadata)| {
+                let root = workspace_root.as_ref();
+                let forward = path_resolve::PathContext::from_metadata(script, metadata, root);
+                let backward = path_resolve::PathContext::new(script, root);
+                let sources = metadata.sources.iter().filter_map(|source| {
+                    created.get(&file_name(&source.path)?)?;
+                    path_resolve::resolve_path_with_workspace_fallback(
+                        &source.path,
+                        forward.as_ref()?,
+                    )
+                });
+                let parents = metadata.sourced_by.iter().filter_map(|directive| {
+                    created.get(&file_name(&directive.path)?)?;
+                    path_resolve::resolve_path(&directive.path, backward.as_ref()?)
+                });
+                sources
+                    .chain(parents)
+                    .filter_map(|path| Url::from_file_path(path).ok())
+                    .any(|uri| created.values().flatten().any(|new| **new == uri))
+            })
+            .map(|(script, _)| script)
+            .collect()
     }
 
     /// Handle the raven/pathsChanged notification.
@@ -53775,6 +53854,43 @@ mod project_config_initialize_tests {
                     settle(backend).await;
                     assert!(linked().await, "{gone} came back");
                 }
+            }
+        }
+
+        /// A path that is relative to the workspace root leads to a file only
+        /// once that exists, so the script has to be read again.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_new_file_is_linked_to_a_closed_script_that_was_waiting_for_it() {
+            for (open, was_there) in [(false, false), (true, false), (true, true)] {
+                let (svc, tmp) = project(&[]).await;
+                let (backend, root) = (svc.inner(), tmp.path());
+                for folder in ["lib", "util", "other"] {
+                    fs::create_dir(root.join(folder)).unwrap();
+                }
+                write(root, "lib/a.R", "source(\"util/b.R\")\n");
+                write(root, "other/c.R", "source(\"b.R\")\n");
+                changed(backend, root, &["lib/a.R", "other/c.R"]).await;
+                settle(backend).await;
+                if was_there {
+                    write(root, "util/b.R", "b <- 1\n");
+                    notify(backend, root, &["util/b.R"], FileChangeType::CREATED).await;
+                    settle(backend).await;
+                    fs::remove_file(root.join("util/b.R")).unwrap();
+                    notify(backend, root, &["util/b.R"], FileChangeType::DELETED).await;
+                    settle(backend).await;
+                }
+
+                write(root, "util/b.R", "b <- 1\n");
+                let new = uri(root, "util/b.R");
+                if open {
+                    open_doc(backend, &new, "r", 1, "b <- 1\n").await;
+                }
+                notify(backend, root, &["util/b.R"], FileChangeType::CREATED).await;
+                settle(backend).await;
+                let state = backend.state.read().await;
+                let linked = |script| has_dependency_edge(&state, &uri(root, script), &new);
+                assert!(linked("lib/a.R"), "{open} {was_there}");
+                assert!(!linked("other/c.R"), "{open} {was_there}");
             }
         }
 
