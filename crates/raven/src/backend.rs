@@ -26169,45 +26169,50 @@ impl Backend {
     }
 
     /// The closed scripts that aren't in `changes` but have to be read again,
-    /// because a path in them leads to another file now:
+    /// because a file that `changes` creates or deletes makes one of their paths
+    /// lead to another file.
     ///
-    /// - A `source()` path or a backward directive leads to a file that
-    ///   `changes` creates, and the script isn't linked to it. Paths are resolved
-    ///   when a script is read, and one that is relative to the workspace root
-    ///   leads there only if the file exists
-    ///   (`resolve_path_with_workspace_fallback`). The new file can be open in the
-    ///   editor.
-    /// - The script is linked to a file that `changes` deletes, and its
-    ///   `source()` path leads to one in the workspace root that this file hid.
+    /// Paths are resolved when a script is read. One that is relative to the
+    /// workspace root leads there only if the file exists and the script's own
+    /// folder has none of that name (`resolve_path_with_workspace_fallback`). So
+    /// a script can be waiting for a new file, and a file can hide another one
+    /// for as long as it is there. The new file can be open in the editor.
     async fn closed_scripts_to_link_again(&self, changes: &[FileEvent]) -> Vec<Url> {
         use crate::cross_file::path_resolve;
+        use std::collections::HashSet;
 
         let file_name = |path: &str| {
             let name = std::path::Path::new(path).file_name()?;
             Some(name.to_str()?.to_ascii_lowercase())
         };
-        let mut created: HashMap<String, Vec<&Url>> = HashMap::new();
-        let mut deleted: HashMap<String, Vec<&Url>> = HashMap::new();
+        let mut names = HashSet::new();
+        let mut created = HashSet::new();
         for change in changes {
-            let names = match change.typ {
-                FileChangeType::CREATED => &mut created,
-                FileChangeType::DELETED => &mut deleted,
-                _ => continue,
-            };
-            if let Ok(path) = change.uri.to_file_path()
+            if change.typ != FileChangeType::CHANGED
+                && let Ok(path) = change.uri.to_file_path()
                 && let Some(name) = path.to_str().and_then(file_name)
             {
-                names.entry(name).or_default().push(&change.uri);
+                names.insert(name);
+                if change.typ == FileChangeType::CREATED {
+                    created.insert(&change.uri);
+                }
             }
         }
-        if created.is_empty() && deleted.is_empty() {
+        if names.is_empty() {
             return Vec::new();
         }
-        let changed: std::collections::HashSet<&Url> =
-            changes.iter().map(|change| &change.uri).collect();
+        let is_named = |path: &str| file_name(path).is_some_and(|name| names.contains(&name));
+        let changed: HashSet<&Url> = changes.iter().map(|change| &change.uri).collect();
         let (candidates, workspace_root) = {
             let state = self.state.read().await;
-            let graph = &state.cross_file_graph;
+            let candidates = state.workspace_index.metadata_where(|script, metadata| {
+                let mut sources = metadata.sources.iter();
+                let mut parents = metadata.sourced_by.iter();
+                !changed.contains(script)
+                    && !state.is_document_open_or_alias(script)
+                    && (sources.any(|source| is_named(&source.path))
+                        || parents.any(|directive| is_named(&directive.path)))
+            });
             // A disk refresh brings back the links that a file had when it was
             // removed, without reading the scripts: hundreds can source one
             // file. An open file isn't refreshed.
@@ -26219,78 +26224,51 @@ impl Backend {
                             .is_ok()
                     })
             };
-            // A file that was open can be removed before its event, when it is
-            // closed.
-            let lost_a_file: std::collections::HashSet<&Url> = deleted
-                .values()
-                .flatten()
-                .flat_map(|gone| {
-                    let linked = graph.iter_dependents(gone).map(|edge| &edge.from);
-                    linked.chain(state.linked_when_removed.get(gone).into_iter().flatten())
+            let graph = &state.cross_file_graph;
+            let candidates: Vec<_> = candidates
+                .into_iter()
+                .map(|(script, metadata)| {
+                    // A script can have a link to a new file already, but from
+                    // another of its paths.
+                    let mut settled: HashSet<Url> = graph
+                        .iter_dependencies(&script)
+                        .map(|edge| &edge.to)
+                        .chain(graph.iter_dependents(&script).map(|edge| &edge.from))
+                        .filter(|linked| !created.contains(linked))
+                        .cloned()
+                        .collect();
+                    settled.extend(
+                        created
+                            .iter()
+                            .filter(|new| gets_link_back(&script, new))
+                            .map(|new| (*new).clone()),
+                    );
+                    (script, metadata, settled)
                 })
                 .collect();
-            let candidates = state.workspace_index.metadata_where(|script, metadata| {
-                let paths = (metadata.sources.iter().map(|source| &source.path))
-                    .chain(metadata.sourced_by.iter().map(|directive| &directive.path));
-                !changed.contains(script)
-                    && !state.is_document_open_or_alias(script)
-                    && (lost_a_file.contains(script)
-                        || paths
-                            .filter_map(|path| created.get(&file_name(path)?))
-                            .flatten()
-                            .any(|new| {
-                                !(graph.iter_dependencies(script).any(|edge| edge.to == **new)
-                                    || graph.iter_dependents(script).any(|edge| edge.from == **new)
-                                    || gets_link_back(script, new))
-                            }))
-            });
             (candidates, state.workspace_folders.first().cloned())
         };
         let _listings = path_resolve::DirListingScope::enter();
         candidates
             .into_iter()
-            .filter(|(script, metadata)| {
+            .filter(|(script, metadata, settled)| {
                 let root = workspace_root.as_ref();
                 let forward = path_resolve::PathContext::from_metadata(script, metadata, root);
                 let backward = path_resolve::PathContext::new(script, root);
-                let is_new = |name: &str, path: &std::path::Path| {
-                    Url::from_file_path(path).is_ok_and(|uri| {
-                        created
-                            .get(name)
-                            .is_some_and(|new| new.iter().any(|new| **new == uri))
-                    })
-                };
-                let leads_elsewhere = metadata.sources.iter().any(|source| {
-                    let Some(name) = file_name(&source.path) else {
-                        return false;
-                    };
-                    let is_gone = deleted.contains_key(&name);
-                    (is_gone || created.contains_key(&name))
-                        && forward
-                            .as_ref()
-                            .and_then(|context| {
-                                path_resolve::resolve_path_with_workspace_fallback(
-                                    &source.path,
-                                    context,
-                                )
-                            })
-                            .is_some_and(|path| is_new(&name, &path) || is_gone && path.is_file())
+                let sources = metadata.sources.iter().filter_map(|source| {
+                    let context = forward.as_ref().filter(|_| is_named(&source.path))?;
+                    path_resolve::resolve_path_with_workspace_fallback(&source.path, context)
                 });
-                leads_elsewhere
-                    || metadata.sourced_by.iter().any(|directive| {
-                        let Some(name) = file_name(&directive.path) else {
-                            return false;
-                        };
-                        created.contains_key(&name)
-                            && backward
-                                .as_ref()
-                                .and_then(|context| {
-                                    path_resolve::resolve_path(&directive.path, context)
-                                })
-                                .is_some_and(|path| is_new(&name, &path))
-                    })
+                let parents = metadata.sourced_by.iter().filter_map(|directive| {
+                    let context = backward.as_ref().filter(|_| is_named(&directive.path))?;
+                    path_resolve::resolve_path(&directive.path, context)
+                });
+                sources.chain(parents).any(|path| {
+                    path.is_file()
+                        && Url::from_file_path(path).is_ok_and(|uri| !settled.contains(&uri))
+                })
             })
-            .map(|(script, _)| script)
+            .map(|(script, ..)| script)
             .collect()
     }
 
@@ -54091,6 +54069,34 @@ mod project_config_initialize_tests {
                 settle(backend).await;
                 assert_eq!(linked().await, [true, false]);
             }
+        }
+
+        /// A script can name a file by two paths, and have a link from the one
+        /// that doesn't depend on the file being there.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_new_file_takes_over_every_path_that_leads_to_it() {
+            let (svc, tmp) = project(&[]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            fs::create_dir(root.join("lib")).unwrap();
+            write(root, "utils.R", "in_root <- 1\n");
+            write(
+                root,
+                "lib/a.R",
+                "source(\"utils.R\")\nsource(\"../lib/utils.R\")\n",
+            );
+            changed(backend, root, &["utils.R", "lib/a.R"]).await;
+            settle(backend).await;
+            write(root, "lib/utils.R", "in_lib <- 1\n");
+            notify(backend, root, &["lib/utils.R"], FileChangeType::CREATED).await;
+            settle(backend).await;
+            let state = backend.state.read().await;
+            let script = uri(root, "lib/a.R");
+            assert!(has_dependency_edge(
+                &state,
+                &script,
+                &uri(root, "lib/utils.R")
+            ));
+            assert!(!has_dependency_edge(&state, &script, &uri(root, "utils.R")));
         }
 
         /// VS Code percent-encodes characters that the index doesn't.
