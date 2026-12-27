@@ -630,6 +630,25 @@ impl WorkspaceIndex {
             .unwrap_or(false)
     }
 
+    /// Every artifact-tier URI with the disk snapshot its record was made from.
+    pub(crate) fn artifact_snapshots(&self) -> Vec<(Url, FileSnapshot)> {
+        self.inner
+            .read()
+            .map(|guard| {
+                guard
+                    .artifacts
+                    .iter()
+                    .filter_map(|(uri, slot)| match slot {
+                        ArtifactSlot::Complete(entry) => {
+                            Some((uri.clone(), entry.snapshot.clone()))
+                        }
+                        ArtifactSlot::Pending { .. } => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Snapshot all artifact-tier URIs.
     pub fn artifact_uris(&self) -> Vec<Url> {
         self.inner

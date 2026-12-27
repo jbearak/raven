@@ -13797,8 +13797,12 @@ enum ResyncOutcome {
     /// Watched-file callers use this as the only signal that should schedule
     /// a delayed convergence retry.
     SkippedInvalidEncoding,
-    /// Nothing to resync: non-`file:` URI, the file exists but could not be
-    /// read for a non-encoding reason, a watched retry was superseded by a
+    /// The path exists but can't be read as a source file: a directory, a file
+    /// over the size limit, or one without read permission. No state was
+    /// mutated. Reading it again gives the same answer, so callers must not
+    /// retry; a later watcher event or reopen converges.
+    Unreadable,
+    /// Nothing to resync: non-`file:` URI, a watched retry was superseded by a
     /// newer watcher event, or a concurrent resync already committed a NEWER
     /// disk snapshot for this file (staleness veto). No state was mutated.
     Skipped,
@@ -14399,7 +14403,7 @@ async fn resync_invocation_fallback_item(
                 );
                 return true;
             }
-            ResyncOutcome::Vetoed => return true,
+            ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => return true,
             ResyncOutcome::Prepared { mutation, disk } => {
                 let mut disk_is_current = true;
                 if let Some(observation) = &disk
@@ -14461,9 +14465,6 @@ async fn resync_invocation_fallback_item(
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if is_directory_uri(&item.uri) {
-                    return true;
-                }
                 if !watched_file_resync_generation_matches(
                     &*state_arc.read().await,
                     &item.uri,
@@ -14478,6 +14479,121 @@ async fn resync_invocation_fallback_item(
             }
         }
     }
+}
+
+/// What the server knows when [`Backend::handle_paths_changed`] looks at paths.
+struct KnownScripts {
+    roots: Vec<std::path::PathBuf>,
+    /// The changed paths that the workspace scan would walk as folders.
+    scanned: Vec<std::path::PathBuf>,
+    trust: WorkspaceTrust,
+    exclusions: crate::config_file::CompiledWorkspaceExclusions,
+    indexed: Vec<(Url, crate::cross_file::file_cache::FileSnapshot)>,
+    /// Files that another file sources, or did when they were removed, wherever
+    /// they are.
+    sourced: Vec<Url>,
+}
+
+/// The events of the scripts in the folders among `paths`, going by what is on
+/// disk now:
+///
+/// - an indexed file that is gone was deleted;
+/// - an indexed file that differs from its snapshot changed (another folder
+///   took this one's name);
+/// - a file that isn't indexed was created, if the workspace scan would find it
+///   or another file sources it. The scan skips hidden and ignored folders, but
+///   a file in one is indexed when it is sourced.
+fn scripts_behind_changed_paths(
+    paths: &std::collections::HashSet<std::path::PathBuf>,
+    known: KnownScripts,
+) -> Vec<FileEvent> {
+    let inside = |uri: &Url| {
+        uri.to_file_path()
+            .ok()
+            .filter(|path| path.ancestors().skip(1).any(|above| paths.contains(above)))
+    };
+    let mut containment =
+        crate::workspace_walk::LinkContainment::for_trust(known.trust, known.roots.iter().cloned());
+    let mut found = Vec::new();
+    for folder in &known.scanned {
+        let is_folder = folder.symlink_metadata().is_ok_and(|data| data.is_dir());
+        // Restricted Mode: a link above it can lead out of the workspace.
+        let admitted = containment.as_ref().is_none_or(|containment| {
+            folder
+                .canonicalize()
+                .is_ok_and(|folder| containment.contains(&folder))
+        });
+        if is_folder && admitted {
+            crate::state::collect_files_matching_for_discovery(
+                folder,
+                &mut found,
+                crate::state::is_stat_model_extension,
+                &known.exclusions,
+                containment.as_mut(),
+            );
+        }
+    }
+    let mut on_disk: std::collections::BTreeSet<Url> = found
+        .into_iter()
+        .filter_map(|path| Url::from_file_path(path).ok())
+        .collect();
+    let mut changes = Vec::new();
+    let mut indexed = std::collections::HashSet::new();
+    let mut present = std::collections::HashMap::new();
+    for (uri, snapshot) in known.indexed {
+        let Some(path) = inside(&uri) else { continue };
+        on_disk.remove(&uri);
+        indexed.insert(uri.clone());
+        let typ = match path.metadata() {
+            Ok(data) => {
+                present.insert(uri.as_str().to_ascii_lowercase(), path);
+                let current = crate::cross_file::file_cache::FileSnapshot::from_metadata(&data);
+                if snapshot.matches_disk(&current) {
+                    continue;
+                }
+                FileChangeType::CHANGED
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                FileChangeType::DELETED
+            }
+            Err(_) => continue,
+        };
+        changes.push(FileEvent { uri, typ });
+    }
+    on_disk.extend(
+        known
+            .sourced
+            .into_iter()
+            .filter(|uri| !indexed.contains(uri))
+            .filter(|uri| inside(uri).is_some_and(|path| path.is_file())),
+    );
+    // After `utils` was renamed to `Utils`, a filesystem that ignores case finds
+    // the files under both names. Keep the one that is indexed.
+    let is_indexed_in_another_case = |uri: &Url| {
+        let other = present.get(&uri.as_str().to_ascii_lowercase());
+        other.is_some_and(|other: &std::path::PathBuf| {
+            let real = uri
+                .to_file_path()
+                .ok()
+                .and_then(|path| path.canonicalize().ok());
+            real.is_some() && real == other.canonicalize().ok()
+        })
+    };
+    changes.extend(
+        on_disk
+            .into_iter()
+            .filter(|uri| !is_indexed_in_another_case(uri))
+            .map(|uri| FileEvent {
+                uri,
+                typ: FileChangeType::CREATED,
+            }),
+    );
+    changes
 }
 
 /// Whether `uri` names a directory now. A watched event can name one, which has
@@ -14743,7 +14859,7 @@ async fn resync_file_from_disk(
                     (Ok(bytes), Ok(metadata)) => RemovalDiskObservation::Undecodable(
                         file_snapshot_with_bytes_hash(&metadata, &bytes),
                     ),
-                    _ => return ResyncOutcome::Skipped,
+                    _ => return ResyncOutcome::Unreadable,
                 };
                 return resync_missing_file(
                     state_arc,
@@ -14758,10 +14874,8 @@ async fn resync_file_from_disk(
             return ResyncOutcome::SkippedInvalidEncoding;
         }
         Err(e) => {
-            // Transient IO errors (permissions, interrupted reads): mutate
-            // nothing; a later watcher event or reopen converges.
             log::trace!("Failed to read file {}: {}", uri, e);
-            return ResyncOutcome::Skipped;
+            return ResyncOutcome::Unreadable;
         }
     };
 
@@ -14777,7 +14891,7 @@ async fn resync_file_from_disk(
             )
             .await;
         }
-        Err(_) => return ResyncOutcome::Skipped,
+        Err(_) => return ResyncOutcome::Unreadable,
     };
 
     // Mask Rmd/Quarto prose so directives/source()/library() come from chunk
@@ -14904,16 +15018,16 @@ async fn resync_file_from_disk(
                 .into_owned(),
         );
 
-        // Recreate incoming edges owned by open parents after an
-        // exists -> missing -> exists cycle. The graph revision in the basis
-        // makes the no-incoming-edge observation and these projections part
-        // of the same transaction.
+        // Recreate the edges that other files own after an exists -> missing ->
+        // exists cycle. The graph revision in the basis makes the
+        // no-incoming-edge observation and these projections part of the same
+        // transaction.
         let has_incoming_forward = state
             .cross_file_graph
             .get_dependents(uri)
             .iter()
             .any(|edge| !edge.is_backward_directive && edge.lends_scope());
-        let mut additional_graph = Vec::new();
+        let mut linked: Vec<(Url, Arc<crate::cross_file::CrossFileMetadata>)> = Vec::new();
         if !has_incoming_forward {
             let target_name = path.file_name();
             for parent in state.documents.keys().filter(|parent| *parent != uri) {
@@ -14924,35 +15038,42 @@ async fn resync_file_from_disk(
                 else {
                     continue;
                 };
-                if !parent_meta.sources.iter().any(|source| {
+                if parent_meta.sources.iter().any(|source| {
                     source.resolved_uri.as_ref() == Some(uri)
                         || std::path::Path::new(&source.path).file_name() == target_name
                 }) {
-                    continue;
+                    linked.push((parent.clone(), parent_meta));
                 }
-                let (parent_content, attempted_parents) = collect_backward_parent_content_with(
-                    parent,
-                    workspace_root.as_ref(),
-                    &parent_meta,
-                    |parent_uri| state.content_provider().get_content(parent_uri),
-                );
-                consumed_context_uris.extend(attempted_parents);
-                let metadata = Arc::new(
-                    state
-                        .metadata_for_dependency_graph(
-                            parent,
-                            &parent_meta,
-                            workspace_root.as_ref(),
-                        )
-                        .into_owned(),
-                );
-                additional_graph.push(crate::state::PreparedGraphProjection::new(
-                    parent.clone(),
-                    metadata,
-                    parent_content,
-                    state.is_project_excluded_uri(parent),
-                ));
             }
+        }
+        // Closed ones are known only from when the file was removed.
+        for other in state.linked_when_removed.get(uri).into_iter().flatten() {
+            if !linked.iter().any(|(known, _)| known == other)
+                && let Some(meta) = state.get_enriched_metadata(other)
+            {
+                linked.push((other.clone(), meta));
+            }
+        }
+        let mut additional_graph = Vec::new();
+        for (parent, parent_meta) in &linked {
+            let (parent_content, attempted_parents) = collect_backward_parent_content_with(
+                parent,
+                workspace_root.as_ref(),
+                parent_meta,
+                |parent_uri| state.content_provider().get_content(parent_uri),
+            );
+            consumed_context_uris.extend(attempted_parents);
+            let metadata = Arc::new(
+                state
+                    .metadata_for_dependency_graph(parent, parent_meta, workspace_root.as_ref())
+                    .into_owned(),
+            );
+            additional_graph.push(crate::state::PreparedGraphProjection::new(
+                parent.clone(),
+                metadata,
+                parent_content,
+                state.is_project_excluded_uri(parent),
+            ));
         }
 
         let wd_children =
@@ -15258,9 +15379,10 @@ async fn run_close_resync(
             put_back_watched_file(&state_arc, &uri).await;
             (Vec::new(), false, false)
         }
-        ResyncOutcome::Vetoed | ResyncOutcome::SkippedInvalidEncoding | ResyncOutcome::Skipped => {
-            (Vec::new(), false, false)
-        }
+        ResyncOutcome::Vetoed
+        | ResyncOutcome::Unreadable
+        | ResyncOutcome::SkippedInvalidEncoding
+        | ResyncOutcome::Skipped => (Vec::new(), false, false),
     };
     #[cfg(test)]
     {
@@ -16201,12 +16323,16 @@ async fn run_watched_resync_batch_owned(
                 }
             }
             ResyncOutcome::Vetoed => {}
+            ResyncOutcome::Unreadable => {
+                // A directory still matters to the package inputs.
+                if is_directory_uri(&item.uri) {
+                    eligible_update_indices.insert(item_index);
+                }
+            }
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if is_directory_uri(&item.uri) {
-                    eligible_update_indices.insert(item_index);
-                } else if invocation_owned {
+                if invocation_owned {
                     invocation_retry_needed = true;
                 }
             }
@@ -16214,6 +16340,9 @@ async fn run_watched_resync_batch_owned(
     }
 
     for item in &deleted_uris {
+        if item.package_input_only {
+            continue;
+        }
         let old_meta = state_arc.read().await.get_enriched_metadata(&item.uri);
         match resync_file_from_disk(
             &state_arc,
@@ -16233,13 +16362,11 @@ async fn run_watched_resync_batch_owned(
             ResyncOutcome::Updated { effects, .. } | ResyncOutcome::Removed { effects } => {
                 reserved_tickets.extend(effects.revalidations);
             }
-            ResyncOutcome::Vetoed => {}
+            ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                // A deleted directory that exists again never reads as a
-                // file, so a retry would not end.
-                if invocation_owned && !is_directory_uri(&item.uri) {
+                if invocation_owned {
                     invocation_retry_needed = true;
                 }
             }
@@ -16861,7 +16988,7 @@ async fn run_watched_resync_batch_owned(
                     ResyncOutcome::Prepared { .. } => {
                         unreachable!("sequential fallback uses immediate commits")
                     }
-                    ResyncOutcome::Vetoed => {}
+                    ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
                     ResyncOutcome::Overtaken => {
                         put_back_watched_file(&state_arc, &item.uri).await;
                     }
@@ -16884,6 +17011,9 @@ async fn run_watched_resync_batch_owned(
             for item in &deleted_uris {
                 if !invocation_commit_complete {
                     break;
+                }
+                if item.package_input_only {
+                    continue;
                 }
                 if invocation_owned {
                     if !resync_invocation_fallback_item(
@@ -16920,7 +17050,7 @@ async fn run_watched_resync_batch_owned(
                     ResyncOutcome::Prepared { .. } => {
                         unreachable!("sequential fallback uses immediate commits")
                     }
-                    ResyncOutcome::Vetoed => {}
+                    ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
                     ResyncOutcome::Overtaken => {
                         put_back_watched_file(&state_arc, &item.uri).await;
                     }
@@ -17430,6 +17560,9 @@ fn watched_change_admission_with_owned(
     uri: &Url,
     owned: Option<&std::collections::HashSet<Url>>,
 ) -> WatchedChangeAdmission {
+    if state.linked_when_removed.contains_key(uri) {
+        return WatchedChangeAdmission::Index;
+    }
     let unreferenced = owned.map_or_else(
         || state.is_unreferenced_gitignored_uri(uri),
         |owned| state.workspace_exclusions.is_gitignored_uri(uri) && !owned.contains(uri),
@@ -17445,6 +17578,9 @@ fn watched_change_admission_with_owned(
             return WatchedChangeAdmission::PackageInputOnly;
         }
         return WatchedChangeAdmission::Pruned;
+    }
+    if watched_package_input_is_not_code(state, uri) {
+        return WatchedChangeAdmission::PackageInputOnly;
     }
     if state.workspace_index.contains(uri)
         || state.workspace_index.contains_artifacts(uri)
@@ -17485,6 +17621,27 @@ fn watched_change_admission_with_owned(
     } else {
         WatchedChangeAdmission::Pruned
     }
+}
+
+/// Whether `uri` is `DESCRIPTION`, `NAMESPACE`, or a dataset that isn't an R
+/// script, and nothing sources it. The package inputs need its event, but the
+/// index must not read it: parsing a 5 MB CSV file as R took 12 seconds and
+/// 450 MB.
+fn watched_package_input_is_not_code(state: &WorldState, uri: &Url) -> bool {
+    let (Some(root), Ok(path)) = (
+        state
+            .workspace_folders
+            .first()
+            .and_then(|folder| folder.to_file_path().ok()),
+        uri.to_file_path(),
+    ) else {
+        return false;
+    };
+    let is_script = crate::state::is_stat_model_extension(&path)
+        || state.chunk_kind_for_closed_file(uri) != crate::chunks::ChunkKind::R;
+    (is_package_manifest_path(&path, &root) || is_package_data_path(&path, &root) && !is_script)
+        && !state.workspace_index.contains_artifacts(uri)
+        && state.cross_file_graph.get_dependents(uri).is_empty()
 }
 
 #[cfg(test)]
@@ -17660,7 +17817,7 @@ fn collect_watched_resync(
                 deletions.push(WatchedResyncItem {
                     uri: uri.clone(),
                     generation,
-                    package_input_only: false,
+                    package_input_only: watched_package_input_is_not_code(state, uri),
                 });
                 extend_with_watched_pre_update_dependents(
                     &mut affected,
@@ -25836,9 +25993,8 @@ impl Backend {
     /// VS Code reports a deleted folder without the files in it, and a renamed
     /// one as a deletion and a creation, also without them. Raven's file
     /// watchers match R files, so the server would never hear about either.
-    /// This looks at what each path is now: a folder that is gone becomes a
-    /// delete event for each indexed file under it, and one that exists becomes
-    /// a create event for each script under it that isn't indexed.
+    /// [`scripts_behind_changed_paths`] finds the files, and they go on as
+    /// ordinary watched-file events.
     ///
     /// Nearly all paths have nothing to do with R (build output, caches). They
     /// end here: in a watched-file batch they would invalidate a running
@@ -25848,16 +26004,22 @@ impl Backend {
     /// During the startup scan the index doesn't know the files yet, so the
     /// paths are looked at again after it.
     async fn handle_paths_changed(&self, params: PathsChangedParams) {
+        let scanning = {
+            let state = self.state.read().await;
+            state.paths_changed_during_startup_scan.is_some()
+        };
+        if scanning
+            && let Some(held) = &mut self.state.write().await.paths_changed_during_startup_scan
+        {
+            held.extend(params.uris.iter().cloned());
+        }
         let paths: std::collections::HashSet<std::path::PathBuf> = params
             .uris
             .iter()
             .filter_map(|uri| uri.to_file_path().ok())
             .collect();
-        let (roots, trust, exclusions, scanned, indexed) = {
-            let mut state = self.state.write().await;
-            if let Some(held) = &mut state.paths_changed_during_startup_scan {
-                held.extend(params.uris);
-            }
+        let known = {
+            let state = self.state.read().await;
             let roots: Vec<_> = state
                 .workspace_folders
                 .iter()
@@ -25866,7 +26028,7 @@ impl Backend {
             // Those that the workspace scan would enter if they are folders.
             // The check judges only the folders above a file, so ask about one
             // inside. A folder under another one is walked with it.
-            let scanned: Vec<_> = paths
+            let scanned = paths
                 .iter()
                 .filter(|path| roots.iter().any(|root| path.starts_with(root)))
                 .filter(|path| !path.ancestors().skip(1).any(|above| paths.contains(above)))
@@ -25876,58 +26038,24 @@ impl Backend {
                 })
                 .cloned()
                 .collect();
-            (
+            KnownScripts {
                 roots,
-                state.workspace_trust,
-                state.workspace_exclusions.clone(),
                 scanned,
-                state.workspace_index.artifact_uris(),
-            )
-        };
-        let changes = tokio::task::spawn_blocking(move || {
-            let mut containment =
-                crate::workspace_walk::LinkContainment::for_trust(trust, roots.iter().cloned());
-            let mut found = Vec::new();
-            for folder in scanned {
-                let is_folder = folder.symlink_metadata().is_ok_and(|data| data.is_dir());
-                // Restricted Mode: a link above it can lead out of the workspace.
-                let admitted = containment.as_ref().is_none_or(|containment| {
-                    folder
-                        .canonicalize()
-                        .is_ok_and(|folder| containment.contains(&folder))
-                });
-                if is_folder && admitted {
-                    crate::state::collect_files_matching_for_discovery(
-                        &folder,
-                        &mut found,
-                        crate::state::is_stat_model_extension,
-                        &exclusions,
-                        containment.as_mut(),
-                    );
-                }
+                trust: state.workspace_trust,
+                exclusions: state.workspace_exclusions.clone(),
+                indexed: state.workspace_index.artifact_snapshots(),
+                sourced: state
+                    .cross_file_graph
+                    .depended_on_uris()
+                    .chain(state.linked_when_removed.keys())
+                    .cloned()
+                    .collect(),
             }
-            let event = |uri, typ| FileEvent { uri, typ };
-            let gone = indexed.iter().filter(|uri| {
-                uri.to_file_path().is_ok_and(|path| {
-                    path.ancestors().skip(1).any(|above| paths.contains(above))
-                        && path.try_exists().is_ok_and(|exists| !exists)
-                })
-            });
-            let mut changes: Vec<FileEvent> = gone
-                .map(|uri| event(uri.clone(), FileChangeType::DELETED))
-                .collect();
-            let indexed: std::collections::HashSet<&Url> = indexed.iter().collect();
-            changes.extend(
-                found
-                    .into_iter()
-                    .filter_map(|path| Url::from_file_path(path).ok())
-                    .filter(|uri| !indexed.contains(uri))
-                    .map(|uri| event(uri, FileChangeType::CREATED)),
-            );
-            changes
-        })
-        .await
-        .unwrap_or_default();
+        };
+        let changes =
+            tokio::task::spawn_blocking(move || scripts_behind_changed_paths(&paths, known))
+                .await
+                .unwrap_or_default();
         if !changes.is_empty() {
             log::trace!("{} scripts were in changed folders", changes.len());
             self.did_change_watched_files(DidChangeWatchedFilesParams { changes })
@@ -53102,6 +53230,15 @@ mod project_config_initialize_tests {
                 .await;
         }
 
+        /// One `raven/pathsChanged` notification, handled to the end.
+        async fn report(backend: &Backend, root: &Path, names: &[&str]) {
+            let uris = names.iter().map(|name| uri(root, name)).collect();
+            backend
+                .handle_paths_changed(PathsChangedParams { uris })
+                .await;
+            settle(backend).await;
+        }
+
         async fn changed(backend: &Backend, root: &Path, names: &[&str]) {
             notify(backend, root, names, FileChangeType::CHANGED).await;
         }
@@ -53435,31 +53572,133 @@ mod project_config_initialize_tests {
             };
             assert_eq!(known().await, [true; 3]);
 
-            let report = async |names: &[&str]| {
-                let uris = names.iter().map(|name| uri(root, name)).collect();
-                backend
-                    .handle_paths_changed(PathsChangedParams { uris })
-                    .await;
-                settle(backend).await;
-            };
             fs::create_dir(root.join("node_modules")).unwrap();
             write(root, "node_modules/x.R", "x <- 1\n");
             let before = attempts(backend).await;
-            report(&["build/out.o", "node_modules", "util", "utils", "utils2.R"]).await;
+            report(
+                backend,
+                root,
+                &["build/out.o", "node_modules", "util", "utils", "utils2.R"],
+            )
+            .await;
             assert_eq!(known().await, [true; 3]);
             assert_eq!(attempts(backend).await, before, "no batch for these");
 
             fs::rename(root.join("utils"), root.join("gone")).unwrap();
-            report(&["utils"]).await;
+            report(backend, root, &["utils"]).await;
             assert_eq!(known().await, [false, false, true]);
 
             // Back, without one of its files, and reported as both.
             fs::rename(root.join("gone"), root.join("utils")).unwrap();
-            report(&["utils", "utils/deep", "gone"]).await;
+            report(backend, root, &["utils", "utils/deep", "gone"]).await;
             assert_eq!(known().await, [true; 3]);
             fs::remove_dir_all(root.join("utils/deep")).unwrap();
-            report(&["utils"]).await;
+            report(backend, root, &["utils"]).await;
             assert_eq!(known().await, [true, false, true]);
+        }
+
+        /// Another folder can take the name of one that is gone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_changed_folder_is_taken_as_it_is_on_disk() {
+            let (svc, tmp) = project(&["main.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            fs::create_dir(root.join("utils")).unwrap();
+            write(root, "utils/a.R", "old_name <- 1\n");
+            write(root, "utils/same.R", "same <- 1\n");
+            changed(backend, root, &["utils/a.R", "utils/same.R"]).await;
+            settle(backend).await;
+            let before = attempts(backend).await;
+            report(backend, root, &["utils"]).await;
+            assert_eq!(attempts(backend).await, before, "nothing changed");
+
+            fs::rename(root.join("utils"), root.join("old")).unwrap();
+            fs::create_dir(root.join("utils")).unwrap();
+            write(root, "utils/a.R", "a_longer_new_name <- 1\n");
+            report(backend, root, &["utils"]).await;
+            let text = indexed(backend, root, "utils/a.R").await.unwrap();
+            assert_eq!(text, "a_longer_new_name <- 1\n");
+            assert_eq!(indexed(backend, root, "utils/same.R").await, None);
+
+            // `utils` still exists after this where case doesn't matter.
+            fs::rename(root.join("utils"), root.join("Utils")).unwrap();
+            report(backend, root, &["utils", "Utils"]).await;
+            let lower = indexed(backend, root, "utils/a.R").await.is_some();
+            let upper = indexed(backend, root, "Utils/a.R").await.is_some();
+            assert!(lower != upper, "listed once: {lower} {upper}");
+        }
+
+        /// Files that are closed keep their links to one that goes and comes
+        /// back, whichever of the two makes the link.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_restored_file_is_linked_to_closed_files_again() {
+            for (gone, main, step) in [
+                ("step.R", "source(\"step.R\")\n", "x <- 1\n"),
+                ("main.R", "x <- 1\n", "# raven: sourced-by main.R\n"),
+            ] {
+                let (svc, tmp) = project(&[]).await;
+                let (backend, root) = (svc.inner(), tmp.path());
+                write(root, "main.R", main);
+                write(root, "step.R", step);
+                changed(backend, root, &["main.R", "step.R"]).await;
+                settle(backend).await;
+                let linked = async || {
+                    let state = backend.state.read().await;
+                    has_dependency_edge(&state, &uri(root, "main.R"), &uri(root, "step.R"))
+                };
+                assert!(linked().await, "{gone}");
+                for _ in 0..2 {
+                    fs::rename(root.join(gone), root.join("away")).unwrap();
+                    notify(backend, root, &[gone], FileChangeType::DELETED).await;
+                    settle(backend).await;
+                    assert!(!linked().await, "{gone}");
+                    fs::rename(root.join("away"), root.join(gone)).unwrap();
+                    notify(backend, root, &[gone], FileChangeType::CREATED).await;
+                    settle(backend).await;
+                    assert!(linked().await, "{gone} came back");
+                }
+            }
+        }
+
+        /// The workspace scan skips hidden and ignored folders, but a script in
+        /// one is indexed while another file sources it. Deleting it also
+        /// removes the edge that says so.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_sourced_file_comes_back_to_a_skipped_folder() {
+            for folder in [".hidden", "ignored"] {
+                let (svc, tmp) = project(&[]).await;
+                let (backend, root) = (svc.inner(), tmp.path());
+                write(root, ".gitignore", "ignored/\n");
+                assert!(backend.refresh_discovery_policy().await);
+                fs::create_dir(root.join(folder)).unwrap();
+                let [used, other] = ["used.R", "other.R"].map(|name| format!("{folder}/{name}"));
+                write(root, &used, "used <- 1\n");
+                write(root, &other, "other <- 1\n");
+                write(root, "main.R", &format!("source(\"{used}\")\n"));
+                changed(backend, root, &["main.R"]).await;
+                settle(backend).await;
+                // Taken only because main.R, by now, sources it.
+                changed(backend, root, &[&used]).await;
+                settle(backend).await;
+                assert!(indexed(backend, root, &used).await.is_some(), "{folder}");
+
+                let away = root.join("away");
+                fs::rename(root.join(folder), &away).unwrap();
+                report(backend, root, &[folder]).await;
+                assert_eq!(indexed(backend, root, &used).await, None);
+                fs::rename(&away, root.join(folder)).unwrap();
+                report(backend, root, &[folder]).await;
+                assert!(indexed(backend, root, &used).await.is_some(), "{folder}");
+                assert_eq!(indexed(backend, root, &other).await, None);
+
+                // The same with events for the file itself.
+                fs::rename(root.join(folder), &away).unwrap();
+                notify(backend, root, &[&used], FileChangeType::DELETED).await;
+                settle(backend).await;
+                fs::rename(&away, root.join(folder)).unwrap();
+                notify(backend, root, &[&used], FileChangeType::CREATED).await;
+                settle(backend).await;
+                assert!(indexed(backend, root, &used).await.is_some(), "{folder}");
+            }
         }
 
         /// Restricted Mode reads nothing outside the workspace, also when a
@@ -53493,34 +53732,63 @@ mod project_config_initialize_tests {
             }
         }
 
-        /// A folder can be back by the time its deletion arrives. With a
-        /// config change in the same notification, the handler waits for the
-        /// batch, so a batch that retried forever would stop the server.
+        /// A path can stay unreadable: a file over the size limit, or a folder
+        /// that is back by the time its deletion arrives. With a config change
+        /// in the same notification, the handler waits for the batch, so a
+        /// batch that retried forever would stop the server.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_deleted_folder_that_is_back_does_not_block_the_server() {
-            for config in ["raven.toml", ".gitignore"] {
+        async fn a_path_that_cannot_be_read_does_not_block_the_server() {
+            for (name, typ) in [
+                ("data", FileChangeType::DELETED),
+                ("scripts", FileChangeType::DELETED),
+                ("big.R", FileChangeType::CREATED),
+                ("big.R", FileChangeType::DELETED),
+            ] {
                 let tmp = TempDir::new().unwrap();
                 let root = tmp.path().canonicalize().unwrap();
-                fs::create_dir(root.join("data")).unwrap();
                 write(&root, "DESCRIPTION", "Package: demo\n");
-                write(&root, "data/set.rda", "x");
+                for folder in ["data", "scripts"] {
+                    fs::create_dir(root.join(folder)).unwrap();
+                }
                 let (svc, _) = recorded(&root).await;
-                write(&root, config, "");
-                let event = |name: &str, typ| FileEvent {
-                    uri: uri(&root, name),
-                    typ,
-                };
-                let changes = vec![
-                    event(config, FileChangeType::CHANGED),
-                    event("data", FileChangeType::DELETED),
-                ];
+                // Sparse, and over the size limit.
+                let big = fs::File::create(root.join("big.R")).unwrap();
+                big.set_len(1 << 30).unwrap();
+                write(&root, ".gitignore", "");
+                let changes = [(".gitignore", FileChangeType::CHANGED), (name, typ)]
+                    .map(|(name, typ)| FileEvent {
+                        uri: uri(&root, name),
+                        typ,
+                    })
+                    .to_vec();
                 tokio::time::timeout(
                     LIMIT,
                     svc.inner()
                         .did_change_watched_files(DidChangeWatchedFilesParams { changes }),
                 )
                 .await
-                .unwrap_or_else(|_| panic!("{config}: the handler never returned"));
+                .unwrap_or_else(|_| panic!("{name} {typ:?}: the handler never returned"));
+            }
+        }
+
+        /// A dataset only names an object. Read as R code, a CSV file of a few
+        /// megabytes costs seconds.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn package_files_that_are_not_scripts_are_never_indexed() {
+            let (svc, tmp) = project(&["main.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            fs::create_dir(root.join("data")).unwrap();
+            let files = ["DESCRIPTION", "NAMESPACE", "data/set.csv", "data/make.R"];
+            for typ in [FileChangeType::CREATED, FileChangeType::DELETED] {
+                for name in files {
+                    write(root, name, "a <- 1\n");
+                }
+                notify(backend, root, &files, typ).await;
+                settle(backend).await;
+                let state = backend.state.read().await;
+                let known =
+                    files.map(|name| state.workspace_index.contains_artifacts(&uri(root, name)));
+                assert_eq!(known, [false, false, false, true], "{typ:?}");
             }
         }
 

@@ -1541,6 +1541,14 @@ pub struct WorldState {
     /// dependency mode, undefined variable diagnostics are deferred for files
     /// without explicit backward directives until this flag is true.
     pub workspace_scan_complete: bool,
+    /// For each closed file that was removed while other files were linked to
+    /// it, those whose own text makes the link: files that source it, and files
+    /// that name it in a backward directive. Removing a file removes its edges,
+    /// and nothing derives those files again when it comes back, as after
+    /// switching branches and back. So its next commit derives their edges too
+    /// (`additional_graph`), and until then it counts as sourced, which decides
+    /// whether a file in a hidden or ignored folder is indexed.
+    pub(crate) linked_when_removed: HashMap<Url, Vec<Url>>,
     /// The paths that `raven/pathsChanged` named while the startup scan ran.
     /// `None` when it isn't running. The scan may have read files in a folder
     /// that is gone by now, and only its commit makes them known.
@@ -7252,9 +7260,12 @@ impl WorldState {
 
     /// Ignored closed files need an eligible or open owner. Reverse ownership
     /// follows forward callers and backward-directive children, never arbitrary
-    /// neighbors or self-sustaining ignored cycles.
+    /// neighbors or self-sustaining ignored cycles. A file that comes back had
+    /// its owner before it was removed; its commit restores the edges, and only
+    /// then is ownership known.
     pub(crate) fn is_unreferenced_gitignored_uri(&self, uri: &Url) -> bool {
         self.workspace_exclusions.is_gitignored_uri(uri)
+            && !self.linked_when_removed.contains_key(uri)
             && !self.discovery_owned_uris().contains(uri)
     }
 
@@ -7993,6 +8004,7 @@ impl WorldState {
             #[cfg(any(test, feature = "test-support"))]
             tar_source_watch_parent_check_count: 0,
             workspace_scan_complete: false,
+            linked_when_removed: HashMap::new(),
             paths_changed_during_startup_scan: None,
             package_state: crate::package_state::PackageState::new(),
             package_state_record_generation: 0,
@@ -11259,6 +11271,7 @@ impl WorldState {
             match mutation {
                 PreparedClosedMutation::Upsert(prepared) => {
                     let prepared = *prepared;
+                    self.linked_when_removed.remove(&prepared.uri);
                     let old_interface = self
                         .workspace_index
                         .get_artifacts(&prepared.uri)
@@ -11393,6 +11406,10 @@ impl WorldState {
                         .map(|(child, _)| child),
                     );
                     self.workspace_index.invalidate(&uri);
+                    let linked = self.cross_file_graph.files_that_link_to(&uri);
+                    if !linked.is_empty() {
+                        self.linked_when_removed.insert(uri.clone(), linked);
+                    }
                     self.cross_file_graph.remove_file(&uri);
                     self.cross_file_file_cache.invalidate(&uri);
                     self.cross_file_meta.remove(&uri);
