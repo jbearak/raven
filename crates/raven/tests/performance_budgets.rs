@@ -2739,6 +2739,29 @@ fn budget_referenced_packages_wide_recovery_node() {
     );
 }
 
+/// `raven packages fetch` used to build the whole cross-file index to list
+/// package names: 4 seconds and 266 MB for 1,000 scripts, before its first
+/// request. Only a bare `p_load()` needs it, and one build settles them all.
+#[test]
+fn budget_fetch_package_names_builds_no_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("config.R", "library(pacman)\n");
+    for i in 0..50 {
+        let text = format!("source(\"config.R\")\nlibrary(pkg{i})\n");
+        write(&format!("script{i}.R"), &text);
+    }
+    let (names, index_builds) = raven::test_utils::fetch_package_names(dir.path());
+    assert_eq!((names.len(), index_builds), (51, 0));
+
+    for i in 0..5 {
+        let text = format!("source(\"config.R\")\np_load(bare{i})\n");
+        write(&format!("bare{i}.R"), &text);
+    }
+    let (names, index_builds) = raven::test_utils::fetch_package_names(dir.path());
+    assert_eq!((names.len(), index_builds), (56, 1));
+}
+
 /// Each ignored target on a long non-ASCII line used to rescan the line
 /// twice for each endpoint, both in the original tree and after recovery.
 #[test]
@@ -3375,6 +3398,77 @@ fn budget_check_lib_directory_beside_20000_entries() {
     assert!(
         report.ends_with("0 issues (0 errors, 0 warnings, 0 infos, 0 hints, 0 notes)\n"),
         "{report}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Find references
+// ---------------------------------------------------------------------------
+
+/// Find references for a name used in one of 200 files, against a yardstick of
+/// one bare cursor walk over all 200 trees.
+///
+/// It used to visit every node of every indexed file and compare kinds as
+/// strings, about 3 times the yardstick, and the server answers nothing else
+/// meanwhile. It now searches each file's text and visits only the nodes that
+/// contain the name, a few hundredths of the yardstick.
+#[test]
+fn budget_references_visit_only_files_with_the_name() {
+    use raven::handlers::references;
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Url::from_file_path(dir.path()).unwrap();
+    let body = "g <- function(a, b = 2) {\n  h(a + 1, b)[[\"k\"]] <- c(a, b)\n}\n".repeat(200);
+    for i in 0..200 {
+        std::fs::write(dir.path().join(format!("f{i}.R")), &body).unwrap();
+    }
+    std::fs::write(dir.path().join("f7.R"), format!("{body}needle(1)\n")).unwrap();
+    let mut state = WorldState::new();
+    state.workspace_folders.push(folder.clone());
+    state.apply_workspace_index(raven::state::scan_workspace(&[folder], 20));
+    let main = Url::from_file_path(dir.path().join("main.R")).unwrap();
+    state.open_document(main.clone(), "needle <- 1\n", None);
+
+    let tree = make_r_parser().parse(&body, None).unwrap();
+    let walk_every_node = || {
+        let mut cursor = tree.walk();
+        let mut nodes = 0;
+        'walk: loop {
+            nodes += 1;
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'walk nodes;
+                }
+            }
+        }
+    };
+    // Each round times both back to back, so they run under the same
+    // conditions; the median round sets the ratio.
+    let mut ratios = Vec::new();
+    for _ in 0..7 {
+        let request = cpu_time_of(|| {
+            let found = references(&state, &main, Position::new(0, 1)).expect("references");
+            assert_eq!(found.len(), 2);
+        });
+        let yardstick = cpu_time_of(|| {
+            for _ in 0..200 {
+                assert_eq!(
+                    std::hint::black_box(walk_every_node()),
+                    tree.root_node().descendant_count()
+                );
+            }
+        });
+        ratios.push(request.as_secs_f64() / yardstick.as_secs_f64());
+    }
+    ratios.sort_by(f64::total_cmp);
+    let ratio = ratios[ratios.len() / 2];
+    assert!(
+        ratio <= 0.5,
+        "find references took {ratio:.2} times as long as a cursor walk over every \
+         node in the workspace (limit 0.5; rounds: {ratios:.2?})"
     );
 }
 
@@ -4045,4 +4139,35 @@ fn budget_check_broken_handlers() {
         "{small:?} -> {large:?}"
     );
     assert_within_budget("check_broken_handlers", large, 5_000);
+}
+
+/// The workspace scan must not `stat` the data files beside the scripts: a
+/// project can hold hundreds of thousands, and on a network drive each call is
+/// a round trip. Counts the calls, from both the file walk and the
+/// `.gitignore` pass, rather than timing them.
+#[test]
+fn budget_workspace_scan_stats_do_not_grow_with_data_files() {
+    let examined = |data_files: usize| {
+        let temp = tempfile::tempdir().unwrap();
+        for folder in 0..4 {
+            let folder = temp.path().join(format!("folder{folder}"));
+            std::fs::create_dir(&folder).unwrap();
+            for index in 0..5 {
+                std::fs::write(folder.join(format!("script{index}.R")), "x <- 1\n").unwrap();
+            }
+            for index in 0..data_files {
+                std::fs::write(folder.join(format!("table{index}.csv")), "").unwrap();
+            }
+        }
+        let root = Url::from_file_path(temp.path()).unwrap();
+        let (entries, examined) = raven::state::scan_workspace_counting_stats(&[root], 20);
+        assert_eq!(entries.len(), 20);
+        examined
+    };
+    // The file walk examines each folder, each script, and at most one data
+    // file per folder; the `.gitignore` pass examines each folder.
+    for data_files in [0, 1_000] {
+        let count = examined(data_files);
+        assert!((28..=32).contains(&count), "{data_files}: {count} stats");
+    }
 }
