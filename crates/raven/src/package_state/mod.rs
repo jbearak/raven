@@ -1884,6 +1884,16 @@ pub struct PackageScopeContribution {
 }
 
 impl PackageScopeContribution {
+    /// Whether the package or project makes another package's exports visible,
+    /// so that resolving a name can need that package's metadata.
+    pub(crate) fn brings_packages_into_scope(&self) -> bool {
+        !self.full_imports.is_empty()
+            || !self.imported_symbols.is_empty()
+            || !self.test_attached_packages.is_empty()
+            || !self.test_helper_attached_packages.is_empty()
+            || !self.rprofile_attached_packages.is_empty()
+    }
+
     /// Root that testthat preamble contributions are classified against.
     ///
     /// A package workspace always implies one, so `workspace_root` stands in

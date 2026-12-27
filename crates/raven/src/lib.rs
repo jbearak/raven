@@ -63,6 +63,7 @@ pub mod r_subprocess;
 pub mod roxygen;
 pub mod selective_import;
 pub mod stan_builtins;
+pub(crate) mod startup_package_data;
 pub mod utf16;
 pub mod workspace_index;
 pub mod workspace_trust;
