@@ -13777,7 +13777,7 @@ enum ResyncOutcome {
         effects: crate::state::AnalysisCommitEffects,
         new_interface_hash: u64,
     },
-    /// The file no longer exists on disk; its closed authority, graph, raw
+    /// No file is at the path any more; its closed authority, graph, raw
     /// memo, metadata memo, pins, and fanout reservation were removed in one
     /// analysis transaction.
     Removed {
@@ -13797,8 +13797,8 @@ enum ResyncOutcome {
     /// Watched-file callers use this as the only signal that should schedule
     /// a delayed convergence retry.
     SkippedInvalidEncoding,
-    /// The path exists but can't be read as a source file: a directory, a file
-    /// over the size limit, or one without read permission. No state was
+    /// The file exists but can't be read as a source file: it is over the size
+    /// limit, or has no read permission. No state was
     /// mutated. Reading it again gives the same answer, so callers must not
     /// retry; a later watcher event or reopen converges.
     Unreadable,
@@ -13850,9 +13850,7 @@ impl WatchedClosedDiskObservation {
                     _ => false,
                 }
             }
-            WatchedClosedDiskIdentity::Missing => tokio::fs::metadata(&path)
-                .await
-                .is_err_and(|error| is_missing_file(&error)),
+            WatchedClosedDiskIdentity::Missing => is_no_file(&tokio::fs::metadata(&path).await),
             WatchedClosedDiskIdentity::Invalid(expected) => {
                 match (
                     crate::bounded_read::read_regular_file_async(&path).await,
@@ -14604,17 +14602,17 @@ fn scripts_behind_changed_paths(
         let Some(path) = inside(&uri) else { continue };
         on_disk.remove(&uri);
         indexed.insert(uri.clone());
-        let typ = match path.metadata() {
-            Ok(_) if leads_outside(&path) => FileChangeType::DELETED,
+        let metadata = path.metadata();
+        let typ = match &metadata {
+            _ if is_no_file(&metadata) || leads_outside(&path) => FileChangeType::DELETED,
             Ok(data) => {
                 present.insert(uri.as_str().to_ascii_lowercase(), path);
-                let current = crate::cross_file::file_cache::FileSnapshot::from_metadata(&data);
+                let current = crate::cross_file::file_cache::FileSnapshot::from_metadata(data);
                 if snapshot.matches_disk(&current) {
                     continue;
                 }
                 FileChangeType::CHANGED
             }
-            Err(error) if is_missing_file(&error) => FileChangeType::DELETED,
             Err(_) => continue,
         };
         changes.push(FileEvent { uri, typ });
@@ -14650,19 +14648,16 @@ fn scripts_behind_changed_paths(
     changes
 }
 
-/// Whether a file is gone: its name is, or a folder above it, which can be a
-/// regular file by now.
-fn is_missing_file(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    )
-}
-
-/// Whether `uri` names a directory now. A watched event can name one, which has
-/// nothing to read or index.
-fn is_directory_uri(uri: &Url) -> bool {
-    uri.to_file_path().is_ok_and(|path| path.is_dir())
+/// Whether no file is at the path that this describes: its name is gone or is a
+/// folder now, or a folder above it is gone or is a file now.
+fn is_no_file(metadata: &std::io::Result<std::fs::Metadata>) -> bool {
+    match metadata {
+        Ok(data) => data.is_dir(),
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
 }
 
 fn expected_watched_generation_is_current(
@@ -14709,9 +14704,7 @@ async fn resync_missing_file(
     };
     let _publish_guard = publish_lock.lock().await;
     let observation_is_current = match observation {
-        RemovalDiskObservation::Missing => tokio::fs::metadata(&path)
-            .await
-            .is_err_and(|error| is_missing_file(&error)),
+        RemovalDiskObservation::Missing => is_no_file(&tokio::fs::metadata(&path).await),
         RemovalDiskObservation::Undecodable(ref expected) => {
             match (
                 crate::bounded_read::read_regular_file_async(&path).await,
@@ -14916,18 +14909,21 @@ async fn resync_file_from_disk(
         }
     }
 
-    let content = match crate::state::read_source_async(&path).await {
+    let read = crate::state::read_source_async(&path).await;
+    if matches!(read, Err(crate::state::SourceReadError::Io(_)))
+        && is_no_file(&tokio::fs::metadata(&path).await)
+    {
+        return resync_missing_file(
+            state_arc,
+            uri,
+            expected_watched_generation,
+            commit_mode,
+            RemovalDiskObservation::Missing,
+        )
+        .await;
+    }
+    let content = match read {
         Ok(c) => c,
-        Err(crate::state::SourceReadError::Io(e)) if is_missing_file(&e) => {
-            return resync_missing_file(
-                state_arc,
-                uri,
-                expected_watched_generation,
-                commit_mode,
-                RemovalDiskObservation::Missing,
-            )
-            .await;
-        }
         Err(e @ crate::state::SourceReadError::InvalidEncoding { .. }) => {
             // See the doc comment: removal for the close path (converge with
             // the package DidClose that read the same bytes), skip for the
@@ -14961,19 +14957,19 @@ async fn resync_file_from_disk(
         }
     };
 
-    let metadata = match tokio::fs::metadata(&path).await {
-        Ok(m) => m,
-        Err(e) if is_missing_file(&e) => {
-            return resync_missing_file(
-                state_arc,
-                uri,
-                expected_watched_generation,
-                commit_mode,
-                RemovalDiskObservation::Missing,
-            )
-            .await;
-        }
-        Err(_) => return ResyncOutcome::Unreadable,
+    let metadata = tokio::fs::metadata(&path).await;
+    if is_no_file(&metadata) {
+        return resync_missing_file(
+            state_arc,
+            uri,
+            expected_watched_generation,
+            commit_mode,
+            RemovalDiskObservation::Missing,
+        )
+        .await;
+    }
+    let Ok(metadata) = metadata else {
+        return ResyncOutcome::Unreadable;
     };
 
     // Mask Rmd/Quarto prose so directives/source()/library() come from chunk
@@ -16409,13 +16405,7 @@ async fn run_watched_resync_batch_owned(
                     );
                 }
             }
-            ResyncOutcome::Vetoed => {}
-            ResyncOutcome::Unreadable => {
-                // A directory still matters to the package inputs.
-                if is_directory_uri(&item.uri) {
-                    eligible_update_indices.insert(item_index);
-                }
-            }
+            ResyncOutcome::Vetoed | ResyncOutcome::Unreadable => {}
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
@@ -53887,7 +53877,8 @@ mod project_config_initialize_tests {
             }
         }
 
-        /// A file or a link can take the place of a folder that was indexed.
+        /// A file or a link can take the place of a folder that was indexed, and
+        /// a folder that of a file.
         #[cfg(unix)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_folder_that_became_a_file_or_a_link_takes_its_files() {
@@ -53895,10 +53886,11 @@ mod project_config_initialize_tests {
 
             let outside = TempDir::new().unwrap();
             write(outside.path(), "a.R", "from_outside <- 1\n");
-            for (link, trust, expected) in [
-                (false, Trusted, None),
-                (true, Trusted, Some("from_outside <- 1\n")),
-                (true, Restricted, None),
+            for (kind, trust, expected) in [
+                ("file", Trusted, None),
+                ("folder", Trusted, None),
+                ("link", Trusted, Some("from_outside <- 1\n")),
+                ("link", Restricted, None),
             ] {
                 // The folder's notification, also for the time in between, or an
                 // event for the file itself.
@@ -53918,16 +53910,18 @@ mod project_config_initialize_tests {
                         report(backend, root, &["utils"]).await;
                         assert_eq!(indexed(backend, root, "utils/a.R").await, None);
                     }
-                    if link {
-                        std::os::unix::fs::symlink(outside.path(), root.join("utils")).unwrap();
-                    } else {
-                        write(root, "utils", "x");
+                    match kind {
+                        "file" => write(root, "utils", "x"),
+                        "folder" => fs::create_dir_all(root.join("utils/a.R")).unwrap(),
+                        _ => {
+                            std::os::unix::fs::symlink(outside.path(), root.join("utils")).unwrap()
+                        }
                     }
                     if by_folder {
                         report(backend, root, &["utils"]).await;
                     } else {
-                        let typ =
-                            [FileChangeType::DELETED, FileChangeType::CHANGED][usize::from(link)];
+                        let typ = [FileChangeType::DELETED, FileChangeType::CHANGED]
+                            [usize::from(kind == "link")];
                         notify(backend, root, &["utils/a.R"], typ).await;
                         settle(backend).await;
                     }
@@ -53935,7 +53929,7 @@ mod project_config_initialize_tests {
                     assert_eq!(
                         text.as_deref(),
                         expected,
-                        "{link} {trust:?} {by_folder} {gone_first}"
+                        "{kind} {trust:?} {by_folder} {gone_first}"
                     );
                 }
             }
