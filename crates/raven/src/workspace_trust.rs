@@ -29,13 +29,18 @@
 //!   the `R --version` probe, runs in a private directory from
 //!   `private_working_dir` rather than the workspace
 //!   (`package_library::build_library_inner`). This also covers freeze and
-//!   fetch with `--missing-only`.
+//!   fetch with `--missing-only`, and the background reading of function
+//!   arguments (`signature_cache`), which uses the library's own R.
 //! - `raven console` refuses to start before R discovery (`console::main`),
 //!   since both embedded and plain R can execute workspace code.
-//! - Help lookups run R with `--vanilla` in a fresh private directory, so the
+//! - Help lookups, in the long-lived process (`help::process`) or one-shot,
+//!   run R with `--vanilla` in a fresh private directory, so the
 //!   workspace `.Rprofile` and `.Renviron` are not loaded (`help::HelpRuntime`).
-//! - The `R/sysdata.rda` fallback, which asks R to deserialize a workspace
+//! - The `R/sysdata.rda` fallback, which can ask R to deserialize a workspace
 //!   file, is skipped (`backend::sysdata_r_fallback_needed`).
+//!
+//! It also neither reads nor writes R's answers in the user's cache directory
+//! (`r_subprocess::RSubprocess::answer_cache`), which all workspaces share.
 //!
 //! Static analysis still parses the workspace, `.lintr`, `.Rprofile`, and
 //! `.raven/packages.json` without running them, but a restricted walk follows

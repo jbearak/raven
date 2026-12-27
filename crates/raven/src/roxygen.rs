@@ -1592,26 +1592,13 @@ fn extract_first_identifier(line: &str) -> Option<String> {
 /// visibility — e.g. stats `demo/smooth.R`'s genuine `x1` bug.
 pub fn extract_top_level_defs(text: &str) -> std::collections::BTreeSet<String> {
     let uri = tower_lsp::lsp_types::Url::parse("memory:///derive.R").expect("static URI");
-    extract_top_level_facts(&uri, text).0
-}
-
-/// Package derivation reuses this parse for names and compact R6 declarations;
-/// the authoritative file URI preserves inherited member navigation provenance.
-pub(crate) fn extract_top_level_facts(
-    uri: &tower_lsp::lsp_types::Url,
-    text: &str,
-) -> (
-    std::collections::BTreeSet<String>,
-    std::sync::Arc<crate::cross_file::scope::r6::FileFacts>,
-) {
     let Ok(tree) = crate::parser_pool::parse_r(text) else {
         return Default::default();
     };
-    let artifacts = crate::cross_file::scope::compute_artifacts(uri, &tree, text);
-    let names = crate::cross_file::scope::live_top_level_exports(&artifacts)
+    let artifacts = crate::cross_file::scope::compute_artifacts(&uri, &tree, text);
+    crate::cross_file::scope::live_top_level_exports(&artifacts)
         .into_iter()
-        .collect();
-    (names, artifacts.r6)
+        .collect()
 }
 
 #[cfg(test)]

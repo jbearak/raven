@@ -860,6 +860,8 @@ Every other argument goes to R. If R's arguments name a program to run (`-e EXPR
 
 `raven --stdio` starts the language server, speaking the Language Server Protocol over stdin and stdout. Editors launch it for you; you rarely run it by hand. The VS Code extension bundles its own binary. For Neovim, Zed, Helix, Emacs, and other LSP clients, see [Editor setup](editor-integrations.md). Running `raven` with no arguments prints usage instead of starting the server.
 
+The server stops as soon as its client sends `exit` or closes stdin, and drops any work it hasn't finished. A script that talks to it must read its replies before closing stdin.
+
 ## `raven packages`
 
 Commands for the databases Raven uses to resolve package symbols without installing packages. [Package database](package-database.md) explains how Raven chooses between them.
@@ -891,7 +893,7 @@ If a [cyclic source graph](cross-file.md#traversal-budgets-in-large-workspaces) 
 #### Fetch options
 
 - `--missing-only`: skip already-installed packages. Without R it fetches everything.
-- `--fail-on-missing`: exit non-zero if any used package resolved nowhere (after writing the file). By default, unresolvable packages produce warnings and a success exit.
+- `--fail-on-missing`: exit non-zero if any used package resolved nowhere or couldn't be downloaded (after writing the file). By default, both produce warnings and a success exit.
 - `--output PATH`: where to write or merge (default: `.raven/packages.json` at the workspace root).
 - `--workspace DIR`: workspace root to scan for usage and config (default: current directory).
 - `--base-urls URL[,URL]`: override the ordered r-universe host list (for testing); each URL must include the scheme. Default: `https://cran.r-universe.dev,https://bioc.r-universe.dev`.
@@ -909,11 +911,12 @@ A corrupt or unsupported-schema existing file is reported as an error and the co
 
 - An **inform** line names the packages about to be downloaded.
 - Per-package **warnings** name packages that resolve nowhere on r-universe (GitHub-only, internal, not yet indexed, or typos like `library(dpylr)`).
+- A final **download warning** lists the packages that a network or server failure left out of the file, with the first reason. Raven may report their functions as undefined. Run `raven packages fetch` again to add them: it asks only for what the file doesn't cover.
 - A **renv.lock version-skew warning** appears when the fetched record's version differs from the version `renv.lock` pins. r-universe serves only the latest version, so `fetch` cannot get the exact pinned one. The warning names both versions and points at `freeze` or `--missing-only` for a version-exact capture. Export names are usually stable across versions, so this is a heads-up, never an error, and never gated by `--fail-on-missing`.
 
 #### `--fail-on-missing`
 
-By default, packages that resolve nowhere produce warnings and a success exit. With `--fail-on-missing`, any resolved-nowhere package makes the command exit non-zero **after** writing the file, so partial results are still available. A way to suppress expected-missing private or internal packages is planned; for now they are warned about on every run.
+By default, packages that resolve nowhere, or that a network failure left out, produce warnings and a success exit. In CI, add `--fail-on-missing` if an incomplete file should stop the job. With it, any such package makes the command exit non-zero **after** writing the file, so partial results are still available. A way to suppress expected-missing private or internal packages is planned; for now they are warned about on every run.
 
 #### Gitignore guidance
 
@@ -921,7 +924,13 @@ The fetched file is a temporary CI file, regenerated each run from the latest r-
 
 #### Network and atomicity
 
-`fetch` downloads with curl, a few packages at a time, trying CRAN then Bioconductor for each package. It writes atomically (to a temporary file, then renames), so a failure mid-fetch cannot hand a half-written file to `raven check`. If every download fails at the transport level (network down, curl missing), the command reports the failure and writes nothing; any existing file is left intact. A partial failure writes what it got and warns about the rest.
+`fetch` downloads with curl, a few packages at a time, trying CRAN then Bioconductor for each package. It writes atomically (to a temporary file, then renames), so a failure mid-fetch cannot hand a half-written file to `raven check`. If every download fails at the transport level (network down, curl missing), the command reports the failure and writes nothing; any existing file is left intact. A partial failure writes what it got and names the rest.
+
+On an unreliable network, `fetch` retries before it leaves a package out:
+
+- **Retried.** A dropped connection, a timeout, or HTTP 408, 429, or 5xx is asked again after 1 second, then after 3 more. A longer `Retry-After` in seconds is honored up to one minute; if the server asks for more, the package counts as failed. Nothing is retried once the command has run for ten minutes.
+- **Stalled.** A request that receives nothing for 30 seconds is stopped. It is asked again once, and only if that host has answered something before.
+- **Host down.** A host that never answers is skipped after about 30 seconds, however many packages you use. One that stops answering partway is skipped once 16 packages in a row have failed, and tried again when `fetch` moves on to the dependencies it has found.
 
 #### Scope limits
 
@@ -979,6 +988,8 @@ raven packages update 2026-06-02
 
 Each build also publishes an immutable `names-db-YYYY-MM-DD` Release alongside the rolling `names-db` one, and these dated snapshots are kept indefinitely. With no date argument, `update` pulls the latest (`names-db`). Either way, `update` checks the download against the Release's `checksums.sha256` before installing it.
 
+Running `update` again is cheap. It downloads the small checksum file first and compares it with the `names.db` you already have. If they match, it prints `names.db is already up to date` with the same source, snapshot, and package count, and leaves the file alone, modification time included. A missing, damaged, or older file is downloaded in full. CI that caches Raven's user data directory therefore downloads the database only when a new one is published.
+
 Source builds with `cargo install --git https://github.com/jbearak/raven raven` are for Raven development or custom images, not hosted CI.
 
 <a id="appendix-maintainer-and-advanced-topics"></a>
@@ -996,6 +1007,7 @@ raven packages update --base-url https://mirror.example.internal/raven
 - `checksums.sha256` is `sha256sum` output with a line for `names.db`, as the `names-db` Release publishes it. Copy both files from the same Release, or create the checksum file next to your own build with `sha256sum names.db > checksums.sha256`.
 - The URL must be `http://` or `https://`; other schemes are refused. Redirects are followed, but a download that starts on `https://` never follows a redirect to plain `http://`. The download is capped at 200 MB, far beyond any real `names.db`, to guard against a misconfigured endpoint serving something much larger.
 - Raven passes the mirror URL to curl through standard input so it stays off curl's command line. Raven masks usernames and passwords embedded in `--base-url` or `--base-urls` in displayed URLs, including those in curl's error messages. Percent-encode reserved characters in usernames and passwords, including `/` (`%2F`), `?` (`%3F`), and `#` (`%23`).
+- `update` downloads `names.db` only when the installed file's SHA-256 differs from the one in `checksums.sha256`, so a mirror must update both files together.
 - Before it replaces the existing database file, `update` checks the download's SHA-256 against `checksums.sha256`. It then opens the file as a Raven database and checks the container header, format version, payload checksum, index bounds, and that every record decodes. A missing checksum file, or one that doesn't match, stops the update and leaves the existing database in place. The checksum catches a truncated or corrupted download and a mirror whose two files are out of step. It does **not** show who produced the file: both files come from the same server, and there is no signature or provenance check. Trust rests on the transport (prefer HTTPS) plus those checks.
 - `--base-url` applies to one invocation; it isn't a persisted setting. (`RAVEN_NAMES_DB` is unrelated: it overrides where the database is *stored*, not where it is downloaded from.) Wrap it in a script or CI step for repeated use.
 - `--base-url` replaces the whole URL, so it can't be combined with the `YYYY-MM-DD` dated-release argument; a self-hosted mirror defines its own layout.

@@ -1529,6 +1529,10 @@ pub(crate) struct DiagnosticsSnapshot {
     /// [`WorldState::alias_declarations`]: empty outside `raven check`.
     pub(crate) alias_declarations: Arc<HashMap<String, crate::nse_declarations::DeclaredPolicies>>,
     pub workspace_scan_complete: bool,
+    /// Startup has not loaded all the package data this document's
+    /// undefined-variable check needs, so the check must not run (see
+    /// [`crate::startup_package_data`]).
+    pub(crate) undefined_variables_withheld: bool,
 
     /// Short-circuit signal for cross-file NSE/func collection: `true` iff some
     /// metadata entry this query could read — this file's own `directive_meta`
@@ -2400,6 +2404,7 @@ impl DiagnosticsSnapshot {
                 package_library_ready: false,
                 alias_declarations: Arc::default(),
                 workspace_scan_complete: state.workspace_scan_complete,
+                undefined_variables_withheld: false,
                 any_nse_or_func_directives: false,
                 source_effects: Default::default(),
                 artifacts_map: HashMap::new(),
@@ -2531,9 +2536,36 @@ impl DiagnosticsSnapshot {
 
         let base_exports = if state.package_library_ready {
             state.package_library.base_exports().clone()
+        } else if state.startup_package_data.has_begun() && state.cross_file_config.packages_enabled
+        {
+            // A library is on its way, or R never answered. The table shipped
+            // with Raven knows `pi` and `mtcars` either way.
+            crate::package_db::embedded_base::attached_exports().clone()
         } else {
             empty_base_exports().clone()
         };
+
+        let scope_contribution = state.package_scope_contribution_snapshot(
+            &payload.neighborhood,
+            payload.truncation.is_truncated(),
+        );
+        let undefined_variables_withheld = state.startup_package_data.withhold(
+            uri,
+            waits_for_workspace_scan(&state.cross_file_config, &directive_meta),
+            || {
+                state.cross_file_config.packages_enabled
+                    && (scope_contribution.brings_packages_into_scope()
+                        || !doc.data_packages.is_empty()
+                        || directive_meta.names_a_package()
+                        || metadata_map.iter().any(|(neighbor, metadata)| {
+                            metadata.names_a_package()
+                                || state
+                                    .workspace_index
+                                    .get(neighbor)
+                                    .is_some_and(|entry| !entry.data_packages.is_empty())
+                        }))
+            },
+        );
 
         // Pre-compute cycle detection from the FULL graph (not trimmed) so that
         // cycles longer than max_chain_depth are still detected.
@@ -2605,6 +2637,7 @@ impl DiagnosticsSnapshot {
             package_library_ready: state.package_library_ready,
             alias_declarations: Arc::clone(&state.alias_declarations),
             workspace_scan_complete: state.workspace_scan_complete,
+            undefined_variables_withheld,
             any_nse_or_func_directives,
             source_effects: Default::default(),
             artifacts_map,
@@ -2616,10 +2649,7 @@ impl DiagnosticsSnapshot {
             file_type: doc.file_type,
             rmd_declared_params,
             parent_prefix_cache: std::cell::RefCell::new(scope::ParentPrefixCache::new()),
-            scope_contribution: state.package_scope_contribution_snapshot(
-                &payload.neighborhood,
-                payload.truncation.is_truncated(),
-            ),
+            scope_contribution,
             package_query_uri: state
                 .package_inputs
                 .workspace_root
@@ -2655,6 +2685,15 @@ impl DiagnosticsSnapshot {
     /// this helper is the single source of that rule.
     fn is_implicit_rmd_params(&self, name: &str) -> bool {
         self.rmd_declared_params && name == "params"
+    }
+
+    /// Whether the undefined-variable check is put off for now, because the
+    /// workspace scan or a startup load has yet to supply names. The check runs
+    /// and publishes again once it has.
+    fn undefined_variables_deferred(&self) -> bool {
+        self.undefined_variables_withheld
+            || (waits_for_workspace_scan(&self.cross_file_config, &self.directive_meta)
+                && !self.workspace_scan_complete)
     }
 
     fn scope_truncated(&self) -> bool {
@@ -3332,12 +3371,13 @@ fn diagnostics_from_snapshot_counting(
             snapshot.cross_file_config.condition_assignment_severity,
         ));
         // A skipped check cannot prove that its suppression was unused.
+        let skipped = truncated || snapshot.undefined_variables_deferred();
         let checkable = snapshot
             .directive_meta
             .suppression_directives
             .iter()
             .filter(|d| {
-                !truncated
+                !skipped
                     || !SCOPE_DEPENDENT_CODES
                         .iter()
                         .any(|code| d.what.covers(Some(code)))
@@ -11315,6 +11355,17 @@ fn uses_only_earlier_bindings(
     })
 }
 
+/// Whether a file's undefined-variable check waits for the workspace scan:
+/// backward dependencies are found automatically and the file names no parent
+/// with `# raven: sourced-by`.
+fn waits_for_workspace_scan(
+    config: &crate::cross_file::config::CrossFileConfig,
+    metadata: &crate::cross_file::CrossFileMetadata,
+) -> bool {
+    config.backward_dependencies == crate::cross_file::config::BackwardDependencyMode::Auto
+        && metadata.sourced_by.is_empty()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_undefined_variables_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
@@ -11327,19 +11378,14 @@ fn collect_undefined_variables_from_snapshot(
     cancel: &DiagCancelToken,
     mut suppressed_out: Option<&mut Vec<(u32, String)>>,
 ) {
-    use crate::cross_file::config::BackwardDependencyMode;
-
-    // Auto + no `# raven: sourced-by` + scan-in-progress: backward-dependency edges
-    // may not be visible yet, so any symbol could be inherited from a parent
-    // file we haven't indexed. Defer all undefined-variable diagnostics until
-    // the workspace scan completes; the post-scan force-republish will then
-    // re-run this collector with the full dep graph in place.
-    let defer_pending_workspace_scan = matches!(
-        snapshot.cross_file_config.backward_dependencies,
-        BackwardDependencyMode::Auto
-    ) && snapshot.directive_meta.sourced_by.is_empty()
-        && !snapshot.workspace_scan_complete;
-    if defer_pending_workspace_scan {
+    // Scan-in-progress: backward-dependency edges may not be visible yet, so
+    // any symbol could be inherited from a parent file we haven't indexed.
+    // Defer all undefined-variable diagnostics until the workspace scan
+    // completes; the post-scan force-republish will then re-run this collector
+    // with the full dep graph in place.
+    //
+    // Package data that startup is still loading defers them the same way.
+    if snapshot.undefined_variables_deferred() {
         return;
     }
 
@@ -28675,10 +28721,19 @@ pub fn completion(
             crate::completion_context::detect_function_call_context(tree, &text, position);
         if let Some(ctx) = call_context {
             let token = get_token_at_cursor(&text, position);
-            let param_items =
+            let (param_items, pending) =
                 get_parameter_completions(state, uri, &ctx, &token, position, insert_context);
             // Prepend parameter items so they appear first in the list
             items.splice(0..0, param_items);
+            if pending {
+                // R is reading the arguments. Answer without them, and have the
+                // editor ask again at the next keystroke instead of reusing
+                // this list.
+                return Some(CompletionResponse::List(CompletionList {
+                    is_incomplete: true,
+                    items,
+                }));
+            }
         }
     }
 
@@ -28745,6 +28800,9 @@ fn get_token_at_cursor(text: &str, position: Position) -> String {
 /// After an opening backtick (`` f(`my|`) ``) the name is inserted bare, so the
 /// backticks aren't doubled.
 ///
+/// The second value says that R is still reading the function's arguments, so
+/// the same request can answer more in a moment.
+///
 /// Requirements: 2.2, 2.3, 2.6, 5.1-5.7, 6.1-6.6
 fn get_parameter_completions(
     state: &WorldState,
@@ -28753,7 +28811,9 @@ fn get_parameter_completions(
     token: &str,
     position: Position,
     insert_context: SymbolInsertContext,
-) -> Vec<CompletionItem> {
+) -> (Vec<CompletionItem>, bool) {
+    use crate::parameter_resolver::Unresolved;
+
     let function_name = call.function_name.as_str();
     let signature = match crate::parameter_resolver::resolve(
         state,
@@ -28764,8 +28824,8 @@ fn get_parameter_completions(
         uri,
         position,
     ) {
-        Some(sig) => sig,
-        None => return Vec::new(),
+        Ok(sig) => sig,
+        Err(unresolved) => return (Vec::new(), unresolved == Unresolved::Pending),
     };
 
     let parameters = &signature.parameters;
@@ -28775,7 +28835,7 @@ fn get_parameter_completions(
 
     let token_lower = token.to_lowercase();
 
-    parameters
+    let items = parameters
         .iter()
         .enumerate()
         .filter(|(_, p)| {
@@ -28822,7 +28882,8 @@ fn get_parameter_completions(
             insert.apply(&mut item);
             Some(item)
         })
-        .collect()
+        .collect();
+    (items, false)
 }
 
 /// The name a parameter's spelling holds, or `None` when the spelling isn't
@@ -30652,106 +30713,95 @@ fn detect_active_parameter(call_node: Node, cursor_point: Point) -> Option<u32> 
     Some(comma_count)
 }
 
-/// Attempt to build rich signature help for a package function.
+/// How long signature help waits for a function's help text.
 ///
-/// Fetches help text from cache, extracts signature and description,
-/// gets parameter documentation, and builds SignatureInformation.
-///
-/// # Arguments
-/// * `help_cache` - Reference to HelpCache
-/// * `function_name` - Name of the function
-/// * `package_name` - Name of the package
-///
-/// # Returns
-/// Some(SignatureInformation) if successful, None if help unavailable
-async fn try_build_package_signature(
+/// Signature help is requested while the user types, and the next keystroke is
+/// not handled before the answer. Without the help text the answer still has
+/// the arguments, only not their descriptions, and the editor asks again at the
+/// next keystroke, when the lookup that goes on in the background is done.
+/// Starting R alone takes 130 ms or more, so a longer wait would rarely help.
+pub(crate) const SIGNATURE_HELP_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The help text of a package function and its argument descriptions, or `None`
+/// when R has none or needs longer than [`SIGNATURE_HELP_WAIT`]. Only the
+/// request that starts a lookup waits for it, so a slow lookup costs one wait
+/// and not one per keystroke.
+async fn package_help_for_signature(
     help_cache: &crate::help::HelpCache,
+    topic: &str,
+    package: &str,
+    help_r: &crate::help::HelpRuntime,
+) -> Option<(String, HashMap<String, String>)> {
+    let text = match help_cache.get(topic, Some(package)) {
+        Some(cached) => cached?,
+        None => {
+            let lookup = help_cache.fetch_in_background(topic, package, help_r)?;
+            tokio::time::timeout(SIGNATURE_HELP_WAIT, lookup)
+                .await
+                .ok()?
+                .ok()??
+        }
+    };
+    // Parsed here rather than through `HelpCache::get_arguments`, which would
+    // start R again if the text has been evicted meanwhile.
+    let arguments = crate::help::extract_arguments_from_help(&text);
+    Some((text, arguments))
+}
+
+/// Build signature help for a package function from its help text, its actual
+/// arguments, or both. `None` when neither is known.
+///
+/// The help page's own usage line comes first. A page can document several
+/// functions, so the first line on it may belong to another one (`dnorm` for
+/// `rnorm`): that line is used only when neither the function's own line nor
+/// its arguments are known.
+fn build_package_signature(
     display_name: &str,
-    topic_name: &str,
-    package_name: &str,
-    help_r: crate::help::HelpRuntime,
+    topic: &str,
+    package: &str,
+    help: Option<(String, HashMap<String, String>)>,
+    arguments: Option<Vec<crate::parameter_resolver::ParameterInfo>>,
 ) -> Option<SignatureInformation> {
-    // Fetch help text from cache (may block on R subprocess). Bound the
-    // whole await with `HELP_LOOKUP_TIMEOUT` so a runaway subprocess can't
-    // freeze signature help — see the constant's docs for why this is on
-    // top of the inner subprocess timeout.
-    let help_task = tokio::task::spawn_blocking({
-        let cache = help_cache.clone();
-        let func = topic_name.to_string();
-        let pkg = package_name.to_string();
-        let help_r_clone = help_r.clone();
-        move || cache.get_or_fetch(&func, Some(&pkg), &help_r_clone)
-    });
-    let help_text = tokio::time::timeout(HELP_LOOKUP_TIMEOUT, help_task)
-        .await
-        .ok()
-        .and_then(|join| join.ok())
-        .flatten()?;
-
-    // Extract signature from help text
-    let signature_str = crate::help::extract_signature_from_help(&help_text);
-
-    // Extract description from help text
-    let description = crate::help::extract_description_from_help(&help_text);
-
-    // Get parameter documentation. Same timeout protection as above.
-    let args_task = tokio::task::spawn_blocking({
-        let cache = help_cache.clone();
-        let func = topic_name.to_string();
-        let pkg = package_name.to_string();
-        move || cache.get_arguments(&func, Some(&pkg), &help_r)
-    });
-    let param_docs = tokio::time::timeout(HELP_LOOKUP_TIMEOUT, args_task)
-        .await
-        .ok()
-        .and_then(|join| join.ok())?;
-
-    // If we have a signature, parse it to extract parameters
-    if let Some(sig_str) = signature_str {
-        // Extract parameters from the signature string
-        // The signature is in the form "function_name(param1, param2 = default, ...)"
-        // We need to parse this to build ParameterInformation for each parameter
-        let params = parse_signature_params(&sig_str);
-
-        // Build parameter information with documentation
-        let parameters: Vec<ParameterInformation> = params
-            .iter()
-            .map(|param| {
-                let param_doc = param_docs
-                    .as_ref()
-                    .and_then(|docs| docs.get(&param.name))
-                    .map(|s| s.as_str());
-                build_parameter_information(param, param_doc)
-            })
-            .collect();
-
-        // Build the signature label
-        let label = format_signature_label(display_name, &params);
-
-        // Build documentation
-        let documentation = description.map(|desc| {
-            Documentation::MarkupContent(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: desc,
-            })
-        });
-
+    let markdown = |value: String| {
+        Documentation::MarkupContent(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value,
+        })
+    };
+    let attribution = || markdown(format!("from {}", markdown_code_span(package)));
+    let (params, descriptions, documentation) = match help {
+        Some((text, descriptions)) => {
+            let params = crate::help::extract_usage_of(&text, topic)
+                .map(|usage| parse_signature_params(&usage))
+                .or(arguments)
+                .or_else(|| {
+                    crate::help::extract_signature_from_help(&text)
+                        .map(|usage| parse_signature_params(&usage))
+                });
+            let description = crate::help::extract_description_from_help(&text).map(markdown);
+            (params, descriptions, description)
+        }
+        None => (Some(arguments?), HashMap::new(), Some(attribution())),
+    };
+    let Some(params) = params else {
+        // Fallback: function name with package attribution
         return Some(SignatureInformation {
-            label,
-            documentation,
-            parameters: Some(parameters),
+            label: format!("{}(...)", display_name),
+            documentation: Some(attribution()),
+            parameters: None,
             active_parameter: None,
         });
-    }
-
-    // Fallback: function name with package attribution
+    };
+    let parameters = params
+        .iter()
+        .map(|param| {
+            build_parameter_information(param, descriptions.get(&param.name).map(String::as_str))
+        })
+        .collect();
     Some(SignatureInformation {
-        label: format!("{}(...)", display_name),
-        documentation: Some(Documentation::MarkupContent(MarkupContent {
-            kind: MarkupKind::Markdown,
-            value: format!("from {}", markdown_code_span(package_name)),
-        })),
-        parameters: None,
+        label: format_signature_label(display_name, &params),
+        documentation,
+        parameters: Some(parameters),
         active_parameter: None,
     })
 }
@@ -30808,16 +30858,8 @@ fn try_build_user_signature(
     uri: &Url,
     position: Position,
 ) -> Option<SignatureInformation> {
-    // Use Parameter_Resolver::resolve() to get function signature
-    let signature = crate::parameter_resolver::resolve(
-        state,
-        &state.signature_cache,
-        function_name,
-        None,  // namespace - None for user functions
-        false, // is_internal
-        uri,
-        position,
-    )?;
+    let signature =
+        crate::parameter_resolver::resolve_user_only(state, function_name, uri, position)?;
 
     // Extract parameters from FunctionSignature
     let params = &signature.parameters;
@@ -30883,7 +30925,9 @@ enum SignatureResolution {
         display_name: String,
         topic_name: String,
         package_name: String,
-        /// Pre-built fallback used when async package lookup returns `None`.
+        /// The function's arguments, when they are already known.
+        arguments: Option<Vec<crate::parameter_resolver::ParameterInfo>>,
+        /// Pre-built fallback used when nothing is known about the function yet.
         fallback: SignatureInformation,
         /// Resolved R executable path for spawning the help subprocess.
         help_r: crate::help::HelpRuntime,
@@ -31057,18 +31101,56 @@ pub fn prepare_signature_help(
     // Falls back to "R" (PATH lookup) when no explicit path is configured.
     let help_r = state.help_runtime();
 
+    let package_resolution = |topic: String, package: String| {
+        if crate::package_library::is_load_all_sentinel(&package) {
+            // load_all() internal: no installed help, and the raw sentinel must
+            // never reach the R subprocess. Resolve to a ready fallback
+            // signature attributed to the dev package, skipping the help path.
+            return SignatureResolution::Ready(build_load_all_signature(
+                func_name, &scope, uri, state,
+            ));
+        }
+        let arguments =
+            match state
+                .signature_cache
+                .lookup(&state.package_library, &package, &topic, false)
+            {
+                crate::signature_cache::ArgumentLookup::Found(signature) => {
+                    Some(signature.parameters)
+                }
+                crate::signature_cache::ArgumentLookup::Pending
+                | crate::signature_cache::ArgumentLookup::Missing => None,
+            };
+        let fallback = SignatureInformation {
+            documentation: Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!("from {}", markdown_code_span(&package)),
+            })),
+            ..build_fallback_signature(func_name, &scope, uri, state)
+        };
+        SignatureResolution::Package {
+            help_cache: state.help_cache.clone(),
+            display_name: func_name.to_string(),
+            topic_name: topic,
+            package_name: package,
+            arguments,
+            fallback,
+            help_r: help_r.clone(),
+        }
+    };
+
     // Determine resolution strategy
     let resolution = if let Some(symbol) = scope.symbols.get(func_name) {
         if let Some(pkg) = crate::cross_file::scope::package_name_from_uri(&symbol.source_uri) {
-            let topic = crate::cross_file::scope::package_export_from_uri(&symbol.source_uri)
-                .map_or_else(|| func_name.to_string(), |topic| topic.into_owned());
-            SignatureResolution::Package {
-                help_cache: state.help_cache.clone(),
-                display_name: func_name.to_string(),
-                topic_name: topic,
-                package_name: pkg.to_string(),
-                fallback: build_fallback_signature(func_name, &scope, uri, state),
-                help_r: help_r.clone(),
+            match crate::cross_file::scope::package_export_from_uri(&symbol.source_uri) {
+                // An import that names the export means that package's own.
+                Some(topic) => package_resolution(topic.into_owned(), pkg.to_string()),
+                None => match crate::parameter_resolver::package_symbol_owner(
+                    state, &scope, uri, pkg, func_name,
+                ) {
+                    Some(owner) => package_resolution(func_name.to_string(), owner),
+                    None => resolve_user_or_fallback(state, func_name, uri, position, &scope),
+                },
             }
         } else {
             resolve_user_or_fallback(state, func_name, uri, position, &scope)
@@ -31085,21 +31167,7 @@ pub fn prepare_signature_help(
             .package_library
             .find_package_owner_for_symbol(func_name, &all_packages)
         {
-            if crate::package_library::is_load_all_sentinel(&pkg_name) {
-                // load_all() internal: no installed help, and the raw sentinel
-                // must never reach the R subprocess. Resolve to a ready fallback
-                // signature attributed to the dev package, skipping the help path.
-                SignatureResolution::Ready(build_load_all_signature(func_name, &scope, uri, state))
-            } else {
-                SignatureResolution::Package {
-                    help_cache: state.help_cache.clone(),
-                    display_name: func_name.to_string(),
-                    topic_name: func_name.to_string(),
-                    package_name: pkg_name,
-                    fallback: build_fallback_signature(func_name, &scope, uri, state),
-                    help_r,
-                }
-            }
+            package_resolution(func_name.to_string(), pkg_name)
         } else {
             resolve_user_or_fallback(state, func_name, uri, position, &scope)
         }
@@ -31127,18 +31195,14 @@ pub async fn resolve_signature_help(ctx: SignatureHelpContext) -> Option<Signatu
             display_name,
             topic_name,
             package_name,
+            arguments,
             fallback,
             help_r,
         } => {
-            let sig = try_build_package_signature(
-                &help_cache,
-                &display_name,
-                &topic_name,
-                &package_name,
-                help_r,
-            )
-            .await;
-            sig.unwrap_or(fallback)
+            let help =
+                package_help_for_signature(&help_cache, &topic_name, &package_name, &help_r).await;
+            build_package_signature(&display_name, &topic_name, &package_name, help, arguments)
+                .unwrap_or(fallback)
         }
         SignatureResolution::Ready(sig) => sig,
     };
@@ -32889,73 +32953,114 @@ fn collect_selective_member_references_in_subtree(
     }
 }
 
+/// Append every reference to `name` in one file to `locations`, in source order.
+///
+/// Every matching node spells the bare name in `text`: an `identifier` equals it
+/// (with or without backticks), and a `[["name"]]` string has it as its value,
+/// which never contains an escape. So the text is searched first, and
+/// [`for_each_node_containing`] visits only the nodes that hold an occurrence.
+/// A file without the name costs one substring search, not a tree walk.
 fn find_references_in_tree(
-    node: Node,
+    root: Node,
     name: &str,
     text: &str,
     uri: &Url,
     locations: &mut Vec<Location>,
 ) {
     // The match target is request-constant, so canonicalize it ONCE here rather
-    // than at every identifier node in the recursive walk (the per-node side
-    // still canonicalizes — each node's text differs).
+    // than at every node (the per-node side still canonicalizes, since each
+    // node's text differs).
     let canonical_name = crate::r_names::canonical_use_name(name);
-    find_references_in_subtree(node, canonical_name, text, uri, locations);
+    // A non-syntactic name keeps its backticks as an identifier but not as a
+    // `[[` string, so search for what both spellings share.
+    let bare_name = unquote_backtick_name(canonical_name).unwrap_or(canonical_name);
+    for_each_node_containing(root, bare_name, text, |node| {
+        if is_reference_to(node, canonical_name, text) {
+            locations.push(Location {
+                uri: uri.clone(),
+                range: Range {
+                    start: ts_start_to_lsp(node, text),
+                    end: ts_end_to_lsp(node, text),
+                },
+            });
+        }
+    });
 }
 
-fn find_references_in_subtree(
-    node: Node,
-    canonical_name: &str,
+/// Whether `node` is a spelling of `canonical_name` that find-references
+/// reports. The reported range is the whole node, quotes included; only the
+/// match KEY is canonicalized.
+fn is_reference_to(node: Node, canonical_name: &str, text: &str) -> bool {
+    match node.kind() {
+        // Issue #459: union bare and backticked occurrences. Canonicalize BOTH
+        // equality operands so a redundantly-quoted syntactic `` `my_func` ``
+        // and a bare `my_func` resolve to one reference set, while a genuinely
+        // non-syntactic name (`` `my fn` ``) keeps its required backticks and
+        // only matches other backticked spellings.
+        "identifier" => crate::r_names::canonical_use_name(node_text(node, text)) == canonical_name,
+        // Issue #461: a `x[["name"]]` literal-string subscript is the
+        // `$`-equivalent member spelling, so it joins the same name pool as
+        // `` x$`name` `` and the construction named argument. Match by the SAME
+        // canonical key the identifier arm uses: `callee_name_for_match`
+        // re-quotes a non-syntactic value so it canonicalizes identically to the
+        // backticked `$`-rhs spelling. Find-references is name-based and
+        // operator-agnostic (it already pools `$` and `@` members of the same
+        // name), so this extends that pool to `[[`.
+        "string" => {
+            crate::qualified_resolve::string_subscript_value(node, text).is_some_and(|value| {
+                crate::r_names::canonical_use_name(
+                    &crate::cross_file::directive::callee_name_for_match(value),
+                ) == canonical_name
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Call `visit` on every node under `root` whose text contains `needle`, in
+/// source order with parents first. `root` must span the tree `text` was parsed
+/// into.
+///
+/// A node's descendants lie inside its byte range, so a subtree without an
+/// occurrence is skipped whole. The order and the visited nodes are those of a
+/// full walk that tests each node's text, for any tree, including error recovery.
+///
+/// The walk uses a cursor, not recursion or `Node::parent`, so it stays linear
+/// and off the call stack in deeply nested syntax (#882). It never takes more
+/// steps than a full walk, and the searches together read `text` about once.
+fn for_each_node_containing<'tree>(
+    root: Node<'tree>,
+    needle: &str,
     text: &str,
-    uri: &Url,
-    locations: &mut Vec<Location>,
+    mut visit: impl FnMut(Node<'tree>),
 ) {
-    // Issue #459: union bare and backticked occurrences. Canonicalize BOTH
-    // equality operands so a redundantly-quoted syntactic `` `my_func` `` and a
-    // bare `my_func` resolve to one reference set, while a genuinely
-    // non-syntactic name (`` `my fn` ``) keeps its required backticks and only
-    // matches other backticked spellings. The pushed range is still the raw
-    // node span (backticks included) — only the match KEY is canonicalized.
-    // The target operand is pre-canonicalized by the `find_references_in_tree`
-    // entry point.
-    if node.kind() == "identifier"
-        && crate::r_names::canonical_use_name(node_text(node, text)) == canonical_name
-    {
-        locations.push(Location {
-            uri: uri.clone(),
-            range: Range {
-                start: ts_start_to_lsp(node, text),
-                end: ts_end_to_lsp(node, text),
-            },
-        });
-    }
-
-    // Issue #461: a `x[["name"]]` literal-string subscript is the `$`-equivalent
-    // member spelling, so it joins the same name pool as `` x$`name` `` and the
-    // construction named argument. Match by the SAME canonical key the
-    // identifier arm uses: `callee_name_for_match` re-quotes a non-syntactic
-    // value so it canonicalizes identically to the backticked `$`-rhs spelling.
-    // Find-references is name-based and operator-agnostic (it already pools `$`
-    // and `@` members of the same name), so this extends that pool to `[[`.
-    // The pushed range is the `string` node span.
-    if node.kind() == "string"
-        && let Some(value) = crate::qualified_resolve::string_subscript_value(node, text)
-        && crate::r_names::canonical_use_name(&crate::cross_file::directive::callee_name_for_match(
-            value,
-        )) == canonical_name
-    {
-        locations.push(Location {
-            uri: uri.clone(),
-            range: Range {
-                start: ts_start_to_lsp(node, text),
-                end: ts_end_to_lsp(node, text),
-            },
-        });
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        find_references_in_subtree(child, canonical_name, text, uri, locations);
+    let finder = memchr::memmem::Finder::new(needle);
+    let find_from = |from: usize| Some(from + finder.find(text.as_bytes().get(from..)?)?);
+    let Some(mut occurrence) = find_from(0) else {
+        return;
+    };
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        // Keep `occurrence` at the first one starting at or after this node.
+        // Later nodes never start earlier, so skipped ones stay irrelevant.
+        if occurrence < node.start_byte() {
+            match find_from(node.start_byte()) {
+                Some(next) => occurrence = next,
+                None => return,
+            }
+        }
+        if occurrence + needle.len() <= node.end_byte() {
+            visit(node);
+            if cursor.goto_first_child() {
+                continue;
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
 }
 
@@ -55290,6 +55395,375 @@ result <- add(1, 2)"#;
 
         // Active parameter should be 0 (first parameter)
         assert_eq!(sig_help.active_parameter, Some(0));
+    }
+
+    /// A state whose library has base, stats, and dplyr. Scope pools the
+    /// default packages under `package:base`, as in a real session.
+    async fn state_with_default_packages() -> WorldState {
+        use crate::package_library::{PackageInfo, PackageLibrary};
+        let packages = [
+            ("base", vec!["sum"]),
+            ("stats", vec!["lm", "filter", "rnorm"]),
+            ("dplyr", vec!["filter"]),
+        ];
+        let names = |exports: &[&str]| {
+            exports
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<HashSet<_>>()
+        };
+        let mut library = PackageLibrary::new_empty();
+        library.set_base_packages(names(&["base", "stats"]));
+        library.set_base_exports(names(&["sum", "lm", "filter", "rnorm"]));
+        for (package, exports) in packages {
+            library
+                .insert_package(PackageInfo::new(package.to_string(), names(&exports)))
+                .await;
+        }
+        library.recompute_default_attached_owners();
+        let mut state = WorldState::new();
+        state.cross_file_config.packages_enabled = true;
+        state.package_library_ready = true;
+        state.package_library = std::sync::Arc::new(library);
+        for (key, arguments) in [
+            ("stats::lm", "lm(formula, data)"),
+            ("stats::filter", "filter(x, filter)"),
+            ("dplyr::filter", "filter(.data, ...)"),
+            ("stats::rnorm", "rnorm(n, mean = 0)"),
+        ] {
+            let (package, name) = key.split_once("::").unwrap();
+            state.signature_cache.insert_package(
+                key.to_string(),
+                crate::parameter_resolver::FunctionSignature {
+                    name: name.to_string(),
+                    parameters: parse_signature_params(arguments),
+                    source: crate::parameter_resolver::SignatureSource::RSubprocess {
+                        package: Some(package.to_string()),
+                    },
+                },
+            );
+        }
+        state
+    }
+
+    async fn signature_label(state: &WorldState, uri: &Url, position: Position) -> String {
+        let context = prepare_signature_help(state, uri, position).unwrap();
+        let help = resolve_signature_help(context).await.unwrap();
+        help.signatures.into_iter().next().unwrap().label
+    }
+
+    /// `lm` is stats', and after `library(dplyr)` `filter` is dplyr's. Asking R
+    /// for `base::lm` finds nothing, so these calls got no arguments at all.
+    #[tokio::test]
+    async fn calls_get_the_arguments_of_the_package_that_defines_the_function() {
+        let mut state = state_with_default_packages().await;
+        let code = "lm()\nfilter()\nlibrary(dplyr)\nfilter()\n`filter`()\n";
+        let uri = Url::parse("file:///owner.R").unwrap();
+        state.open_document(uri.clone(), code, None);
+        for (line, column, expected) in [
+            (0, 3, ["formula", "data"]),
+            (1, 7, ["x", "filter"]),
+            (3, 7, [".data", "..."]),
+            (4, 9, [".data", "..."]),
+        ] {
+            let position = Position::new(line, column);
+            let response = super::completion(&state, &uri, position, None);
+            let Some(CompletionResponse::Array(items)) = response else {
+                panic!("known arguments make a complete list: {response:?}");
+            };
+            let arguments: Vec<&str> = items
+                .iter()
+                .filter(|item| item.detail.as_deref() == Some("parameter"))
+                .map(|item| item.label.as_str())
+                .collect();
+            assert_eq!(arguments, expected, "line {line}");
+        }
+        // Without a help page, signature help shows the same arguments.
+        for (topic, package) in [("lm", "stats"), ("filter", "dplyr")] {
+            state.help_cache.insert(topic, Some(package), None);
+        }
+        assert_eq!(
+            signature_label(&state, &uri, Position::new(0, 3)).await,
+            "lm(formula, data)"
+        );
+        assert_eq!(
+            signature_label(&state, &uri, Position::new(3, 7)).await,
+            "filter(.data, ...)"
+        );
+    }
+
+    /// `loadNamespace()` puts nothing on the search path, and an import from base
+    /// that names the function can't mean another package's.
+    #[tokio::test]
+    async fn only_attached_packages_mask_a_default_function() {
+        let mut state = state_with_default_packages().await;
+        for (topic, package) in [("filter", "stats"), ("filter", "dplyr")] {
+            state.help_cache.insert(topic, Some(package), None);
+        }
+        let uri = Url::parse("file:///namespace.R").unwrap();
+        let code = "loadNamespace(\"dplyr\")\nfilter()\nlibrary(dplyr)\nfilter()\n";
+        state.open_document(uri.clone(), code, None);
+        for (line, expected) in [(1, "filter(x, filter)"), (3, "filter(.data, ...)")] {
+            let label = signature_label(&state, &uri, Position::new(line, 7)).await;
+            assert_eq!(label, expected, "line {line}");
+        }
+
+        let masks_sum = crate::package_library::PackageInfo::new(
+            "mask".to_string(),
+            HashSet::from(["sum".to_string()]),
+        );
+        state.package_library.insert_package(masks_sum).await;
+        for (package, arguments) in [("base", "sum(x, na.rm)"), ("mask", "sum(masked)")] {
+            state.help_cache.insert("sum", Some(package), None);
+            state.signature_cache.insert_package(
+                format!("{package}::sum"),
+                crate::parameter_resolver::FunctionSignature {
+                    name: "sum".to_string(),
+                    parameters: parse_signature_params(arguments),
+                    source: crate::parameter_resolver::SignatureSource::RSubprocess {
+                        package: Some(package.to_string()),
+                    },
+                },
+            );
+        }
+        for (name, import, expected) in [
+            ("masked", "", ["masked"].as_slice()),
+            ("named", "box::use(base[sum])", &["x", "na.rm"]),
+        ] {
+            let uri = Url::parse(&format!("file:///{name}.R")).unwrap();
+            let code = format!("library(mask)\n{import}\nsum()\n");
+            state.open_document(uri.clone(), &code, None);
+            let position = Position::new(2, 4);
+            let label = signature_label(&state, &uri, position).await;
+            assert_eq!(label, format!("sum({})", expected.join(", ")), "{name}");
+            let signature = crate::parameter_resolver::resolve(
+                &state,
+                &state.signature_cache,
+                "sum",
+                None,
+                false,
+                &uri,
+                position,
+            )
+            .unwrap_or_else(|_| panic!("{name}: no arguments"));
+            let parameters: Vec<_> = signature.parameters.iter().map(|p| &p.name).collect();
+            assert_eq!(parameters, expected, "{name}");
+        }
+    }
+
+    /// A package's code finds its own functions and its imports before those of
+    /// the default packages, and before what a test attaches.
+    #[tokio::test]
+    async fn package_code_gets_the_arguments_of_what_it_imports() {
+        use crate::package_state::{
+            ContentDigest, DescriptionInput, NamespaceInput, PackageInputDelta, RFileInput,
+            RFileKind,
+        };
+        const ATTACHES_DPLYR: &str = "tests/testthat/test-b.R";
+        const VIGNETTE: &str = "vignettes/b.R";
+        let root = std::path::PathBuf::from("/work/demo");
+        let mut state = state_with_default_packages().await;
+        state.workspace_folders = vec![Url::from_file_path(&root).unwrap()];
+        state.package_inputs.workspace_root = Some(root.clone());
+        state.package_inputs.package_mode = crate::cross_file::config::PackageMode::Auto;
+        state.package_inputs.description = Some(DescriptionInput {
+            text: "Package: demo\nImports: dplyr\n".into(),
+        });
+        for (topic, package) in [("filter", "stats"), ("filter", "dplyr"), ("lm", "stats")] {
+            state.help_cache.insert(topic, Some(package), None);
+        }
+        let code = "f <- function(d) filter(d)\n";
+        let other = "filter <- function(mine) mine\n";
+        for (namespace, sibling, file, expected) in [
+            (
+                "importFrom(dplyr, filter)",
+                "",
+                "R/a.R",
+                "filter(.data, ...)",
+            ),
+            ("import(dplyr)", "", "R/a.R", "filter(.data, ...)"),
+            (
+                "importFrom(dplyr, filter)",
+                "",
+                "tests/testthat/test-a.R",
+                "filter(.data, ...)",
+            ),
+            (
+                "importFrom(dplyr, mutate)",
+                "",
+                "R/a.R",
+                "filter(x, filter)",
+            ),
+            (
+                "importFrom(dplyr, filter)",
+                "",
+                "analysis/a.R",
+                "filter(x, filter)",
+            ),
+            ("importFrom(dplyr, filter)", other, "R/a.R", "filter(...)"),
+            ("", "", ATTACHES_DPLYR, "filter(.data, ...)"),
+            ("import(stats)", "", ATTACHES_DPLYR, "filter(x, filter)"),
+            (
+                "importFrom(stats, filter)",
+                "",
+                VIGNETTE,
+                "filter(.data, ...)",
+            ),
+        ] {
+            state.package_inputs.namespace = Some(NamespaceInput {
+                text: namespace.into(),
+            });
+            state.package_inputs.r_files.clear();
+            for (name, text) in [("R/a.R", code), ("R/b.R", sibling)] {
+                let text: std::sync::Arc<str> = text.into();
+                state.package_inputs.r_files.insert(
+                    root.join(name),
+                    RFileInput {
+                        kind: RFileKind::Source,
+                        content_digest: ContentDigest::of(&text),
+                        text,
+                    },
+                );
+            }
+            state.apply_package_event(&PackageInputDelta::Initial);
+            let uri = Url::from_file_path(root.join(file)).unwrap();
+            let attach = if [ATTACHES_DPLYR, VIGNETTE].contains(&file) {
+                "library(dplyr);"
+            } else {
+                ""
+            };
+            state.open_document(uri.clone(), &format!("{attach}\n{code}"), None);
+            let position = Position::new(1, 24);
+            let case = format!("{namespace} in {file} with {sibling:?}");
+            assert_eq!(
+                signature_label(&state, &uri, position).await,
+                expected,
+                "{case}"
+            );
+            let signature = crate::parameter_resolver::resolve(
+                &state,
+                &state.signature_cache,
+                "filter",
+                None,
+                false,
+                &uri,
+                position,
+            );
+            let names = signature.map(|s| {
+                let names: Vec<_> = s.parameters.into_iter().map(|p| p.name).collect();
+                format!("filter({})", names.join(", "))
+            });
+            assert_eq!(
+                names.unwrap_or("filter(...)".to_string()),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    /// `library(MASS)` attaches stats too, so MASS' entry in the library names
+    /// stats as the owner of `filter`. It still doesn't mask dplyr's.
+    #[tokio::test]
+    async fn a_package_that_depends_on_stats_does_not_hide_dplyrs_filter() {
+        use crate::package_library::PackageInfo;
+        let mut state = state_with_default_packages().await;
+        let library = &state.package_library;
+        for name in ["MASS", "zoo"] {
+            library
+                .insert_package(PackageInfo::with_details(
+                    name.to_string(),
+                    HashSet::from([format!("only_{name}")]),
+                    vec!["stats".to_string()],
+                    Vec::new(),
+                ))
+                .await;
+        }
+        for name in ["MASS", "dplyr", "zoo"] {
+            library.get_all_exports(name).await;
+        }
+        let mass = ["MASS".to_string()];
+        assert_eq!(
+            library.find_package_owner_for_symbol("filter", &mass),
+            Some("stats".to_string()),
+            "the case this test is about"
+        );
+        for (topic, package) in [("lm", "stats"), ("filter", "dplyr"), ("filter", "stats")] {
+            state.help_cache.insert(topic, Some(package), None);
+        }
+        for (name, attach, filter) in [
+            ("a", "library(MASS)\nlibrary(dplyr)", "filter(.data, ...)"),
+            ("b", "library(dplyr)\nlibrary(MASS)", "filter(.data, ...)"),
+            ("c", "library(dplyr)\nlibrary(zoo)", "filter(.data, ...)"),
+            ("d", "library(MASS)\nlibrary(zoo)", "filter(x, filter)"),
+        ] {
+            let uri = Url::parse(&format!("file:///{name}.R")).unwrap();
+            state.open_document(uri.clone(), &format!("{attach}\nfilter()\nlm()\n"), None);
+            for (line, column, expected) in [(2, 7, filter), (3, 3, "lm(formula, data)")] {
+                let label = signature_label(&state, &uri, Position::new(line, column)).await;
+                assert_eq!(label, expected, "after {attach:?}");
+            }
+        }
+    }
+
+    /// `rnorm` is documented on a page that starts with `dnorm`, whose
+    /// arguments are not `rnorm`'s.
+    #[tokio::test]
+    async fn a_shared_help_page_shows_the_called_functions_own_arguments() {
+        let mut state = state_with_default_packages().await;
+        let uri = Url::parse("file:///shared.R").unwrap();
+        state.open_document(uri.clone(), "rnorm()\n", None);
+        let page = |usage: &str| {
+            let arguments = "Arguments:\n\n       n: number of observations.\n";
+            Some(format!(
+                "The Normal Distribution\n\nUsage:\n\n{usage}\n{arguments}"
+            ))
+        };
+        let shared =
+            page("     dnorm(x, mean = 0, sd = 1)\n     rnorm(n, mean = 0,\n       sd = 1)\n");
+        state.help_cache.insert("rnorm", Some("stats"), shared);
+        let position = Position::new(0, 6);
+        assert_eq!(
+            signature_label(&state, &uri, position).await,
+            "rnorm(n, mean = 0, sd = 1)"
+        );
+        // A page that doesn't list the function leaves R's own argument list.
+        let other = page("     dnorm(x, mean = 0, sd = 1)\n");
+        state.help_cache.insert("rnorm", Some("stats"), other);
+        let context = prepare_signature_help(&state, &uri, position).unwrap();
+        let help = resolve_signature_help(context).await.unwrap();
+        assert_eq!(help.signatures[0].label, "rnorm(n, mean = 0)");
+        let first = &help.signatures[0].parameters.as_ref().unwrap()[0];
+        assert!(format!("{:?}", first.documentation).contains("number of observations"));
+    }
+
+    /// Names masked by a `load_all()` package belong to the synthetic sentinel
+    /// package, which must never reach R or the user.
+    #[tokio::test]
+    async fn a_default_name_masked_by_load_all_asks_no_package() {
+        use crate::package_library::{LOAD_ALL_SENTINEL, LocalDevPackage};
+        let mut state = state_with_default_packages().await;
+        state
+            .package_library
+            .set_local_dev_overlay(Some(std::sync::Arc::new(LocalDevPackage {
+                symbols: HashSet::from(["filter".to_string()]),
+            })));
+        let uri = Url::parse("file:///dev.R").unwrap();
+        state.open_document(uri.clone(), "filter()\n", None);
+        let mut scope = scope::ScopeAtPosition::default();
+        scope
+            .attached_packages
+            .insert(LOAD_ALL_SENTINEL.to_string());
+        let owner =
+            crate::parameter_resolver::package_symbol_owner(&state, &scope, &uri, "base", "filter")
+                .unwrap();
+        assert_eq!(owner, LOAD_ALL_SENTINEL);
+        let lookup = state
+            .signature_cache
+            .lookup(&state.package_library, &owner, "filter", false);
+        assert!(matches!(
+            lookup,
+            crate::signature_cache::ArgumentLookup::Missing
+        ));
     }
 
     /// Test signature_help with undefined function call
@@ -84225,6 +84699,212 @@ mod issue_149_utf16_handlers {
             .unwrap();
         let parsed: Vec<String> = serde_json::from_str(&decoded).unwrap();
         assert_eq!(parsed, vec!["`weird name`".to_string(), "pkg".to_string()]);
+    }
+}
+
+/// Find-references searches the text before it touches a tree, so a node it skips
+/// wrongly is a reference the user never sees. These tests hold it to the answer
+/// of a walk that visits every node.
+#[cfg(test)]
+mod references_text_search_tests {
+    use super::{find_references_in_tree, for_each_node_containing, is_reference_to, references};
+    use crate::parser_pool::with_parser;
+    use crate::state::WorldState;
+    use proptest::prelude::*;
+    use tower_lsp::lsp_types::{Position, Range, Url};
+    use tree_sitter::{Node, Tree};
+
+    fn parse(text: &str) -> Tree {
+        with_parser(|parser| parser.parse(text, None)).expect("tree")
+    }
+
+    fn uri() -> Url {
+        Url::parse("file:///t.R").unwrap()
+    }
+
+    /// Ranges in the order find-references returns them.
+    fn found(tree: &Tree, name: &str, text: &str) -> Vec<Range> {
+        let mut locations = Vec::new();
+        find_references_in_tree(tree.root_node(), name, text, &uri(), &mut locations);
+        locations.into_iter().map(|l| l.range).collect()
+    }
+
+    /// The same answer from a recursive walk over every node.
+    fn found_by_full_walk(tree: &Tree, name: &str, text: &str) -> Vec<Range> {
+        fn rec(node: Node, name: &str, text: &str, out: &mut Vec<Range>) {
+            if is_reference_to(node, name, text) {
+                out.push(Range {
+                    start: super::ts_start_to_lsp(node, text),
+                    end: super::ts_end_to_lsp(node, text),
+                });
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                rec(child, name, text, out);
+            }
+        }
+        let mut out = Vec::new();
+        let name = crate::r_names::canonical_use_name(name);
+        rec(tree.root_node(), name, text, &mut out);
+        out
+    }
+
+    /// `(name, source, columns of the references on line 0)`. Each source is a
+    /// spelling that a search for whole words, or for the name as typed, would
+    /// miss or report wrongly.
+    #[test]
+    fn finds_every_spelling_and_no_lookalike() {
+        let cases: &[(&str, &str, &[u32])] = &[
+            // Quoting: redundant backticks, `[[` strings, and both together.
+            (
+                "f",
+                "`f`; f; x[[\"f\"]]; x[['f']]; x$`f`",
+                &[0, 5, 11, 21, 30],
+            ),
+            ("`f`", "`f`; f; x[[\"f\"]]", &[0, 5, 11]),
+            ("`my f`", "`my f`(); x[[\"my f\"]]; x$`my f`", &[0, 13, 25]),
+            // Operators and replacement functions.
+            ("`%+%`", "`%+%` <- g; a %+% b; x[[\"%+%\"]]", &[0, 24]),
+            ("`names<-`", "`names<-`(x, v); names(x) <- v", &[0]),
+            // Substrings of longer names, comments, and other strings.
+            ("f", "ff; f.f; f1; f # f\n", &[13]),
+            (
+                "f",
+                "\"f\" <- g; assign(\"f\", 1); x[\"f\"]; x[[r\"(f)\"]]",
+                &[],
+            ),
+            ("a.a", "a.a.a; a.a", &[7]),
+            // The name directly against another token: half-typed code, and
+            // whitespace that isn't ASCII.
+            ("x", "2x", &[1]),
+            // An integer followed by a name: tree-sitter reads `1` and `Lx`.
+            ("Lx", "1Lx", &[1]),
+            ("x", "x\u{a0}<- 1", &[0]),
+            ("x", "y\u{3000}+\u{3000}x", &[4]),
+            // Names that aren't ASCII match byte for byte: composed and
+            // decomposed spellings are different names, as before.
+            ("é", "é; `é`; e\u{301}; éa; x[[\"é\"]]", &[0, 3, 19]),
+            ("e\u{301}", "é; e\u{301}", &[3]),
+        ];
+        for (name, text, columns) in cases {
+            let tree = parse(text);
+            let got: Vec<u32> = found(&tree, name, text)
+                .iter()
+                .map(|r| r.start.character)
+                .collect();
+            assert_eq!(&got, columns, "{name} in {text:?}");
+            assert_eq!(
+                found(&tree, name, text),
+                found_by_full_walk(&tree, name, text),
+                "{name} in {text:?}"
+            );
+        }
+    }
+
+    /// A name can be the empty text of a node tree-sitter inserted to repair the
+    /// code. Every position contains it, so nothing may be skipped.
+    #[test]
+    fn empty_name_still_visits_every_node() {
+        let text = "f(x, )\ny <- 1\n";
+        let tree = parse(text);
+        let mut visited = 0;
+        for_each_node_containing(tree.root_node(), "", text, |_| visited += 1);
+        assert_eq!(visited, tree.root_node().descendant_count());
+    }
+
+    /// The point of the search: a file without the name isn't walked, and one
+    /// occurrence costs only the path down to it.
+    #[test]
+    fn visits_only_the_paths_to_occurrences() {
+        let mut text = "g <- function(a) {\n  h(a + 1)\n}\n".repeat(2_000);
+        let mut visited = 0;
+        let tree = parse(&text);
+        for_each_node_containing(tree.root_node(), "needle", &text, |_| visited += 1);
+        assert_eq!(visited, 0);
+
+        text.push_str("k <- function(a) {\n  h(a + needle)\n}\n");
+        let tree = parse(&text);
+        for_each_node_containing(tree.root_node(), "needle", &text, |_| visited += 1);
+        assert!(visited <= 12, "visited {visited} nodes for one occurrence");
+        assert!(tree.root_node().descendant_count() > 40_000);
+    }
+
+    /// Prose that contains the name must neither be reported nor shift the
+    /// reported ranges, in an open buffer and in a file known only to the index.
+    #[test]
+    fn rmarkdown_prose_is_not_searched_and_does_not_move_ranges() {
+        let rmd = "---\ntitle: helper\n---\n\nThe helper, `helper` ét `r helper`.\n\n```{r}\nhelper(1)\n```\n\nhelper\n\n```{python}\nhelper(2)\n```\n\n```{r helper}\ny <- z[[\"helper\"]]\n```\n";
+        let mut state = WorldState::new();
+        let main = Url::parse("file:///main.R").unwrap();
+        state.open_document(main.clone(), "helper <- 1\n", None);
+        let open = Url::parse("file:///open.Rmd").unwrap();
+        state.open_document(open.clone(), rmd, None);
+        let closed = Url::parse("file:///closed.Rmd").unwrap();
+        let document = crate::state::Document::new_with_uri(rmd, None, &closed);
+        let entry = crate::workspace_index::IndexEntry {
+            // The index keeps the raw text beside a tree of the masked text.
+            contents: document.contents.clone(),
+            tree: document.tree.clone(),
+            loaded_packages: vec![],
+            data_packages: vec![],
+            snapshot: crate::cross_file::file_cache::FileSnapshot {
+                mtime: std::time::SystemTime::UNIX_EPOCH,
+                size: rmd.len() as u64,
+                content_hash: None,
+            },
+            metadata: Default::default(),
+            artifacts: Default::default(),
+            indexed_at_version: state.workspace_index.version(),
+        };
+        assert!(state.workspace_index.insert(closed.clone(), entry));
+
+        let locations = references(&state, &main, Position::new(0, 1)).expect("references");
+        for file in [&closed, &open] {
+            let ranges: Vec<Range> = locations
+                .iter()
+                .filter(|l| l.uri == *file)
+                .map(|l| l.range)
+                .collect();
+            assert_eq!(
+                ranges,
+                [
+                    Range::new(Position::new(7, 0), Position::new(7, 6)),
+                    Range::new(Position::new(17, 8), Position::new(17, 16)),
+                ],
+                "{file}"
+            );
+        }
+        assert_eq!(locations.len(), 5);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// On any text, valid or not, the answer and its order are those of a
+        /// walk over every node.
+        #[test]
+        fn matches_a_walk_over_every_node(
+            pieces in proptest::collection::vec(
+                prop::sample::select(vec![
+                    "f", "ff", "f.f", "a", "a.a", "é", "e\u{301}", "`f`", "`a f`", "`", "\"f\"", "'a f'", "\"", "'",
+                    "x[[\"f\"]]", "x[['a f']]", "x$`a f`", "x@f", "[[", "]]", "[", "]", "(", ")", "{", "}", "r\"(f)\"",
+                    "%f%", "`%f%`", "f::f", "function(f) ", "\\(f)", "f <- ", "-> f", "= ", ", ", "+ ", "if (f) ",
+                    "else ", "1", "1L", "0x", "_", ".", "...", "..1", "\\", "#f", "# a f\n", "\n", "\r\n", " ", "\t",
+                    "\u{a0}", "\u{3000}", "😀", "·", "²", ";", "~", "|>", "\0",
+                ]),
+                0..40,
+            ),
+        ) {
+            let text = pieces.concat();
+            let tree = parse(&text);
+            for name in ["f", "`f`", "ff", "f.f", "a.a", "é", "e\u{301}", "`a f`", "`%f%`", "_", ".", "", "`", "``", "²"] {
+                prop_assert_eq!(
+                    found(&tree, name, &text),
+                    found_by_full_walk(&tree, name, &text),
+                    "{} in {:?}", name, text
+                );
+            }
+        }
     }
 }
 

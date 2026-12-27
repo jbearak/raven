@@ -696,6 +696,83 @@ fn budget_scope_resolution_50_file_workspace_auto() {
     );
 }
 
+/// Entries copied per caller while resolving `leaf.R`, which `callers` scripts
+/// source after a hub that exports `exports` functions.
+fn hub_entries_copied_per_caller(callers: usize, exports: usize) -> f64 {
+    use raven::cross_file::{self, DependencyGraph};
+
+    let root = Url::parse("file:///project/").unwrap();
+    let hub = (0..exports).map(|i| format!("fn_{i} <- function(x) x\n"));
+    let mut files = vec![
+        (
+            "leaf.R".to_owned(),
+            "use <- function() fn_0(1)\n".to_owned(),
+        ),
+        ("hub.R".to_owned(), hub.collect()),
+    ];
+    files.extend((0..callers).map(|i| {
+        let code = format!("source(\"hub.R\")\nout_{i} <- fn_0({i})\nsource(\"leaf.R\")\n");
+        (format!("run_{i:04}.R"), code)
+    }));
+    let (mut artifacts, mut metadata) = (HashMap::new(), HashMap::new());
+    let mut graph = DependencyGraph::new();
+    for (name, code) in &files {
+        let uri = root.join(name).unwrap();
+        let tree = raven::parser_pool::with_parser(|parser| parser.parse(code, None)).unwrap();
+        let meta = Arc::new(cross_file::extract_metadata(code));
+        graph.update_file(&uri, &meta, Some(&root), |_| None);
+        let file = cross_file::compute_artifacts(&uri, &tree, code);
+        artifacts.insert(uri.clone(), Arc::new(file));
+        metadata.insert(uri, meta);
+    }
+    cross_file::take_entries_copied();
+    let scope = cross_file::scope_at_position_with_graph(
+        &root.join("leaf.R").unwrap(),
+        0,
+        20,
+        &|uri| artifacts.get(uri).cloned(),
+        &|uri| metadata.get(uri).cloned(),
+        &graph,
+        Some(&root),
+        20,
+        &HashSet::new(),
+        true,
+        cross_file::config::BackwardDependencyMode::Auto,
+        &|| false,
+        None,
+        None,
+    );
+    let copied = cross_file::take_entries_copied();
+    // The walk reached the hub and every caller.
+    assert!(
+        scope
+            .symbols
+            .contains_key(format!("fn_{}", exports - 1).as_str())
+    );
+    assert!(
+        scope
+            .symbols
+            .contains_key(format!("out_{}", callers - 1).as_str())
+    );
+    copied as f64 / callers as f64
+}
+
+/// The parent walk of a shared file visits every script that sources it. What
+/// one script costs must not grow with what their common hub exports, or more
+/// than logarithmically with the number of scripts. This counts copied map
+/// entries, not time.
+#[test]
+fn hub_callers_copy_few_entries() {
+    for (callers, exports) in [(100, 200), (800, 200), (800, 20)] {
+        let per_caller = hub_entries_copied_per_caller(callers, exports);
+        println!("{callers} callers, {exports} exports: {per_caller:.1} entries per caller");
+        assert!(
+            per_caller < 40.0,
+            "{callers} callers of a hub with {exports} exports copied {per_caller:.1} entries each"
+        );
+    }
+}
+
 // Source fan-out (issue #978). Measure one open document, as on didOpen.
 // Cancel a runaway walk so a regression in the cyclic case can't exhaust
 // the test runner before it gets to the time assertion.
@@ -736,6 +813,78 @@ fn check_source_fanout(label: &str, budget_ms: u64, files: Vec<String>) -> Vec<S
     let (found, counts) = result.expect("diagnostics should finish before cancellation");
     assert!(counts.full <= 1, "kept {} full scopes", counts.full);
     found.into_iter().map(|d| d.message).collect()
+}
+
+/// Completion and signature help used to start one R process per function, and
+/// one per keystroke for a function R could not find. However many functions
+/// are asked for, the arguments of all loaded packages now take one process.
+#[cfg(unix)]
+#[test]
+fn budget_one_r_process_for_the_arguments_of_all_packages() {
+    use raven::package_library::build_package_library_tier1_only;
+    use raven::signature_cache::{ArgumentLookup, SignatureCache};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    let packages: Vec<String> = (0..20).map(|i| format!("pkg{i}")).collect();
+    let mut answer = String::new();
+    for package in &packages {
+        std::fs::create_dir_all(lib.join(package)).unwrap();
+        let description = format!("Package: {package}\nVersion: 1.0\n");
+        std::fs::write(lib.join(package).join("DESCRIPTION"), description).unwrap();
+        answer.push_str(&format!("\u{1}P\t{package}\n"));
+        for function in 0..50 {
+            answer.push_str(&format!("\u{1}F\tf{function}\nx\t\n"));
+        }
+        answer.push_str(&format!("\u{1}E\t{package}\t\n"));
+    }
+    let (r, runs, answers) = (
+        dir.path().join("R"),
+        dir.path().join("runs"),
+        dir.path().join("answer"),
+    );
+    std::fs::write(&answers, answer).unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\necho run >> '{}'\ncat '{}'\n",
+        runs.display(),
+        answers.display()
+    );
+    std::fs::write(&r, script).unwrap();
+    std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let library = build_package_library_tier1_only(Some(r), &[lib], None, Default::default())
+            .await
+            .library;
+        let _ = std::fs::remove_file(&runs);
+        let cache = SignatureCache::new(500);
+        cache.fetch(&library, packages.iter().cloned());
+        let start = Instant::now();
+        for package in &packages {
+            for function in 0..51 {
+                // The last name doesn't exist: it must not start R either.
+                let name = format!("f{function}");
+                loop {
+                    match cache.lookup(&library, package, &name, false) {
+                        ArgumentLookup::Pending => {
+                            assert!(start.elapsed() < Duration::from_secs(30), "{package}");
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        ArgumentLookup::Found(_) => break assert!(function < 50, "{name}"),
+                        ArgumentLookup::Missing => break assert_eq!(function, 50, "{name}"),
+                    }
+                }
+            }
+        }
+    });
+    let runs = std::fs::read_to_string(&runs).unwrap();
+    assert_eq!(runs.lines().count(), 1, "R processes for 1,020 lookups");
 }
 
 #[test]
@@ -1608,6 +1757,43 @@ fn budget_single_file_completion() {
     });
 
     assert_within_budget("single_file_completion", elapsed, 20);
+}
+
+/// Indexing a package used to compute each file's scope artifacts three times:
+/// in the scan's parallel pass, again in its serial loop, and again for the
+/// package's facts. The editor's graph derivation added two more.
+#[test]
+fn budget_package_index_computes_artifacts_once() {
+    use raven::package_state::*;
+    use raven::state::{WorldState, scan_workspace};
+    use raven::test_utils::artifact_computations::ArtifactComputations;
+    use tower_lsp::lsp_types::Url;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("R")).unwrap();
+    let mut state = WorldState::new();
+    state.package_inputs.workspace_root = Some(dir.path().to_path_buf());
+    state.package_inputs.description = Some(DescriptionInput {
+        text: "Package: pkg\n".into(),
+    });
+    for i in 0..40 {
+        let path = dir.path().join(format!("R/f{i}.R"));
+        let text = format!("#' @export\nf{i} <- function(x) f{}(x)\n", (i + 1) % 40);
+        std::fs::write(&path, &text).unwrap();
+        let input = RFileInput {
+            kind: RFileKind::Source,
+            content_digest: ContentDigest::of(&text),
+            text: text.into(),
+        };
+        state.package_inputs.r_files.insert(path, input);
+    }
+    let computed = ArtifactComputations::watch(dir.path());
+    let folder = Url::from_file_path(dir.path()).unwrap();
+    state.apply_workspace_index(scan_workspace(&[folder], 20));
+    state.apply_package_event(&PackageInputDelta::Initial);
+    let counts = computed.counts();
+    assert_eq!(counts.len(), 40);
+    assert!(counts.values().all(|count| *count == 1), "{counts:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -2739,6 +2925,29 @@ fn budget_referenced_packages_wide_recovery_node() {
     );
 }
 
+/// `raven packages fetch` used to build the whole cross-file index to list
+/// package names: 4 seconds and 266 MB for 1,000 scripts, before its first
+/// request. Only a bare `p_load()` needs it, and one build settles them all.
+#[test]
+fn budget_fetch_package_names_builds_no_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("config.R", "library(pacman)\n");
+    for i in 0..50 {
+        let text = format!("source(\"config.R\")\nlibrary(pkg{i})\n");
+        write(&format!("script{i}.R"), &text);
+    }
+    let (names, index_builds) = raven::test_utils::fetch_package_names(dir.path());
+    assert_eq!((names.len(), index_builds), (51, 0));
+
+    for i in 0..5 {
+        let text = format!("source(\"config.R\")\np_load(bare{i})\n");
+        write(&format!("bare{i}.R"), &text);
+    }
+    let (names, index_builds) = raven::test_utils::fetch_package_names(dir.path());
+    assert_eq!((names.len(), index_builds), (56, 1));
+}
+
 /// Each ignored target on a long non-ASCII line used to rescan the line
 /// twice for each endpoint, both in the original tree and after recovery.
 #[test]
@@ -3375,6 +3584,77 @@ fn budget_check_lib_directory_beside_20000_entries() {
     assert!(
         report.ends_with("0 issues (0 errors, 0 warnings, 0 infos, 0 hints, 0 notes)\n"),
         "{report}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Find references
+// ---------------------------------------------------------------------------
+
+/// Find references for a name used in one of 200 files, against a yardstick of
+/// one bare cursor walk over all 200 trees.
+///
+/// It used to visit every node of every indexed file and compare kinds as
+/// strings, about 3 times the yardstick, and the server answers nothing else
+/// meanwhile. It now searches each file's text and visits only the nodes that
+/// contain the name, a few hundredths of the yardstick.
+#[test]
+fn budget_references_visit_only_files_with_the_name() {
+    use raven::handlers::references;
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Url::from_file_path(dir.path()).unwrap();
+    let body = "g <- function(a, b = 2) {\n  h(a + 1, b)[[\"k\"]] <- c(a, b)\n}\n".repeat(200);
+    for i in 0..200 {
+        std::fs::write(dir.path().join(format!("f{i}.R")), &body).unwrap();
+    }
+    std::fs::write(dir.path().join("f7.R"), format!("{body}needle(1)\n")).unwrap();
+    let mut state = WorldState::new();
+    state.workspace_folders.push(folder.clone());
+    state.apply_workspace_index(raven::state::scan_workspace(&[folder], 20));
+    let main = Url::from_file_path(dir.path().join("main.R")).unwrap();
+    state.open_document(main.clone(), "needle <- 1\n", None);
+
+    let tree = make_r_parser().parse(&body, None).unwrap();
+    let walk_every_node = || {
+        let mut cursor = tree.walk();
+        let mut nodes = 0;
+        'walk: loop {
+            nodes += 1;
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'walk nodes;
+                }
+            }
+        }
+    };
+    // Each round times both back to back, so they run under the same
+    // conditions; the median round sets the ratio.
+    let mut ratios = Vec::new();
+    for _ in 0..7 {
+        let request = cpu_time_of(|| {
+            let found = references(&state, &main, Position::new(0, 1)).expect("references");
+            assert_eq!(found.len(), 2);
+        });
+        let yardstick = cpu_time_of(|| {
+            for _ in 0..200 {
+                assert_eq!(
+                    std::hint::black_box(walk_every_node()),
+                    tree.root_node().descendant_count()
+                );
+            }
+        });
+        ratios.push(request.as_secs_f64() / yardstick.as_secs_f64());
+    }
+    ratios.sort_by(f64::total_cmp);
+    let ratio = ratios[ratios.len() / 2];
+    assert!(
+        ratio <= 0.5,
+        "find references took {ratio:.2} times as long as a cursor walk over every \
+         node in the workspace (limit 0.5; rounds: {ratios:.2?})"
     );
 }
 
@@ -4045,4 +4325,46 @@ fn budget_check_broken_handlers() {
         "{small:?} -> {large:?}"
     );
     assert_within_budget("check_broken_handlers", large, 5_000);
+}
+
+/// The workspace scan must not `stat` the data files beside the scripts: a
+/// project can hold hundreds of thousands, and on a network drive each call is
+/// a round trip. Counts the calls, from both the file walk and the
+/// `.gitignore` pass, rather than timing them.
+#[test]
+fn budget_workspace_scan_stats_do_not_grow_with_data_files() {
+    let examined = |data_files: usize| {
+        let temp = tempfile::tempdir().unwrap();
+        for folder in 0..4 {
+            let folder = temp.path().join(format!("folder{folder}"));
+            std::fs::create_dir(&folder).unwrap();
+            for index in 0..5 {
+                std::fs::write(folder.join(format!("script{index}.R")), "x <- 1\n").unwrap();
+            }
+            for index in 0..data_files {
+                std::fs::write(folder.join(format!("table{index}.csv")), "").unwrap();
+            }
+        }
+        let root = Url::from_file_path(temp.path()).unwrap();
+        let (entries, examined) = raven::state::scan_workspace_counting_stats(&[root], 20);
+        assert_eq!(entries.len(), 20);
+        examined
+    };
+    // The file walk examines each folder, each script, and at most one data
+    // file per folder; the `.gitignore` pass examines each folder.
+    for data_files in [0, 1_000] {
+        let count = examined(data_files);
+        assert!((28..=32).contains(&count), "{data_files}: {count} stats");
+    }
+}
+
+/// Edits that queue up behind a slow handler must cost one more pass, not one each:
+/// a pass over a 100 KB file takes about as long as three fast keystrokes.
+#[test]
+fn queued_edits_to_one_document_take_one_pass() {
+    let passes = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(raven::test_utils::edit_passes_for_backlog_for_test(200));
+    assert_eq!(passes, 1);
 }
