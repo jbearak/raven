@@ -1,3 +1,4 @@
+pub mod artifact_computations;
 pub mod fixture_workspace;
 pub mod standalone_hub;
 

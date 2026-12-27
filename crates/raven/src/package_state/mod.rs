@@ -9,6 +9,7 @@
 
 pub mod derive;
 pub use derive::derive_package_state;
+pub(crate) use derive::derive_package_state_with_index;
 pub mod digest;
 pub use digest::ContentDigest;
 pub mod event;

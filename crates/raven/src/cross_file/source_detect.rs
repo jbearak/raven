@@ -1967,8 +1967,13 @@ pub fn extract_attached_packages(text: &str) -> std::collections::BTreeSet<Strin
     let Ok(tree) = crate::parser_pool::parse_r(text) else {
         return std::collections::BTreeSet::new();
     };
+    attached_packages(&tree, text)
+}
+
+/// [`extract_attached_packages`] over the `tree` that `text` parses into.
+pub(crate) fn attached_packages(tree: &Tree, text: &str) -> std::collections::BTreeSet<String> {
     let mut bindings = super::static_path::LazyStaticBindings::new(tree.root_node(), text);
-    extract_attached_packages_with_bindings(&tree, text, &mut bindings)
+    extract_attached_packages_with_bindings(tree, text, &mut bindings)
 }
 
 fn extract_attached_packages_with_bindings<'tree, 'text>(
