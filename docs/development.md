@@ -378,6 +378,19 @@ The workspace walk retains its hidden/vendor pruning and symlink-cycle policy.
 Package scanners retain their own traversal domains and prune ignored trees
 before capturing file contents.
 
+The file walk and the `.gitignore` pass take a regular file's type from the
+directory listing (`workspace_walk::is_listed_file`) and call `stat` only on
+links, directories, files the walk collects, names without an extension, and
+the first entry of each folder. Data files can outnumber scripts by a thousand
+to one, and on a network drive each `stat` is a round trip: with 60,000 CSV
+files beside 200 scripts, `raven check .` made 181,233 `stat` calls before this
+rule and 1,152 after. The first entry shows that the folder can be searched, not
+only listed. Names without an extension are examined because Linux's SMB client,
+with the `mfsymlinks` mount option, lists a link to a directory as a regular
+file. A link there whose name has an extension (`data.v2`) isn't followed.
+`budget_workspace_scan_stats_do_not_grow_with_data_files` in
+`tests/performance_budgets.rs` counts the calls.
+
 `begin_discovery_refresh` and `install_discovery_refresh` fence workspace scans,
 analysis/close/watch candidates, and package seeds. Package seed targets compare
 the exact snapshot revision too, so retrying with an old policy cannot acquire
@@ -1148,7 +1161,7 @@ Default capacities are defined close to each cache:
 
 Cache sizes are configurable via VS Code settings and applied during initialization/config change.
 
-Path resolution reads a directory's entries to match case (`real_entry_name` and `real_entry_name_unique` in `cross_file/path_resolve.rs`). A pass that resolves many paths opens a `DirListingScope`, a thread-local cache that keeps each directory's listing until the pass ends. Without it, a file with 5,000 `source()` calls into one folder read that folder 5,000 times in each pass, and `raven check` took 35 seconds. These passes open a scope: graph edge planning (`plan_file_edges`), the exclusion filter in `metadata_for_dependency_graph_reporting_exclusions`, the working directories a parent proposes to the files it sources (`parent_wd_proposals`), the didOpen derivation (`derive_open_install_analysis`), `diagnostics_from_snapshot`, the on-disk missing-file and case-mismatch phase, the two scope-resolution entry points, `tar_source()` expansion, the `.Rprofile` and test-preamble source walk, and `{import}` script resolution. Two scopes span many files, so a directory those files share is read once rather than once per file: the workspace scan holds one across its serial per-file loop (`scan_workspace_reporting`), and `raven check` holds one while it reads, for every target it opens from disk, the case and symlink aliases and the Shiny application directory (`PreparedDiskOpen`). Those opens `.await` between files, so check reads everything first and seeds each open's own scope with it. Shiny discovery keeps its application-directory entries for the open scope (`dir_listing_scope_id`): every file of an `R/` directory runs discovery, and the directory beside `R/` can hold tens of thousands of entries. Outside a scope, as in single lookups such as go-to-definition and path completion, a lookup scans the directory and stops at an exact match. The cache ends with its pass, so watched-file events need not invalidate it, and an edit after a rename or file creation resolves against the directory as it is now. The guard is `!Send`, so it cannot be held across an `.await` in a spawned future. Don't hold one around code that waits on rayon: a job stolen onto that thread would share the cache. Existence checks (`Path::exists`) are not cached, because they follow symlinks and a directory entry does not.
+Path resolution reads a directory's entries to match case (`real_entry_name` and `real_entry_name_unique` in `cross_file/path_resolve.rs`). A pass that resolves many paths opens a `DirListingScope`, a thread-local cache that keeps each directory's listing until the pass ends. Without it, a file with 5,000 `source()` calls into one folder read that folder 5,000 times in each pass, and `raven check` took 35 seconds. These passes open a scope: graph edge planning (`plan_file_edges`), the exclusion filter in `metadata_for_dependency_graph_reporting_exclusions`, the working directories a parent proposes to the files it sources (`parent_wd_proposals`), the didOpen derivation (`derive_open_install_analysis`), `diagnostics_from_snapshot`, the on-disk missing-file and case-mismatch phase, the two scope-resolution entry points, `tar_source()` expansion, the `.Rprofile` and test-preamble source walk, and `{import}` script resolution. Some scopes span many files, so a directory those files share is read once rather than once per file. Without them a pass over a folder of scripts is quadratic in the folder's size: with 2,800 scripts in one folder, half of them with a `source()` call, `raven check` on one file spent most of its time listing that folder. These are the serial loops of the workspace scan (`scan_workspace_reporting`), each round that settles inherited working directories, the edge-planning loops of both whole-graph builds (`derive_workspace_dependency_graph` and `build_dependency_graph_from_workspace`), and a watched-file batch's re-derivation and its commit under the write lock (`rederive_watched_closed_batch_overlay`, `try_commit_closed_batch`). One of these can miss a file created while it runs. The editor still picks it up: the file's watcher event advances the scan generation, so a scan in progress is rejected and retried, and an event after the commit takes the normal watched-file path. `raven check` also holds one while it reads, for every target it opens from disk, the case and symlink aliases and the Shiny application directory (`PreparedDiskOpen`). Those opens `.await` between files, so check reads everything first and seeds each open's own scope with it. Shiny discovery keeps its application-directory entries for the open scope (`dir_listing_scope_id`): every file of an `R/` directory runs discovery, and the directory beside `R/` can hold tens of thousands of entries. Outside a scope, as in single lookups such as go-to-definition and path completion, a lookup scans the directory and stops at an exact match. The cache ends with its pass, so watched-file events need not invalidate it, and an edit after a rename or file creation resolves against the directory as it is now. The guard is `!Send`, so it cannot be held across an `.await` in a spawned future. Don't hold one around code that waits on rayon: a job stolen onto that thread would share the cache. Existence checks (`Path::exists`) are not cached, because they follow symlinks and a directory entry does not.
 
 One cache lives outside the cross-file system: `compile_cached` in `crates/raven/src/linting/config.rs` memoizes compiled object-name regexes in a process-wide `Mutex<LruCache>` (cap 512, not configurable). It exists because per-document `[[linting.overrides]]` resolution re-parses the lint config on every debounced edit, which would otherwise recompile every configured pattern each time. The lock is exclusive but only config parsing takes it; the per-name `is_match` hot loop never touches the cache. See the function's doc comment for the full rationale.
 
@@ -1776,6 +1789,18 @@ the seam.
   shared footer; see `footer_stream` in `cli/check.rs`), the language server
   raises `window/showMessage`, then resolution degrades to the next tier. A
   missing or unreadable database never hard-fails the LSP or the build.
+- **The used set comes from syntax trees, not the index:** `raven packages
+  fetch` and `freeze --used` list the packages a project names with
+  `scan_workspace_referenced_packages` (`cli/packages.rs`). It parses files in
+  parallel through `state::map_workspace_trees`, which walks the same files as
+  the workspace scan but builds no metadata, scope artifacts, or graph. A bare
+  `p_load()` is the exception: it counts only where `pacman` is attached,
+  perhaps by another file, so one anywhere in the workspace makes the command
+  build the full index as well. A new loader form that depends on another file
+  must set `LibraryCall::requires_attached`, or this pass will count it
+  everywhere. Skipping the index cut the local work before `fetch`'s first
+  request from 76 s and 4.1 GB to 7 s and 77 MB on a 15,000-file workspace;
+  `budget_fetch_package_names_builds_no_index` counts index builds.
 - **Tier 3 locator order:** environment overrides still win, then the user-data
   sidecar installed by `raven packages update`, then an exe-relative sidecar
   (e.g. one placed next to the binary by hand). Installs normally have only the

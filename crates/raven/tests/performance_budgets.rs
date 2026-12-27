@@ -2739,6 +2739,29 @@ fn budget_referenced_packages_wide_recovery_node() {
     );
 }
 
+/// `raven packages fetch` used to build the whole cross-file index to list
+/// package names: 4 seconds and 266 MB for 1,000 scripts, before its first
+/// request. Only a bare `p_load()` needs it, and one build settles them all.
+#[test]
+fn budget_fetch_package_names_builds_no_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("config.R", "library(pacman)\n");
+    for i in 0..50 {
+        let text = format!("source(\"config.R\")\nlibrary(pkg{i})\n");
+        write(&format!("script{i}.R"), &text);
+    }
+    let (names, index_builds) = raven::test_utils::fetch_package_names(dir.path());
+    assert_eq!((names.len(), index_builds), (51, 0));
+
+    for i in 0..5 {
+        let text = format!("source(\"config.R\")\np_load(bare{i})\n");
+        write(&format!("bare{i}.R"), &text);
+    }
+    let (names, index_builds) = raven::test_utils::fetch_package_names(dir.path());
+    assert_eq!((names.len(), index_builds), (56, 1));
+}
+
 /// Each ignored target on a long non-ASCII line used to rescan the line
 /// twice for each endpoint, both in the original tree and after recovery.
 #[test]
@@ -4045,4 +4068,35 @@ fn budget_check_broken_handlers() {
         "{small:?} -> {large:?}"
     );
     assert_within_budget("check_broken_handlers", large, 5_000);
+}
+
+/// The workspace scan must not `stat` the data files beside the scripts: a
+/// project can hold hundreds of thousands, and on a network drive each call is
+/// a round trip. Counts the calls, from both the file walk and the
+/// `.gitignore` pass, rather than timing them.
+#[test]
+fn budget_workspace_scan_stats_do_not_grow_with_data_files() {
+    let examined = |data_files: usize| {
+        let temp = tempfile::tempdir().unwrap();
+        for folder in 0..4 {
+            let folder = temp.path().join(format!("folder{folder}"));
+            std::fs::create_dir(&folder).unwrap();
+            for index in 0..5 {
+                std::fs::write(folder.join(format!("script{index}.R")), "x <- 1\n").unwrap();
+            }
+            for index in 0..data_files {
+                std::fs::write(folder.join(format!("table{index}.csv")), "").unwrap();
+            }
+        }
+        let root = Url::from_file_path(temp.path()).unwrap();
+        let (entries, examined) = raven::state::scan_workspace_counting_stats(&[root], 20);
+        assert_eq!(entries.len(), 20);
+        examined
+    };
+    // The file walk examines each folder, each script, and at most one data
+    // file per folder; the `.gitignore` pass examines each folder.
+    for data_files in [0, 1_000] {
+        let count = examined(data_files);
+        assert!((28..=32).contains(&count), "{data_files}: {count} stats");
+    }
 }
