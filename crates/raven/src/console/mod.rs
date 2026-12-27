@@ -507,6 +507,7 @@ unsafe fn start_r(lib: &'static libr::LibR, opts: Options) -> i32 {
         output::get().pump_editor();
         if dap::has_work() {
             dap::service();
+            note_r_ran();
         }
         if sys::hung_up()
             || ACCEPTING.load(Ordering::Relaxed)
@@ -599,9 +600,26 @@ fn event_pump() -> impl FnMut() + Send {
             last = Instant::now();
             // SAFETY: only reached on the R thread, inside `read_line` while R
             // is idle; the shim guards jumps.
-            unsafe { libr::raven_pump_events() };
+            if unsafe { libr::raven_pump_events() } != 0 {
+                note_r_ran();
+            }
         }
     }
+}
+
+/// Whether R code may have run since the completer last asked. The completer
+/// keeps functions' argument names between the keys typed while its menu is
+/// open, and any R code can change them: what the last prompt ran, an event
+/// handler (a `later` callback), or a debugger request.
+static R_RAN: AtomicBool = AtomicBool::new(true);
+
+fn note_r_ran() {
+    R_RAN.store(true, Ordering::Relaxed);
+}
+
+/// Whether R code may have run since the last call.
+fn take_r_ran() -> bool {
+    R_RAN.swap(false, Ordering::Relaxed)
 }
 
 thread_local! {
@@ -1282,6 +1300,7 @@ fn edit_loop(ed: &mut Reedline, prompt: &str, kind: PromptKind, cap: usize) -> O
     loop {
         update_width();
         output::get().set_editor_sink(printer.clone());
+        note_r_ran();
         let sig = ed.read_line(&rprompt);
         output::get().set_editor_sink(None);
         match sig {
