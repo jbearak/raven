@@ -20783,6 +20783,7 @@ impl LanguageServer for Backend {
         );
 
         did_open_transactional(self, &uri, &language_id, &text, version).await;
+        self.link_restored_open_file(&uri).await;
         self.refresh_box_profile_importers(&uri, box_coherence)
             .await;
     }
@@ -26108,6 +26109,38 @@ impl Backend {
             PostSeedRefreshOutcome::NotApplicable => Vec::new(),
             PostSeedRefreshOutcome::Deferred(_) => Vec::new(),
         }
+    }
+
+    /// Read the closed scripts again that were linked to `uri` when it was
+    /// removed. For a closed file its next disk refresh does this without reading
+    /// them, but an open file has none.
+    async fn link_restored_open_file(&self, uri: &Url) {
+        let names = {
+            let state = self.state.read().await;
+            let mut names = state.canonical_uris_for_open_document(uri);
+            names.push(uri.clone());
+            names.retain(|name| state.linked_when_removed.contains_key(name));
+            names
+        };
+        if names.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.state.write().await;
+            let mut linked: Vec<Url> = names
+                .iter()
+                .filter_map(|name| state.linked_when_removed.remove(name))
+                .flatten()
+                .collect();
+            linked.retain(|script| !state.is_document_open_or_alias(script));
+            state
+                .watched_lane
+                .put_back(linked.into_iter().map(|uri| FileEvent {
+                    uri,
+                    typ: FileChangeType::CHANGED,
+                }));
+        }
+        self.start_watched_drainer_if_due().await;
     }
 
     /// The closed scripts that aren't in `changes` and have a `source()` path or
@@ -53891,7 +53924,13 @@ mod project_config_initialize_tests {
         /// once that exists, so the script has to be read again.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_new_file_is_linked_to_a_closed_script_that_was_waiting_for_it() {
-            for (open, was_there) in [(false, false), (true, false), (true, true)] {
+            for (open, was_there) in [
+                (None, false),
+                (Some("before its event"), false),
+                (Some("before its event"), true),
+                (Some("after its event"), false),
+                (Some("after its event"), true),
+            ] {
                 let (svc, tmp) = project(&[]).await;
                 let (backend, root) = (svc.inner(), tmp.path());
                 for folder in ["lib", "util", "other"] {
@@ -53912,7 +53951,7 @@ mod project_config_initialize_tests {
 
                 write(root, "util/b.R", "b <- 1\n");
                 let new = uri(root, "util/b.R");
-                if open {
+                if open == Some("before its event") {
                     open_doc(backend, &new, "r", 1, "b <- 1\n").await;
                 }
                 // A formatter can write a new file again at once.
@@ -53925,11 +53964,14 @@ mod project_config_initialize_tests {
                 backend
                     .did_change_watched_files(DidChangeWatchedFilesParams { changes })
                     .await;
+                if open == Some("after its event") {
+                    open_doc(backend, &new, "r", 1, "b <- 1\n").await;
+                }
                 settle(backend).await;
                 let state = backend.state.read().await;
                 let linked = |script| has_dependency_edge(&state, &uri(root, script), &new);
-                assert!(linked("lib/a.R"), "{open} {was_there}");
-                assert!(!linked("other/c.R"), "{open} {was_there}");
+                assert!(linked("lib/a.R"), "{open:?} {was_there}");
+                assert!(!linked("other/c.R"), "{open:?} {was_there}");
             }
         }
 
