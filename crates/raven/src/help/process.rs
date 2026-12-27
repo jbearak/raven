@@ -526,8 +526,9 @@ impl HelpProcess {
     /// Takes little more than [`EXIT_LIMIT_CLOSING`], and some 20 ms if R isn't
     /// stuck.
     pub(super) fn wait_until_ended(&self) {
-        // A lookup that waits for R holds `state` until it has retired it.
-        drop(self.shared.state.lock());
+        // Whoever held `state` during `close` is done with it now. That is a
+        // lookup, which has retired its R, or a start, which hasn't.
+        self.shared.retire(&mut self.shared.state.lock());
         let ending = std::mem::take(&mut *self.shared.ending.lock());
         for thread in ending {
             let _ = thread.join();
@@ -826,6 +827,23 @@ echo "$$" >> '{log}.ended'"#
             assert!(!is_running(starts(dir.path())[0].0), "{stop_first}");
             assert!(start.elapsed() < Duration::from_secs(4), "{stop_first}");
         }
+    }
+
+    /// The server can end while another thread is starting R. It holds `state`,
+    /// so `close` can't stop that R.
+    #[test]
+    fn a_server_that_ends_waits_for_an_r_that_was_just_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = HelpRuntime::trusted(script(dir.path(), "exec sleep 30"));
+        let process = HelpProcess::new();
+        let mut starting = process.shared.state.lock();
+        process.close();
+        let running = Running::start(&r, 0, true).unwrap();
+        let pid = libc::pid_t::try_from(running.child.id()).unwrap();
+        starting.running = Some(running);
+        drop(starting);
+        process.wait_until_ended();
+        assert!(!is_running(pid));
     }
 
     /// A lookup behind a topic that hangs runs its own R instead of waiting.
