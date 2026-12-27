@@ -44,6 +44,8 @@ import { pandocConvert } from './pandoc-engine';
 import { PandocResolver, PandocNotFoundError } from './pandoc-detect';
 import { OperationRegistry, type OpKind, type OperationController, type OpPhase } from './operation-controller';
 import { canonicalOpKey, previewArtifactPaths } from './raven-knit-paths';
+import { hasRasterFigure, WORD_FIGURES_LUA, WORD_FIGURES_LUA_FILENAME } from './large-figures';
+import { writePrivateFileAtomic } from './private-file';
 import { openExportedFile, type ExportFormat } from './open-exported-file';
 import { refuse_in_restricted_mode } from '../workspace-trust';
 
@@ -391,11 +393,26 @@ async function runExportInner(
         output.appendLine(`[knit] Ignored output: ${flag}`);
     }
 
+    // Word gets the PNG inside a large figure, not the SVG around it. The
+    // filter is added only when a figure needs it.
+    const args = [...detailed.args];
+    if (format === 'docx' && await hasRasterFigure(previewPaths.previewDir)) {
+        const filterPath = path.join(previewPaths.previewDir, WORD_FIGURES_LUA_FILENAME);
+        try {
+            await writePrivateFileAtomic(filterPath, WORD_FIGURES_LUA);
+            args.push(`--lua-filter=${filterPath}`);
+        } catch (err) {
+            output.appendLine(
+                `[Export] could not write ${filterPath}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+        }
+    }
+
     // [4] Run Pandoc.
     const timeoutMs = vscode.workspace.getConfiguration('raven').get<number>('knit.export.timeoutMs', 120_000);
     const result = await pandocConvert({
         pandocPath: pandocBin,
-        args: detailed.args,
+        args,
         mdPath: previewPaths.mdPath,
         destPath,
         cwd: previewPaths.previewDir,

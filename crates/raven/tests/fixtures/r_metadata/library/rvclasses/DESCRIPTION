@@ -1,0 +1,9 @@
+Package: rvclasses
+Version: 1.0.0
+Title: Fixture
+Description: Fixture.
+Author: Raven
+Maintainer: Raven <raven@example.org>
+License: GPL-3
+Encoding: UTF-8
+Built: R 4.6.2; ; 2026-12-25 02:18:31 UTC; unix

@@ -60,6 +60,9 @@ sha2 = "0.10"
 tempfile = "3"
 toml = "1.2"
 globset = "0.4"
+# Reading R's own metadata files (`r_serialize.rs`). Both backends are pure Rust.
+bzip2 = "0.6"
+flate2 = "1"
 ignore = "0.4"
 
 # `raven console`: runtime-loaded libR, line editor, terminal.

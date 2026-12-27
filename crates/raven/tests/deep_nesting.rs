@@ -505,6 +505,16 @@ fn file_at_the_nesting_limit_is_analysed() {
     );
     open_and_query(&mut server, ws.path(), "f.R", &at_limit, &[], "function", 1);
     server.shutdown();
+
+    // In a package the workers also derive each file's facts, which walk its
+    // tree again.
+    std::fs::write(ws.path().join("DESCRIPTION"), "Package: deep\n").unwrap();
+    std::fs::create_dir(ws.path().join("R")).unwrap();
+    for file in std::iter::once("f.R".to_string()).chain((1..=8).map(|i| format!("f{i}.R"))) {
+        std::fs::rename(ws.path().join(&file), ws.path().join("R").join(&file)).unwrap();
+    }
+    let output = raven(ws.path(), &["check", "--format", "json", "."], 0);
+    assert_eq!(output.stdout, b"[]\n");
 }
 
 /// The top-level members of a JSON object as `(key, raw value)` pairs, found
