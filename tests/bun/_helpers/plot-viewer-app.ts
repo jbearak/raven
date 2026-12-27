@@ -14,9 +14,6 @@ import { join } from 'node:path';
 
 const VSCODE_DIR = join(import.meta.dir, '..', '..', '..', 'editors', 'vscode');
 
-/** Webview timers (resize debounce, retry backoff) run this much faster. */
-const SPEEDUP = 20;
-
 let bundle: Promise<string> | undefined;
 function build_bundle(): Promise<string> {
     bundle ??= (async () => {
@@ -77,6 +74,12 @@ export async function mount_plot_viewer(size = { width: 800, height: 600 }) {
     const errors: string[] = [];
     let on_state_change = () => {};
 
+    // The webview's timers (resize debounce, retry backoff) run on this clock,
+    // which only `settle` moves, so a slow machine can't reorder them.
+    let now = 0;
+    let next_timer = 1;
+    const timers = new Map<number, { at: number; run: () => void }>();
+
     const fetch_stub = (input: string, init?: { signal?: AbortSignal }) => {
         const url = new URL(input);
         if (url.pathname === '/plots') {
@@ -119,8 +122,11 @@ export async function mount_plot_viewer(size = { width: 800, height: 600 }) {
         WebSocket: SocketStub,
         AbortController,
         URL,
-        setTimeout: (f: () => void, ms = 0) => setTimeout(f, ms / SPEEDUP),
-        clearTimeout,
+        setTimeout: (run: () => void, ms = 0) => {
+            timers.set(next_timer, { at: now + ms, run });
+            return next_timer++;
+        },
+        clearTimeout: (id: number) => { timers.delete(id); },
         acquireVsCodeApi: () => ({
             postMessage: (m: { type: string; payload: { message?: string } }) => {
                 if (m.type === 'report-error') errors.push(m.payload.message ?? '');
@@ -129,8 +135,22 @@ export async function mount_plot_viewer(size = { width: 800, height: 600 }) {
     };
     new Function('window', 'scope', `with (window) { with (scope) { ${code}\n} }`)(window, scope);
 
-    /** Let promises, Svelte effects and sped-up timers run. */
-    const settle = (webview_ms = 0) => new Promise(r => setTimeout(r, 10 + webview_ms / SPEEDUP));
+    /** Let promises and Svelte effects finish. */
+    const idle = () => new Promise(r => setTimeout(r, 10));
+    /** Move the webview's clock on, and run the timers that come due, in order. */
+    const settle = async (webview_ms = 0) => {
+        const until = now + webview_ms;
+        await idle();
+        for (;;) {
+            const [due] = [...timers].filter(([, t]) => t.at <= until).sort(([, a], [, b]) => a.at - b.at);
+            if (!due) break;
+            timers.delete(due[0]);
+            now = due[1].at;
+            due[1].run();
+            await idle();
+        }
+        now = until;
+    };
     const text = (selector: string) =>
         window.document.querySelector(selector)?.textContent?.trim() ?? null;
 
