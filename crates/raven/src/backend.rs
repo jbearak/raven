@@ -222,10 +222,10 @@ struct ActiveDocumentsChangedParams {
     timestamp_ms: u64,
 }
 
-/// Parameters for the raven/pathsDeleted notification: every file or folder
-/// that was deleted in the workspace, of any kind.
+/// Parameters for the raven/pathsChanged notification: every file or folder
+/// that was created or deleted in the workspace, of any kind.
 #[derive(Debug, Deserialize)]
-struct PathsDeletedParams {
+struct PathsChangedParams {
     uris: Vec<Url>,
 }
 
@@ -14461,13 +14461,7 @@ async fn resync_invocation_fallback_item(
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if !deletion
-                    && item
-                        .uri
-                        .to_file_path()
-                        .ok()
-                        .is_some_and(|path| path.is_dir())
-                {
+                if is_directory_uri(&item.uri) {
                     return true;
                 }
                 if !watched_file_resync_generation_matches(
@@ -14484,6 +14478,12 @@ async fn resync_invocation_fallback_item(
             }
         }
     }
+}
+
+/// Whether `uri` names a directory now. A watched event can name one, which has
+/// nothing to read or index.
+fn is_directory_uri(uri: &Url) -> bool {
+    uri.to_file_path().is_ok_and(|path| path.is_dir())
 }
 
 fn expected_watched_generation_is_current(
@@ -16204,12 +16204,7 @@ async fn run_watched_resync_batch_owned(
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if item
-                    .uri
-                    .to_file_path()
-                    .ok()
-                    .is_some_and(|path| path.is_dir())
-                {
+                if is_directory_uri(&item.uri) {
                     eligible_update_indices.insert(item_index);
                 } else if invocation_owned {
                     invocation_retry_needed = true;
@@ -16242,7 +16237,9 @@ async fn run_watched_resync_batch_owned(
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if invocation_owned {
+                // A deleted directory that exists again never reads as a
+                // file, so a retry would not end.
+                if invocation_owned && !is_directory_uri(&item.uri) {
                     invocation_retry_needed = true;
                 }
             }
@@ -18461,8 +18458,9 @@ fn build_workspace_package_file_watchers(workspace_folders: &[Url]) -> Vec<FileS
                 ("DESCRIPTION", all),
                 ("NAMESPACE", all),
                 ("data/*", all),
-                // VS Code reports a deleted folder without the files in it.
-                ("data", WatchKind::Delete),
+                // VS Code reports a deleted or renamed folder without the
+                // files in it.
+                ("data", WatchKind::Create | WatchKind::Delete),
             ]
             .map(|(pattern, kind)| FileSystemWatcher {
                 glob_pattern: GlobPattern::Relative(RelativePattern {
@@ -19816,19 +19814,19 @@ impl LanguageServer for Backend {
         if index_workspace {
             let scan_routing_tasks = routing_tasks.clone();
             let scan_backend = self.clone();
-            self.state.write().await.paths_deleted_during_startup_scan = Some(Vec::new());
+            self.state.write().await.paths_changed_during_startup_scan = Some(Vec::new());
             routing_tasks.spawn_root(async move {
                 let _scan_task = scan_task;
                 let outcome = run_workspace_scan_transaction(&state_clone).await;
                 let held = state_clone
                     .write()
                     .await
-                    .paths_deleted_during_startup_scan
+                    .paths_changed_during_startup_scan
                     .take();
                 if let Some(uris) = held.filter(|uris| !uris.is_empty()) {
                     scan_routing_tasks.spawn_child(async move {
-                        let params = PathsDeletedParams { uris };
-                        scan_backend.handle_paths_deleted(params).await;
+                        let params = PathsChangedParams { uris };
+                        scan_backend.handle_paths_changed(params).await;
                     });
                 }
                 match outcome {
@@ -25833,44 +25831,105 @@ impl Backend {
         }
     }
 
-    /// Handle the raven/pathsDeleted notification.
+    /// Handle the raven/pathsChanged notification.
     ///
-    /// VS Code reports a deleted folder without the files in it, and Raven's
-    /// file watchers match R files, so the server would never hear about them.
-    /// This turns a deleted folder into a delete event for each indexed file
-    /// under it. Paths with no indexed file under them, which is nearly all
-    /// (build output, Git's lock files), end here: they must not reach the
-    /// watched-file batches, which would invalidate a running workspace scan.
-    /// A deleted R file also ends here, because its own watcher reports it.
+    /// VS Code reports a deleted folder without the files in it, and a renamed
+    /// one as a deletion and a creation, also without them. Raven's file
+    /// watchers match R files, so the server would never hear about either.
+    /// This looks at what each path is now: a folder that is gone becomes a
+    /// delete event for each indexed file under it, and one that exists becomes
+    /// a create event for each script under it that isn't indexed.
+    ///
+    /// Nearly all paths have nothing to do with R (build output, caches). They
+    /// end here: in a watched-file batch they would invalidate a running
+    /// workspace scan. A created or deleted R file also ends here, because its
+    /// own watcher reports it.
     ///
     /// During the startup scan the index doesn't know the files yet, so the
-    /// paths are looked up again after it.
-    async fn handle_paths_deleted(&self, params: PathsDeletedParams) {
-        if let Some(held) = &mut self.state.write().await.paths_deleted_during_startup_scan {
-            held.extend(params.uris.iter().cloned());
-        }
-        let deleted: std::collections::HashSet<std::path::PathBuf> = params
+    /// paths are looked at again after it.
+    async fn handle_paths_changed(&self, params: PathsChangedParams) {
+        let paths: std::collections::HashSet<std::path::PathBuf> = params
             .uris
             .iter()
             .filter_map(|uri| uri.to_file_path().ok())
             .collect();
-        let indexed = self.state.read().await.workspace_index.artifact_uris();
-        let changes: Vec<FileEvent> = indexed
-            .into_iter()
-            .filter(|uri| {
-                uri.to_file_path().is_ok_and(|path| {
-                    path.ancestors()
-                        .skip(1)
-                        .any(|folder| deleted.contains(folder))
+        let (roots, trust, exclusions, scanned, indexed) = {
+            let mut state = self.state.write().await;
+            if let Some(held) = &mut state.paths_changed_during_startup_scan {
+                held.extend(params.uris);
+            }
+            let roots: Vec<_> = state
+                .workspace_folders
+                .iter()
+                .filter_map(|folder| folder.to_file_path().ok())
+                .collect();
+            // Those that the workspace scan would enter if they are folders.
+            // The check judges only the folders above a file, so ask about one
+            // inside. A folder under another one is walked with it.
+            let scanned: Vec<_> = paths
+                .iter()
+                .filter(|path| roots.iter().any(|root| path.starts_with(root)))
+                .filter(|path| !path.ancestors().skip(1).any(|above| paths.contains(above)))
+                .filter(|path| {
+                    Url::from_file_path(path.join("file.R"))
+                        .is_ok_and(|uri| !state.is_bulk_discovery_pruned_uri(&uri))
                 })
-            })
-            .map(|uri| FileEvent {
-                uri,
-                typ: FileChangeType::DELETED,
-            })
-            .collect();
+                .cloned()
+                .collect();
+            (
+                roots,
+                state.workspace_trust,
+                state.workspace_exclusions.clone(),
+                scanned,
+                state.workspace_index.artifact_uris(),
+            )
+        };
+        let changes = tokio::task::spawn_blocking(move || {
+            let mut containment =
+                crate::workspace_walk::LinkContainment::for_trust(trust, roots.iter().cloned());
+            let mut found = Vec::new();
+            for folder in scanned {
+                let is_folder = folder.symlink_metadata().is_ok_and(|data| data.is_dir());
+                // Restricted Mode: a link above it can lead out of the workspace.
+                let admitted = containment.as_ref().is_none_or(|containment| {
+                    folder
+                        .canonicalize()
+                        .is_ok_and(|folder| containment.contains(&folder))
+                });
+                if is_folder && admitted {
+                    crate::state::collect_files_matching_for_discovery(
+                        &folder,
+                        &mut found,
+                        crate::state::is_stat_model_extension,
+                        &exclusions,
+                        containment.as_mut(),
+                    );
+                }
+            }
+            let event = |uri, typ| FileEvent { uri, typ };
+            let gone = indexed.iter().filter(|uri| {
+                uri.to_file_path().is_ok_and(|path| {
+                    path.ancestors().skip(1).any(|above| paths.contains(above))
+                        && path.try_exists().is_ok_and(|exists| !exists)
+                })
+            });
+            let mut changes: Vec<FileEvent> = gone
+                .map(|uri| event(uri.clone(), FileChangeType::DELETED))
+                .collect();
+            let indexed: std::collections::HashSet<&Url> = indexed.iter().collect();
+            changes.extend(
+                found
+                    .into_iter()
+                    .filter_map(|path| Url::from_file_path(path).ok())
+                    .filter(|uri| !indexed.contains(uri))
+                    .map(|uri| event(uri, FileChangeType::CREATED)),
+            );
+            changes
+        })
+        .await
+        .unwrap_or_default();
         if !changes.is_empty() {
-            log::trace!("{} indexed files were in deleted folders", changes.len());
+            log::trace!("{} scripts were in changed folders", changes.len());
             self.did_change_watched_files(DidChangeWatchedFilesParams { changes })
                 .await;
         }
@@ -26374,7 +26433,7 @@ pub async fn start_lsp(startup_trust: WorkspaceTrust) -> anyhow::Result<()> {
         "raven/documentIndentUnitsChanged",
         Backend::handle_document_indent_units_changed,
     )
-    .custom_method("raven/pathsDeleted", Backend::handle_paths_deleted)
+    .custom_method("raven/pathsChanged", Backend::handle_paths_changed)
     .custom_method(
         "raven/semanticTokensForRString",
         Backend::handle_semantic_tokens_for_r_string,
@@ -51911,7 +51970,10 @@ mod project_config_initialize_tests {
         let package_options = watcher_options(package_registration);
         assert_eq!(package_options.watchers.len(), 4);
         assert_all_watchers_cover_config_file_events(&package_options.watchers[..3]);
-        assert_eq!(package_options.watchers[3].kind, Some(WatchKind::Delete));
+        assert_eq!(
+            package_options.watchers[3].kind,
+            Some(WatchKind::Create | WatchKind::Delete)
+        );
         assert_has_exact_watcher(&package_options.watchers, &root, "data");
         assert_has_exact_watcher(&package_options.watchers, &root, "DESCRIPTION");
         assert_has_exact_watcher(&package_options.watchers, &root, "NAMESPACE");
@@ -53355,9 +53417,9 @@ mod project_config_initialize_tests {
             );
         }
 
-        /// A deleted folder comes without events for the files in it.
+        /// A deleted or renamed folder comes without events for its files.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_deleted_folder_takes_its_files_with_it() {
+        async fn a_folder_brings_and_takes_its_files() {
             let (svc, tmp) = project(&["main.R"]).await;
             let (backend, root) = (svc.inner(), tmp.path());
             fs::create_dir_all(root.join("utils/deep")).unwrap();
@@ -53373,21 +53435,93 @@ mod project_config_initialize_tests {
             };
             assert_eq!(known().await, [true; 3]);
 
-            let deleted = async |names: &[&str]| {
+            let report = async |names: &[&str]| {
                 let uris = names.iter().map(|name| uri(root, name)).collect();
                 backend
-                    .handle_paths_deleted(PathsDeletedParams { uris })
+                    .handle_paths_changed(PathsChangedParams { uris })
                     .await;
                 settle(backend).await;
             };
+            fs::create_dir(root.join("node_modules")).unwrap();
+            write(root, "node_modules/x.R", "x <- 1\n");
             let before = attempts(backend).await;
-            deleted(&[".git/index.lock", "node_modules", "util", "utils2.R"]).await;
+            report(&["build/out.o", "node_modules", "util", "utils", "utils2.R"]).await;
             assert_eq!(known().await, [true; 3]);
             assert_eq!(attempts(backend).await, before, "no batch for these");
 
-            fs::remove_dir_all(root.join("utils")).unwrap();
-            deleted(&["utils"]).await;
+            fs::rename(root.join("utils"), root.join("gone")).unwrap();
+            report(&["utils"]).await;
             assert_eq!(known().await, [false, false, true]);
+
+            // Back, without one of its files, and reported as both.
+            fs::rename(root.join("gone"), root.join("utils")).unwrap();
+            report(&["utils", "utils/deep", "gone"]).await;
+            assert_eq!(known().await, [true; 3]);
+            fs::remove_dir_all(root.join("utils/deep")).unwrap();
+            report(&["utils"]).await;
+            assert_eq!(known().await, [true, false, true]);
+        }
+
+        /// Restricted Mode reads nothing outside the workspace, also when a
+        /// link that leads there appears later.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_new_folder_brings_no_files_from_outside_in_restricted_mode() {
+            use std::os::unix::fs::symlink;
+
+            let outside = TempDir::new().unwrap();
+            write(outside.path(), "secret.R", "secret <- 1\n");
+            let (svc, tmp) = project(&["main.R"]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            backend.state.write().await.workspace_trust =
+                crate::workspace_trust::WorkspaceTrust::Restricted;
+            fs::create_dir(root.join("new")).unwrap();
+            write(root, "new/own.R", "own <- 1\n");
+            symlink(outside.path().join("secret.R"), root.join("new/file.R")).unwrap();
+            symlink(outside.path(), root.join("new/folder")).unwrap();
+            symlink(outside.path(), root.join("link")).unwrap();
+            let uris = ["new", "link"].map(|name| uri(root, name)).to_vec();
+            backend
+                .handle_paths_changed(PathsChangedParams { uris })
+                .await;
+            settle(backend).await;
+            let state = backend.state.read().await;
+            let known = |name| state.workspace_index.contains_artifacts(&uri(root, name));
+            assert!(known("new/own.R"));
+            for name in ["new/file.R", "new/folder/secret.R", "link/secret.R"] {
+                assert!(!known(name), "{name}");
+            }
+        }
+
+        /// A folder can be back by the time its deletion arrives. With a
+        /// config change in the same notification, the handler waits for the
+        /// batch, so a batch that retried forever would stop the server.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_deleted_folder_that_is_back_does_not_block_the_server() {
+            for config in ["raven.toml", ".gitignore"] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                fs::create_dir(root.join("data")).unwrap();
+                write(&root, "DESCRIPTION", "Package: demo\n");
+                write(&root, "data/set.rda", "x");
+                let (svc, _) = recorded(&root).await;
+                write(&root, config, "");
+                let event = |name: &str, typ| FileEvent {
+                    uri: uri(&root, name),
+                    typ,
+                };
+                let changes = vec![
+                    event(config, FileChangeType::CHANGED),
+                    event("data", FileChangeType::DELETED),
+                ];
+                tokio::time::timeout(
+                    LIMIT,
+                    svc.inner()
+                        .did_change_watched_files(DidChangeWatchedFilesParams { changes }),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{config}: the handler never returned"));
+            }
         }
 
         /// Files can change more than once before their batch starts.

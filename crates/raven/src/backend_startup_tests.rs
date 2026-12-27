@@ -294,7 +294,7 @@ async fn a_folder_deleted_during_the_startup_scan_is_not_indexed() {
     let uris = vec![startup.uri("utils")];
     startup
         .backend()
-        .handle_paths_deleted(PathsDeletedParams { uris })
+        .handle_paths_changed(PathsChangedParams { uris })
         .await;
     pause.release();
 

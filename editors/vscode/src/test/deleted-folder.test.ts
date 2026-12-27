@@ -1,6 +1,6 @@
 /**
  * A folder of sourced scripts that disappears, as when switching branches.
- * VS Code reports only the folder (`watchDeletedPaths` in `extension.ts`).
+ * VS Code reports only the folder (`watchChangedPaths` in `extension.ts`).
  */
 
 import * as assert from 'assert';
@@ -29,7 +29,7 @@ suite('deleted folder', function (this: Mocha.Suite) {
         await fs.rm(main, { force: true });
     });
 
-    test('its functions are no longer defined', async () => {
+    test('its functions go and come back with it', async () => {
         const uri = vscode.Uri.file(main);
         const flagged = (name: string) => (diagnostics: vscode.Diagnostic[]): boolean =>
             diagnostics.some(d => d.message.includes(name));
@@ -42,6 +42,17 @@ suite('deleted folder', function (this: Mocha.Suite) {
         assert.ok(
             flagged('folder_helper')(await waitForDiagnosticsMatching(uri, flagged('folder_helper'), 30000)),
             'folder_helper should be flagged once its folder is gone',
+        );
+
+        // Moved in from outside the workspace, so only the folder is reported.
+        const outside = await fs.mkdtemp(path.join(path.dirname(root), 'deleted-folder-'));
+        await fs.writeFile(path.join(outside, 'helper.R'), 'folder_helper <- function() 1\n');
+        await fs.rename(outside, folder);
+        const isDefined = (diagnostics: vscode.Diagnostic[]): boolean =>
+            flagged('not_defined_here')(diagnostics) && !flagged('folder_helper')(diagnostics);
+        assert.ok(
+            isDefined(await waitForDiagnosticsMatching(uri, isDefined, 30000)),
+            'folder_helper should be defined again once the folder is back',
         );
     });
 });

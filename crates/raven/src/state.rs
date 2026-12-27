@@ -1541,10 +1541,10 @@ pub struct WorldState {
     /// dependency mode, undefined variable diagnostics are deferred for files
     /// without explicit backward directives until this flag is true.
     pub workspace_scan_complete: bool,
-    /// The paths that `raven/pathsDeleted` named while the startup scan ran.
+    /// The paths that `raven/pathsChanged` named while the startup scan ran.
     /// `None` when it isn't running. The scan may have read files in a folder
     /// that is gone by now, and only its commit makes them known.
-    pub(crate) paths_deleted_during_startup_scan: Option<Vec<Url>>,
+    pub(crate) paths_changed_during_startup_scan: Option<Vec<Url>>,
     /// Container for all derived R package mode state. See package_state/mod.rs.
     pub package_state: crate::package_state::PackageState,
     /// Exact generation of the derived package-state record.
@@ -7993,7 +7993,7 @@ impl WorldState {
             #[cfg(any(test, feature = "test-support"))]
             tar_source_watch_parent_check_count: 0,
             workspace_scan_complete: false,
-            paths_deleted_during_startup_scan: None,
+            paths_changed_during_startup_scan: None,
             package_state: crate::package_state::PackageState::new(),
             package_state_record_generation: 0,
             package_inputs: crate::package_state::PackageInputs::default(),
@@ -15247,7 +15247,7 @@ pub(crate) fn is_vendored_directory(dir_name: &str) -> bool {
         .any(|skip| dir_name.eq_ignore_ascii_case(skip))
 }
 
-fn is_stat_model_extension(path: &Path) -> bool {
+pub(crate) fn is_stat_model_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| {
