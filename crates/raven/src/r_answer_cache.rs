@@ -1,16 +1,18 @@
 //! R's answers, remembered on disk between Raven runs.
 //!
 //! Some questions only R can answer: which names a package exports when loading
-//! it creates objects no file lists (see `r_metadata`). R's answer costs seconds
-//! for a package like `raster`, and stays right until the package is installed
-//! again. This module keeps such answers in the user's cache directory.
+//! it creates objects no file lists (see `r_metadata`), and where R looks for
+//! packages (see `r_library_paths`). An answer stays right until the package is
+//! installed again or R's setup changes, and asking costs up to seconds. This
+//! module keeps such answers in the user's cache directory.
 //!
 //! # When an entry is used
 //!
 //! - An entry carries a **stamp** of everything its answer is tied to. A lookup
 //!   computes the stamp afresh and ignores an entry whose stamp differs, so
 //!   nothing has to notice an update and delete entries. See [`ExportsQuestion`]
-//!   for what a package's stamp covers.
+//!   for what a package's stamp covers, and `r_library_paths` for the library
+//!   paths' checks.
 //! - An unreadable, truncated or altered entry fails its checksum and counts as
 //!   absent. So does one written by a Raven with another [`FORMAT`].
 //! - Writers create a temporary file and rename it over the entry, so a reader in
@@ -36,8 +38,9 @@ use std::time::SystemTime;
 const FORMAT: u32 = 1;
 /// Largest entry read back. `raster`'s is 8 KB.
 const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
-/// Entries kept. Each installed copy of a package has at most one, so a normal
-/// library needs a few dozen. The oldest are deleted beyond this.
+/// Entries kept. Each installed copy of a package has at most one, and so has each
+/// R with each setting of its library variables, so a few dozen are normal. The
+/// oldest are deleted beyond this.
 const MAX_ENTRIES: usize = 512;
 /// Largest package file whose contents go into a stamp.
 const MAX_STAMPED_BYTES: u64 = 16 * 1024 * 1024;
@@ -46,6 +49,7 @@ const MAX_LIBRARY_FILES: usize = 1_000;
 
 const TEMPORARY_PREFIX: &str = ".tmp-";
 const EXPORTS_PREFIX: &str = "exports-";
+const LIBRARY_PATHS_PREFIX: &str = "libpaths-";
 
 /// The directory that holds the entries.
 #[derive(Debug, Clone)]
@@ -77,6 +81,18 @@ impl AnswerCache {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_directory(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    /// The file that holds the answer to a library-path question.
+    pub(crate) fn library_paths_file(identity: &str) -> String {
+        format!("{LIBRARY_PATHS_PREFIX}{identity}")
+    }
+
     /// Forget every answer, for `raven.refreshPackages`: the user's way out if an
     /// entry is ever wrong. A restricted workspace leaves the cache alone.
     pub(crate) fn clear_for_user(trust: WorkspaceTrust) {
@@ -87,7 +103,7 @@ impl AnswerCache {
         }
     }
 
-    fn load<T: DeserializeOwned>(&self, file_name: &str, stamp: &str) -> Option<T> {
+    pub(crate) fn load<T: DeserializeOwned>(&self, file_name: &str, stamp: &str) -> Option<T> {
         let path = self.dir.join(file_name);
         let bytes = crate::bounded_read::read_regular_file_with_cap(&path, MAX_ENTRY_BYTES).ok()?;
         // Line 1 is the checksum of the rest, line 2 the stamp, then the answer.
@@ -103,7 +119,7 @@ impl AnswerCache {
     }
 
     /// Write an entry. A failure (a read-only or full disk) costs only the reuse.
-    fn store<T: Serialize>(&self, file_name: &str, stamp: &str, answer: &T) {
+    pub(crate) fn store<T: Serialize>(&self, file_name: &str, stamp: &str, answer: &T) {
         if let Err(error) = self.try_store(file_name, stamp, answer) {
             log::trace!("Could not write R answer cache entry {file_name}: {error}");
         }
@@ -134,7 +150,9 @@ impl AnswerCache {
             .flatten()
             .filter(|entry| {
                 entry.file_name().to_str().is_some_and(|name| {
-                    name.starts_with(TEMPORARY_PREFIX) || name.starts_with(EXPORTS_PREFIX)
+                    [TEMPORARY_PREFIX, EXPORTS_PREFIX, LIBRARY_PATHS_PREFIX]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
                 })
             })
             .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
@@ -288,12 +306,12 @@ fn shared_library_files(libs: &Path) -> Option<Vec<PathBuf>> {
     Some(files)
 }
 
-/// A digest of labelled facts. Each is preceded by its kind and length, so two
+/// A digest of labelled facts, for telling whether anything has changed. Each is preceded by its kind and length, so two
 /// different sequences of facts can't produce the same bytes.
-struct Stamp(blake3::Hasher);
+pub(crate) struct Stamp(blake3::Hasher);
 
 impl Stamp {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut stamp = Stamp(blake3::Hasher::new());
         stamp.fact(b'v', &FORMAT.to_le_bytes());
         stamp
@@ -305,17 +323,25 @@ impl Stamp {
         self.0.update(bytes);
     }
 
-    fn text(&mut self, text: &str) {
+    pub(crate) fn text(&mut self, text: &str) {
         self.fact(b't', text.as_bytes());
     }
 
-    fn path(&mut self, path: &Path) {
+    pub(crate) fn path(&mut self, path: &Path) {
         self.fact(b'p', path.as_os_str().as_encoded_bytes());
+    }
+
+    /// Add a value, or the fact that there is none.
+    pub(crate) fn optional(&mut self, value: Option<&std::ffi::OsStr>) {
+        match value {
+            Some(value) => self.fact(b'o', value.as_encoded_bytes()),
+            None => self.fact(b'0', b""),
+        }
     }
 
     /// Add a file's contents, or the fact that it doesn't exist. Returns whether
     /// it exists, or `None` when it can't be read.
-    fn contents(&mut self, path: &Path) -> Option<bool> {
+    pub(crate) fn contents(&mut self, path: &Path) -> Option<bool> {
         match crate::bounded_read::read_regular_file_with_cap(path, MAX_STAMPED_BYTES) {
             Ok(bytes) => {
                 self.fact(b'c', &bytes);
@@ -327,7 +353,7 @@ impl Stamp {
 
     /// Add a file's size and modification time, or the fact that it doesn't
     /// exist. Returns as [`Self::contents`] does.
-    fn size_and_time(&mut self, path: &Path) -> Option<bool> {
+    pub(crate) fn size_and_time(&mut self, path: &Path) -> Option<bool> {
         match std::fs::metadata(path) {
             Ok(metadata) => {
                 let modified = metadata
@@ -350,7 +376,7 @@ impl Stamp {
         })
     }
 
-    fn finish(self) -> String {
+    pub(crate) fn finish(self) -> String {
         self.0.finalize().to_hex().to_string()
     }
 }
