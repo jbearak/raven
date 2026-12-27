@@ -14454,13 +14454,7 @@ async fn resync_invocation_fallback_item(
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if !deletion
-                    && item
-                        .uri
-                        .to_file_path()
-                        .ok()
-                        .is_some_and(|path| path.is_dir())
-                {
+                if is_directory_uri(&item.uri) {
                     return true;
                 }
                 if !watched_file_resync_generation_matches(
@@ -14477,6 +14471,12 @@ async fn resync_invocation_fallback_item(
             }
         }
     }
+}
+
+/// Whether `uri` names a directory now. A watched event can name one, which has
+/// nothing to read or index.
+fn is_directory_uri(uri: &Url) -> bool {
+    uri.to_file_path().is_ok_and(|path| path.is_dir())
 }
 
 fn expected_watched_generation_is_current(
@@ -16197,12 +16197,7 @@ async fn run_watched_resync_batch_owned(
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if item
-                    .uri
-                    .to_file_path()
-                    .ok()
-                    .is_some_and(|path| path.is_dir())
-                {
+                if is_directory_uri(&item.uri) {
                     eligible_update_indices.insert(item_index);
                 } else if invocation_owned {
                     invocation_retry_needed = true;
@@ -16235,7 +16230,9 @@ async fn run_watched_resync_batch_owned(
             ResyncOutcome::SkippedInvalidEncoding
             | ResyncOutcome::Skipped
             | ResyncOutcome::Overtaken => {
-                if invocation_owned {
+                // A deleted directory that exists again never reads as a
+                // file, so a retry would not end.
+                if invocation_owned && !is_directory_uri(&item.uri) {
                     invocation_retry_needed = true;
                 }
             }
@@ -18454,8 +18451,9 @@ fn build_workspace_package_file_watchers(workspace_folders: &[Url]) -> Vec<FileS
                 ("DESCRIPTION", all),
                 ("NAMESPACE", all),
                 ("data/*", all),
-                // VS Code reports a deleted folder without the files in it.
-                ("data", WatchKind::Delete),
+                // VS Code reports a deleted or renamed folder without the
+                // files in it.
+                ("data", WatchKind::Create | WatchKind::Delete),
             ]
             .map(|(pattern, kind)| FileSystemWatcher {
                 glob_pattern: GlobPattern::Relative(RelativePattern {
@@ -51846,7 +51844,10 @@ mod project_config_initialize_tests {
         let package_options = watcher_options(package_registration);
         assert_eq!(package_options.watchers.len(), 4);
         assert_all_watchers_cover_config_file_events(&package_options.watchers[..3]);
-        assert_eq!(package_options.watchers[3].kind, Some(WatchKind::Delete));
+        assert_eq!(
+            package_options.watchers[3].kind,
+            Some(WatchKind::Create | WatchKind::Delete)
+        );
         assert_has_exact_watcher(&package_options.watchers, &root, "data");
         assert_has_exact_watcher(&package_options.watchers, &root, "DESCRIPTION");
         assert_has_exact_watcher(&package_options.watchers, &root, "NAMESPACE");
@@ -53288,6 +53289,37 @@ mod project_config_initialize_tests {
                 })
                 .await
             );
+        }
+
+        /// A folder can be back by the time its deletion arrives. With a
+        /// config change in the same notification, the handler waits for the
+        /// batch, so a batch that retried forever would stop the server.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_deleted_folder_that_is_back_does_not_block_the_server() {
+            for config in ["raven.toml", ".gitignore"] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                fs::create_dir(root.join("data")).unwrap();
+                write(&root, "DESCRIPTION", "Package: demo\n");
+                write(&root, "data/set.rda", "x");
+                let (svc, _) = recorded(&root).await;
+                write(&root, config, "");
+                let event = |name: &str, typ| FileEvent {
+                    uri: uri(&root, name),
+                    typ,
+                };
+                let changes = vec![
+                    event(config, FileChangeType::CHANGED),
+                    event("data", FileChangeType::DELETED),
+                ];
+                tokio::time::timeout(
+                    LIMIT,
+                    svc.inner()
+                        .did_change_watched_files(DidChangeWatchedFilesParams { changes }),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{config}: the handler never returned"));
+            }
         }
 
         /// Files can change more than once before their batch starts.
