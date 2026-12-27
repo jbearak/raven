@@ -860,6 +860,8 @@ Every other argument goes to R. If R's arguments name a program to run (`-e EXPR
 
 `raven --stdio` starts the language server, speaking the Language Server Protocol over stdin and stdout. Editors launch it for you; you rarely run it by hand. The VS Code extension bundles its own binary. For Neovim, Zed, Helix, Emacs, and other LSP clients, see [Editor setup](editor-integrations.md). Running `raven` with no arguments prints usage instead of starting the server.
 
+The server stops as soon as its client sends `exit` or closes stdin, and drops any work it hasn't finished. A script that talks to it must read its replies before closing stdin.
+
 ## `raven packages`
 
 Commands for the databases Raven uses to resolve package symbols without installing packages. [Package database](package-database.md) explains how Raven chooses between them.
