@@ -11,6 +11,61 @@ mod workspace_scan_tests {
     // Use default max_chain_depth for tests
     const TEST_MAX_CHAIN_DEPTH: usize = 20;
 
+    /// `raven packages fetch` and `freeze` read package names through
+    /// [`map_workspace_trees`] instead of the index, so a file only one of
+    /// them reads would change the package list.
+    #[test]
+    fn map_workspace_trees_visits_what_the_index_parses() {
+        let dir = TempDir::new().unwrap();
+        let write = |path: &str, bytes: &[u8]| {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        write(".gitignore", b"ignored/\n*.gen.R\n!keep.gen.R\n");
+        for path in [
+            "a.R", "b.r", "sub/c.R", "keep.gen.R", "x.gen.R", "ignored/d.R", "renv/e.R",
+            "node_modules/f.R", ".hidden/g.R", "report.Rmd", "report.qmd",
+        ] {
+            write(path, format!("path <- '{path}'\n").as_bytes());
+        }
+        write("model.stan", b"# raven: ignore\nparameters { real x; }\n");
+        write("model.jags", b"model { x ~ dnorm(0, 1) }\n");
+        write("syntax.R", b"f <- function( {\n");
+        write("empty.R", b"");
+        write("bom.R", b"\xEF\xBB\xBFbom <- 1\n");
+        write("utf16.R", b"\xFF\xFEu\x001\x00\n\x00");
+        write("latin1.R", b"x <- 'caf\xE9'\n");
+        fs::create_dir(dir.path().join("directory.R")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("dangling.R"))
+            .unwrap();
+
+        let folders = [Url::from_file_path(dir.path()).unwrap()];
+        let mut visited = map_workspace_trees(&folders, |tree, text| {
+            (tree.root_node().to_sexp(), text.to_owned())
+        });
+        // The index keeps a Stan file's raw text beside the tree of its
+        // directive-masked text.
+        let mut indexed: Vec<_> = scan_workspace(&folders, 0)
+            .into_iter()
+            .filter_map(|(uri, entry)| {
+                let text = entry.contents.to_string();
+                let text = if uri.path().ends_with(".stan") {
+                    crate::stan::mask_raven_directives(&text).unwrap()
+                } else {
+                    text
+                };
+                Some((entry.tree?.root_node().to_sexp(), text))
+            })
+            .collect();
+        visited.sort();
+        indexed.sort();
+        assert_eq!(visited, indexed);
+        assert_eq!(visited.len(), 10, "{visited:#?}");
+    }
+
     /// Issue #476 (bug A): the dependency graph must be built in a deterministic
     /// order. `build_dependency_graph_from_workspace` feeds files to
     /// `update_file`, which appends each file's incoming edge to

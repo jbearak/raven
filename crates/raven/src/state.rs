@@ -13928,7 +13928,9 @@ pub(crate) fn collect_files_matching_for_discovery_with_errors(
 /// otherwise treats as a non-directory (still subject to `accept`): a symlink
 /// whose target sits behind a directory that can't be searched (named by the
 /// link), and a directory that lists its names but can't be searched, such as
-/// mode 0444 (named once).
+/// mode 0444 (named once). A file the walk doesn't collect is examined only
+/// until some entry in its directory has been, so a denial that covers just
+/// that file isn't looked for.
 /// `raven parse` and the workspace scan ask for these; of the commands on
 /// that scan, only `raven graph` reports them (`raven check` and the editor
 /// ignore walk errors). The files found are the same either way.
@@ -14042,6 +14044,8 @@ fn collect_files_matching_inner(
 
     // Whether `dir`'s entries already reported that their type can't be read.
     let mut unexamined_reported = false;
+    // Whether an entry was examined, which takes search permission on `dir`.
+    let mut searchable = false;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -14051,6 +14055,12 @@ fn collect_files_matching_inner(
             }
         };
         let path = entry.path();
+        // A file the walk doesn't collect needs no `stat`. Entries are examined
+        // until one succeeds, so a directory that lists its names but can't be
+        // searched is still reported.
+        if searchable && !accept(&path) && crate::workspace_walk::is_listed_file(&entry) {
+            continue;
+        }
         // Cheap first pass: prune by the entry name (a real `node_modules`,
         // `.git`, … — no canonicalize needed for the common case).
         let skip_listed = || {
@@ -14079,8 +14089,11 @@ fn collect_files_matching_inner(
         // entry whose type can't be read stays a candidate, as before: its
         // read then fails and is reported (`read_source` refuses special
         // files on its own).
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => Some(metadata),
+        let metadata = match crate::workspace_walk::examine_entry(&path) {
+            Ok(metadata) => {
+                searchable = true;
+                Some(metadata)
+            }
             Err(error) => {
                 if errors.entry_types
                     && error.kind() == std::io::ErrorKind::PermissionDenied
@@ -14413,12 +14426,71 @@ pub(crate) fn apply_workspace_scan_chunk_overrides(
 }
 
 pub fn scan_workspace(folders: &[Url], max_chain_depth: usize) -> WorkspaceScanResult {
+    scan_workspace_with_exclusions(folders, max_chain_depth, &standalone_exclusions(folders))
+}
+
+/// The exclusions of a scan given no settings: `.gitignore` only, since
+/// `[workspace].exclude` reaches a scan through its merged settings.
+fn standalone_exclusions(folders: &[Url]) -> crate::config_file::CompiledWorkspaceExclusions {
     let mut exclusions = crate::config_file::compile_workspace_exclusions(
         &serde_json::Value::Null,
         folders.iter().filter_map(|uri| uri.to_file_path().ok()),
     );
     exclusions.refresh_gitignore();
-    scan_workspace_with_exclusions(folders, max_chain_depth, &exclusions)
+    exclusions
+}
+
+/// Parse every file [`scan_workspace`] would index and return what `visit`
+/// makes of each syntax tree and the text it was parsed from, in walk order.
+///
+/// For callers that need only the syntax. It builds no metadata, scope
+/// artifacts, or dependency graph, which take most of the index's time, and
+/// each worker drops a file's text and tree before it reads the next, so
+/// memory doesn't grow with the workspace. Like the index, it skips a file
+/// that can't be read, decoded, or parsed. `visit` runs on rayon's workers.
+pub(crate) fn map_workspace_trees<T: Send>(
+    folders: &[Url],
+    visit: impl Fn(&Tree, &str) -> T + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+
+    let (paths, _) = discover_workspace_files(folders, &standalone_exclusions(folders), None);
+    paths
+        .par_iter()
+        .filter_map(|path| {
+            let text = read_source(path).ok()?;
+            let uri = Url::from_file_path(path).ok()?;
+            let file_type = file_type_from_uri(&uri);
+            let masked = analysis_mask(classify_chunk_document(uri.path()), file_type, &text);
+            let analysis_text = masked.as_deref().unwrap_or(&text);
+            let (tree, _) = parse_document_text(analysis_text, file_type, None);
+            Some(visit(&tree?, analysis_text))
+        })
+        .collect()
+}
+
+/// The files a workspace scan reads, in walk order, and each directory or
+/// entry the walk couldn't read, with the error.
+fn discover_workspace_files(
+    folders: &[Url],
+    exclusions: &crate::config_file::CompiledWorkspaceExclusions,
+    mut containment: Option<&mut crate::workspace_walk::LinkContainment>,
+) -> (Vec<PathBuf>, Vec<(PathBuf, std::io::Error)>) {
+    let mut paths = Vec::new();
+    let mut errors = Vec::new();
+    for folder in folders {
+        log::info!("Scanning folder: {}", folder);
+        if let Ok(path) = folder.to_file_path() {
+            errors.extend(collect_files_matching_for_discovery_with_entry_errors(
+                &path,
+                &mut paths,
+                is_stat_model_extension,
+                exclusions,
+                containment.as_deref_mut(),
+            ));
+        }
+    }
+    (paths, errors)
 }
 
 pub fn scan_workspace_with_exclusions(
@@ -14443,6 +14515,21 @@ pub fn scan_workspace_with_exclusions(
         exclusions,
         &context,
         crate::workspace_trust::WorkspaceTrust::Trusted,
+    )
+}
+
+/// [`scan_workspace`], with how many directory entries its two walks (the
+/// files, and the `.gitignore` files) examined with a `stat`.
+#[cfg(feature = "test-support")]
+pub fn scan_workspace_counting_stats(
+    folders: &[Url],
+    max_chain_depth: usize,
+) -> (WorkspaceScanResult, usize) {
+    let before = crate::workspace_walk::EXAMINED_ENTRIES.get();
+    let result = scan_workspace(folders, max_chain_depth);
+    (
+        result,
+        crate::workspace_walk::EXAMINED_ENTRIES.get() - before,
     )
 }
 
@@ -14490,6 +14577,19 @@ pub(crate) struct WorkspaceScanReport {
     pub(crate) refused: Vec<PathBuf>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Workspace indexes built by calls on this thread, so a test can assert
+    /// that a command which needs only syntax builds none.
+    static WORKSPACE_INDEX_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many workspace indexes calls on this thread have built.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn workspace_index_builds() -> u64 {
+    WORKSPACE_INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
 /// [`scan_workspace_with_box_context`], also reporting the discovered files,
 /// the ones it couldn't process, and failed source batches.
 pub(crate) fn scan_workspace_reporting(
@@ -14501,13 +14601,14 @@ pub(crate) fn scan_workspace_reporting(
 ) -> (WorkspaceScanResult, WorkspaceScanReport) {
     use rayon::prelude::*;
 
+    #[cfg(any(test, feature = "test-support"))]
+    WORKSPACE_INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
+
     // Path resolution keeps its first-folder fallback. Recursive source walks
     // use the caller's containing folder from the compiled exclusions.
     let workspace_root = folders.first().cloned();
 
     // Phase 1: Collect file paths (serial directory walk — fast, I/O-bound)
-    let mut file_paths: Vec<PathBuf> = Vec::new();
-    let mut unlisted = Vec::new();
     // Links between folders stay readable: each folder is a root.
     let mut containment = crate::workspace_walk::LinkContainment::for_trust(
         trust,
@@ -14515,23 +14616,11 @@ pub(crate) fn scan_workspace_reporting(
             .iter()
             .filter_map(|folder| folder.to_file_path().ok()),
     );
-    for folder in folders {
-        log::info!("Scanning folder: {}", folder);
-        if let Ok(path) = folder.to_file_path() {
-            let errors = collect_files_matching_for_discovery_with_entry_errors(
-                &path,
-                &mut file_paths,
-                is_stat_model_extension,
-                exclusions,
-                containment.as_mut(),
-            );
-            unlisted.extend(
-                errors
-                    .into_iter()
-                    .map(|(dir, error)| (dir, error.to_string())),
-            );
-        }
-    }
+    let (file_paths, errors) = discover_workspace_files(folders, exclusions, containment.as_mut());
+    let unlisted = errors
+        .into_iter()
+        .map(|(dir, error)| (dir, error.to_string()))
+        .collect();
 
     log::info!(
         "Collected {} file paths for parallel processing",
@@ -17004,6 +17093,141 @@ tarchetypes::tar_render(nested, "nested.Rmd")
         // name) and via the symlink (deps' canonical target name).
         assert_eq!(out.len(), 1, "got {out:?}");
         assert!(out[0].ends_with("real.R"), "got {out:?}");
+    }
+
+    /// Every shape of directory entry, next to ordinary data files that are
+    /// passed over without a `stat`: links to files and directories, links
+    /// with and without an extension, special files, mixed-case extensions,
+    /// and a directory whose own name looks like a data file.
+    #[cfg(unix)]
+    #[test]
+    fn walk_finds_every_source_beside_data_files() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        let shared = temp.path().join("shared");
+        let dotted = temp.path().join("dotted");
+        for dir in ["data", "archive.csv", "node_modules/pkg", ".hidden"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir(&dotted).unwrap();
+        for dir in [&root, &root.join("data"), &shared, &dotted] {
+            for index in 0..20 {
+                fs::write(dir.join(format!("data{index}.csv")), "").unwrap();
+            }
+            for name in ["NAMESPACE", "DESCRIPTION", ".Rprofile", ".lintr"] {
+                fs::write(dir.join(name), "").unwrap();
+            }
+        }
+        for file in [
+            "main.R",
+            "lower.r",
+            "model.JAGS",
+            "model.Stan",
+            "data/helper.R",
+            "archive.csv/inside.R",
+            "node_modules/pkg/skipped.R",
+            ".hidden/skipped.R",
+        ] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        fs::write(shared.join("outside.R"), "").unwrap();
+        fs::write(dotted.join("versioned.R"), "").unwrap();
+        symlink(&shared, root.join("linked")).unwrap();
+        symlink(&dotted, root.join("linked.v2")).unwrap();
+        symlink(shared.join("outside.R"), root.join("link.R")).unwrap();
+        symlink(shared.join("data0.csv"), root.join("table.csv")).unwrap();
+        symlink("nowhere", root.join("dangling")).unwrap();
+        symlink("nowhere.R", root.join("dangling.R")).unwrap();
+        symlink("/dev/zero", root.join("device.R")).unwrap();
+        crate::bounded_read::tests::make_fifo(&root.join("fifo.R"));
+        crate::bounded_read::tests::make_fifo(&root.join("fifo.csv"));
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("s.R")).ok();
+
+        let mut found = Vec::new();
+        collect_files_matching(&root, &mut found, is_stat_model_extension);
+        let mut found: Vec<_> = found
+            .iter()
+            .map(|path| path.strip_prefix(&root).unwrap().to_str().unwrap())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                "archive.csv/inside.R",
+                "dangling.R",
+                "data/helper.R",
+                "link.R",
+                "linked.v2/versioned.R",
+                "linked/outside.R",
+                "lower.r",
+                "main.R",
+                "model.JAGS",
+                "model.Stan",
+            ]
+        );
+    }
+
+    /// Only links, directories, candidates, extensionless names and one entry
+    /// per folder are examined, so the count doesn't grow with the data files.
+    #[test]
+    fn walk_does_not_stat_each_data_file() {
+        let examined = |data_files: usize| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            for dir in ["a", "b"] {
+                fs::create_dir(root.join(dir)).unwrap();
+                fs::write(root.join(dir).join("script.R"), "").unwrap();
+                fs::write(root.join(dir).join("README"), "").unwrap();
+                for index in 0..data_files {
+                    fs::write(root.join(dir).join(format!("{index}.csv")), "").unwrap();
+                }
+            }
+            let before = crate::workspace_walk::EXAMINED_ENTRIES.get();
+            let mut found = Vec::new();
+            collect_files_matching(root, &mut found, is_stat_model_extension);
+            assert_eq!(found.len(), 2);
+            crate::workspace_walk::EXAMINED_ENTRIES.get() - before
+        };
+        // Two folders, each with a script and a README, plus at most one data
+        // file each, when the listing starts with it.
+        for data_files in [1, 500] {
+            let count = examined(data_files);
+            assert!((6..=8).contains(&count), "{data_files}: {count}");
+        }
+    }
+
+    /// A directory that lists its names but can't be searched is reported once,
+    /// even when it holds nothing but data files, whose types the listing
+    /// already gives.
+    #[cfg(unix)]
+    #[test]
+    fn walk_reports_an_unsearchable_directory_of_data_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let locked = temp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        for index in 0..5 {
+            fs::write(locked.join(format!("{index}.csv")), "").unwrap();
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        // Root searches the directory whatever its mode.
+        let blocked = fs::metadata(locked.join("0.csv")).is_err();
+        let mut found = Vec::new();
+        let errors = collect_files_matching_for_discovery_with_entry_errors(
+            temp.path(),
+            &mut found,
+            is_stat_model_extension,
+            &Default::default(),
+            None,
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        let errors: Vec<_> = errors.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(errors, if blocked { vec![locked] } else { vec![] });
     }
 
     #[test]
