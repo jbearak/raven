@@ -437,10 +437,18 @@ package reseed as a `package_input_only` item that is never read or indexed.
 Document analysis has one authority per lifecycle state. Open buffers live in
 `OpenDocumentStore`; all closed records live in `WorkspaceIndex`. The closed
 authority has two residency tiers under one lock: metadata/scope artifacts
-(default capacity 5000) and full Rope/tree payloads (default capacity 1000).
+(default capacity 50,000) and full Rope/tree payloads (default capacity 1000).
 Full residency always implies artifact residency; full eviction leaves a
 Complete artifact record, while artifact eviction also removes any matching
 full payload. One shared pin set protects both tiers.
+
+Artifact eviction changes results, not only speed: the dependency graph is built
+from artifact records, so an evicted file loses its `source()` links and files
+that rely on them get false undefined-variable warnings. That is why the artifact
+capacity matches `maxTransitiveDependentsVisited`. A record averages about 48 KB
+(measured on 14,565 CRAN source files: 838 MB of live heap with all of them
+resident, 378 MB with 5,000), and a scan holds them all at its peak either way.
+`raven check` and `raven graph` report the files that didn't fit.
 
 Each URI is explicitly Pending or Complete. On-demand workers atomically claim
 a never-reused Pending generation before disk I/O and only that generation may

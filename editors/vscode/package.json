@@ -1456,9 +1456,9 @@
         },
         "raven.crossFile.cache.workspaceIndexMaxEntries": {
           "type": "number",
-          "default": 5000,
+          "default": 50000,
           "minimum": 100,
-          "description": "Maximum closed files in the cross-file workspace index. Each entry includes parsed metadata and scope artifacts. Uses LRU eviction when full."
+          "description": "Maximum closed files in the cross-file workspace index. Files over the limit lose their source() links, which can cause false 'not defined' warnings. Each file uses about 50 KB of memory on average."
         },
         "raven.diagnostics.enabled": {
           "type": "boolean",

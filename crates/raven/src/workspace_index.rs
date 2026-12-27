@@ -320,7 +320,12 @@ fn push_with_pins<V>(
 }
 
 /// Default capacity for artifact-only closed-file records.
-pub const DEFAULT_ARTIFACT_CAPACITY: usize = 5000;
+///
+/// The dependency graph is built from these records, so a file that does not
+/// fit loses its `source()` links, and files that rely on them get false
+/// undefined-variable warnings. The default therefore matches the 50,000 files
+/// of `maxTransitiveDependentsVisited`. A record averages about 48 KB.
+pub const DEFAULT_ARTIFACT_CAPACITY: usize = 50_000;
 
 /// Process-wide Complete-record generation source.
 ///
@@ -1897,7 +1902,7 @@ mod tests {
         assert_eq!(config.max_file_size_bytes, 512 * 1024);
         let index = WorkspaceIndex::new(config);
         assert_eq!(index.cap(), 1000);
-        assert_eq!(index.artifact_cap(), 5000);
+        assert_eq!(index.artifact_cap(), DEFAULT_ARTIFACT_CAPACITY);
     }
 
     #[test]

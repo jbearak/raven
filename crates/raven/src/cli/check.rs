@@ -701,6 +701,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
         &mut operator_error,
         containment.as_mut(),
     );
+    let index_limit_note = format_index_limit_note(&state, &scan);
     // One note for the whole run: the index walk and the report walk meet the
     // same links. A skipped path is not an operator error.
     if let Some(note) = untrusted_refused_note(
@@ -753,7 +754,9 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
     //      naturally after the specific load error.
     //   1. the missing-export-metadata warning (some attached packages' symbols
     //      couldn't be loaded, so undefined-variable findings may be inaccurate);
-    //   2. the cross-file traversal-budget note (issue #473) — when a budget is
+    //   2. the index-limit note, when the workspace has more files than the
+    //      index holds;
+    //   3. the cross-file traversal-budget note (issue #473) — when a budget is
     //      hit the resolver silently stops following `source()` edges, so some
     //      "Undefined variable" warnings above may be false positives. The owned
     //      `state.cross_file_graph` accumulates these counters across every
@@ -780,6 +783,7 @@ async fn run_with_cwd(args: CheckArgs, cwd: &Path, trust: WorkspaceTrust) -> i32
             shipped_db_load,
         ));
     }
+    footer.extend(index_limit_note);
     if let Some(note) = format_traversal_budget_note(&state) {
         footer.push(note);
     }
@@ -2027,6 +2031,26 @@ fn footer_stream(format: OutputFormat) -> FooterStream {
     }
 }
 
+/// Build the note for a workspace with more files than the index holds, or
+/// `None` if all fit. The files that don't fit lose their `source()` links.
+fn format_index_limit_note(
+    state: &crate::state::WorldState,
+    scan: &crate::state::WorkspaceScanReport,
+) -> Option<String> {
+    let files = scan.discovered.len().saturating_sub(scan.unprocessed.len());
+    let limit = state.cross_file_config.cache_workspace_index_max_entries;
+    (files > limit).then(|| {
+        format!(
+            "the workspace has {files} files, more than the index holds \
+             (workspaceIndexMaxEntries = {limit}); source() links of the other {} are \
+             missing, so some \"Undefined variable\" warnings above may be false \
+             positives. Raise `crossFile.cache.workspaceIndexMaxEntries` in raven.toml to \
+             analyze more files.",
+            files - limit
+        )
+    })
+}
+
 /// Build the cross-file traversal-budget note for `raven check`, or `None` if
 /// no traversal was truncated (issue #473).
 ///
@@ -3198,6 +3222,24 @@ mod tests {
         for fmt in [OutputFormat::Json, OutputFormat::Sarif] {
             assert_eq!(super::footer_stream(fmt), super::FooterStream::Stderr);
         }
+    }
+
+    #[test]
+    fn index_limit_note_reports_files_that_did_not_fit() {
+        let mut state = crate::state::WorldState::new();
+        let scan = crate::state::WorkspaceScanReport {
+            discovered: (0..6).map(|i| format!("/ws/{i}.R").into()).collect(),
+            unprocessed: vec!["/ws/0.R".into()],
+            ..Default::default()
+        };
+        state.cross_file_config.cache_workspace_index_max_entries = 5;
+        assert!(super::format_index_limit_note(&state, &scan).is_none());
+
+        state.cross_file_config.cache_workspace_index_max_entries = 3;
+        let note = super::format_index_limit_note(&state, &scan).unwrap();
+        assert!(note.contains("has 5 files"), "{note}");
+        assert!(note.contains("workspaceIndexMaxEntries = 3"), "{note}");
+        assert!(note.contains("of the other 2 are"), "{note}");
     }
 
     #[test]
