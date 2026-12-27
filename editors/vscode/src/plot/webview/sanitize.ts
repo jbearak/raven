@@ -29,7 +29,54 @@ function get_dompurify(): DOMPurify {
     } else {
         throw new Error('sanitize_svg: could not resolve a DOMPurify instance');
     }
+    _dompurify.addHook('uponSanitizeAttribute', (element, attribute) => {
+        if (!stays_in_document(element, attribute.attrName, attribute.attrValue)) {
+            attribute.keepAttr = false;
+        }
+    });
     return _dompurify;
+}
+
+/** `data:` address of a PNG, up to the end of the signature every PNG starts with. */
+const EMBEDDED_PNG_START = 'data:image/png;base64,iVBORw0KGgo';
+
+/** A keyword or a color, or a reference to an element of the same document. */
+const PAINT_OR_LOCAL_REFERENCE_RE =
+    /^(?:[^(\\]*|(?:rgb|hsl)a?\([^()\\]*\)|url\(["']?#[^()\\]*\))$/i;
+
+/**
+ * Whether an attribute makes the browser load nothing. These are all the
+ * attributes DOMPurify allows that can hold an address; the names come in
+ * lower case.
+ *
+ *  - The address of an `<image>` has to be an embedded PNG, which is how
+ *    httpgd writes every raster image. The check looks for a character that
+ *    doesn't belong: matching the whole address, as in `/^[A-Za-z0-9+/]*$/`,
+ *    takes memory for each character, and a photo has tens of millions.
+ *  - Anything else may refer to an element of the plot, as in
+ *    `clip-path="url(#c0)"`. The other values are matched against what is
+ *    known to be harmless, because CSS has many ways to write an address
+ *    (`image-set()`, or `u\72l()` for `url()`).
+ */
+function stays_in_document(element: Element, name: string, value: string): boolean {
+    switch (name) {
+        case 'href':
+        case 'xlink:href':
+            if (element.nodeName.toLowerCase() !== 'image') return value.startsWith('#');
+            return value.startsWith(EMBEDDED_PNG_START)
+                && !/[^A-Za-z0-9+/=]/.test(value.slice(EMBEDDED_PNG_START.length));
+        case 'fill':
+        case 'stroke':
+        case 'filter':
+        case 'clip-path':
+        case 'mask':
+        case 'marker-start':
+        case 'marker-mid':
+        case 'marker-end':
+            return PAINT_OR_LOCAL_REFERENCE_RE.test(value);
+        default:
+            return true;
+    }
 }
 
 /**
@@ -51,16 +98,25 @@ function get_dompurify(): DOMPurify {
  *    SVG-filter element/attribute allowlists. Default profile would
  *    pass HTML elements through, which we don't want.
  *
- *  - `FORBID_TAGS`: deny five SVG-profile-permitted elements httpgd
- *    never emits but which carry real attack surface:
- *      - `<use>` / `<image>` / `<feImage>`: can reference external
- *        resources via href / xlink:href.
+ *  - `FORBID_TAGS`: deny SVG-profile-permitted elements that carry real
+ *    attack surface:
+ *      - `<use>` / `<feImage>`: can reference external resources via
+ *        href / xlink:href.
  *      - `<a>`: SVG-specific click semantics interfere with the right-
  *        click → Copy contextmenu handler on the plot host div.
  *      - `<style>`: CSS-exfiltration via `@import url(...)` — the
- *        sister channel to inline `style=` attrs.
+ *        sister channel to inline `style=` attrs. httpgd does send one:
+ *        it holds the defaults of the properties it leaves out of the
+ *        shapes. `App.svelte` sets the same defaults.
  *      - `<foreignObject>`: hosts arbitrary HTML inside SVG, far wider
  *        attack surface than SVG itself.
+ *
+ *  - `<image>` is allowed: httpgd draws raster images with it
+ *    (`rasterImage()`, `geom_raster()`, the color bar of a legend, maps).
+ *    `stays_in_document` removes its address unless it is an embedded
+ *    PNG, and an `<image>` without an address draws and loads nothing.
+ *    The panel CSP is the second line: `img-src` has `data:` and no web
+ *    address, not even httpgd's.
  *
  *  - `FORBID_ATTR: ['style']`: the load-bearing line. The panel CSP
  *    keeps `style-src 'unsafe-inline'` (required for Svelte scoped
@@ -150,27 +206,32 @@ function escape_attr_value(value: string): string {
  * quote can never terminate the match early.
  */
 function migrate_inline_styles_to_attributes(svgText: string): string {
-    const convert = (declarations: string): string => {
-        const attrs: string[] = [];
-        for (const decl of declarations.split(';')) {
-            const colon = decl.indexOf(':');
-            if (colon < 0) continue;
-            const prop = decl.slice(0, colon).trim().toLowerCase();
-            const value = decl.slice(colon + 1).trim();
-            if (!prop || !value) continue;
-            if (!SAFE_STYLE_PROPS.has(prop)) continue;
-            if (UNSAFE_VALUE_RE.test(value)) continue;
-            attrs.push(`${prop}="${escape_attr_value(value)}"`);
-        }
-        return attrs.length === 0 ? '' : ' ' + attrs.join(' ');
-    };
     // Two passes because a single character-class regex can't express
     // "this quote OR that quote, but not the other one inside" — splitting
     // by quote lets the inner-quote case (font-family: "Arial" inside
     // `style='...'`) match cleanly.
     return svgText
-        .replace(/\sstyle="([^"]*)"/gi, (_m, decls) => convert(decls))
-        .replace(/\sstyle='([^']*)'/gi, (_m, decls) => convert(decls));
+        .replace(/\sstyle="([^"]*)"/gi, (_m, decls) => style_declarations_to_attributes(decls))
+        .replace(/\sstyle='([^']*)'/gi, (_m, decls) => style_declarations_to_attributes(decls));
+}
+
+/**
+ * The attributes, each with a leading space, that replace one `style=` value.
+ * `prepare-svg.ts` uses it too, so that both of its paths agree.
+ */
+export function style_declarations_to_attributes(declarations: string): string {
+    const attrs: string[] = [];
+    for (const decl of declarations.split(';')) {
+        const colon = decl.indexOf(':');
+        if (colon < 0) continue;
+        const prop = decl.slice(0, colon).trim().toLowerCase();
+        const value = decl.slice(colon + 1).trim();
+        if (!prop || !value) continue;
+        if (!SAFE_STYLE_PROPS.has(prop)) continue;
+        if (UNSAFE_VALUE_RE.test(value)) continue;
+        attrs.push(`${prop}="${escape_attr_value(value)}"`);
+    }
+    return attrs.length === 0 ? '' : ' ' + attrs.join(' ');
 }
 
 export function sanitize_svg(text: string): string {
@@ -183,7 +244,7 @@ export function sanitize_svg(text: string): string {
     const preprocessed = migrate_inline_styles_to_attributes(text);
     const out = get_dompurify().sanitize(preprocessed, {
         USE_PROFILES: { svg: true, svgFilters: true },
-        FORBID_TAGS: ['use', 'image', 'a', 'style', 'foreignObject', 'feImage'],
+        FORBID_TAGS: ['use', 'a', 'style', 'foreignObject', 'feImage'],
         FORBID_ATTR: ['style'],
     });
     // DOMPurify's `sanitize` can return a TrustedHTML object on
