@@ -2739,6 +2739,29 @@ fn budget_referenced_packages_wide_recovery_node() {
     );
 }
 
+/// `raven packages fetch` used to build the whole cross-file index to list
+/// package names: 4 seconds and 266 MB for 1,000 scripts, before its first
+/// request. Only a bare `p_load()` needs it, and one build settles them all.
+#[test]
+fn budget_fetch_package_names_builds_no_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("config.R", "library(pacman)\n");
+    for i in 0..50 {
+        let text = format!("source(\"config.R\")\nlibrary(pkg{i})\n");
+        write(&format!("script{i}.R"), &text);
+    }
+    let (names, index_builds) = raven::test_utils::fetch_package_names(dir.path());
+    assert_eq!((names.len(), index_builds), (51, 0));
+
+    for i in 0..5 {
+        let text = format!("source(\"config.R\")\np_load(bare{i})\n");
+        write(&format!("bare{i}.R"), &text);
+    }
+    let (names, index_builds) = raven::test_utils::fetch_package_names(dir.path());
+    assert_eq!((names.len(), index_builds), (56, 1));
+}
+
 /// Each ignored target on a long non-ASCII line used to rescan the line
 /// twice for each endpoint, both in the original tree and after recovery.
 #[test]
