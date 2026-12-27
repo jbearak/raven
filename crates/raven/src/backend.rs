@@ -14374,34 +14374,47 @@ async fn put_back_watched_file(state_arc: &Arc<RwLock<WorldState>>, uri: &Url) {
     }]);
 }
 
-/// The files in ignored or hidden folders that `scripts` source and that aren't
-/// indexed.
+/// Queue the files in ignored or hidden folders that `scripts` source and that
+/// aren't indexed.
 ///
 /// The workspace scan reads such a file because a script sources it, but a
 /// closed script can also start to source it later, as after `git pull`, and
-/// then no event reports the file. So a batch queues the ones that its commit
-/// added. Only those: a file that can't be read stays unindexed, and its event
-/// can bring the script that sources it back into the next batch.
-async fn unindexed_skipped_sources(
+/// then no event reports the file. What a queued file sources follows with its
+/// own batch.
+async fn queue_skipped_sources<'a>(
     state_arc: &Arc<RwLock<WorldState>>,
-    scripts: &[WatchedResyncItem],
-) -> std::collections::BTreeSet<Url> {
-    let state = state_arc.read().await;
-    if !state.cross_file_config.on_demand_indexing_enabled {
-        return Default::default();
+    scripts: impl Iterator<Item = &'a WatchedResyncItem>,
+) {
+    let mut sources: std::collections::BTreeSet<Url> = {
+        let state = state_arc.read().await;
+        if !state.cross_file_config.on_demand_indexing_enabled {
+            return;
+        }
+        scripts
+            .flat_map(|script| state.cross_file_graph.iter_dependencies(&script.uri))
+            .map(|edge| &edge.to)
+            .filter(|uri| {
+                !state.workspace_index.contains_artifacts(uri)
+                    && !state.tried_skipped_sources.contains(uri)
+                    && !state.is_document_open_or_alias(uri)
+                    && (state.workspace_exclusions.is_gitignored_uri(uri)
+                        || state.is_bulk_discovery_pruned_uri(uri))
+            })
+            .cloned()
+            .collect()
+    };
+    sources.retain(|uri| uri.to_file_path().is_ok_and(|path| path.is_file()));
+    if sources.is_empty() {
+        return;
     }
-    scripts
-        .iter()
-        .flat_map(|script| state.cross_file_graph.iter_dependencies(&script.uri))
-        .map(|edge| &edge.to)
-        .filter(|uri| {
-            !state.workspace_index.contains_artifacts(uri)
-                && !state.is_document_open_or_alias(uri)
-                && (state.workspace_exclusions.is_gitignored_uri(uri)
-                    || state.is_bulk_discovery_pruned_uri(uri))
-        })
-        .cloned()
-        .collect()
+    let mut state = state_arc.write().await;
+    state.tried_skipped_sources.extend(sources.iter().cloned());
+    state
+        .watched_lane
+        .put_back(sources.into_iter().map(|uri| FileEvent {
+            uri,
+            typ: FileChangeType::CHANGED,
+        }));
 }
 
 /// Commit one item from an invocation-owned traversal-budget fallback.
@@ -16321,7 +16334,6 @@ async fn run_watched_resync_batch_owned(
     // until the next package event, as after any change to it.
     let accept_overtaken_disk =
         attempts_remaining == 0 && state_arc.read().await.watched_lane.is_taken();
-    let known_skipped_sources = unindexed_skipped_sources(&state_arc, &uris_to_update).await;
     let full_retry_batch = WatchedResyncBatch {
         updates: uris_to_update.clone(),
         affected: affected_for_async.clone(),
@@ -17189,16 +17201,7 @@ async fn run_watched_resync_batch_owned(
         }
     }
 
-    for uri in unindexed_skipped_sources(&state_arc, &uris_to_update).await {
-        if !known_skipped_sources.contains(&uri)
-            && let Ok(path) = uri.to_file_path()
-            && tokio::fs::metadata(&path)
-                .await
-                .is_ok_and(|data| data.is_file())
-        {
-            put_back_watched_file(&state_arc, &uri).await;
-        }
-    }
+    queue_skipped_sources(&state_arc, uris_to_update.iter().chain(&deleted_uris)).await;
 
     if let Some(routing) = deferred_routing {
         let shutdown = routing_tasks.shutdown_token();
@@ -53828,8 +53831,15 @@ mod project_config_initialize_tests {
         /// skips, and no event reports that file.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_skipped_file_is_read_once_a_closed_script_sources_it() {
-            // The second time, each file commits on its own.
-            for budget in [50_000, 1] {
+            // With a budget of 1, each file commits on its own. A changed
+            // `.gitignore` scans the workspace again first, and a script can be
+            // back by the time its deletion is handled.
+            for (budget, extra, typ) in [
+                (50_000, None, FileChangeType::CHANGED),
+                (1, None, FileChangeType::CHANGED),
+                (50_000, Some(".gitignore"), FileChangeType::CHANGED),
+                (50_000, None, FileChangeType::DELETED),
+            ] {
                 let (svc, tmp) = project(&[]).await;
                 let (backend, root) = (svc.inner(), tmp.path());
                 backend
@@ -53851,7 +53861,11 @@ mod project_config_initialize_tests {
                     "main.R",
                     "source(\"ignored/a.R\")\nsource(\"ignored/missing.R\")\n",
                 );
-                changed(backend, root, &["main.R"]).await;
+                if let Some(name) = extra {
+                    write(root, name, "ignored/\n# changed\n");
+                }
+                let names: Vec<&str> = extra.into_iter().chain(["main.R"]).collect();
+                notify(backend, root, &names, typ).await;
                 settle(backend).await;
                 for (name, expected) in [
                     ("ignored/a.R", true),
@@ -53860,7 +53874,7 @@ mod project_config_initialize_tests {
                     ("ignored/missing.R", false),
                 ] {
                     let known = indexed(backend, root, name).await.is_some();
-                    assert_eq!(known, expected, "{budget} {name}");
+                    assert_eq!(known, expected, "{budget} {extra:?} {typ:?} {name}");
                 }
             }
         }

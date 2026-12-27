@@ -1550,6 +1550,12 @@ pub struct WorldState {
     /// it counts as sourced, which decides whether a file in a hidden or ignored
     /// folder is indexed.
     pub(crate) linked_when_removed: HashMap<Url, Vec<Url>>,
+    /// Files in ignored or hidden folders that a watched batch queued because a
+    /// script sources them (`queue_skipped_sources` in `backend.rs`), until they
+    /// are indexed. One that can't be read never is, and must not be queued
+    /// again: its event can bring the script that sources it into the next
+    /// batch. New exclusion rules empty the set.
+    pub(crate) tried_skipped_sources: HashSet<Url>,
     /// The paths that `raven/pathsChanged` named while the startup scan ran.
     /// `None` when it isn't running. The scan may have read files in a folder
     /// that is gone by now, and only its commit makes them known.
@@ -8006,6 +8012,7 @@ impl WorldState {
             tar_source_watch_parent_check_count: 0,
             workspace_scan_complete: false,
             linked_when_removed: HashMap::new(),
+            tried_skipped_sources: HashSet::new(),
             paths_changed_during_startup_scan: None,
             package_state: crate::package_state::PackageState::new(),
             package_state_record_generation: 0,
@@ -11290,6 +11297,7 @@ impl WorldState {
             match mutation {
                 PreparedClosedMutation::Upsert(prepared) => {
                     let prepared = *prepared;
+                    self.tried_skipped_sources.remove(&prepared.uri);
                     // An ignored file was let in because it had links. If they are
                     // gone, the cleanup below has to see it.
                     graph_changed |= self.linked_when_removed.remove(&prepared.uri).is_some();
