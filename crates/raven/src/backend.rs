@@ -19815,9 +19815,23 @@ impl LanguageServer for Backend {
         let routing_tasks = self.routing_tasks.clone();
         if index_workspace {
             let scan_routing_tasks = routing_tasks.clone();
+            let scan_backend = self.clone();
+            self.state.write().await.paths_deleted_during_startup_scan = Some(Vec::new());
             routing_tasks.spawn_root(async move {
                 let _scan_task = scan_task;
-                match run_workspace_scan_transaction(&state_clone).await {
+                let outcome = run_workspace_scan_transaction(&state_clone).await;
+                let held = state_clone
+                    .write()
+                    .await
+                    .paths_deleted_during_startup_scan
+                    .take();
+                if let Some(uris) = held.filter(|uris| !uris.is_empty()) {
+                    scan_routing_tasks.spawn_child(async move {
+                        let params = PathsDeletedParams { uris };
+                        scan_backend.handle_paths_deleted(params).await;
+                    });
+                }
+                match outcome {
                     WorkspaceScanRunOutcome::Committed(applied_scan) => {
                         let root_for_pkg_inputs = applied_scan.workspace_root;
                         let workspace_exclusions = applied_scan.exclusions;
@@ -25828,7 +25842,13 @@ impl Backend {
     /// (build output, Git's lock files), end here: they must not reach the
     /// watched-file batches, which would invalidate a running workspace scan.
     /// A deleted R file also ends here, because its own watcher reports it.
+    ///
+    /// During the startup scan the index doesn't know the files yet, so the
+    /// paths are looked up again after it.
     async fn handle_paths_deleted(&self, params: PathsDeletedParams) {
+        if let Some(held) = &mut self.state.write().await.paths_deleted_during_startup_scan {
+            held.extend(params.uris.iter().cloned());
+        }
         let deleted: std::collections::HashSet<std::path::PathBuf> = params
             .uris
             .iter()
