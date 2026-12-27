@@ -26141,6 +26141,17 @@ impl Backend {
             changes.iter().map(|change| &change.uri).collect();
         let (candidates, workspace_root) = {
             let state = self.state.read().await;
+            // A disk refresh brings back the links that a file had when it was
+            // removed, without reading the scripts: hundreds can source one
+            // file. An open file isn't refreshed.
+            let gets_link_back = |script: &Url, new: &Url| {
+                !state.is_document_open_or_alias(new)
+                    && state.linked_when_removed.get(new).is_some_and(|linked| {
+                        linked
+                            .binary_search_by(|known| known.as_str().cmp(script.as_str()))
+                            .is_ok()
+                    })
+            };
             let candidates = state.workspace_index.metadata_where(|script, metadata| {
                 let paths = (metadata.sources.iter().map(|source| &source.path))
                     .chain(metadata.sourced_by.iter().map(|directive| &directive.path));
@@ -26152,7 +26163,8 @@ impl Backend {
                         .any(|new| {
                             let graph = &state.cross_file_graph;
                             !(graph.iter_dependencies(script).any(|edge| edge.to == **new)
-                                || graph.iter_dependents(script).any(|edge| edge.from == **new))
+                                || graph.iter_dependents(script).any(|edge| edge.from == **new)
+                                || gets_link_back(script, new))
                         })
             });
             (candidates, state.workspace_folders.first().cloned())
