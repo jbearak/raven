@@ -35,12 +35,14 @@ export function build_terminal_env(inputs: BuildEnvInputs): RavenPlotEnv {
     };
 }
 
+/** Writes the profile, unless it already has this content, and returns its path. */
 export async function write_profile_file(
     global_storage_dir: string,
     content: string,
 ): Promise<string> {
     await fs.mkdir(global_storage_dir, { recursive: true });
     const profile_path = path.join(global_storage_dir, RAVEN_PROFILE_FILENAME);
+    if (await fs.readFile(profile_path, 'utf8').catch(() => null) === content) return profile_path;
     const tmp_path = `${profile_path}.tmp.${process.pid}`;
     await fs.writeFile(tmp_path, content, { encoding: 'utf8' });
     try {
@@ -56,8 +58,10 @@ export async function write_profile_file(
  * Returns the static R source code Raven writes to its bootstrap profile.
  *
  * Content depends only on the extension version, so concurrent regeneration is
- * idempotent. Per-session state (port/token/session id) is read at runtime
- * from environment variables, not embedded here.
+ * idempotent within a version. Callers write it at every launch, because a
+ * window on another version may have written its own. Per-session state
+ * (port/token/session id) is read at runtime from environment variables, not
+ * embedded here.
  */
 export function generate_profile_source(): string {
     return `# Raven bootstrap profile. Do not edit; regenerated each terminal launch.
@@ -197,7 +201,21 @@ local({
         }
         x <- as.character(x)
         if (length(x) == 0L) return(paste0(q, q))
-        vapply(x, one, character(1L), USE.NAMES = FALSE)
+        # Whole vectors at once where that is enough, since a factor can have
+        # 100,000 levels: first texts with nothing to escape (no quote, no
+        # backslash; "[", "]" and "^" are left out only because they sit
+        # around it), then the rest of printable ASCII. useBytes: the classes
+        # are those bytes, whatever the encoding.
+        if (!anyNA(x) && !any(grepl("[^ !#-Z_-~]", x, perl = TRUE, useBytes = TRUE))) {
+            return(paste0(q, x, q))
+        }
+        ascii <- !is.na(x) & !grepl("[^ -~]", x, perl = TRUE, useBytes = TRUE)
+        out <- character(length(x))
+        esc <- gsub(bs, paste0(bs, bs), x[ascii], fixed = TRUE)
+        esc <- gsub(q, paste0(bs, q), esc, fixed = TRUE)
+        out[ascii] <- paste0(q, esc, q)
+        out[!ascii] <- vapply(x[!ascii], one, character(1L), USE.NAMES = FALSE)
+        out
     }
 
     .raven_truncate_utf8 <- function(s, max_bytes = 1024L) {
@@ -324,8 +342,8 @@ local({
     # - factor: keep as-is (arrow handles dictionary)
     # - haven_labelled: strip class, keep underlying numeric/character
     # - integer/double/logical/character/Date/POSIXct: keep
-    # - list / S4 / complex / raw / unrecognized: format() per element,
-    #   1 KiB-truncated
+    # - list / S4 / complex / raw / unrecognized: a text per element
+    #   (.raven_list_cell), 1 KiB-truncated
     .raven_encode_col <- function(col) {
         cls <- class(col)
         if (is.factor(col)) return(col)
@@ -352,12 +370,68 @@ local({
             is.character(col) || inherits(col, "Date") || inherits(col, "POSIXct")) {
             return(col)
         }
-        # Fallback: stringify with bounded length.
-        out <- vapply(col, function(v) {
-            if (is.null(v) || (length(v) == 1L && is.na(v))) return(NA_character_)
-            tryCatch(.raven_truncate_utf8(format(v))[1L], error = function(e) NA_character_)
-        }, character(1L))
+        out <- vapply(col, .raven_list_cell, character(1L))
+        # A data frame packed into one column: these are its columns, not its
+        # rows, so they say nothing about a row.
+        if (is.data.frame(col) && nrow(col) != 1L) out[] <- NA_character_
         out
+    }
+
+    # What one element of a list column shows. A single value, and anything
+    # that format() makes one text of (a formula, an sf geometry), shows that
+    # text. The rest shows its type and size as in a tibble, <int [3]> or
+    # <tibble [5 x 2]>. NULL is missing.
+    #
+    # format() is skipped where it is known to give a text per element:
+    # it takes milliseconds for a tibble, and nest() makes one per group.
+    .raven_list_cell <- function(v) {
+        if (is.null(v)) return(NA_character_)
+        one_each <- length(v) != 1L && (is.atomic(v) || is.list(v)) &&
+            (!is.object(v) ||
+             inherits(v, c("factor", "Date", "POSIXt", "difftime", "haven_labelled", "integer64")) ||
+             !.raven_has_format_method(v))
+        if (!one_each && !is.data.frame(v)) {
+            s <- tryCatch({
+                if (length(v) == 1L && isTRUE(is.na(v)[1L])) return(NA_character_)
+                format(v)
+            }, error = function(e) NULL)
+            if (is.character(s) && length(s) == 1L) return(.raven_truncate_utf8(s)[1L])
+        }
+        if (!is.object(v)) return(.raven_shape_tag(v))
+        tryCatch(.raven_truncate_utf8(.raven_shape_tag(v)), error = function(e) NA_character_)
+    }
+
+    .raven_has_format_method <- function(v) {
+        any(vapply(class(v), function(k) {
+            !is.null(utils::getS3method("format", k, optional = TRUE))
+        }, logical(1L)))
+    }
+
+    # An object's type and size as a tibble shows them in a list column. One
+    # that isn't a vector or a table (a model, a function) has no size.
+    .raven_shape_tag <- function(v) {
+        if (is.function(v)) return("<fn>")
+        type <- if (is.atomic(v) && !is.object(v)) {
+            switch(typeof(v), integer = "int", double = "dbl", character = "chr", logical = "lgl",
+                   complex = "cpl", typeof(v))
+        } else if (is.atomic(v) || inherits(v, "POSIXt")) {
+            tag <- .raven_type_tag(v)
+            substr(tag, 2L, nchar(tag) - 1L)
+        } else {
+            cls <- if (is.object(v)) c(setdiff(class(v), "AsIs"), typeof(v)) else typeof(v)
+            if (is.data.frame(v)) {
+                switch(cls[[1L]], tbl_df = "tibble", data.table = "dt", data.frame = "df", cls[[1L]])
+            } else if (is.list(v) && (cls[[1L]] == "list" || inherits(v, "list"))) {
+                if (is.null(names(v))) "list" else "named list"
+            } else {
+                return(paste0("<", cls[[1L]], ">"))
+            }
+        }
+        size <- if (is.null(dim(v))) length(v) else dim(v)
+        if (any(size >= 1000L)) {
+            size <- format(size, big.mark = ",", decimal.mark = ".", trim = TRUE, scientific = FALSE)
+        }
+        paste0("<", type, " [", paste(size, collapse = " \\u00d7 "), "]>")
     }
 
     .raven_value_labels_json <- function(col) {
@@ -365,9 +439,7 @@ local({
             lv <- levels(col)
             if (length(lv) == 0L) return("")
             # 1-based codes mapped to level strings (matches as.integer(factor))
-            entries <- vapply(seq_along(lv), function(i) {
-                paste0("\\"", as.character(i), "\\":", .raven_json_str(lv[[i]]))
-            }, character(1L))
+            entries <- paste0("\\"", seq_along(lv), "\\":", .raven_json_str(lv))
             return(paste0("{", paste(entries, collapse = ","), "}"))
         }
         # exact = TRUE so a "label" / "labelsomething" attribute can't
@@ -538,10 +610,9 @@ local({
         meta[["raven.chunk_rows"]] <- as.character(chunk_rows)
         meta[["raven.session_tz"]] <- .raven_session_tz()
         field_json <- function(fld) {
-            kv <- vapply(names(fld), function(k) {
-                paste0(.raven_json_str(k), ":", .raven_json_str(as.character(fld[[k]])))
-            }, character(1L))
-            paste0("{", paste(kv, collapse = ","), "}")
+            if (length(fld) == 0L) return("{}")
+            values <- vapply(fld, as.character, character(1L))
+            paste0("{", paste0(.raven_json_str(names(fld)), ":", .raven_json_str(values), collapse = ","), "}")
         }
         nms <- names(df)
         if (anyDuplicated(nms) > 0L || any(!nzchar(nms))) {
@@ -551,9 +622,8 @@ local({
         } else {
             keep <- which(lengths(per_field) > 0L)
             if (length(keep) > 0L) {
-                entries <- vapply(keep, function(i) {
-                    paste0(.raven_json_str(nms[[i]]), ":", field_json(per_field[[i]]))
-                }, character(1L))
+                entries <- paste0(.raven_json_str(nms[keep]), ":",
+                                  vapply(per_field[keep], field_json, character(1L)))
                 meta[["raven.fields"]] <- paste0("{", paste(entries, collapse = ","), "}")
             }
         }
@@ -716,10 +786,18 @@ local({
             if (identical(names(df)[[i]], rowname_col)) md[["raven.rowname"]] <- "true"
             extra_md[[i]] <- md
         }
-        # Pre-encode every column.
-        for (i in seq_along(df)) df[[i]] <- .raven_encode_col(df[[i]])
-
+        # Pre-encode every column, in a plain list: assigning into a grouped
+        # tibble regroups all its rows, once per column.
         nr <- nrow(df)
+        cols <- lapply(as.list(df), .raven_encode_col)
+        # Only a data frame packed into one column gives another length. The
+        # frame's own assignment recycles it or stops.
+        for (i in which(vapply(cols, NROW, integer(1L)) != nr)) {
+            df[[i]] <- cols[[i]]
+            cols[[i]] <- df[[i]]
+        }
+        df <- .raven_bare_df(cols, nr)
+
         .raven_view_seq <<- .raven_view_seq + 1L
         path <- file.path(.raven_dv_dir,
                            paste0(.raven_session_id, "-",
@@ -783,11 +861,13 @@ local({
         message(paste0("Raven: ", msg))
     }
 
-    .raven_post <- function(path, body_str) {
+    # With wait = TRUE, waits for the answer (at most the 2 s timeout) and
+    # returns whether the extension took the request.
+    .raven_post <- function(path, body_str, wait = FALSE) {
         port <- as.integer(Sys.getenv("RAVEN_SESSION_PORT"))
         token <- Sys.getenv("RAVEN_SESSION_TOKEN")
         if (is.na(port) || port <= 0L || !nzchar(token)) {
-            return(invisible(NULL))
+            return(invisible(FALSE))
         }
         tryCatch({
             con <- socketConnection(host = "127.0.0.1", port = port,
@@ -807,9 +887,10 @@ local({
             writeBin(charToRaw(hdr), con)
             writeBin(body_bytes, con)
             flush(con)
-            invisible(NULL)
+            invisible(!wait || isTRUE(grepl(" 200 ", readLines(con, n = 1L, warn = FALSE), fixed = TRUE)))
         }, error = function(e) {
             .raven_log(paste0("session POST failed: ", conditionMessage(e)))
+            invisible(FALSE)
         })
     }
 
@@ -849,17 +930,60 @@ local({
         vapply(x, one, character(1L), USE.NAMES = FALSE)
     }
 
+    # The current device when it is unigd's (the device httpgd draws on), else
+    # NULL. Before httpgd 3.0, hgd_details() and hgd_url() read any device as
+    # if it were unigd's, so calling them while pdf(), png() or another device
+    # is current crashes R and the user loses the workspace. Every httpgd or
+    # unigd call here that takes a device must pass the one this returns.
+    .raven_unigd_device <- function() {
+        dev <- grDevices::dev.cur()
+        if (identical(names(dev), "unigd")) dev else NULL
+    }
+
+    # The host, port and token of the current device's httpgd server, or NULL
+    # when it has none (another kind of device, or a plain unigd::ugd()).
+    .raven_httpgd_details <- function() {
+        dev <- .raven_unigd_device()
+        if (is.null(dev)) return(NULL)
+        tryCatch(httpgd::hgd_details(dev)[c("host", "port", "token")], error = function(e) NULL)
+    }
+
+    # Tells the extension which httpgd server has this session's plots.
+    .raven_post_session_ready <- function(session_id, details, wait = FALSE) {
+        .raven_post("/session-ready", paste0(
+            "{",
+            "\\"sessionId\\":", .raven_json_str(session_id), ",",
+            "\\"httpgdHost\\":", .raven_json_str(as.character(details$host)), ",",
+            "\\"httpgdPort\\":", as.integer(details$port), ",",
+            "\\"httpgdToken\\":", .raven_json_str(as.character(details$token)),
+            "}"
+        ), wait)
+    }
+
     # 2. Start httpgd device, post session-ready, and register the
     #    plot-available callback. Factored out so it can be called both at
     #    startup and by the retry callback after install.packages("httpgd").
     .raven_init_httpgd <- function() {
+        # Every unigd release so far has ugd_id(). Without it there is no safe
+        # way to see new plots, so leave plots on R's default device.
+        if (is.null(tryCatch(unigd::ugd_id, error = function(e) NULL))) {
+            .raven_log("R plots won't show in VS Code: the installed unigd package has no ugd_id()")
+            return(invisible(NULL))
+        }
+
+        # The viewer's page has another origin than httpgd, so it can load
+        # plots only when httpgd sends CORS headers. httpgd 3 does so only on
+        # request; httpgd 2 always does. Every request needs the token either
+        # way. The option is for a device the user opens later with hgd().
+        if (is.null(getOption("httpgd.cors"))) options(httpgd.cors = TRUE)
         tryCatch({
-            httpgd::hgd(host = "127.0.0.1", port = 0, token = TRUE, silent = TRUE)
+            httpgd::hgd(host = "127.0.0.1", port = 0, cors = TRUE, token = TRUE, silent = TRUE)
         }, error = function(e) {
             .raven_log(paste0("could not start httpgd: ", conditionMessage(e)))
         })
 
-        .raven_details <- tryCatch(httpgd::hgd_details(), error = function(e) NULL)
+        # If hgd() failed, a device opened by the user's profile can be current.
+        .raven_details <- .raven_httpgd_details()
         if (is.null(.raven_details)) {
             .raven_log("httpgd_details() unavailable; aborting plot bridge")
             return(invisible(NULL))
@@ -869,45 +993,53 @@ local({
         if (!nzchar(.raven_session_id)) return(invisible(NULL))
 
         # 3. POST session-ready.
-        .raven_post("/session-ready", paste0(
-            "{",
-            "\\"sessionId\\":", .raven_json_str(.raven_session_id), ",",
-            "\\"httpgdHost\\":", .raven_json_str(as.character(.raven_details$host)), ",",
-            "\\"httpgdPort\\":", as.integer(.raven_details$port), ",",
-            "\\"httpgdToken\\":", .raven_json_str(as.character(.raven_details$token)),
-            "}"
-        ))
+        .raven_post_session_ready(.raven_session_id, .raven_details)
 
-        # 4. addTaskCallback to push plot-available on state changes.
-        #    The hgd state function was removed in httpgd 2.0; query the /state
-        #    HTTP endpoint via httpgd::hgd_url(endpoint = "state") instead.
+        # 4. addTaskCallback to push plot-available on state changes. It runs
+        #    after every top-level command, so it must be cheap and must never
+        #    crash R:
+        #    - It reads the counters in process. A GET of httpgd's /state goes
+        #      through http_proxy even for 127.0.0.1: an unreachable proxy held
+        #      each command for 60 s, and a reachable one saw httpgd's token.
+        #    - It calls ugd_id(state = TRUE), not ugd_state(). The counters are
+        #      the same, but before unigd 1.0 ugd_state() also returns a string
+        #      the garbage collector may already have freed.
+        #    - It looks up unigd:: on every call. A saved function would point
+        #      at unmapped native code once the user unloads the package.
+        #    A device opened later, as in dev.off() and then hgd(), has its own
+        #    server, and counts from 0 again. The extension hears of it with
+        #    the device's first plot. It must have handled that before the
+        #    plot-available, or it would ask the old server for the plot.
+        .raven_seen <- .raven_details
         .raven_state <- list(hsize = -1L, upid = -1L)
         addTaskCallback(function(...) {
             tryCatch({
-                state_url <- httpgd::hgd_url(endpoint = "state")
-                body <- tryCatch({
-                    con <- url(state_url, open = "r")
-                    on.exit(close(con), add = TRUE)
-                    paste(readLines(con, warn = FALSE), collapse = "")
-                }, error = function(e) "")
-                hsize_match <- regmatches(body, regexpr('"hsize"\\\\s*:\\\\s*-?\\\\d+', body))
-                upid_match  <- regmatches(body, regexpr('"upid"\\\\s*:\\\\s*-?\\\\d+',  body))
-                if (length(hsize_match) == 1L && length(upid_match) == 1L) {
-                    hsize <- as.integer(sub('.*:\\\\s*', '', hsize_match))
-                    upid  <- as.integer(sub('.*:\\\\s*', '', upid_match))
-                    if (!is.na(hsize) && !is.na(upid) &&
-                        (hsize != .raven_state$hsize || upid != .raven_state$upid)) {
-                        .raven_state$hsize <<- hsize
-                        .raven_state$upid  <<- upid
-                        if (hsize > 0L) {
-                            .raven_post("/plot-available", paste0(
-                                "{",
-                                "\\"sessionId\\":", .raven_json_str(.raven_session_id), ",",
-                                "\\"hsize\\":", hsize, ",",
-                                "\\"upid\\":", upid,
-                                "}"
-                            ))
-                        }
+                dev <- .raven_unigd_device()
+                details <- .raven_httpgd_details()
+                state <- if (!is.null(details)) unigd::ugd_id(which = dev, state = TRUE)$state
+                if (!is.null(details) && !identical(details, .raven_seen)) {
+                    .raven_seen <<- details
+                    .raven_state <<- list(hsize = -1L, upid = -1L)
+                }
+                hsize <- as.integer(state$hsize)
+                upid  <- as.integer(state$upid)
+                if (length(hsize) == 1L && length(upid) == 1L &&
+                    !is.na(hsize) && !is.na(upid) &&
+                    (hsize != .raven_state$hsize || upid != .raven_state$upid)) {
+                    .raven_state$hsize <<- hsize
+                    .raven_state$upid  <<- upid
+                    if (hsize > 0L && !identical(details, .raven_details) &&
+                        .raven_post_session_ready(.raven_session_id, details, wait = TRUE)) {
+                        .raven_details <<- details
+                    }
+                    if (hsize > 0L && identical(details, .raven_details)) {
+                        .raven_post("/plot-available", paste0(
+                            "{",
+                            "\\"sessionId\\":", .raven_json_str(.raven_session_id), ",",
+                            "\\"hsize\\":", hsize, ",",
+                            "\\"upid\\":", upid,
+                            "}"
+                        ))
                     }
                 }
             }, error = function(e) {
