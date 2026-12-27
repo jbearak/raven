@@ -14556,7 +14556,9 @@ struct KnownScripts {
     scanned: Vec<std::path::PathBuf>,
     trust: WorkspaceTrust,
     exclusions: crate::config_file::CompiledWorkspaceExclusions,
-    indexed: Vec<(Url, crate::cross_file::file_cache::FileSnapshot)>,
+    /// With what they were on disk, or `None` for one to read again if it is
+    /// there: it is being read now, or its links have to be restored.
+    indexed: Vec<(Url, Option<crate::cross_file::file_cache::FileSnapshot>)>,
     /// Files that another file sources, or did when they were removed, wherever
     /// they are.
     sourced: Vec<Url>,
@@ -14625,7 +14627,7 @@ fn scripts_behind_changed_paths(
             Ok(data) => {
                 present.insert(uri.as_str().to_ascii_lowercase(), path);
                 let current = crate::cross_file::file_cache::FileSnapshot::from_metadata(data);
-                if snapshot.matches_disk(&current) {
+                if snapshot.is_some_and(|snapshot| snapshot.matches_disk(&current)) {
                     continue;
                 }
                 FileChangeType::CHANGED
@@ -26221,23 +26223,39 @@ impl Backend {
                 .collect();
             // Those that the workspace scan would enter if they are folders.
             // The check judges only the folders above a file, so ask about one
-            // inside. A folder under another one is walked with it.
-            let scanned = paths
+            // inside.
+            let entered: std::collections::HashSet<_> = paths
                 .iter()
                 .filter(|path| roots.iter().any(|root| path.starts_with(root)))
-                .filter(|path| !path.ancestors().skip(1).any(|above| paths.contains(above)))
                 .filter(|path| {
                     Url::from_file_path(path.join("file.R"))
                         .is_ok_and(|uri| !state.is_bulk_discovery_pruned_uri(&uri))
                 })
                 .cloned()
                 .collect();
+            // A folder under another one is walked with it.
+            let scanned = entered
+                .iter()
+                .filter(|path| {
+                    !path
+                        .ancestors()
+                        .skip(1)
+                        .any(|above| entered.contains(above))
+                })
+                .cloned()
+                .collect();
+            let mut indexed = state.workspace_index.artifact_snapshots();
+            for (uri, snapshot) in &mut indexed {
+                if state.linked_when_removed.contains_key(uri) {
+                    *snapshot = None;
+                }
+            }
             KnownScripts {
                 roots,
                 scanned,
                 trust: state.workspace_trust,
                 exclusions: state.workspace_exclusions.clone(),
-                indexed: state.workspace_index.artifact_snapshots(),
+                indexed,
                 sourced: state
                     .cross_file_graph
                     .depended_on_uris()
@@ -53932,6 +53950,80 @@ mod project_config_initialize_tests {
                     |name| has_dependency_edge(&state, &uri(root, "main.R"), &uri(root, name));
                 assert!(linked("step.R") && !linked("step2.R"), "{order:?}");
             }
+        }
+
+        /// A script that is opened right after a folder came back can read a file
+        /// in it on demand, before the folder is reported.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_restored_file_that_was_read_on_demand_gets_its_links() {
+            for by_folder in [true, false] {
+                let (svc, tmp) = project(&[]).await;
+                let (backend, root) = (svc.inner(), tmp.path());
+                let step = uri(root, "util/step.R");
+                fs::create_dir(root.join("util")).unwrap();
+                write(root, "util/step.R", "x <- 1\n");
+                write(root, "main.R", "source(\"util/step.R\")\n");
+                changed(backend, root, &["main.R", "util/step.R"]).await;
+                settle(backend).await;
+                fs::rename(root.join("util"), root.join("away")).unwrap();
+                report(backend, root, &["util"]).await;
+                assert_eq!(indexed(backend, root, "util/step.R").await, None);
+
+                fs::rename(root.join("away"), root.join("util")).unwrap();
+                assert!(backend.index_file_on_demand(&step).await.is_some());
+                if by_folder {
+                    report(backend, root, &["util"]).await;
+                } else {
+                    notify(backend, root, &["util/step.R"], FileChangeType::CREATED).await;
+                    settle(backend).await;
+                }
+                let state = backend.state.read().await;
+                assert!(
+                    has_dependency_edge(&state, &uri(root, "main.R"), &step),
+                    "{by_folder}"
+                );
+            }
+        }
+
+        /// A folder can go while a file in it is being read, and what was read
+        /// must not be stored then.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_file_being_read_goes_with_its_folder() {
+            use crate::workspace_index::{ClaimEnrichment, ClosedProvenance};
+
+            let (svc, tmp) = project(&[]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            let claim = backend
+                .state
+                .read()
+                .await
+                .workspace_index
+                .claim_enrichment(uri(root, "gone/a.R"), ClosedProvenance::Dynamic);
+            let ClaimEnrichment::Claimed(claim) = claim else {
+                panic!("nothing else reads it");
+            };
+            report(backend, root, &["gone"]).await;
+            let state = backend.state.read().await;
+            assert!(!state.workspace_index.enrichment_claim_is_current(&claim));
+        }
+
+        /// A hidden folder is skipped, but not a workspace folder in it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_workspace_folder_in_a_hidden_folder_is_scanned() {
+            let (svc, tmp) = project(&[]).await;
+            let (backend, root) = (svc.inner(), tmp.path());
+            fs::create_dir_all(root.join(".hidden/project")).unwrap();
+            write(root, ".hidden/project/a.R", "x <- 1\n");
+            write(root, ".hidden/b.R", "x <- 1\n");
+            let folder = uri(root, ".hidden/project");
+            backend.state.write().await.workspace_folders.push(folder);
+            report(backend, root, &[".hidden", ".hidden/project"]).await;
+            assert!(
+                indexed(backend, root, ".hidden/project/a.R")
+                    .await
+                    .is_some()
+            );
+            assert_eq!(indexed(backend, root, ".hidden/b.R").await, None);
         }
 
         /// The workspace scan skips hidden and ignored folders, but a script in

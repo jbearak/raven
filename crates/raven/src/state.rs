@@ -1545,7 +1545,7 @@ pub struct WorldState {
     /// it, those whose own text makes the link: files that source it, and files
     /// that name it in a backward directive. Removing a file removes its edges,
     /// and nothing derives those files again when it comes back, as after
-    /// switching branches and back. So its next commit derives their edges too
+    /// switching branches and back. So its next disk refresh derives their edges too
     /// (`additional_graph`), from the text they have by then. Until that commit
     /// it counts as sourced, which decides whether a file in a hidden or ignored
     /// folder is indexed.
@@ -11299,9 +11299,6 @@ impl WorldState {
                 PreparedClosedMutation::Upsert(prepared) => {
                     let prepared = *prepared;
                     self.tried_skipped_sources.remove(&prepared.uri);
-                    // An ignored file was let in because it had links. If they are
-                    // gone, the cleanup below has to see it.
-                    graph_changed |= self.linked_when_removed.remove(&prepared.uri).is_some();
                     let old_interface = self
                         .workspace_index
                         .get_artifacts(&prepared.uri)
@@ -11317,6 +11314,13 @@ impl WorldState {
                     );
                     let observed =
                         matches!(&prepared.basis.subject, AnalysisSubjectBasis::Observed(_));
+                    // Only a disk refresh brings the links back; an open script
+                    // can read the file on demand before that. An ignored file was
+                    // let in because it had links. If they are gone, the cleanup
+                    // below has to see it.
+                    if observed {
+                        graph_changed |= self.linked_when_removed.remove(&prepared.uri).is_some();
+                    }
                     let new_metadata = prepared.entry.metadata.clone();
                     let reserve_fanout = reserve_closed_fanout
                         && matches!(&prepared.basis.subject, AnalysisSubjectBasis::Observed(_));
