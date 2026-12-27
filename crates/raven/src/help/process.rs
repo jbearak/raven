@@ -22,10 +22,12 @@
 //!
 //! **It must not be left behind.** It stops after [`IDLE_LIMIT`] without a
 //! request, because it holds about 90 MB. Closing its stdin ends it
-//! ([`Running::retire`]), and so does the end of Raven, however that comes; a time
+//! ([`Shared::retire`]), and so does the end of Raven, however that comes; a time
 //! limit inside R ends a topic that would keep it from getting there. That way R
 //! also removes its session directory. A killed R can't, so only one that hangs or
-//! breaks the protocol is killed, by dropping it.
+//! breaks the protocol is killed, by dropping it. An R that hangs in a startup
+//! file never reads its stdin, so a server that ends waits until its R is gone
+//! ([`HelpProcess::wait_until_ended`]).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -33,6 +35,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
@@ -126,11 +129,13 @@ pub(super) struct HelpProcess {
 
 struct Shared {
     state: Mutex<State>,
+    /// The threads that end a retired process.
+    ending: Mutex<Vec<JoinHandle<()>>>,
     /// Bumped to stop the process. A lookup that holds `state` while it waits
     /// for R notices within [`STOP_CHECK`], so stopping never waits for R.
     stops: AtomicU64,
     /// Set for good when the server ends: no R starts any more.
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     /// Whether the lookup that holds `state` is waiting for R to start.
     starting: AtomicBool,
 }
@@ -146,13 +151,26 @@ struct State {
     prestarted: bool,
 }
 
-impl State {
-    /// End the process, if there is one, the way that lets R clean up.
-    fn retire(&mut self) {
-        if let Some(running) = self.running.take() {
-            running.retire();
+impl Shared {
+    /// End the process, if there is one, the way that lets R clean up. Doesn't
+    /// wait for it: the caller can hold the server's state lock.
+    fn retire(&self, state: &mut State) {
+        if let Some(running) = state.running.take() {
+            let closed = Arc::clone(&self.closed);
+            let mut ending = self.ending.lock();
+            ending.retain(|thread| !thread.is_finished());
+            ending.push(std::thread::spawn(move || running.end(&closed)));
         }
     }
+}
+
+/// What [`HelpProcess::query`] got.
+#[derive(Debug, PartialEq)]
+pub(super) enum Reply {
+    /// The text R prints for the topic, empty when it has none.
+    Text(Vec<u8>),
+    /// Nothing yet, because R is still starting. Asking again later can help.
+    Starting,
 }
 
 struct Running {
@@ -221,19 +239,20 @@ fn startup_files(runtime: &HelpRuntime) -> Vec<FileStamp> {
 }
 
 impl Running {
-    /// Tell R to end, and kill it if it doesn't within `limit`.
-    fn end(mut self, limit: Duration) {
+    /// Tell R to end, and kill it if it doesn't in time.
+    fn end(mut self, closed: &AtomicBool) {
         self.stdin = None;
         let told = Instant::now();
-        while matches!(self.child.try_wait(), Ok(None)) && told.elapsed() < limit {
+        let mut closing = None;
+        while matches!(self.child.try_wait(), Ok(None)) && told.elapsed() < EXIT_LIMIT {
+            if closed.load(Ordering::Acquire)
+                && closing.get_or_insert_with(Instant::now).elapsed() >= EXIT_LIMIT_CLOSING
+            {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         // Dropping `self` kills what is left.
-    }
-
-    /// [`Self::end`] without waiting: the caller can hold the server's state lock.
-    fn retire(self) {
-        std::thread::spawn(move || self.end(EXIT_LIMIT));
     }
 
     /// Start R without waiting for it.
@@ -387,8 +406,9 @@ impl HelpProcess {
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::default(),
+                ending: Mutex::default(),
                 stops: AtomicU64::new(0),
-                closed: AtomicBool::new(false),
+                closed: Arc::default(),
                 starting: AtomicBool::new(false),
             }),
             idle_limit,
@@ -405,7 +425,7 @@ impl HelpProcess {
         let stops = self.shared.stops.load(Ordering::Acquire);
         if state.running.as_ref().is_some_and(|r| r.stops != stops) {
             // Stopped while it was being started.
-            state.retire();
+            self.shared.retire(&mut state);
             state.prestarted = false;
         }
         if !std::mem::replace(&mut state.prestarted, true) && state.running.is_none() {
@@ -413,16 +433,15 @@ impl HelpProcess {
         }
     }
 
-    /// The text R prints for a topic, empty when it has none. `None` means that
-    /// the caller has to run a one-shot lookup. `topic` and `package` must have
-    /// passed validation.
+    /// What R prints for a topic. `None` means that the caller has to run a
+    /// one-shot lookup. `topic` and `package` must have passed validation.
     pub(super) fn query(
         &self,
         topic: &str,
         package: Option<&str>,
         runtime: &HelpRuntime,
         timeout: Duration,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Reply> {
         let deadline = Instant::now() + timeout;
         let mut state = loop {
             let starting = || self.shared.starting.load(Ordering::Acquire);
@@ -436,7 +455,7 @@ impl HelpProcess {
             }
         };
         if self.shared.closed.load(Ordering::Acquire) {
-            return Some(Vec::new());
+            return Some(Reply::Text(Vec::new()));
         }
         if let Some(running) = &state.running {
             if running.runtime != *runtime {
@@ -445,7 +464,7 @@ impl HelpProcess {
             } else if running.stops != self.shared.stops.load(Ordering::Acquire)
                 || running.startup_files != startup_files(runtime)
             {
-                state.retire();
+                self.shared.retire(&mut state);
             }
         }
         if state.running.is_none() {
@@ -459,16 +478,16 @@ impl HelpProcess {
             .as_mut()?
             .ask(topic, package, deadline, &self.shared)
         {
-            Ok(text) => return Some(text),
+            Ok(text) => return Some(Reply::Text(text)),
             Err(error) => error,
         };
         log::trace!("help process gave no reply for {topic:?}: {error:?}");
         match error {
-            NoReply::Starting => Some(Vec::new()),
+            NoReply::Starting => Some(Reply::Starting),
             NoReply::TimedOut => {
                 state.running = None;
                 // A one-shot lookup would hang on the same topic.
-                Some(Vec::new())
+                Some(Reply::Text(Vec::new()))
             }
             NoReply::Broke => {
                 state.running = None;
@@ -476,16 +495,10 @@ impl HelpProcess {
                 None
             }
             NoReply::Stopped => {
-                let closed = self.shared.closed.load(Ordering::Acquire);
-                match state.running.take() {
-                    // Raven waits for this thread when it exits, but not for one
-                    // that `retire` starts. R must not outlive it if the topic hangs.
-                    Some(running) if closed => running.end(EXIT_LIMIT_CLOSING),
-                    Some(running) => running.retire(),
-                    None => {}
-                }
+                self.shared.retire(&mut state);
                 state.prestarted = false;
-                closed.then(Vec::new)
+                let closed = self.shared.closed.load(Ordering::Acquire);
+                closed.then(|| Reply::Text(Vec::new()))
             }
         }
     }
@@ -497,16 +510,28 @@ impl HelpProcess {
         if let Some(mut state) = self.shared.state.try_lock() {
             state.broke_at = None;
             if state.running.is_some() {
-                state.retire();
+                self.shared.retire(&mut state);
                 state.prestarted = false;
             }
         }
     }
 
-    /// Stop R for good.
+    /// Stop R for good, without waiting for it.
     pub(super) fn close(&self) {
         self.shared.closed.store(true, Ordering::Release);
         self.stop();
+    }
+
+    /// Wait, after [`Self::close`], until every R that was told to end has ended.
+    /// Takes little more than [`EXIT_LIMIT_CLOSING`], and some 20 ms if R isn't
+    /// stuck.
+    pub(super) fn wait_until_ended(&self) {
+        // A lookup that waits for R holds `state` until it has retired it.
+        drop(self.shared.state.lock());
+        let ending = std::mem::take(&mut *self.shared.ending.lock());
+        for thread in ending {
+            let _ = thread.join();
+        }
     }
 
     fn start(&self, state: &mut State, runtime: &HelpRuntime, warm_up: bool) {
@@ -544,7 +569,7 @@ fn stop_when_idle(shared: &Weak<Shared>, started: Instant, limit: Duration) {
         };
         let idle = running.last_used.elapsed();
         if idle >= limit {
-            state.retire();
+            shared.retire(&mut state);
             return;
         }
         wait = limit - idle;
@@ -612,8 +637,10 @@ echo "$$" >> '{log}.ended'"#
     }
 
     fn ask(process: &HelpProcess, r: &HelpRuntime, topic: &str) -> Option<String> {
-        let text = process.query(topic, Some("pkg"), r, LONG)?;
-        Some(String::from_utf8_lossy(&text).into_owned())
+        match process.query(topic, Some("pkg"), r, LONG)? {
+            Reply::Text(text) => Some(String::from_utf8_lossy(&text).into_owned()),
+            Reply::Starting => panic!("R takes too long to start"),
+        }
     }
 
     /// The processes that ended without being killed.
@@ -662,7 +689,7 @@ echo "$$" >> '{log}.ended'"#
         for topic in ["hang", "stuck"] {
             let start = Instant::now();
             let text = process.query(topic, None, &r, Duration::from_millis(400));
-            assert_eq!(text.as_deref(), Some(&b""[..]), "{topic}");
+            assert_eq!(text, Some(Reply::Text(Vec::new())), "{topic}");
             assert!(start.elapsed() < Duration::from_secs(5));
             let hung = starts(dir.path()).last().unwrap().0;
             assert!(!is_running(hung));
@@ -773,6 +800,34 @@ echo "$$" >> '{log}.ended'"#
         }
     }
 
+    /// A startup file can hang before R reads its stdin. The server waits only
+    /// for lookups, and nobody has asked for one here.
+    #[test]
+    fn a_server_that_ends_waits_for_an_r_stuck_in_its_startup_file() {
+        for stop_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("starts").display().to_string();
+            let body = format!("echo \"$$ x x\" >> '{log}'\nexec sleep 30");
+            let r = HelpRuntime::trusted(script(dir.path(), &body));
+            let process = HelpProcess::new();
+            process.prestart(&r);
+            let start = Instant::now();
+            while starts(dir.path()).is_empty() {
+                assert!(start.elapsed() < LONG);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let start = Instant::now();
+            if stop_first {
+                process.stop();
+            }
+            process.close();
+            assert!(start.elapsed() < Duration::from_millis(150));
+            process.wait_until_ended();
+            assert!(!is_running(starts(dir.path())[0].0), "{stop_first}");
+            assert!(start.elapsed() < Duration::from_secs(4), "{stop_first}");
+        }
+    }
+
     /// A lookup behind a topic that hangs runs its own R instead of waiting.
     #[test]
     fn a_busy_process_does_not_hold_up_another_topic() {
@@ -788,7 +843,7 @@ echo "$$" >> '{log}.ended'"#
         let start = Instant::now();
         assert_eq!(ask(&process, &r, "median"), None);
         assert!(start.elapsed() < Duration::from_secs(4));
-        assert_eq!(hung.join().unwrap(), Some(Vec::new()));
+        assert_eq!(hung.join().unwrap(), Some(Reply::Text(Vec::new())));
     }
 
     /// On a slow computer R starts for longer than [`BUSY_LIMIT`]. Lookups that
@@ -909,7 +964,10 @@ echo "$$" >> '{log}.ended'"#
             ("fréquence", None),
         ] {
             let reply = process.query(topic, package, &r, LONG);
-            let text = String::from_utf8(reply.expect("the process answers")).unwrap();
+            let Some(Reply::Text(text)) = reply else {
+                panic!("{topic}: {reply:?}");
+            };
+            let text = String::from_utf8(text).unwrap();
             let text = Some(text).filter(|text| !text.is_empty());
             assert_eq!(text, super::super::get_help(topic, package, &r), "{topic}");
             assert_eq!(
@@ -965,9 +1023,10 @@ echo "$$" >> '{log}.ended'"#
         let process = HelpProcess::new();
         for title in ["Old", "A new title that is rather longer than before"] {
             install(title);
-            let text = process
-                .query("topic", Some("ravenhelp"), &runtime, LONG)
-                .unwrap();
+            let reply = process.query("topic", Some("ravenhelp"), &runtime, LONG);
+            let Some(Reply::Text(text)) = reply else {
+                panic!("{title}: {reply:?}");
+            };
             assert!(String::from_utf8_lossy(&text).contains(title), "{title}");
         }
         assert_eq!(

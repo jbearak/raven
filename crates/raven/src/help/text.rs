@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use lru::LruCache;
 
-use super::process::HelpProcess;
+use super::process::{HelpProcess, Reply};
 
 /// Maximum number of entries in the help cache. When this limit is reached,
 /// the least-recently-used entries are evicted to make room for new ones.
@@ -33,7 +33,16 @@ struct CachedHelp {
 type ArgumentsCache = LruCache<String, Option<HashMap<String, String>>>;
 
 /// A running lookup: the first caller fills it, the others wait for it.
-type SharedLookup = Arc<OnceLock<Option<String>>>;
+type SharedLookup = Arc<OnceLock<Lookup>>;
+
+/// What a lookup found.
+#[derive(Clone)]
+struct Lookup {
+    text: Option<String>,
+    /// Whether the cache may keep it. Not when R was still starting, or a slow
+    /// start would hide the topic's help for [`NEGATIVE_CACHE_TTL`].
+    keep: bool,
+}
 
 /// Bounded cache for help content. Uses LRU eviction to prevent unbounded
 /// memory growth in long-running LSP sessions.
@@ -153,22 +162,34 @@ impl HelpCache {
         package: Option<&str>,
         runtime: &super::HelpRuntime,
     ) -> Option<String> {
+        self.get_or_fetch_within(topic, package, runtime, timeout_from_env())
+    }
+
+    fn get_or_fetch_within(
+        &self,
+        topic: &str,
+        package: Option<&str>,
+        runtime: &super::HelpRuntime,
+        timeout: Duration,
+    ) -> Option<String> {
         if let Some(cached) = self.get(topic, package) {
             return cached;
         }
         let key = cache_key(topic, package);
         let flight = Arc::clone(lock(&self.in_flight).entry(key.clone()).or_default());
-        let result = flight
-            .get_or_init(|| self.render(topic, package, runtime))
+        let lookup = flight
+            .get_or_init(|| self.render(topic, package, runtime, timeout))
             .clone();
         // Insert under the lock that `drain` takes first: the text is either
         // stored before the drain clears the cache or not stored at all.
         let mut in_flight = lock(&self.in_flight);
         if in_flight.get(&key).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
-            self.insert(topic, package, result.clone());
+            if lookup.keep {
+                self.insert(topic, package, lookup.text.clone());
+            }
             in_flight.remove(&key);
         }
-        result
+        lookup.text
     }
 
     /// Have R render a topic, starting a new R process only when the
@@ -178,16 +199,19 @@ impl HelpCache {
         topic: &str,
         package: Option<&str>,
         runtime: &super::HelpRuntime,
-    ) -> Option<String> {
+        timeout: Duration,
+    ) -> Lookup {
+        let kept = |text| Lookup { text, keep: true };
         if !is_valid_lookup(topic, package) {
-            return None;
+            return kept(None);
         }
-        match self
-            .process
-            .query(topic, package, runtime, timeout_from_env())
-        {
-            Some(text) => help_text(&text),
-            None => get_help(topic, package, runtime),
+        match self.process.query(topic, package, runtime, timeout) {
+            Some(Reply::Text(text)) => kept(help_text(&text)),
+            Some(Reply::Starting) => Lookup {
+                text: None,
+                keep: false,
+            },
+            None => kept(get_help(topic, package, runtime)),
         }
     }
 
@@ -206,12 +230,13 @@ impl HelpCache {
     }
 
     /// Stop the long-lived R process and start no other, for a server that is
-    /// about to exit.
+    /// about to exit. Doesn't wait for it.
     pub(crate) fn close_process(&self) {
         self.process.close();
     }
 
-    /// Call [`Self::close_process`] when the returned value is dropped.
+    /// Call [`Self::close_process`] when the returned value is dropped, and wait
+    /// until R is gone.
     /// Lookups can hold clones of this cache on threads that the server waits
     /// for when it exits, so dropping the cache isn't enough.
     pub(crate) fn close_on_drop(&self) -> HelpProcessOwner {
@@ -344,6 +369,7 @@ pub(crate) struct HelpProcessOwner(Arc<HelpProcess>);
 impl Drop for HelpProcessOwner {
     fn drop(&mut self) {
         self.0.close();
+        self.0.wait_until_ended();
     }
 }
 
@@ -2027,6 +2053,28 @@ Value:
             cache.fetch_in_background("other", "pkg", &r).is_some()
         })
         .await;
+    }
+
+    /// A lookup gives up while R is still starting, but R goes on. The next
+    /// one must ask it, not repeat that there is no help.
+    #[cfg(unix)]
+    #[test]
+    fn a_topic_asked_for_while_r_starts_can_be_asked_for_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("R");
+        let reply = r"printf '\n\001H %s\n%s\n\001E %s\n'";
+        let body = format!(
+            "#!/bin/sh\nsleep 1\n{reply} 0 '' 0\nread -r line\n{reply} 1 'help text' 1\nread -r line\n"
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = crate::help::HelpRuntime::trusted(script);
+        let cache = HelpCache::new();
+        let look_up = |timeout| cache.get_or_fetch_within("mean", Some("base"), &r, timeout);
+        assert_eq!(look_up(Duration::from_millis(100)), None);
+        let text = look_up(Duration::from_secs(20));
+        assert_eq!(text.as_deref().map(str::trim), Some("help text"));
     }
 
     /// Two callers that miss on one topic share an R process, and a library
