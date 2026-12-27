@@ -3750,7 +3750,8 @@ fn is_package_source_dir(path: &std::path::Path, root: &std::path::Path) -> bool
     true
 }
 
-/// Whether `path` lives under the package's `data/` or `data-raw/` directories.
+/// Whether `path` is or lives under the package's `data/` or `data-raw/`
+/// directories.
 ///
 /// CREATED/CHANGED watched-file events for these directories must reach
 /// `package_state::event::translate`, which has dedicated handlers that rescan
@@ -3760,14 +3761,11 @@ fn is_package_source_dir(path: &std::path::Path, root: &std::path::Path) -> bool
 /// `data-raw/*.R` file would leave those symbol sets stale until an unrelated
 /// `R/` edit. (DELETE events already reach `translate` unconditionally.)
 ///
-/// The directory boundaries mirror `event.rs`'s own detection: a path strictly
-/// *under* `data/` or `data-raw/` (not the directory node itself). `Path::starts_with`
-/// is component-wise, so `data-raw/` does not match the `data/` prefix.
+/// A client may report a deleted directory only by its own path, so the
+/// directories themselves count too. `Path::starts_with` is component-wise, so
+/// `data-raw/` does not match the `data/` prefix.
 fn is_package_data_path(path: &std::path::Path, root: &std::path::Path) -> bool {
-    let data_dir = root.join("data");
-    let data_raw_dir = root.join("data-raw");
-    (path.starts_with(&data_dir) && path != data_dir)
-        || (path.starts_with(&data_raw_dir) && path != data_raw_dir)
+    path.starts_with(root.join("data")) || path.starts_with(root.join("data-raw"))
 }
 
 fn is_package_manifest_path(path: &std::path::Path, root: &std::path::Path) -> bool {
@@ -18401,12 +18399,20 @@ fn build_workspace_package_file_watchers(workspace_folders: &[Url]) -> Vec<FileS
         .take(1)
         .filter(|root| root.to_file_path().is_ok())
         .flat_map(|root| {
-            ["DESCRIPTION", "NAMESPACE", "data/*"].map(|pattern| FileSystemWatcher {
+            let all = WatchKind::Create | WatchKind::Change | WatchKind::Delete;
+            [
+                ("DESCRIPTION", all),
+                ("NAMESPACE", all),
+                ("data/*", all),
+                // VS Code reports a deleted folder without the files in it.
+                ("data", WatchKind::Delete),
+            ]
+            .map(|(pattern, kind)| FileSystemWatcher {
                 glob_pattern: GlobPattern::Relative(RelativePattern {
                     base_uri: OneOf::Right(root.clone()),
                     pattern: pattern.into(),
                 }),
-                kind: Some(WatchKind::Create | WatchKind::Change | WatchKind::Delete),
+                kind: Some(kind),
             })
         })
         .collect()
@@ -33885,9 +33891,9 @@ mod tests {
                 &root.join("data").join("sub").join("x.rda"),
                 &root
             ));
-            // The directory nodes themselves are not data *files*.
-            assert!(!is_package_data_path(&root.join("data"), &root));
-            assert!(!is_package_data_path(&root.join("data-raw"), &root));
+            // A deleted directory can arrive without events for its files.
+            assert!(is_package_data_path(&root.join("data"), &root));
+            assert!(is_package_data_path(&root.join("data-raw"), &root));
             // Unrelated paths and sibling dirs with the `data` prefix must not match.
             assert!(!is_package_data_path(&root.join("R").join("foo.R"), &root));
             assert!(!is_package_data_path(
@@ -51786,8 +51792,10 @@ mod project_config_initialize_tests {
             .cloned()
             .expect("initialized must register the package-file watchers");
         let package_options = watcher_options(package_registration);
-        assert_eq!(package_options.watchers.len(), 3);
-        assert_all_watchers_cover_config_file_events(&package_options.watchers);
+        assert_eq!(package_options.watchers.len(), 4);
+        assert_all_watchers_cover_config_file_events(&package_options.watchers[..3]);
+        assert_eq!(package_options.watchers[3].kind, Some(WatchKind::Delete));
+        assert_has_exact_watcher(&package_options.watchers, &root, "data");
         assert_has_exact_watcher(&package_options.watchers, &root, "DESCRIPTION");
         assert_has_exact_watcher(&package_options.watchers, &root, "NAMESPACE");
         assert_has_exact_watcher(&package_options.watchers, &root, "data/*");
