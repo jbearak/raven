@@ -53,7 +53,7 @@ The toggle is off by default, is remembered across VS Code sessions, and applies
 
 - No viewer appears. Confirm httpgd is installed (`packageVersion("httpgd")`) and that R is running in a terminal Raven launched (the "R" entry in the terminal profile dropdown, or any of Raven's send-to-R commands). Plots from terminals you opened outside Raven don't reach the viewer.
 - R prints a message about installing or upgrading httpgd. Follow the printed `install.packages("httpgd")` instructions. Plots go to R's default graphics device until httpgd is available.
-- Plots stopped appearing after `dev.off()` or `graphics.off()`. With no other device open, `dev.off()` closes the viewer's own device, and `graphics.off()` always does. Later plots go to R's default graphics device. Start a new R terminal to use the viewer again.
+- Plots stopped appearing after `dev.off()` or `graphics.off()`. With no other device open, `dev.off()` closes the viewer's own device, and `graphics.off()` always does. Later plots go to R's default graphics device. Run `httpgd::hgd()` to use the viewer again: the next plot opens in it, with a new plot history.
 - The plot viewer doesn't activate at all. Raven's R console is probably off; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting) for when it activates and how to turn it on.
 
 ## Settings
