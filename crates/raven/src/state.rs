@@ -1303,6 +1303,8 @@ pub struct WorldState {
     /// Mode's source-path containment. Written only by
     /// [`Self::register_workspace_folders`]; dropped with the state.
     folder_registration: crate::workspace_trust::WorkspaceFolderRegistration,
+    /// Ends the R process behind [`Self::help_cache`] with this state.
+    _help_process: crate::help::HelpProcessOwner,
 
     /// Resolved path of the project config currently in effect, if any.
     /// Reported via `raven/projectConfigLoaded` to the client.
@@ -7688,6 +7690,7 @@ impl WorldState {
         log::info!("    out_of_scope: {:?}", config.out_of_scope_severity);
         log::info!("    max_chain_depth: {:?}", config.max_chain_depth_severity);
 
+        let help_cache = crate::help::HelpCache::new();
         Self {
             // Analysis authority
             documents: OpenDocumentStore::new(),
@@ -7722,7 +7725,7 @@ impl WorldState {
             system_file_routing_owner_generation: Self::mint_system_file_routing_owner_generation(),
 
             // Caches
-            help_cache: crate::help::HelpCache::new(),
+            help_cache: help_cache.clone(),
             html_help_cache: crate::help::HtmlHelpCache::new(),
             signature_cache: Arc::new(SignatureCache::new(500)),
             cross_file_file_cache: CrossFileFileCache::new(),
@@ -7913,6 +7916,7 @@ impl WorldState {
             raw_project_settings: None,
             workspace_trust: crate::workspace_trust::WorkspaceTrust::Trusted,
             folder_registration: Default::default(),
+            _help_process: help_cache.close_on_drop(),
             project_config_path: None,
             box_search_paths: Default::default(),
             box_search_generation: 0,
@@ -7995,6 +7999,15 @@ impl WorldState {
             ),
             watched_lane: Arc::default(),
             sysdata_fallback_retry: crate::package_state::PackageSeedRetryLifecycle::default(),
+        }
+    }
+
+    /// Start the long-lived help process if R was found, so that the first hover
+    /// doesn't wait for R to start. Cheap when it runs, and does nothing after
+    /// an idle stop.
+    pub(crate) fn prestart_help(&self) {
+        if self.package_library.r_subprocess().is_some() {
+            self.help_cache.prestart(self.help_runtime());
         }
     }
 
@@ -10354,6 +10367,10 @@ impl WorldState {
         }
         self.signature_cache
             .library_changed(&self.package_library, packages);
+        self.help_cache.stop_process();
+        if ready && self.documents.keys().next().is_some() {
+            self.prestart_help();
+        }
         self.package_library_install_id = prospective.install_id;
         self.package_library_content_generation = prospective.content_generation;
         self.system_file_routing_owner_generation = prospective.routing_owner.0;

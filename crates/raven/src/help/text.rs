@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use lru::LruCache;
 
+use super::process::{HelpProcess, Reply};
+
 /// Maximum number of entries in the help cache. When this limit is reached,
 /// the least-recently-used entries are evicted to make room for new ones.
 const HELP_CACHE_MAX_ENTRIES: usize = 512;
@@ -31,7 +33,16 @@ struct CachedHelp {
 type ArgumentsCache = LruCache<String, Option<HashMap<String, String>>>;
 
 /// A running lookup: the first caller fills it, the others wait for it.
-type SharedLookup = Arc<OnceLock<Option<String>>>;
+type SharedLookup = Arc<OnceLock<Lookup>>;
+
+/// What a lookup found.
+#[derive(Clone)]
+struct Lookup {
+    text: Option<String>,
+    /// Whether the cache may keep it. Not when R was still starting, or a slow
+    /// start would hide the topic's help for [`NEGATIVE_CACHE_TTL`].
+    keep: bool,
+}
 
 /// Bounded cache for help content. Uses LRU eviction to prevent unbounded
 /// memory growth in long-running LSP sessions.
@@ -60,6 +71,8 @@ pub struct HelpCache {
     /// R process. [`Self::drain`] forgets running lookups, and a forgotten
     /// lookup doesn't store its result.
     in_flight: Arc<Mutex<HashMap<String, SharedLookup>>>,
+    /// The long-lived R that renders topics; see its module doc.
+    process: Arc<HelpProcess>,
     /// Whether [`Self::fetch_in_background`] has a lookup running.
     background_busy: Arc<AtomicBool>,
     negative_ttl: Duration,
@@ -136,8 +149,9 @@ impl HelpCache {
 
     /// Looks up help text, using the cache to avoid redundant R subprocess calls.
     ///
-    /// On cache hit, returns the cached content. On cache miss, calls `get_help()`
-    /// to spawn an R subprocess, caches the result (including negative), and returns it.
+    /// On cache hit, returns the cached content. On cache miss, asks the
+    /// long-lived help process, or runs [`get_help`] when that can't answer,
+    /// caches the result (including negative), and returns it.
     /// Concurrent misses on one key share that call.
     ///
     /// **Note:** This method blocks on R subprocess I/O. Callers on an async
@@ -148,22 +162,85 @@ impl HelpCache {
         package: Option<&str>,
         runtime: &super::HelpRuntime,
     ) -> Option<String> {
+        self.get_or_fetch_within(topic, package, runtime, timeout_from_env())
+    }
+
+    fn get_or_fetch_within(
+        &self,
+        topic: &str,
+        package: Option<&str>,
+        runtime: &super::HelpRuntime,
+        timeout: Duration,
+    ) -> Option<String> {
         if let Some(cached) = self.get(topic, package) {
             return cached;
         }
         let key = cache_key(topic, package);
         let flight = Arc::clone(lock(&self.in_flight).entry(key.clone()).or_default());
-        let result = flight
-            .get_or_init(|| get_help(topic, package, runtime))
+        let lookup = flight
+            .get_or_init(|| self.render(topic, package, runtime, timeout))
             .clone();
         // Insert under the lock that `drain` takes first: the text is either
         // stored before the drain clears the cache or not stored at all.
         let mut in_flight = lock(&self.in_flight);
         if in_flight.get(&key).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
-            self.insert(topic, package, result.clone());
+            if lookup.keep {
+                self.insert(topic, package, lookup.text.clone());
+            }
             in_flight.remove(&key);
         }
-        result
+        lookup.text
+    }
+
+    /// Have R render a topic, starting a new R process only when the
+    /// long-lived one can't answer.
+    fn render(
+        &self,
+        topic: &str,
+        package: Option<&str>,
+        runtime: &super::HelpRuntime,
+        timeout: Duration,
+    ) -> Lookup {
+        let kept = |text| Lookup { text, keep: true };
+        if !is_valid_lookup(topic, package) {
+            return kept(None);
+        }
+        match self.process.query(topic, package, runtime, timeout) {
+            Some(Reply::Text(text)) => kept(help_text(&text)),
+            Some(Reply::Starting) => Lookup {
+                text: None,
+                keep: false,
+            },
+            None => kept(get_help(topic, package, runtime)),
+        }
+    }
+
+    /// Start the long-lived R process ahead of the next lookup, on another
+    /// thread. See `HelpProcess::prestart`. Does nothing outside a Tokio runtime.
+    pub(crate) fn prestart(&self, runtime: super::HelpRuntime) {
+        if let Ok(tokio) = tokio::runtime::Handle::try_current() {
+            let process = Arc::clone(&self.process);
+            tokio.spawn_blocking(move || process.prestart(&runtime));
+        }
+    }
+
+    /// Stop the long-lived R process. The next lookup starts a new one.
+    pub(crate) fn stop_process(&self) {
+        self.process.stop();
+    }
+
+    /// Stop the long-lived R process and start no other, for a server that is
+    /// about to exit. Doesn't wait for it.
+    pub(crate) fn close_process(&self) {
+        self.process.close();
+    }
+
+    /// Call [`Self::close_process`] when the returned value is dropped, and wait
+    /// until R is gone.
+    /// Lookups can hold clones of this cache on threads that the server waits
+    /// for when it exits, so dropping the cache isn't enough.
+    pub(crate) fn close_on_drop(&self) -> HelpProcessOwner {
+        HelpProcessOwner(Arc::clone(&self.process))
     }
 
     /// Start [`Self::get_or_fetch`] on a blocking thread, for a caller that may
@@ -269,6 +346,7 @@ impl HelpCache {
             inner: Arc::new(RwLock::new(LruCache::new(cap))),
             arguments: Arc::new(RwLock::new(LruCache::new(cap))),
             in_flight: Arc::default(),
+            process: Arc::new(HelpProcess::new()),
             background_busy: Arc::default(),
             negative_ttl,
         }
@@ -282,6 +360,16 @@ impl HelpCache {
     #[cfg(test)]
     fn with_max_entries_and_ttl(cap: usize, negative_ttl: Duration) -> Self {
         Self::with_config(cap, negative_ttl)
+    }
+}
+
+/// See [`HelpCache::close_on_drop`].
+pub(crate) struct HelpProcessOwner(Arc<HelpProcess>);
+
+impl Drop for HelpProcessOwner {
+    fn drop(&mut self) {
+        self.0.close();
+        self.0.wait_until_ended();
     }
 }
 
@@ -343,6 +431,31 @@ cat(paste(txt, collapse = "\n"))
     get_help_inner(topic, package, runtime, r_code, None)
 }
 
+/// Whether a topic and package may be passed to R at all.
+fn is_valid_lookup(topic: &str, package: Option<&str>) -> bool {
+    if !super::validate::is_valid_help_topic(topic) {
+        log::trace!("help: topic {:?} failed validation", topic);
+        return false;
+    }
+    if let Some(p) = package
+        && !crate::r_subprocess::is_valid_package_name(p)
+    {
+        log::trace!("help: package {:?} failed validation", p);
+        return false;
+    }
+    true
+}
+
+/// The help text in R's output, if there is any.
+fn help_text(output: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(output).into_owned();
+    if text.trim().is_empty() || text.contains("No documentation") {
+        log::trace!("help: empty or no documentation");
+        return None;
+    }
+    Some(text)
+}
+
 /// Inner implementation that accepts the R script as a parameter.
 ///
 /// This allows tests to inject custom R code (e.g., `Sys.sleep(60)` for timeout
@@ -361,14 +474,7 @@ fn get_help_inner(
 ) -> Option<String> {
     log::trace!("get_help: topic={}, package={:?}", topic, package);
 
-    if !super::validate::is_valid_help_topic(topic) {
-        log::trace!("get_help: topic {:?} failed validation", topic);
-        return None;
-    }
-    if let Some(p) = package
-        && !crate::r_subprocess::is_valid_package_name(p)
-    {
-        log::trace!("get_help: package {:?} failed validation", p);
+    if !is_valid_lookup(topic, package) {
         return None;
     }
 
@@ -495,14 +601,7 @@ fn get_help_inner(
                     String::from_utf8_lossy(&stderr_bytes)
                 );
             }
-            if status.success() {
-                let text = String::from_utf8_lossy(&stdout_bytes).to_string();
-                if !text.trim().is_empty() && !text.contains("No documentation") {
-                    return Some(text);
-                }
-                log::trace!("get_help: empty or no documentation");
-            }
-            None
+            status.success().then(|| help_text(&stdout_bytes)).flatten()
         }
         Err(e) => {
             log::trace!("get_help: wait error: {}", e);
@@ -1898,7 +1997,8 @@ Value:
     }
 
     /// A stand-in for R that logs each topic it is asked for and answers with
-    /// it, after two seconds for the topic `slow`.
+    /// it, after two seconds for the topic `slow`. It has no long-lived mode, so
+    /// every lookup is a one-shot one.
     #[cfg(unix)]
     fn topic_logging_r(dir: &std::path::Path) -> crate::help::HelpRuntime {
         use std::os::unix::fs::PermissionsExt;
@@ -1908,7 +2008,7 @@ Value:
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho \"$7\" >> '{}'\nif [ \"$7\" = slow ]; then sleep 2; fi\necho \"help for $7\"\n",
+                "#!/bin/sh\n[ \"$6\" = --args ] || exit 1\necho \"$7\" >> '{}'\nif [ \"$7\" = slow ]; then sleep 2; fi\necho \"help for $7\"\n",
                 log.display()
             ),
         )
@@ -1955,6 +2055,28 @@ Value:
         .await;
     }
 
+    /// A lookup gives up while R is still starting, but R goes on. The next
+    /// one must ask it, not repeat that there is no help.
+    #[cfg(unix)]
+    #[test]
+    fn a_topic_asked_for_while_r_starts_can_be_asked_for_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("R");
+        let reply = r"printf '\n\001H %s\n%s\n\001E %s\n'";
+        let body = format!(
+            "#!/bin/sh\nsleep 1\n{reply} 0 '' 0\nread -r line\n{reply} 1 'help text' 1\nread -r line\n"
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = crate::help::HelpRuntime::trusted(script);
+        let cache = HelpCache::new();
+        let look_up = |timeout| cache.get_or_fetch_within("mean", Some("base"), &r, timeout);
+        assert_eq!(look_up(Duration::from_millis(100)), None);
+        let text = look_up(Duration::from_secs(20));
+        assert_eq!(text.as_deref().map(str::trim), Some("help text"));
+    }
+
     /// Two callers that miss on one topic share an R process, and a library
     /// change makes the text they were waiting for worthless.
     #[cfg(unix)]
@@ -1983,6 +2105,34 @@ Value:
         assert!(second.await.unwrap().is_some());
         assert_eq!(topics().lines().count(), 1, "{:?}", topics());
         assert!(cache.get("slow", Some("pkg")).is_none());
+    }
+
+    /// The long-lived process and the one-shot fallback are both isolated in a
+    /// restricted workspace. This stand-in exits at once, so the first topic
+    /// starts both, and later topics only the fallback.
+    #[cfg(unix)]
+    #[test]
+    fn every_r_that_a_restricted_lookup_starts_is_isolated() {
+        use crate::workspace_trust::{WorkspaceTrust, fake_r_calls, recording_fake_r};
+        let tools = tempfile::tempdir().unwrap();
+        let (r_path, log) = recording_fake_r(tools.path(), "Arithmetic Mean");
+        let restricted = crate::help::HelpRuntime {
+            r_path,
+            workspace_trust: WorkspaceTrust::Restricted,
+        };
+        let cache = HelpCache::new();
+        for topic in ["mean", "median"] {
+            let text = cache.get_or_fetch(topic, Some("stats"), &restricted);
+            assert_eq!(text.unwrap().trim(), "Arithmetic Mean");
+        }
+        let calls = fake_r_calls(&log);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        let inherited = std::env::current_dir().unwrap().canonicalize().unwrap();
+        for (cwd, args) in &calls {
+            assert!(args.starts_with("--vanilla "), "{args}");
+            assert!(!std::path::Path::new(cwd).starts_with(&inherited), "{cwd}");
+            assert!(!std::path::Path::new(cwd).exists(), "{cwd} is left behind");
+        }
     }
 
     #[test]
