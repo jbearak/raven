@@ -32889,73 +32889,114 @@ fn collect_selective_member_references_in_subtree(
     }
 }
 
+/// Append every reference to `name` in one file to `locations`, in source order.
+///
+/// Every matching node spells the bare name in `text`: an `identifier` equals it
+/// (with or without backticks), and a `[["name"]]` string has it as its value,
+/// which never contains an escape. So the text is searched first, and
+/// [`for_each_node_containing`] visits only the nodes that hold an occurrence.
+/// A file without the name costs one substring search, not a tree walk.
 fn find_references_in_tree(
-    node: Node,
+    root: Node,
     name: &str,
     text: &str,
     uri: &Url,
     locations: &mut Vec<Location>,
 ) {
     // The match target is request-constant, so canonicalize it ONCE here rather
-    // than at every identifier node in the recursive walk (the per-node side
-    // still canonicalizes — each node's text differs).
+    // than at every node (the per-node side still canonicalizes, since each
+    // node's text differs).
     let canonical_name = crate::r_names::canonical_use_name(name);
-    find_references_in_subtree(node, canonical_name, text, uri, locations);
+    // A non-syntactic name keeps its backticks as an identifier but not as a
+    // `[[` string, so search for what both spellings share.
+    let bare_name = unquote_backtick_name(canonical_name).unwrap_or(canonical_name);
+    for_each_node_containing(root, bare_name, text, |node| {
+        if is_reference_to(node, canonical_name, text) {
+            locations.push(Location {
+                uri: uri.clone(),
+                range: Range {
+                    start: ts_start_to_lsp(node, text),
+                    end: ts_end_to_lsp(node, text),
+                },
+            });
+        }
+    });
 }
 
-fn find_references_in_subtree(
-    node: Node,
-    canonical_name: &str,
+/// Whether `node` is a spelling of `canonical_name` that find-references
+/// reports. The reported range is the whole node, quotes included; only the
+/// match KEY is canonicalized.
+fn is_reference_to(node: Node, canonical_name: &str, text: &str) -> bool {
+    match node.kind() {
+        // Issue #459: union bare and backticked occurrences. Canonicalize BOTH
+        // equality operands so a redundantly-quoted syntactic `` `my_func` ``
+        // and a bare `my_func` resolve to one reference set, while a genuinely
+        // non-syntactic name (`` `my fn` ``) keeps its required backticks and
+        // only matches other backticked spellings.
+        "identifier" => crate::r_names::canonical_use_name(node_text(node, text)) == canonical_name,
+        // Issue #461: a `x[["name"]]` literal-string subscript is the
+        // `$`-equivalent member spelling, so it joins the same name pool as
+        // `` x$`name` `` and the construction named argument. Match by the SAME
+        // canonical key the identifier arm uses: `callee_name_for_match`
+        // re-quotes a non-syntactic value so it canonicalizes identically to the
+        // backticked `$`-rhs spelling. Find-references is name-based and
+        // operator-agnostic (it already pools `$` and `@` members of the same
+        // name), so this extends that pool to `[[`.
+        "string" => {
+            crate::qualified_resolve::string_subscript_value(node, text).is_some_and(|value| {
+                crate::r_names::canonical_use_name(
+                    &crate::cross_file::directive::callee_name_for_match(value),
+                ) == canonical_name
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Call `visit` on every node under `root` whose text contains `needle`, in
+/// source order with parents first. `root` must span the tree `text` was parsed
+/// into.
+///
+/// A node's descendants lie inside its byte range, so a subtree without an
+/// occurrence is skipped whole. The order and the visited nodes are those of a
+/// full walk that tests each node's text, for any tree, including error recovery.
+///
+/// The walk uses a cursor, not recursion or `Node::parent`, so it stays linear
+/// and off the call stack in deeply nested syntax (#882). It never takes more
+/// steps than a full walk, and the searches together read `text` about once.
+fn for_each_node_containing<'tree>(
+    root: Node<'tree>,
+    needle: &str,
     text: &str,
-    uri: &Url,
-    locations: &mut Vec<Location>,
+    mut visit: impl FnMut(Node<'tree>),
 ) {
-    // Issue #459: union bare and backticked occurrences. Canonicalize BOTH
-    // equality operands so a redundantly-quoted syntactic `` `my_func` `` and a
-    // bare `my_func` resolve to one reference set, while a genuinely
-    // non-syntactic name (`` `my fn` ``) keeps its required backticks and only
-    // matches other backticked spellings. The pushed range is still the raw
-    // node span (backticks included) — only the match KEY is canonicalized.
-    // The target operand is pre-canonicalized by the `find_references_in_tree`
-    // entry point.
-    if node.kind() == "identifier"
-        && crate::r_names::canonical_use_name(node_text(node, text)) == canonical_name
-    {
-        locations.push(Location {
-            uri: uri.clone(),
-            range: Range {
-                start: ts_start_to_lsp(node, text),
-                end: ts_end_to_lsp(node, text),
-            },
-        });
-    }
-
-    // Issue #461: a `x[["name"]]` literal-string subscript is the `$`-equivalent
-    // member spelling, so it joins the same name pool as `` x$`name` `` and the
-    // construction named argument. Match by the SAME canonical key the
-    // identifier arm uses: `callee_name_for_match` re-quotes a non-syntactic
-    // value so it canonicalizes identically to the backticked `$`-rhs spelling.
-    // Find-references is name-based and operator-agnostic (it already pools `$`
-    // and `@` members of the same name), so this extends that pool to `[[`.
-    // The pushed range is the `string` node span.
-    if node.kind() == "string"
-        && let Some(value) = crate::qualified_resolve::string_subscript_value(node, text)
-        && crate::r_names::canonical_use_name(&crate::cross_file::directive::callee_name_for_match(
-            value,
-        )) == canonical_name
-    {
-        locations.push(Location {
-            uri: uri.clone(),
-            range: Range {
-                start: ts_start_to_lsp(node, text),
-                end: ts_end_to_lsp(node, text),
-            },
-        });
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        find_references_in_subtree(child, canonical_name, text, uri, locations);
+    let finder = memchr::memmem::Finder::new(needle);
+    let find_from = |from: usize| Some(from + finder.find(text.as_bytes().get(from..)?)?);
+    let Some(mut occurrence) = find_from(0) else {
+        return;
+    };
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        // Keep `occurrence` at the first one starting at or after this node.
+        // Later nodes never start earlier, so skipped ones stay irrelevant.
+        if occurrence < node.start_byte() {
+            match find_from(node.start_byte()) {
+                Some(next) => occurrence = next,
+                None => return,
+            }
+        }
+        if occurrence + needle.len() <= node.end_byte() {
+            visit(node);
+            if cursor.goto_first_child() {
+                continue;
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
 }
 
@@ -84225,6 +84266,212 @@ mod issue_149_utf16_handlers {
             .unwrap();
         let parsed: Vec<String> = serde_json::from_str(&decoded).unwrap();
         assert_eq!(parsed, vec!["`weird name`".to_string(), "pkg".to_string()]);
+    }
+}
+
+/// Find-references searches the text before it touches a tree, so a node it skips
+/// wrongly is a reference the user never sees. These tests hold it to the answer
+/// of a walk that visits every node.
+#[cfg(test)]
+mod references_text_search_tests {
+    use super::{find_references_in_tree, for_each_node_containing, is_reference_to, references};
+    use crate::parser_pool::with_parser;
+    use crate::state::WorldState;
+    use proptest::prelude::*;
+    use tower_lsp::lsp_types::{Position, Range, Url};
+    use tree_sitter::{Node, Tree};
+
+    fn parse(text: &str) -> Tree {
+        with_parser(|parser| parser.parse(text, None)).expect("tree")
+    }
+
+    fn uri() -> Url {
+        Url::parse("file:///t.R").unwrap()
+    }
+
+    /// Ranges in the order find-references returns them.
+    fn found(tree: &Tree, name: &str, text: &str) -> Vec<Range> {
+        let mut locations = Vec::new();
+        find_references_in_tree(tree.root_node(), name, text, &uri(), &mut locations);
+        locations.into_iter().map(|l| l.range).collect()
+    }
+
+    /// The same answer from a recursive walk over every node.
+    fn found_by_full_walk(tree: &Tree, name: &str, text: &str) -> Vec<Range> {
+        fn rec(node: Node, name: &str, text: &str, out: &mut Vec<Range>) {
+            if is_reference_to(node, name, text) {
+                out.push(Range {
+                    start: super::ts_start_to_lsp(node, text),
+                    end: super::ts_end_to_lsp(node, text),
+                });
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                rec(child, name, text, out);
+            }
+        }
+        let mut out = Vec::new();
+        let name = crate::r_names::canonical_use_name(name);
+        rec(tree.root_node(), name, text, &mut out);
+        out
+    }
+
+    /// `(name, source, columns of the references on line 0)`. Each source is a
+    /// spelling that a search for whole words, or for the name as typed, would
+    /// miss or report wrongly.
+    #[test]
+    fn finds_every_spelling_and_no_lookalike() {
+        let cases: &[(&str, &str, &[u32])] = &[
+            // Quoting: redundant backticks, `[[` strings, and both together.
+            (
+                "f",
+                "`f`; f; x[[\"f\"]]; x[['f']]; x$`f`",
+                &[0, 5, 11, 21, 30],
+            ),
+            ("`f`", "`f`; f; x[[\"f\"]]", &[0, 5, 11]),
+            ("`my f`", "`my f`(); x[[\"my f\"]]; x$`my f`", &[0, 13, 25]),
+            // Operators and replacement functions.
+            ("`%+%`", "`%+%` <- g; a %+% b; x[[\"%+%\"]]", &[0, 24]),
+            ("`names<-`", "`names<-`(x, v); names(x) <- v", &[0]),
+            // Substrings of longer names, comments, and other strings.
+            ("f", "ff; f.f; f1; f # f\n", &[13]),
+            (
+                "f",
+                "\"f\" <- g; assign(\"f\", 1); x[\"f\"]; x[[r\"(f)\"]]",
+                &[],
+            ),
+            ("a.a", "a.a.a; a.a", &[7]),
+            // The name directly against another token: half-typed code, and
+            // whitespace that isn't ASCII.
+            ("x", "2x", &[1]),
+            // An integer followed by a name: tree-sitter reads `1` and `Lx`.
+            ("Lx", "1Lx", &[1]),
+            ("x", "x\u{a0}<- 1", &[0]),
+            ("x", "y\u{3000}+\u{3000}x", &[4]),
+            // Names that aren't ASCII match byte for byte: composed and
+            // decomposed spellings are different names, as before.
+            ("é", "é; `é`; e\u{301}; éa; x[[\"é\"]]", &[0, 3, 19]),
+            ("e\u{301}", "é; e\u{301}", &[3]),
+        ];
+        for (name, text, columns) in cases {
+            let tree = parse(text);
+            let got: Vec<u32> = found(&tree, name, text)
+                .iter()
+                .map(|r| r.start.character)
+                .collect();
+            assert_eq!(&got, columns, "{name} in {text:?}");
+            assert_eq!(
+                found(&tree, name, text),
+                found_by_full_walk(&tree, name, text),
+                "{name} in {text:?}"
+            );
+        }
+    }
+
+    /// A name can be the empty text of a node tree-sitter inserted to repair the
+    /// code. Every position contains it, so nothing may be skipped.
+    #[test]
+    fn empty_name_still_visits_every_node() {
+        let text = "f(x, )\ny <- 1\n";
+        let tree = parse(text);
+        let mut visited = 0;
+        for_each_node_containing(tree.root_node(), "", text, |_| visited += 1);
+        assert_eq!(visited, tree.root_node().descendant_count());
+    }
+
+    /// The point of the search: a file without the name isn't walked, and one
+    /// occurrence costs only the path down to it.
+    #[test]
+    fn visits_only_the_paths_to_occurrences() {
+        let mut text = "g <- function(a) {\n  h(a + 1)\n}\n".repeat(2_000);
+        let mut visited = 0;
+        let tree = parse(&text);
+        for_each_node_containing(tree.root_node(), "needle", &text, |_| visited += 1);
+        assert_eq!(visited, 0);
+
+        text.push_str("k <- function(a) {\n  h(a + needle)\n}\n");
+        let tree = parse(&text);
+        for_each_node_containing(tree.root_node(), "needle", &text, |_| visited += 1);
+        assert!(visited <= 12, "visited {visited} nodes for one occurrence");
+        assert!(tree.root_node().descendant_count() > 40_000);
+    }
+
+    /// Prose that contains the name must neither be reported nor shift the
+    /// reported ranges, in an open buffer and in a file known only to the index.
+    #[test]
+    fn rmarkdown_prose_is_not_searched_and_does_not_move_ranges() {
+        let rmd = "---\ntitle: helper\n---\n\nThe helper, `helper` ét `r helper`.\n\n```{r}\nhelper(1)\n```\n\nhelper\n\n```{python}\nhelper(2)\n```\n\n```{r helper}\ny <- z[[\"helper\"]]\n```\n";
+        let mut state = WorldState::new();
+        let main = Url::parse("file:///main.R").unwrap();
+        state.open_document(main.clone(), "helper <- 1\n", None);
+        let open = Url::parse("file:///open.Rmd").unwrap();
+        state.open_document(open.clone(), rmd, None);
+        let closed = Url::parse("file:///closed.Rmd").unwrap();
+        let document = crate::state::Document::new_with_uri(rmd, None, &closed);
+        let entry = crate::workspace_index::IndexEntry {
+            // The index keeps the raw text beside a tree of the masked text.
+            contents: document.contents.clone(),
+            tree: document.tree.clone(),
+            loaded_packages: vec![],
+            data_packages: vec![],
+            snapshot: crate::cross_file::file_cache::FileSnapshot {
+                mtime: std::time::SystemTime::UNIX_EPOCH,
+                size: rmd.len() as u64,
+                content_hash: None,
+            },
+            metadata: Default::default(),
+            artifacts: Default::default(),
+            indexed_at_version: state.workspace_index.version(),
+        };
+        assert!(state.workspace_index.insert(closed.clone(), entry));
+
+        let locations = references(&state, &main, Position::new(0, 1)).expect("references");
+        for file in [&closed, &open] {
+            let ranges: Vec<Range> = locations
+                .iter()
+                .filter(|l| l.uri == *file)
+                .map(|l| l.range)
+                .collect();
+            assert_eq!(
+                ranges,
+                [
+                    Range::new(Position::new(7, 0), Position::new(7, 6)),
+                    Range::new(Position::new(17, 8), Position::new(17, 16)),
+                ],
+                "{file}"
+            );
+        }
+        assert_eq!(locations.len(), 5);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// On any text, valid or not, the answer and its order are those of a
+        /// walk over every node.
+        #[test]
+        fn matches_a_walk_over_every_node(
+            pieces in proptest::collection::vec(
+                prop::sample::select(vec![
+                    "f", "ff", "f.f", "a", "a.a", "é", "e\u{301}", "`f`", "`a f`", "`", "\"f\"", "'a f'", "\"", "'",
+                    "x[[\"f\"]]", "x[['a f']]", "x$`a f`", "x@f", "[[", "]]", "[", "]", "(", ")", "{", "}", "r\"(f)\"",
+                    "%f%", "`%f%`", "f::f", "function(f) ", "\\(f)", "f <- ", "-> f", "= ", ", ", "+ ", "if (f) ",
+                    "else ", "1", "1L", "0x", "_", ".", "...", "..1", "\\", "#f", "# a f\n", "\n", "\r\n", " ", "\t",
+                    "\u{a0}", "\u{3000}", "😀", "·", "²", ";", "~", "|>", "\0",
+                ]),
+                0..40,
+            ),
+        ) {
+            let text = pieces.concat();
+            let tree = parse(&text);
+            for name in ["f", "`f`", "ff", "f.f", "a.a", "é", "e\u{301}", "`a f`", "`%f%`", "_", ".", "", "`", "``", "²"] {
+                prop_assert_eq!(
+                    found(&tree, name, &text),
+                    found_by_full_walk(&tree, name, &text),
+                    "{} in {:?}", name, text
+                );
+            }
+        }
     }
 }
 

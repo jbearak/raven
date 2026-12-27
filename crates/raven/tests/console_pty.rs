@@ -8,8 +8,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,25 @@ impl Console {
         env: &[(&str, &str)],
         cwd: Option<&std::path::Path>,
     ) -> Console {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_raven"));
+        cmd.arg("console")
+            .args(if no_history {
+                &["--no-history"][..]
+            } else {
+                &[][..]
+            })
+            .args(["--no-save", "--no-restore", "--vanilla", "-q"])
+            .args(extra)
+            .envs(env.iter().copied());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        Self::spawn_command(cmd, true, libc::SIG_DFL)
+    }
+
+    /// Run `cmd` on a new pseudo-terminal, in a session of its own that the
+    /// terminal controls or not, with this response to SIGHUP.
+    fn spawn_command(mut cmd: Command, controlling: bool, on_hangup: libc::sighandler_t) -> Self {
         let (spawning, master, slave) = open_pty(&libc::winsize {
             ws_row: 30,
             ws_col: 100,
@@ -126,39 +145,42 @@ impl Console {
             let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
             libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_raven"));
-        cmd.arg("console")
-            .args(if no_history {
-                &["--no-history"][..]
-            } else {
-                &[][..]
-            })
-            .args(["--no-save", "--no-restore", "--vanilla", "-q"])
-            .args(extra)
-            .env("TERM", "xterm-256color")
+        cmd.env("TERM", "xterm-256color")
             .env_remove("RAVEN_CONSOLE_BOOTSTRAPPED")
-            .envs(env.iter().copied())
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
+                libc::signal(libc::SIGHUP, on_hangup);
                 libc::setsid();
-                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                if controlling {
+                    libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                }
                 Ok(())
             });
         }
-        let child = cmd.spawn().expect("spawn raven console");
+        let child = cmd.spawn().expect("spawn the console");
         drop(spawning);
         Console {
             child,
             master: Some(master),
             out: Vec::new(),
             mark: 0,
+        }
+    }
+
+    /// Close the terminal and wait for the process on it to end.
+    fn hang_up(&mut self) -> ExitStatus {
+        drop(self.master.take());
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "still running: no terminal");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -1009,6 +1031,179 @@ impl Console {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// A console with no history or profiles, for the tests of closing terminals.
+fn bare_console() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_raven"));
+    cmd.args(["console", "--no-history", "--vanilla", "-q"]);
+    cmd
+}
+
+/// Whether process `pid` runs (one that ended but wasn't reaped does not).
+fn runs(pid: &str) -> bool {
+    let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+    let stat = String::from_utf8(ps.expect("ps").stdout).unwrap();
+    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Only a controlling terminal sends SIGHUP when it closes. Without one, the
+/// console used to retry reading it for ever, at full speed (issue #917).
+#[test]
+fn closing_a_terminal_that_does_not_control_the_console_hangs_it_up() {
+    if !r_available() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for (code, shows) in [
+            ("", "> "),
+            ("readline(paste0('Name', '? '))", "Name? "),
+            ("browser()", "Browse[1]> "),
+            ("{ cat('bu', 'sy', sep = ''); Sys.sleep(60) }", "busy"),
+        ] {
+            s.spawn(move || {
+                let mut c = Console::spawn_command(bare_console(), false, libc::SIG_DFL);
+                c.expect("> ");
+                // A forked worker ends with the console, as it does when a
+                // controlling terminal closes.
+                c.line("p <- parallel::mcparallel(Sys.sleep(60)); cat('fork', p$pid, 'ed')");
+                let out = c.expect("ed> ");
+                let worker = out.rsplit("fork ").next().unwrap();
+                let worker = worker.split(' ').next().unwrap().to_string();
+                assert!(runs(&worker), "{worker:?}");
+                c.line(code);
+                c.expect(shows);
+                c.settle();
+                let status = c.hang_up();
+                assert_eq!(status.signal(), Some(libc::SIGHUP), "{code:?}: {status}");
+                wait_until("the worker to end", || !runs(&worker));
+            });
+        }
+    });
+}
+
+/// With SIGHUP ignored (`nohup`), a closed terminal is the end of R's input:
+/// R finishes what it runs and ends normally, as plain R does.
+#[test]
+fn a_console_that_ignores_sighup_ends_normally_without_its_terminal() {
+    if !r_available() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for (controlling, code, shows) in [
+            (true, "", "> "),
+            (false, "", "> "),
+            (true, "x <- readline(paste0('Name', '? '))", "Name? "),
+            (true, "browser()", "Browse[1]> "),
+            (
+                true,
+                "{ cat('bu', 'sy', sep = ''); Sys.sleep(2); finished <- TRUE }",
+                "busy",
+            ),
+        ] {
+            s.spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut cmd = bare_console();
+                cmd.env("RAVEN_TEST_DIR", dir.path());
+                let mut c = Console::spawn_command(cmd, controlling, libc::SIG_IGN);
+                c.expect("> ");
+                c.line(
+                    ".Last <- function() writeLines(paste('last', exists('finished')), \
+                     file.path(Sys.getenv('RAVEN_TEST_DIR'), 'last'))",
+                );
+                c.line(code);
+                c.expect(shows);
+                c.settle();
+                let status = c.hang_up();
+                assert_eq!(status.code(), Some(0), "{code:?}: {status}");
+                let last = std::fs::read_to_string(dir.path().join("last")).unwrap_or_default();
+                let finished = code.contains("finished");
+                let want = format!("last {}", if finished { "TRUE" } else { "FALSE" });
+                assert_eq!(last.trim(), want, "{code:?}");
+            });
+        }
+    });
+}
+
+/// A calculation sent to the background and disowned outlives its terminal:
+/// nobody sends that console a SIGHUP, so it must not send itself one.
+#[test]
+fn a_disowned_console_finishes_its_work_after_the_terminal_closes() {
+    if !r_available() || Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new("bash");
+    cmd.args(["--norc", "--noprofile", "-i"])
+        .env("RAVEN", env!("CARGO_BIN_EXE_raven"))
+        .env("RAVEN_TEST_DIR", dir.path());
+    let mut c = Console::spawn_command(cmd, true, libc::SIG_DFL);
+    c.expect("$ ");
+    c.line("\"$RAVEN\" console --no-history --vanilla -q");
+    c.expect("> ");
+    c.line("at <- function(f) file.path(Sys.getenv('RAVEN_TEST_DIR'), f)");
+    c.line("cat(Sys.getpid(), file = at('pid'))");
+    // Bounded, so a failed test leaves no process behind.
+    c.line(
+        "{ cat('bu', 'sy', sep = ''); for (i in 1:600) if (!file.exists(at('go'))) \
+         Sys.sleep(0.1); file.create(at('done')) }",
+    );
+    c.expect("busy");
+    c.send("\x1a");
+    c.expect("Stopped");
+    c.line("bg");
+    c.line("disown; echo dis$((1 + 1))owned");
+    c.expect("dis2owned");
+    let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+    c.hang_up();
+    // Longer than the console waits for a SIGHUP before it ends its input.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(runs(&pid), "the calculation was killed");
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    wait_until("the calculation", || dir.path().join("done").exists());
+    wait_until("the console to end", || !runs(&pid));
+}
+
+/// What is not a hang-up: a resize, a stop and continue, input R hasn't read.
+#[test]
+fn a_console_without_a_controlling_terminal_survives_everything_but_a_hangup() {
+    if !r_available() {
+        return;
+    }
+    let mut c = Console::spawn_command(bare_console(), false, libc::SIG_DFL);
+    c.expect("> ");
+    c.settle();
+    let pid = c.child.id() as libc::pid_t;
+    for rows in 20..30 {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: 90,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: a valid winsize for a terminal we own, and our own child.
+        unsafe {
+            libc::ioctl(c.m().as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+            libc::kill(pid, libc::SIGWINCH);
+        }
+        c.pump();
+    }
+    // SAFETY: our own child.
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    std::thread::sleep(Duration::from_millis(300));
+    // SAFETY: as above.
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    c.line("Sys.sleep(1.5)");
+    c.write(b"cat('st', 'ill here', sep = '')\r");
+    c.expect("still here");
 }
 
 #[test]
