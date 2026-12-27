@@ -26219,12 +26219,15 @@ impl Backend {
                             .is_ok()
                     })
             };
+            // A file that was open can be removed before its event, when it is
+            // closed.
             let lost_a_file: std::collections::HashSet<&Url> = deleted
                 .values()
                 .flatten()
-                .flat_map(|gone| graph.iter_dependents(gone))
-                .filter(|edge| !edge.is_backward_directive)
-                .map(|edge| &edge.from)
+                .flat_map(|gone| {
+                    let linked = graph.iter_dependents(gone).map(|edge| &edge.from);
+                    linked.chain(state.linked_when_removed.get(gone).into_iter().flatten())
+                })
                 .collect();
             let candidates = state.workspace_index.metadata_where(|script, metadata| {
                 let paths = (metadata.sources.iter().map(|source| &source.path))
@@ -53549,6 +53552,16 @@ mod project_config_initialize_tests {
                 .await;
         }
 
+        async fn wait_until(condition: impl AsyncFn() -> bool) {
+            tokio::time::timeout(LIMIT, async {
+                while !condition().await {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the condition becomes true");
+        }
+
         /// One `raven/pathsChanged` notification, handled to the end.
         async fn report(backend: &Backend, root: &Path, names: &[&str]) {
             let uris = names.iter().map(|name| uri(root, name)).collect();
@@ -54055,12 +54068,25 @@ mod project_config_initialize_tests {
                 })
             };
             assert_eq!(linked().await, [true, false]);
-            for _ in 0..2 {
+            for open in [false, false, true] {
                 write(root, "lib/utils.R", "in_lib <- 1\n");
                 notify(backend, root, &["lib/utils.R"], FileChangeType::CREATED).await;
                 settle(backend).await;
                 assert_eq!(linked().await, [false, true]);
+                let hiding = uri(root, "lib/utils.R");
+                if open {
+                    open_doc(backend, &hiding, "r", 1, "in_lib <- 1\n").await;
+                }
                 fs::remove_file(root.join("lib/utils.R")).unwrap();
+                if open {
+                    close_doc(backend, &hiding).await;
+                    wait_until(async || {
+                        let state = backend.state.read().await;
+                        !state.workspace_index.contains_artifacts(&hiding)
+                            && state.linked_when_removed.contains_key(&hiding)
+                    })
+                    .await;
+                }
                 notify(backend, root, &["lib/utils.R"], FileChangeType::DELETED).await;
                 settle(backend).await;
                 assert_eq!(linked().await, [true, false]);
