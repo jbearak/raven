@@ -14712,6 +14712,20 @@ async fn resync_file_from_disk(
         effective_chunk_kind = chunk_kind.unwrap_or_else(|| state.chunk_kind_for_closed_file(uri));
     }
 
+    // A commit is refused if the file cache holds a newer snapshot, so that a
+    // slow read can't undo a later one. When a file is replaced by one with an
+    // older date (a restored backup, an unpacked archive), the cache holds what
+    // is no longer on disk, and every read would be refused. Drop it before the
+    // read: from here on, only a later read can put a newer snapshot there.
+    if let Ok(metadata) = tokio::fs::metadata(&path).await {
+        let current = crate::cross_file::file_cache::FileSnapshot::from_metadata(&metadata);
+        let state = state_arc.read().await;
+        let cached = state.cross_file_file_cache.get_snapshot(uri);
+        if cached.is_some_and(|cached| cached.mtime > current.mtime) {
+            state.cross_file_file_cache.invalidate(uri);
+        }
+    }
+
     let content = match crate::state::read_source_async(&path).await {
         Ok(c) => c,
         Err(crate::state::SourceReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -53323,6 +53337,40 @@ mod project_config_initialize_tests {
             );
         }
 
+        /// Copying a file over another keeps its date in many tools, so a file
+        /// can change to an older one. The remembered newer one must not refuse
+        /// it, which would also block a handler that waits for the batch.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_file_replaced_by_an_older_one_is_read() {
+            for with_config in [false, true] {
+                let (svc, tmp) = project(&["a.R"]).await;
+                let (backend, root) = (svc.inner(), tmp.path());
+                changed(backend, root, &["a.R"]).await;
+                settle(backend).await;
+
+                write(root, "backup.R", "restored <- 1\n");
+                let backup = fs::File::options()
+                    .write(true)
+                    .open(root.join("backup.R"))
+                    .unwrap();
+                let yesterday = std::time::SystemTime::now() - Duration::from_secs(86_400);
+                backup.set_modified(yesterday).unwrap();
+                fs::rename(root.join("backup.R"), root.join("a.R")).unwrap();
+                write(root, ".gitignore", "");
+                let names: &[&str] = if with_config {
+                    &["a.R", ".gitignore"]
+                } else {
+                    &["a.R"]
+                };
+                tokio::time::timeout(LIMIT, changed(backend, root, names))
+                    .await
+                    .unwrap_or_else(|_| panic!("{with_config}: the handler never returned"));
+                settle(backend).await;
+                let text = indexed(backend, root, "a.R").await;
+                assert_eq!(text.as_deref(), Some("restored <- 1\n"), "{with_config}");
+            }
+        }
+
         /// A path can stay unreadable: a file over the size limit, or a folder
         /// that is back by the time its deletion arrives. With a config change
         /// in the same notification, the handler waits for the batch, so a
@@ -56156,10 +56204,17 @@ mod project_config_initialize_tests {
         let helper_uri = Url::from_file_path(tmp.path().join("helper.R")).unwrap();
         let extra_uri = Url::from_file_path(tmp.path().join("extra.R")).unwrap();
 
-        // Simulate a concurrent resync having committed FRESHER disk state:
-        // a cache snapshot whose mtime is ahead of the on-disk file's.
+        // A concurrent resync commits FRESHER disk state after this one has
+        // read the file: a cache snapshot whose mtime is ahead of that read's.
         let newer_content = "newer <- 1\n".to_string();
-        {
+        let pause = backend
+            .state
+            .write()
+            .await
+            .close_resync_pre_commit_test_pause
+            .arm(helper_uri.clone());
+        let commit_newer = async {
+            pause.wait_arrived().await;
             let state = backend.state.read().await;
             state.cross_file_file_cache.insert(
                 helper_uri.clone(),
@@ -56170,9 +56225,11 @@ mod project_config_initialize_tests {
                 },
                 newer_content.clone(),
             );
-        }
+            drop(state);
+            pause.release();
+        };
 
-        let outcome = resync_file_from_disk(
+        let resync = resync_file_from_disk(
             &backend.state,
             &helper_uri,
             None,
@@ -56180,8 +56237,8 @@ mod project_config_initialize_tests {
             true,
             None,
             ResyncCommitMode::Immediate,
-        )
-        .await;
+        );
+        let (outcome, ()) = tokio::join!(resync, commit_newer);
         assert!(
             matches!(outcome, ResyncOutcome::Skipped),
             "an older disk read must not overwrite a newer committed snapshot"
