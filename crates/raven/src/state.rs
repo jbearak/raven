@@ -1384,6 +1384,8 @@ pub struct WorldState {
     /// would reuse the stale metadata).
     pub(crate) open_wd_refresh_queue: std::collections::BTreeSet<Url>,
     pub cross_file_activity: CrossFileActivityState,
+    /// Open files still waiting for a recheck that the limit left out.
+    pub(crate) postponed_revalidations: crate::cross_file::PostponedRevalidations,
     /// Editor resources eligible to own push diagnostics, when the client
     /// supplies an explicit UI-resource set.
     ///
@@ -7939,6 +7941,7 @@ impl WorldState {
             open_tar_source_refreshes: CrossFileRevalidationState::new(),
             open_wd_refresh_queue: std::collections::BTreeSet::new(),
             cross_file_activity: CrossFileActivityState::new(),
+            postponed_revalidations: Default::default(),
             editor_diagnostic_uris: None,
             editor_eligibility_generation: EditorEligibilityGeneration(0),
             analysis_config_generation: AnalysisConfigGeneration(0),
@@ -9688,10 +9691,40 @@ impl WorldState {
                 })
     }
 
+    /// Cut `items`, sorted by priority, to `maxRevalidationsPerTrigger` and
+    /// postpone the files of the rest.
+    fn postpone_revalidations_over_limit<T>(&self, items: &mut Vec<T>, uri: impl Fn(T) -> Url) {
+        let limit = self.cross_file_config.max_revalidations_per_trigger;
+        if items.len() > limit {
+            self.postponed_revalidations
+                .postpone(items.split_off(limit).into_iter().map(uri));
+        }
+    }
+
+    /// Reserve the next batch of postponed files, at most
+    /// `maxRevalidationsPerTrigger`. The caller has already waited for changes
+    /// to pause, so the tickets carry no delay.
+    pub(crate) fn reserve_postponed_revalidations(&self) -> Vec<AnalysisRevalidationTicket> {
+        let uris = self.postponed_revalidations.take(
+            self.cross_file_config.max_revalidations_per_trigger,
+            &self.cross_file_activity,
+            |uri| self.documents.contains_key(uri),
+        );
+        self.diagnostics_gate.mark_force_republish_many(uris.iter());
+        uris.into_iter()
+            .map(|uri| AnalysisRevalidationTicket {
+                trigger: DiagnosticsTrigger::capture(self, &uri),
+                debounce_ms: 0,
+                uri,
+            })
+            .collect()
+    }
+
     fn reserve_analysis_revalidations(&mut self, mut affected: Vec<Url>) -> AnalysisCommitEffects {
         // One shared activity-aware cap is applied after every transfer and
         // collect-only candidate has been unioned. URI order breaks equal
-        // activity scores deterministically; cap-dropped URIs are never marked.
+        // activity scores deterministically; URIs over the cap are postponed,
+        // and marked only when their turn comes.
         affected.sort_by(|left, right| {
             self.cross_file_activity
                 .priority_score(left)
@@ -9699,7 +9732,7 @@ impl WorldState {
                 .then_with(|| left.as_str().cmp(right.as_str()))
         });
         affected.dedup();
-        affected.truncate(self.cross_file_config.max_revalidations_per_trigger);
+        self.postpone_revalidations_over_limit(&mut affected, |uri| uri);
         #[cfg(any(test, feature = "test-support"))]
         {
             self.analysis_revalidation_reservation_count += affected.len();
@@ -9769,7 +9802,7 @@ impl WorldState {
                 .cmp(&right_priority)
                 .then_with(|| left.uri.as_str().cmp(right.uri.as_str()))
         });
-        candidates.truncate(self.cross_file_config.max_revalidations_per_trigger);
+        self.postpone_revalidations_over_limit(&mut candidates, |candidate| candidate.uri);
         #[cfg(any(test, feature = "test-support"))]
         {
             self.analysis_revalidation_reservation_count += candidates.len();
@@ -11093,7 +11126,7 @@ impl WorldState {
                     .saturating_add(1)
             }
         });
-        affected.truncate(self.cross_file_config.max_revalidations_per_trigger);
+        self.postpone_revalidations_over_limit(&mut affected, |uri| uri);
         #[cfg(any(test, feature = "test-support"))]
         {
             self.analysis_revalidation_reservation_count += affected.len();

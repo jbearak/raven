@@ -437,10 +437,18 @@ package reseed as a `package_input_only` item that is never read or indexed.
 Document analysis has one authority per lifecycle state. Open buffers live in
 `OpenDocumentStore`; all closed records live in `WorkspaceIndex`. The closed
 authority has two residency tiers under one lock: metadata/scope artifacts
-(default capacity 5000) and full Rope/tree payloads (default capacity 1000).
+(default capacity 50,000) and full Rope/tree payloads (default capacity 1000).
 Full residency always implies artifact residency; full eviction leaves a
 Complete artifact record, while artifact eviction also removes any matching
 full payload. One shared pin set protects both tiers.
+
+Artifact eviction changes results, not only speed: the dependency graph is built
+from artifact records, so an evicted file loses its `source()` links and files
+that rely on them get false undefined-variable warnings. That is why the artifact
+capacity matches `maxTransitiveDependentsVisited`. A record averages about 48 KB
+(measured on 14,565 CRAN source files: 838 MB of live heap with all of them
+resident, 378 MB with 5,000), and a scan holds them all at its peak either way.
+`raven check` and `raven graph` report the files that didn't fit.
 
 Each URI is explicitly Pending or Complete. On-demand workers atomically claim
 a never-reused Pending generation before disk I/O and only that generation may
@@ -1320,10 +1328,16 @@ file's neighborhood with that set, which needs no scope resolution. Only when on
 is cold does it resolve which packages reach the file. A cold package that
 doesn't reach the file, such as one that a parent loads after the `source()`
 call, is not loaded, so each edit repeats that resolution, though not the
-diagnostics pass. The task keeps two of its old duties when nothing was loaded:
-it publishes an edited file that the commit left unscheduled (deferred routing),
-and when the commit reached `maxRevalidationsPerTrigger` it still refreshes open
-files that name the same packages.
+diagnostics pass. When nothing was loaded, the task still publishes an edited
+file that the commit left unscheduled (deferred routing).
+
+A commit schedules at most `maxRevalidationsPerTrigger` files, so that an edit to
+a file with many open dependents doesn't recheck all of them on every key. The
+files it leaves out go to `WorldState::postponed_revalidations`, and
+`backend::revalidate_postponed_documents` rechecks them in batches of the same
+size once nothing has been postponed for `revalidationDebounceMs`. Any new place
+that applies the limit must postpone what it leaves out. Before this queue, those
+files kept outdated diagnostics until their next edit.
 
 For deterministic race tests, `WorldState::diagnostics_test_pause`
 (test/test-support builds only) can park a diagnostics worker in the

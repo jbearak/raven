@@ -1289,7 +1289,7 @@
           "type": "number",
           "default": 10,
           "minimum": 1,
-          "description": "Maximum number of dependent files to revalidate when a file changes. Limits the cascade of diagnostic updates to prevent performance issues in projects with many cross-file dependencies."
+          "description": "Maximum number of dependent files to revalidate at once when a file changes. When more open files depend on it, the rest follow in batches of this size once you pause typing."
         },
         "raven.crossFile.revalidationDebounceMs": {
           "type": "number",
@@ -1456,9 +1456,9 @@
         },
         "raven.crossFile.cache.workspaceIndexMaxEntries": {
           "type": "number",
-          "default": 5000,
+          "default": 50000,
           "minimum": 100,
-          "description": "Maximum closed files in the cross-file workspace index. Each entry includes parsed metadata and scope artifacts. Uses LRU eviction when full."
+          "description": "Maximum closed files in the cross-file workspace index. Files over the limit lose their source() links, which can cause false 'not defined' warnings. Each file uses about 50 KB of memory on average."
         },
         "raven.diagnostics.enabled": {
           "type": "boolean",
