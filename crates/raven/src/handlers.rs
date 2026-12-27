@@ -55465,13 +55465,14 @@ result <- add(1, 2)"#;
     }
 
     /// A package's code finds its own functions and its imports before those of
-    /// the default packages.
+    /// the default packages, and before what a test attaches.
     #[tokio::test]
     async fn package_code_gets_the_arguments_of_what_it_imports() {
         use crate::package_state::{
             ContentDigest, DescriptionInput, NamespaceInput, PackageInputDelta, RFileInput,
             RFileKind,
         };
+        const ATTACHES_DPLYR: &str = "tests/testthat/test-b.R";
         let root = std::path::PathBuf::from("/work/demo");
         let mut state = state_with_default_packages().await;
         state.workspace_folders = vec![Url::from_file_path(&root).unwrap()];
@@ -55512,6 +55513,8 @@ result <- add(1, 2)"#;
                 "filter(x, filter)",
             ),
             ("importFrom(dplyr, filter)", other, "R/a.R", "filter(...)"),
+            ("", "", ATTACHES_DPLYR, "filter(.data, ...)"),
+            ("import(stats)", "", ATTACHES_DPLYR, "filter(x, filter)"),
         ] {
             state.package_inputs.namespace = Some(NamespaceInput {
                 text: namespace.into(),
@@ -55530,8 +55533,13 @@ result <- add(1, 2)"#;
             }
             state.apply_package_event(&PackageInputDelta::Initial);
             let uri = Url::from_file_path(root.join(file)).unwrap();
-            state.open_document(uri.clone(), code, None);
-            let position = Position::new(0, 24);
+            let attach = if file == ATTACHES_DPLYR {
+                "library(dplyr);"
+            } else {
+                ""
+            };
+            state.open_document(uri.clone(), &format!("{attach}\n{code}"), None);
+            let position = Position::new(1, 24);
             let case = format!("{namespace} in {file} with {sibling:?}");
             assert_eq!(
                 signature_label(&state, &uri, position).await,

@@ -975,8 +975,11 @@ pub(crate) fn package_symbol_owner(
                 .cloned();
         }
         Some(NamespaceBinding::PerhapsFrom(packages)) => {
-            let packages: Vec<String> = packages.iter().cloned().collect();
-            if let Some(owner) = first_masking_owner(&packages) {
+            let imported: Vec<String> = packages.iter().cloned().collect();
+            let default_owner = library.resolve_default_attached_owner(name);
+            if let Some(owner) = first_masking_owner(&imported)
+                .or_else(|| packages.contains(&default_owner).then_some(default_owner))
+            {
                 return Some(owner);
             }
         }
