@@ -196,7 +196,9 @@ pub struct CrossFileConfig {
     pub cache_file_content_max_entries: usize,
     /// Maximum entries in the file existence cache (LRU eviction)
     pub cache_existence_max_entries: usize,
-    /// Maximum entries in the cross-file workspace index (LRU eviction)
+    /// Maximum entries in the cross-file workspace index. A file over the limit
+    /// loses its `source()` links, so its neighbors can get false
+    /// undefined-variable warnings.
     pub cache_workspace_index_max_entries: usize,
     /// Whether to hoist global definitions inside function bodies.
     /// When true, all top-level (global) definitions are visible inside function bodies
@@ -296,7 +298,7 @@ impl Default for CrossFileConfig {
             cache_metadata_max_entries: 1000,
             cache_file_content_max_entries: 500,
             cache_existence_max_entries: 2000,
-            cache_workspace_index_max_entries: 5000,
+            cache_workspace_index_max_entries: crate::workspace_index::DEFAULT_ARTIFACT_CAPACITY,
             hoist_globals_in_functions: true,
             backward_dependencies: BackwardDependencyMode::Auto,
             max_transitive_dependents_visited: 50_000,
@@ -413,6 +415,11 @@ mod tests {
         assert_eq!(config.assume_call_site, CallSiteDefault::End);
         assert!(config.index_workspace);
         assert_eq!(config.max_revalidations_per_trigger, 10);
+        // A file that the index drops loses its links, as one the walk never reaches.
+        assert_eq!(
+            config.cache_workspace_index_max_entries,
+            config.max_transitive_dependents_visited
+        );
         assert_eq!(config.revalidation_debounce_ms, 200);
         assert_eq!(config.edited_file_debounce_ms, 200);
         assert!(!config.jags_diagnostics_enabled);
