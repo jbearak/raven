@@ -14185,10 +14185,18 @@ fn rederive_watched_closed_batch_overlay(
 
     // With exclusion patterns set, each file's paths are resolved again here.
     let _listings = crate::cross_file::path_resolve::DirListingScope::enter();
+    let mut projected = std::collections::HashSet::new();
     for mutation in mutations {
         let crate::state::PreparedClosedMutation::Upsert(prepared) = mutation else {
             continue;
         };
+        // Every file that comes back brings a projection of each file linked to
+        // it. One per linked file is enough: a script that sources a thousand
+        // restored files has a thousand paths to resolve each time. A linked
+        // file in the batch derives its own edges, from newer text.
+        prepared.additional_graph.retain(|projection| {
+            !targets.contains(&projection.uri) && projected.insert(projection.uri.clone())
+        });
         let Some(derived) = overlay.entries.get(&prepared.uri) else {
             continue;
         };
@@ -14208,17 +14216,22 @@ fn rederive_watched_closed_batch_overlay(
             &mut prepared.parent_content,
         );
         for projection in &mut prepared.additional_graph {
-            if let Some(metadata) = open_metadata.get(&projection.uri) {
-                projection.metadata = Arc::new(
-                    WorldState::metadata_for_dependency_graph_with_exclusions(
-                        &overlay.context.exclusions,
-                        &projection.uri,
-                        metadata,
-                        overlay.context.workspace_root.as_ref(),
-                    )
-                    .into_owned(),
-                );
-            }
+            let metadata = match open_metadata.get(&projection.uri) {
+                Some(metadata) => metadata.clone(),
+                None => overlay.entries.get(&projection.uri).map_or_else(
+                    || projection.metadata.clone(),
+                    |entry| entry.metadata.clone(),
+                ),
+            };
+            projection.metadata = Arc::new(
+                WorldState::metadata_for_dependency_graph_with_exclusions(
+                    &overlay.context.exclusions,
+                    &projection.uri,
+                    metadata.as_ref(),
+                    overlay.context.workspace_root.as_ref(),
+                )
+                .into_owned(),
+            );
             refresh_parent_content(
                 &projection.uri,
                 &projection.metadata,
@@ -15092,11 +15105,16 @@ async fn resync_file_from_disk(
                 |parent_uri| state.content_provider().get_content(parent_uri),
             );
             consumed_context_uris.extend(attempted_parents);
-            let metadata = Arc::new(
-                state
-                    .metadata_for_dependency_graph(parent, parent_meta, workspace_root.as_ref())
-                    .into_owned(),
-            );
+            let metadata = match commit_mode {
+                // The batch derives it again (`rederive_watched_closed_batch_overlay`).
+                // A copy for each file that comes back would be quadratic.
+                ResyncCommitMode::Batch => parent_meta.clone(),
+                ResyncCommitMode::Immediate => Arc::new(
+                    state
+                        .metadata_for_dependency_graph(parent, parent_meta, workspace_root.as_ref())
+                        .into_owned(),
+                ),
+            };
             additional_graph.push(crate::state::PreparedGraphProjection::new(
                 parent.clone(),
                 metadata,
@@ -53692,6 +53710,37 @@ mod project_config_initialize_tests {
             }
         }
 
+        /// A script and the file it sources can come back in one notification,
+        /// as after `git checkout`. The script's new text decides, not the text
+        /// that it had while the file was gone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_script_restored_with_the_file_it_sources_is_linked_by_its_new_text() {
+            for order in [["main.R", "step.R"], ["step.R", "main.R"]] {
+                let (svc, tmp) = project(&[]).await;
+                let (backend, root) = (svc.inner(), tmp.path());
+                write(root, "main.R", "source(\"step.R\")\n");
+                write(root, "step.R", "x <- 1\n");
+                changed(backend, root, &["main.R", "step.R"]).await;
+                settle(backend).await;
+                fs::rename(root.join("step.R"), root.join("step2.R")).unwrap();
+                notify(backend, root, &["step.R"], FileChangeType::DELETED).await;
+                settle(backend).await;
+                write(root, "main.R", "source(\"step2.R\")\n");
+                changed(backend, root, &["main.R", "step2.R"]).await;
+                settle(backend).await;
+
+                fs::rename(root.join("step2.R"), root.join("step.R")).unwrap();
+                write(root, "main.R", "source(\"step.R\")\n");
+                changed(backend, root, &order).await;
+                notify(backend, root, &["step2.R"], FileChangeType::DELETED).await;
+                settle(backend).await;
+                let state = backend.state.read().await;
+                let linked =
+                    |name| has_dependency_edge(&state, &uri(root, "main.R"), &uri(root, name));
+                assert!(linked("step.R") && !linked("step2.R"), "{order:?}");
+            }
+        }
+
         /// The workspace scan skips hidden and ignored folders, but a script in
         /// one is indexed while another file sources it. Deleting it also
         /// removes the edge that says so.
@@ -53778,18 +53827,24 @@ mod project_config_initialize_tests {
                 (true, Trusted, Some("from_outside <- 1\n")),
                 (true, Restricted, None),
             ] {
-                // The folder's notification, or an event for the file itself.
-                for by_folder in [true, false] {
+                // The folder's notification, also for the time in between, or an
+                // event for the file itself.
+                for (by_folder, gone_first) in [(true, false), (true, true), (false, false)] {
                     let (svc, tmp) = project(&["main.R"]).await;
                     let (backend, root) = (svc.inner(), tmp.path());
                     backend.state.write().await.workspace_trust = trust;
                     fs::create_dir(root.join("utils")).unwrap();
                     write(root, "utils/a.R", "inside <- 1\n");
-                    changed(backend, root, &["utils/a.R"]).await;
+                    write(root, "main.R", "source(\"utils/a.R\")\n");
+                    changed(backend, root, &["utils/a.R", "main.R"]).await;
                     settle(backend).await;
                     assert!(indexed(backend, root, "utils/a.R").await.is_some());
 
                     fs::remove_dir_all(root.join("utils")).unwrap();
+                    if gone_first {
+                        report(backend, root, &["utils"]).await;
+                        assert_eq!(indexed(backend, root, "utils/a.R").await, None);
+                    }
                     if link {
                         std::os::unix::fs::symlink(outside.path(), root.join("utils")).unwrap();
                     } else {
@@ -53804,7 +53859,11 @@ mod project_config_initialize_tests {
                         settle(backend).await;
                     }
                     let text = indexed(backend, root, "utils/a.R").await;
-                    assert_eq!(text.as_deref(), expected, "{link} {trust:?} {by_folder}");
+                    assert_eq!(
+                        text.as_deref(),
+                        expected,
+                        "{link} {trust:?} {by_folder} {gone_first}"
+                    );
                 }
             }
         }

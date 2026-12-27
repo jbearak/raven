@@ -1546,8 +1546,9 @@ pub struct WorldState {
     /// that name it in a backward directive. Removing a file removes its edges,
     /// and nothing derives those files again when it comes back, as after
     /// switching branches and back. So its next commit derives their edges too
-    /// (`additional_graph`), and until then it counts as sourced, which decides
-    /// whether a file in a hidden or ignored folder is indexed.
+    /// (`additional_graph`), from the text they have by then. Until that commit
+    /// it counts as sourced, which decides whether a file in a hidden or ignored
+    /// folder is indexed.
     pub(crate) linked_when_removed: HashMap<Url, Vec<Url>>,
     /// The paths that `raven/pathsChanged` named while the startup scan ran.
     /// `None` when it isn't running. The scan may have read files in a folder
@@ -11223,6 +11224,24 @@ impl WorldState {
         }
 
         let previous_r6_parent_context = self.r6_creator_parent_context(None);
+        // Read from the old graph too: when a script and what it sources go
+        // together, removing the first one drops the edge to the other.
+        let links_to_removed: Vec<(Url, Vec<Url>)> = mutations
+            .iter()
+            .filter_map(|mutation| match mutation {
+                PreparedClosedMutation::Remove { uri, .. } => {
+                    Some((uri.clone(), self.cross_file_graph.files_that_link_to(uri)))
+                }
+                PreparedClosedMutation::Upsert(_) => None,
+            })
+            .filter(|(_, linked)| !linked.is_empty())
+            .collect();
+        for (uri, linked) in links_to_removed {
+            let known = self.linked_when_removed.entry(uri).or_default();
+            known.extend(linked);
+            known.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+            known.dedup();
+        }
         // Removal fanout must be derived from the old graph. Collect every
         // target before applying the first mutation so a multi-file batch is
         // all-or-none both for authority mutation and fanout ownership.
@@ -11271,7 +11290,9 @@ impl WorldState {
             match mutation {
                 PreparedClosedMutation::Upsert(prepared) => {
                     let prepared = *prepared;
-                    self.linked_when_removed.remove(&prepared.uri);
+                    // An ignored file was let in because it had links. If they are
+                    // gone, the cleanup below has to see it.
+                    graph_changed |= self.linked_when_removed.remove(&prepared.uri).is_some();
                     let old_interface = self
                         .workspace_index
                         .get_artifacts(&prepared.uri)
@@ -11406,10 +11427,6 @@ impl WorldState {
                         .map(|(child, _)| child),
                     );
                     self.workspace_index.invalidate(&uri);
-                    let linked = self.cross_file_graph.files_that_link_to(&uri);
-                    if !linked.is_empty() {
-                        self.linked_when_removed.insert(uri.clone(), linked);
-                    }
                     self.cross_file_graph.remove_file(&uri);
                     self.cross_file_file_cache.invalidate(&uri);
                     self.cross_file_meta.remove(&uri);
