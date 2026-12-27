@@ -171,6 +171,31 @@ fn stream(items: &[i32]) -> Vec<u8> {
     bytes
 }
 
+/// Twelve bytes can name an object again whose name takes thousands, so the
+/// size of the file doesn't bound the size of the answer.
+#[test]
+fn names_repeated_by_reference_are_kept_up_to_a_limit() {
+    let long = "x".repeat(MAX_SYMBOL_BYTES);
+    let saved = |repeats: usize| {
+        let node = code::PAIRLIST | 0x400;
+        let mut bytes = b"RDX2\n".to_vec();
+        bytes.extend(stream(&[
+            node,
+            code::SYMBOL,
+            code::CHARS,
+            long.len() as i32,
+        ]));
+        bytes.extend(long.as_bytes());
+        let repeated = [code::NULL, node, 1 << 8 | code::REFERENCE].repeat(repeats);
+        for word in repeated.iter().chain(&[code::NULL, code::NULL]) {
+            bytes.extend(word.to_be_bytes());
+        }
+        saved_object_names(&bytes, BUDGET)
+    };
+    assert_eq!(saved(9), Some(vec![long.clone(); 10]));
+    assert_eq!(saved(MAX_NAME_BYTES / long.len()), None);
+}
+
 /// Run on a stack far too small for one frame per level of the data.
 fn on_a_small_stack<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
