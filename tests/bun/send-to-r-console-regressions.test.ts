@@ -462,6 +462,76 @@ describe("raven.rTerminal.program unset: arf, else Raven's console", () => {
         expect(shells()).toEqual([BUNDLED]);
     });
 
+    describe('a package task that waits for the search', () => {
+        const update_program = (value: string | undefined) =>
+            fake.module.workspace.getConfiguration('raven').update('rTerminal.program', value, fake.module.ConfigurationTarget.Global);
+        const choose_r = async () => {
+            picker._set_picker_for_test(async () => ({ target: 'R', scope: 'session' }));
+            await rtm.choose_r_console();
+        };
+        beforeEach(() => build.register_build_commands(context as never));
+
+        test('runs in a console chosen meanwhile', async () => {
+            install('arf');
+            const task = build.get_or_create_tasks_terminal();
+            await settle();
+            await choose_r();
+            const terminal = await task;
+            expect(shells()).toEqual(['R']);
+            expect(await build.get_or_create_tasks_terminal()).toBe(terminal);
+        });
+
+        test("leaves an earlier tasks terminal for a console chosen meanwhile", async () => {
+            install();
+            fake.set_setting('raven.rTerminal.program', 'global', 'raven');
+            await build.get_or_create_tasks_terminal();
+            await update_program(undefined);
+            const task = build.get_or_create_tasks_terminal();
+            await settle();
+            await choose_r();
+            expect((await task as unknown as FakeTerminal).creationOptions.shellPath).toBe('R');
+        });
+
+        test('shares the terminal a later task opened', async () => {
+            install();
+            fake.set_setting('raven.rTerminal.program', 'global', 'raven');
+            await build.get_or_create_tasks_terminal();
+            await update_program(undefined);
+            const earlier = build.get_or_create_tasks_terminal();
+            await settle();
+            await update_program('R');
+            const later = await build.get_or_create_tasks_terminal();
+            expect(await earlier).toBe(later);
+            expect(shells()).toEqual([BUNDLED, 'R']);
+        });
+
+        test('never keeps a terminal closed meanwhile', async () => {
+            install('arf');
+            // The setting changes from arf to unset while arf is being checked.
+            fake.set_setting('raven.rTerminal.program', 'global', 'arf');
+            rtm._set_validator_for_test(async () => { await update_program(undefined); return true; });
+            const opening = build.get_or_create_tasks_terminal();
+            await settle(1);
+            for (const terminal of [...fake.window.terminals]) terminal.dispose();
+            await opening;
+            const now = await build.get_or_create_tasks_terminal();
+            expect(fake.window.terminals as unknown[]).toContain(now);
+        });
+
+        test('does not wait for an unanswered prompt about the old setting', async () => {
+            install();
+            fake.set_setting('raven.rTerminal.program', 'global', 'arf');
+            rtm._set_validator_for_test(async () => false);
+            fake.state.answer_warning = () => new Promise(() => undefined) as never;
+            void build.get_or_create_tasks_terminal();
+            await settle();
+            expect(fake.warnings.length).toBe(1);
+            await update_program(undefined);
+            const next = await Promise.race([build.get_or_create_tasks_terminal(), settle(500)]);
+            expect((next as FakeTerminal | undefined)?.creationOptions.shellPath).toBe(BUNDLED);
+        });
+    });
+
     // The fixtures are shell scripts.
     test.skipIf(process.platform === 'win32')('a login shell that stalls or waits for input cannot hold sends up', async () => {
         const shell = (name: string, body: string) => {

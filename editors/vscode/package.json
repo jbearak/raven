@@ -1101,7 +1101,7 @@
             "vscode-R's R terminal (needs the vscode-R extension). Raven's plot viewer, data viewer, and debugger don't apply there."
           ],
           "default": "auto",
-          "description": "Which R console Raven sends code to. 'auto' (the default) uses arf if it's installed, otherwise Raven's own console. 'ask' shows a menu the first time you send code in a session instead. Run 'Raven: Choose R Console' to change it for this session or for all sessions; choosing 'All sessions' saves your choice here. If arf or radian is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
+          "description": "Which R console Raven sends code to. 'auto' (the default) uses arf if it's installed, otherwise Raven's own console. 'ask' shows a menu the first time you send code in a session instead. Run 'Raven: Choose R Console' to change it for this session or for all sessions; choosing 'All sessions' saves your choice here. On macOS and Linux, if arf or radian is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
         },
         "raven.console.editMode": {
           "type": "string",

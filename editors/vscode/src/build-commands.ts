@@ -131,6 +131,9 @@ async function create_tasks_terminal(): Promise<vscode.Terminal> {
     if (refuse_in_restricted_mode(BUILD_FEATURE)) throw new RestrictedModeError(BUILD_FEATURE);
     const program = await resolve_program();
     const launch = await build_r_terminal_launch(program);
+    // Read before the terminal exists: a wait after that could keep one the
+    // user has closed meanwhile.
+    const wanted = await terminal_program_wanted();
     const terminal = vscode.window.createTerminal({
         name: TASKS_TERMINAL_NAME,
         shellPath: launch.shellPath,
@@ -145,7 +148,7 @@ async function create_tasks_terminal(): Promise<vscode.Terminal> {
     // launch a fresh one with the updated program. The dialog itself can
     // change the setting, so compare programs rather than relying on the
     // config handler having cleared `tasks_creation_in_flight`.
-    if (program === await terminal_program_wanted()) {
+    if (program === wanted) {
         tasks_terminal = terminal;
         tasks_program = program;
     }
@@ -297,16 +300,19 @@ export function register_build_commands(context: vscode.ExtensionContext): void 
         // `r-terminal-manager.ts`: clear the slot so the next build command
         // launches a fresh terminal with the newly-configured program. The
         // existing terminal keeps running so the user can read scrollback;
-        // they close it themselves when they're done with it. Before the
-        // search for arf is done, `get_or_create_tasks_terminal` compares.
+        // they close it themselves when they're done with it.
         vscode.workspace.onDidChangeConfiguration((event) => {
             if (!event.affectsConfiguration('raven.rTerminal.program')) return;
             const program = terminal_program_now();
-            if (program !== undefined && program !== tasks_program) {
-                tasks_terminal = null;
-                tasks_program = null;
-                tasks_creation_in_flight = null;
-            }
+            if (program === tasks_program) return;
+            // The next task mustn't join a creation for the old setting: it
+            // may be waiting for an answer to its not-found dialog.
+            tasks_creation_in_flight = null;
+            // Until the search for arf is done the program isn't known;
+            // `get_or_create_tasks_terminal` then compares.
+            if (program === undefined) return;
+            tasks_terminal = null;
+            tasks_program = null;
         }),
     );
 }

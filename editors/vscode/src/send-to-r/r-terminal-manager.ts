@@ -120,11 +120,6 @@ export function terminal_program_of(terminal: vscode.Terminal): TerminalProgram 
     return managed_terminals.get(terminal);
 }
 
-/** What `auto` launches, searching for arf once per session. */
-async function resolve_auto_program(): Promise<TerminalProgram> {
-    return auto_program_for(await detect_consoles());
-}
-
 /** Records a package-tasks terminal, which sends never use. */
 export function register_tasks_terminal(terminal: vscode.Terminal): void {
     tasks_terminals.add(terminal);
@@ -147,9 +142,17 @@ export function terminal_program_now(): TerminalProgram | undefined {
     return detected && auto_program_for(detected);
 }
 
-/** `terminal_program_now`, after the search for arf if that decides it. */
+/**
+ * `terminal_program_now`, after the search for arf if that decides it. Reads
+ * the choice and the setting again after the search, because the user may
+ * change either meanwhile.
+ */
 export async function terminal_program_wanted(): Promise<TerminalProgram> {
-    return terminal_program_now() ?? resolve_auto_program();
+    for (;;) {
+        const program = terminal_program_now();
+        if (program) return program;
+        await detect_consoles();
+    }
 }
 
 /** The managed terminal whose R reports as plot/data-viewer `session_id`. */
@@ -540,8 +543,7 @@ async function launch_program_for(target: TerminalProgram): Promise<TerminalProg
  * else what `auto` launches.
  */
 export async function resolve_program(): Promise<TerminalProgram> {
-    const target = current_target();
-    return is_terminal_program(target) ? launch_program_for(target) : resolve_auto_program();
+    return launch_program_for(await terminal_program_wanted());
 }
 
 async function get_plot_terminal_env(): Promise<{ env: RavenPlotEnv; sessionId: string } | null> {
@@ -708,7 +710,7 @@ export async function get_or_create_r_terminal(): Promise<vscode.Terminal> {
     assert_console_allowed();
     const target = current_target();
     if (is_terminal_program(target)) return get_or_create_terminal_for(target);
-    return most_recent() ?? get_or_create_terminal_for(await resolve_auto_program());
+    return most_recent() ?? get_or_create_terminal_for(await terminal_program_wanted());
 }
 
 /**
