@@ -1083,6 +1083,7 @@
         "raven.rTerminal.program": {
           "type": "string",
           "enum": [
+            "auto",
             "ask",
             "raven",
             "R",
@@ -1091,15 +1092,16 @@
             "vscode-R"
           ],
           "enumDescriptions": [
+            "arf if it's installed, otherwise Raven's R console.",
             "Ask which console to use the first time you send code in a session. The menu lists Raven's R console, the R command line, and arf, radian, and vscode-R when they're installed.",
-            "Raven's built-in R console: syntax highlighting, multi-line editing, Tab completion, colored output, and the debugger. Runs the same R you get by typing R, and falls back to plain R if it can't.",
+            "Raven's built-in R console, the only one the debugger works in. It also has syntax highlighting, multi-line editing, Tab completion, and colored output. Runs the same R you get by typing R, and falls back to plain R if it can't.",
             "The standard R console.",
             "arf, a third-party Rust R console (install separately).",
             "radian, a third-party Python R console (install separately).",
             "vscode-R's R terminal (needs the vscode-R extension). Raven's plot viewer, data viewer, and debugger don't apply there."
           ],
-          "default": "ask",
-          "description": "Which R console Raven sends code to. 'ask' (the default) shows a menu the first time you send code in a session, where you choose for this session or for all sessions; choosing 'All sessions' saves your choice here. Run 'Raven: Choose R Console' to change it. If arf or radian is set here but not found in your shell PATH, Raven prompts you to switch to 'R' on this machine."
+          "default": "auto",
+          "description": "Which R console Raven sends code to. 'auto' (the default) uses arf if it's installed, otherwise Raven's own console. 'ask' shows a menu the first time you send code in a session instead. Run 'Raven: Choose R Console' to change it for this session or for all sessions; choosing 'All sessions' saves your choice here. On macOS and Linux, if arf or radian is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
         },
         "raven.console.editMode": {
           "type": "string",
@@ -1737,7 +1739,7 @@
             "Activate Raven's R console, plot viewer, and data viewer unless VS Code is running as Positron."
           ],
           "default": "auto",
-          "description": "Controls when Raven activates its R-language IDE surfaces: the R console, plot/data viewers, chunk run commands, and the .Rmd / .Rmarkdown knit command. The default `auto` resolves to `disabled` when VS Code is running as Positron, which has its own R console. Next to vscode-R (REditorSupport) they stay on, and sending code asks which console to use (see raven.rTerminal.program). Code intelligence and the help viewer are unaffected by this setting. See https://github.com/jbearak/raven/blob/main/docs/coexistence.md."
+          "description": "Controls when Raven activates its R-language IDE surfaces: the R console, plot/data viewers, chunk run commands, and the .Rmd / .Rmarkdown knit command. The default `auto` resolves to `disabled` when VS Code is running as Positron, which has its own R console. Next to vscode-R (REditorSupport) they stay on; raven.rTerminal.program sets which console code goes to. Code intelligence and the help viewer are unaffected by this setting. See https://github.com/jbearak/raven/blob/main/docs/coexistence.md."
         },
         "raven.knit.workingDirectory": {
           "type": "string",

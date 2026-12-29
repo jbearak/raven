@@ -36,7 +36,7 @@ Chunk navigation, highlighting, cell mode, the run commands, and the CodeLens bu
 
 Fenced blocks may use backticks or tildes, and fences of four or more characters nest, so a chunk can contain a literal `` ``` ``.
 
-In regular Markdown, Raven supports only running code: an `r` / `R` fence gets a single Run Chunk CodeLens that sends its body to Raven's R console. It doesn't add knitting, chunk navigation or highlighting, or R language-server features to `.md` files. Like every Raven run command, the lens appears only when Raven's R console is active.
+In regular Markdown, Raven supports only running code: an `r` / `R` fence gets a single Run Chunk CodeLens that sends its body to your [R console](r-console.md). It doesn't add knitting, chunk navigation or highlighting, or R language-server features to `.md` files. Like every Raven run command, the lens appears only when Raven's R console is active.
 
 Only R chunks are sent to the R console. Chunks in other languages (`{python}`, `{bash}`, `{julia}`, …) are recognized for navigation and the outline but not run.
 

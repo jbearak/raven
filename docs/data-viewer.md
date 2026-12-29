@@ -2,7 +2,7 @@
 
 [Docs](README.md) › R session (VS Code)
 
-Browse, sort, and filter data frames of any size in a VS Code panel by calling `View()` in Raven's R console.
+Browse, sort, and filter data frames of any size in a VS Code panel by calling `View()` in an R console Raven opened.
 
 <a id="why-we-built-this"></a>
 

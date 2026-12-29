@@ -2,19 +2,23 @@
  * Pure rules for choosing which R console Raven sends code to. No `vscode`
  * import, so the bun suite can test them directly.
  *
- * `raven.rTerminal.program` is `ask` (default) or a fixed target. A *target*
- * is a console Raven can send to; a *terminal program* is a target Raven
- * launches in its own terminal (every target except `vscode-R`, whose
- * terminal vscode-R owns).
+ * `raven.rTerminal.program` is `auto` (default), `ask`, or a fixed target. A
+ * *target* is a console Raven can send to; a *terminal program* is a target
+ * Raven launches in its own terminal (every target except `vscode-R`, whose
+ * terminal vscode-R owns). `auto` is arf when it is installed, else Raven's
+ * console (see `auto_program_for`).
  */
 
 export type TerminalProgram = 'raven' | 'R' | 'arf' | 'radian';
 export type ConsoleTarget = TerminalProgram | 'vscode-R';
-export type ProgramSetting = ConsoleTarget | 'ask';
+export type ProgramSetting = ConsoleTarget | 'auto' | 'ask';
 
-/** Programs the picker lists only when they are found on PATH. */
+/** Programs that count as installed only when they are found on PATH. */
 export type DetectableProgram = 'arf' | 'radian';
 export const DETECTABLE_PROGRAMS: readonly DetectableProgram[] = ['arf', 'radian'];
+
+/** The detected programs, each with the command that launches it. */
+export type DetectedPrograms = ReadonlyMap<DetectableProgram, string>;
 
 const TERMINAL_PROGRAMS: readonly string[] = ['raven', 'R', 'arf', 'radian'];
 
@@ -22,26 +26,35 @@ export function is_terminal_program(value: unknown): value is TerminalProgram {
     return typeof value === 'string' && TERMINAL_PROGRAMS.includes(value);
 }
 
+export function is_detectable_program(value: unknown): value is DetectableProgram {
+    return (DETECTABLE_PROGRAMS as readonly unknown[]).includes(value);
+}
+
 export function is_console_target(value: unknown): value is ConsoleTarget {
     return is_terminal_program(value) || value === 'vscode-R';
 }
 
-/** Reads a raw setting value; anything unknown means `ask`. */
+/** Reads a raw setting value; anything unknown means the default, `auto`. */
 export function parse_program_setting(raw: unknown): ProgramSetting {
-    return is_console_target(raw) ? raw : 'ask';
+    return is_console_target(raw) || raw === 'ask' ? raw : 'auto';
 }
 
 /**
- * The target sends use right now, or `undefined` to ask. The session choice
- * beats the setting so **Raven: Choose R Console** can override an explicit
- * setting for one session.
+ * The target sends use right now, `auto` if that is up to Raven, or
+ * `undefined` to ask. The session choice beats the setting so **Raven: Choose
+ * R Console** can override an explicit setting for one session.
  */
 export function effective_target(
     session_choice: ConsoleTarget | null,
     setting: ProgramSetting,
-): ConsoleTarget | undefined {
+): ConsoleTarget | 'auto' | undefined {
     if (session_choice) return session_choice;
     return setting === 'ask' ? undefined : setting;
+}
+
+/** What `auto` launches: arf if it is installed, else Raven's console. */
+export function auto_program_for(detected: DetectedPrograms): TerminalProgram {
+    return detected.has('arf') ? 'arf' : 'raven';
 }
 
 /**
@@ -111,22 +124,22 @@ export function detection_script(): string {
 }
 
 /**
- * Programs `detection_script` found. A line counts only if it is an absolute
+ * Programs `detection_script` found, each with its path, which launches it
+ * even if VS Code's own PATH is older than the shell's (a program installed
+ * since VS Code started). A line counts only if it is an absolute
  * path whose last component is the program's name, which labels each result
  * and ignores rc-file noise from the interactive login shell. An alias or
  * shell function makes `command -v` print its definition or bare name instead,
  * and is rejected: the terminal launches the program directly, not through
  * the shell.
  */
-export function parse_detection_output(stdout: string): Set<DetectableProgram> {
-    const found = new Set<DetectableProgram>();
+export function parse_detection_output(stdout: string): Map<DetectableProgram, string> {
+    const found = new Map<DetectableProgram, string>();
     for (const raw of stdout.split(/\r?\n/)) {
         const line = raw.trim();
         if (!line.startsWith('/')) continue;
         const name = line.slice(line.lastIndexOf('/') + 1);
-        if ((DETECTABLE_PROGRAMS as readonly string[]).includes(name)) {
-            found.add(name as DetectableProgram);
-        }
+        if (is_detectable_program(name)) found.set(name, line);
     }
     return found;
 }

@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
-import { console_socket_of, type SendLocation } from './console-ipc';
+import type { SendLocation } from './console-ipc';
 import { vscode_r_terminal_pick } from './console-choice';
 import { REDITORSUPPORT_EXTENSION_ID } from './console-picker';
-import { resolve_send_target, SendTarget, terminal_program_of } from './r-terminal-manager';
+import { is_raven_terminal, resolve_send_target, SendTarget } from './r-terminal-manager';
 import { get_send_options, send_code, type SendOptions } from './send-code';
 import { R_CONSOLE_FEATURE, refuse_in_restricted_mode } from '../workspace-trust';
 
@@ -25,10 +25,6 @@ export function with_send_queue<T>(fn: () => Promise<T>): Promise<T> {
 
 /** How long a terminal Raven shows has to become the active terminal. */
 const ACTIVATE_TIMEOUT_MS = 1000;
-
-function is_raven_terminal(terminal: vscode.Terminal): boolean {
-    return terminal_program_of(terminal) !== undefined || console_socket_of(terminal) !== undefined;
-}
 
 /** Shows `terminal` and waits (briefly) until VS Code reports it active. */
 function make_active(terminal: vscode.Terminal): Promise<void> {

@@ -107,22 +107,23 @@ suite('rTerminal.program shell-validated fallback', () => {
         assert.deepStrictEqual(warnings, []);
     });
 
-    test('shell does not find program, user picks Switch to R: updates setting and returns R', async () => {
+    test("shell does not find program, user switches to Raven's console: updates the setting and returns it", async () => {
         await vscode.workspace
             .getConfiguration('raven.rTerminal')
             .update('program', 'arf', vscode.ConfigurationTarget.Global);
         _set_validator_for_test(async () => false);
-        warning_response = 'Switch to R';
+        const switch_label = "Switch to Raven's console";
+        warning_response = switch_label;
 
-        assert.strictEqual(await resolve_program(), 'R');
+        assert.strictEqual(await resolve_program(), 'raven');
         assert.strictEqual(warnings.length, 1);
         assert.match(warnings[0].message, /'arf' was not found/);
-        assert.ok(warnings[0].items.includes('Switch to R'));
+        assert.ok(warnings[0].items.includes(switch_label));
         assert.ok(warnings[0].items.includes('Keep'));
 
         const after = vscode.workspace.getConfiguration('raven.rTerminal').get<string>('program');
-        assert.strictEqual(after, 'R');
-        assert.strictEqual(_session_choice_for_test(), 'R', 'later sends reuse plain R without asking again');
+        assert.strictEqual(after, 'raven');
+        assert.strictEqual(_session_choice_for_test(), 'raven', "later sends reuse Raven's console without asking again");
     });
 
     test('user picks Keep: subsequent launches re-validate but do not re-prompt', async () => {

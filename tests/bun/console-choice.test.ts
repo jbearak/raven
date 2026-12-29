@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
+import manifest from '../../editors/vscode/package.json';
 import {
+    auto_program_for,
     detection_script,
     effective_target,
     keep_session_choice_after_setting_change,
@@ -16,6 +18,11 @@ describe('effective_target', () => {
         expect(effective_target(null, 'ask')).toBeUndefined();
     });
 
+    test('auto is up to Raven, not a question', () => {
+        expect(effective_target(null, 'auto')).toBe('auto');
+        expect(effective_target('R', 'auto')).toBe('R');
+    });
+
     test('uses an explicit setting', () => {
         expect(effective_target(null, 'arf')).toBe('arf');
     });
@@ -27,12 +34,30 @@ describe('effective_target', () => {
 });
 
 describe('parse_program_setting', () => {
-    test('known values pass through; anything else means ask', () => {
+    test('known values pass through; anything else means auto', () => {
         expect(parse_program_setting('vscode-R')).toBe('vscode-R');
         expect(parse_program_setting('raven')).toBe('raven');
         expect(parse_program_setting('ask')).toBe('ask');
-        expect(parse_program_setting(undefined)).toBe('ask');
-        expect(parse_program_setting('emacs')).toBe('ask');
+        expect(parse_program_setting('auto')).toBe('auto');
+        expect(parse_program_setting(undefined)).toBe('auto');
+        expect(parse_program_setting('emacs')).toBe('auto');
+    });
+
+    test('the manifest has the same values and default', () => {
+        const setting = manifest.contributes.configuration.properties['raven.rTerminal.program'];
+        expect(setting.default).toBe(parse_program_setting(undefined));
+        for (const value of setting.enum) expect(parse_program_setting(value) as string).toBe(value);
+    });
+});
+
+describe('auto_program_for', () => {
+    test('arf when it is installed', () => {
+        expect(auto_program_for(new Map([['radian', '/bin/radian'], ['arf', '/bin/arf']]))).toBe('arf');
+    });
+
+    test("Raven's console otherwise, even with radian installed", () => {
+        expect(auto_program_for(new Map([['radian', '/bin/radian']]))).toBe('raven');
+        expect(auto_program_for(new Map())).toBe('raven');
     });
 });
 
@@ -48,7 +73,7 @@ describe('keep_session_choice_after_setting_change', () => {
 
     test('an outside edit to a different value clears the choice', () => {
         expect(keep_session_choice_after_setting_change('arf', 'radian', 'radian')).toBe(false);
-        expect(keep_session_choice_after_setting_change('raven', undefined, 'ask')).toBe(false);
+        expect(keep_session_choice_after_setting_change('raven', undefined, 'auto')).toBe(false);
     });
 
     test('no choice stays no choice', () => {
@@ -75,11 +100,11 @@ describe('terminal_name_for', () => {
 
 describe('console detection', () => {
     test('arf alone', () => {
-        expect([...parse_detection_output('/opt/homebrew/bin/arf\n')]).toEqual(['arf']);
+        expect([...parse_detection_output('/opt/homebrew/bin/arf\n')]).toEqual([['arf', '/opt/homebrew/bin/arf']]);
     });
 
     test('radian alone', () => {
-        expect([...parse_detection_output('/usr/local/bin/radian\n')]).toEqual(['radian']);
+        expect([...parse_detection_output('/usr/local/bin/radian\n')]).toEqual([['radian', '/usr/local/bin/radian']]);
     });
 
     test('both, among rc-file noise', () => {
@@ -89,7 +114,10 @@ describe('console detection', () => {
             'conda activated',
             '/Users/me/Library/Python/3.12/bin/radian',
         ].join('\n');
-        expect([...parse_detection_output(stdout)].sort()).toEqual(['arf', 'radian']);
+        expect([...parse_detection_output(stdout)].sort()).toEqual([
+            ['arf', '/opt/homebrew/bin/arf'],
+            ['radian', '/Users/me/Library/Python/3.12/bin/radian'],
+        ]);
     });
 
     test('neither', () => {
@@ -105,7 +133,7 @@ describe('console detection', () => {
     });
 
     test('paths with spaces are accepted', () => {
-        expect([...parse_detection_output('/Users/me/My Tools/arf\n')]).toEqual(['arf']);
+        expect([...parse_detection_output('/Users/me/My Tools/arf\n')]).toEqual([['arf', '/Users/me/My Tools/arf']]);
     });
 
     test('the script works in sh, zsh and bash (those installed), with a missing last program', async () => {
@@ -118,7 +146,8 @@ describe('console detection', () => {
                 .nothrow()
                 .quiet();
             expect(result.exitCode).toBe(0);
-            expect([...parse_detection_output(result.stdout.toString())]).toEqual(['arf']);
+            // Only the name: zsh reads ~/.zshenv, which can put another arf first.
+            expect([...parse_detection_output(result.stdout.toString()).keys()]).toEqual(['arf']);
         }
         await Bun.$`rm -rf ${dir}`;
     });
