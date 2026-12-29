@@ -28,7 +28,7 @@ The first time you send code in a session, Raven asks where to send it. A menu t
 
 Then pick **This session** to use that console until you close or reload the window, or **All sessions** to save it in your user settings as `raven.rTerminal.program`. Press Escape at either step to cancel the send. Nothing runs and the cursor stays where it was.
 
-If you don't have arf yet, its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows. Raven looks for arf and radian once per session, so reload the window after you install one. On Windows, restart VS Code instead.
+If you don't have arf yet, its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows. Raven looks for arf and radian once per session, when you first need a console and not while the extension loads. Reload the window after you install one. On Windows, restart VS Code instead.
 
 Every command that sends code asks this way: Run Line or Selection, the chunk commands, Source File, the [quick inspection commands](#quick-inspection-commands), and the [package commands](r-package-dev.md) that run in your console. The console opens in VS Code's terminal panel when you send code and none is running.
 
@@ -58,7 +58,7 @@ To skip the menu, set `raven.rTerminal.program`:
 | `R` | Plain R, as when you type `R` in a shell |
 | `radian` | Python-based R console with syntax highlighting, multiline editing, and mouse support |
 
-With `auto`, as with `ask` before you've picked, code goes to the console you were last in, if Raven opened it. For example, once the debugger has opened Raven's console, your code goes there too. To go back to arf, click its terminal. When Raven has to open a terminal itself, as the **R** profile does, `auto` leaves vscode-R out.
+With `auto`, as with `ask` before you've picked, code goes to the console you were last in, if Raven opened it. For example, once the debugger has opened Raven's console, your code goes there too. To go back to arf, click its terminal. Clicking vscode-R's terminal does the same when `auto` means vscode-R on your machine. When Raven has to open a terminal itself, as the **R** profile does, `auto` leaves vscode-R out.
 
 A choice made for this session wins over the setting, so **Raven: Choose R Console** can switch consoles without changing your settings. arf and radian must be on your PATH. Raven's console needs only R itself.
 

@@ -76,8 +76,9 @@ function default_detector(): Promise<DetectedPrograms> {
 }
 
 let detector: () => Promise<DetectedPrograms> = default_detector;
-// Detection runs once per session, on the first picker or `auto` launch. It
-// isn't persisted, so a program uninstalled since is noticed next session.
+// Detection runs once per session, when a console is first needed, never while
+// the extension loads. It isn't persisted, so a program uninstalled since is
+// noticed next session.
 let detection: Promise<DetectedPrograms> | null = null;
 // What it found, once it has finished.
 let detected_programs: DetectedPrograms | null = null;
@@ -141,20 +142,18 @@ function target_items(
         .map((target) => TARGET_ITEMS[target]);
 }
 
-/** How long the menu waits for the search before it lists the other consoles. */
-const LIST_WAIT_MS = 1000;
-
 /**
  * Step 1: which console. Opens at once, and lists the consoles when the search
- * for arf and radian is done: arf goes first, so listing the others earlier
- * would make what a quick Enter picks depend on the login shell's speed. If
- * the search takes longer than `LIST_WAIT_MS`, the others are listed and arf
- * and radian join them later, without moving the highlight.
+ * for arf and radian is done (at most `DETECTION_TIMEOUT_MS`). arf goes first,
+ * so it can't join a list already on screen: VS Code identifies rows by
+ * position, and an Enter on its way would pick the row that moved there.
  */
 function pick_target(options: PickerOptions): Promise<ConsoleTarget | undefined> {
     return new Promise((resolve) => {
         const quick_pick = vscode.window.createQuickPick<TargetItem>();
         quick_pick.title = 'Send R code to';
+        quick_pick.placeholder = 'Looking for R consoles…';
+        quick_pick.busy = true;
         let settled = false;
         const finish = (target: ConsoleTarget | undefined) => {
             if (settled) return;
@@ -162,27 +161,12 @@ function pick_target(options: PickerOptions): Promise<ConsoleTarget | undefined>
             resolve(target);
             quick_pick.dispose();
         };
-        const list = (detected: DetectedPrograms) => {
+        void detect_consoles().then((detected) => {
             if (settled) return;
-            const active = quick_pick.activeItems[0]?.target;
             quick_pick.placeholder = 'Choose an R console (recommended first)';
             quick_pick.items = target_items(options, detected);
-            const keep = quick_pick.items.find((item) => item.target === active);
-            if (keep) quick_pick.activeItems = [keep];
-        };
-        const known = detected_consoles();
-        if (known) {
-            list(known);
-        } else {
-            quick_pick.placeholder = 'Looking for R consoles…';
-            quick_pick.busy = true;
-            const waited = setTimeout(() => list(new Map()), LIST_WAIT_MS);
-            void detect_consoles().then((detected) => {
-                clearTimeout(waited);
-                list(detected);
-                if (!settled) quick_pick.busy = false;
-            });
-        }
+            quick_pick.busy = false;
+        });
         quick_pick.onDidAccept(() => {
             // Nothing is selected while the list is empty.
             const target = quick_pick.selectedItems[0]?.target;

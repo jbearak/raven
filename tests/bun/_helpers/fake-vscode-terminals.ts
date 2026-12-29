@@ -61,8 +61,6 @@ export class FakeQuickPick {
     get labels(): string[] { return this.rows.map((row) => row.label); }
     show(): void { this.open = true; }
     dispose(): void { this.open = false; }
-    /** The user highlights `label`. */
-    highlight(label: string): void { this.activeItems = this.rows.filter((row) => row.label === label); }
     press_enter(): void { this.accepted.fire(); }
     press_escape(): void { this.open = false; this.hidden.fire(); }
 }

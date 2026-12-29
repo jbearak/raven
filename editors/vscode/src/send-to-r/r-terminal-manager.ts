@@ -27,6 +27,7 @@ import {
     ProgramSetting,
     terminal_name_for,
     TerminalProgram,
+    VSCODE_R_TERMINAL_NAMES,
 } from './console-choice';
 import {
     ConsolePick,
@@ -210,6 +211,15 @@ export async function choose_r_console(): Promise<ConsolePick | undefined> {
     return open_console_picker({ include_vscode_r: true });
 }
 
+/**
+ * Whether the terminal the user was last in has a name vscode-R gives its own.
+ * Raven's terminals never do.
+ */
+function in_vscode_r_terminal(): boolean {
+    const active = vscode.window.activeTerminal;
+    return active !== undefined && VSCODE_R_TERMINAL_NAMES.includes(active.name);
+}
+
 /** Where a send goes. */
 export type SendTarget =
     | { kind: 'terminal'; terminal: vscode.Terminal }
@@ -223,7 +233,8 @@ export type SendTarget =
  *
  * With `ask` or `auto` and no choice, a live managed terminal (opened from the
  * profile dropdown or by the debugger) is used as it is: opening it was the
- * choice.
+ * choice. When `auto` means vscode-R, going back to vscode-R's terminal undoes
+ * that.
  */
 export async function resolve_send_target(): Promise<SendTarget | null> {
     if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return null;
@@ -235,7 +246,7 @@ export async function resolve_send_target(): Promise<SendTarget | null> {
         const target = current_target();
         if (target === undefined || target === 'auto') {
             const recent = most_recent();
-            if (recent) return { kind: 'terminal', terminal: recent };
+            if (recent && !(target === 'auto' && in_vscode_r_terminal())) return { kind: 'terminal', terminal: recent };
             if (target === undefined) {
                 if (!(await open_console_picker({ include_vscode_r: true }))) return null;
                 continue;
@@ -248,7 +259,7 @@ export async function resolve_send_target(): Promise<SendTarget | null> {
             }
             const auto = auto_target_for(detected, is_vscode_r_installed());
             if (auto === 'vscode-R') return { kind: 'vscode-r' };
-            return { kind: 'terminal', terminal: await get_or_create_terminal_for(auto) };
+            return { kind: 'terminal', terminal: recent ?? await get_or_create_terminal_for(auto) };
         }
         if (target === 'vscode-R') return { kind: 'vscode-r' };
         return { kind: 'terminal', terminal: await get_or_create_terminal_for(target) };

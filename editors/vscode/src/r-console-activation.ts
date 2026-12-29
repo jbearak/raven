@@ -100,7 +100,7 @@ export async function notifyVscodeRCoexistence(
 
     const LEARN_MORE = 'Learn more';
     const choice = await vscode.window.showInformationMessage(
-        "Raven's R console now runs alongside vscode-R. When you first send code, Raven asks which console to use, unless raven.rTerminal.program is set.",
+        "Raven's R console now runs alongside vscode-R. When you first send code, Raven asks which console to use, unless you've changed raven.rTerminal.program.",
         LEARN_MORE,
     );
     if (choice === LEARN_MORE) {
