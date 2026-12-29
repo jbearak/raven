@@ -17,6 +17,7 @@ import {
 } from './console-ipc';
 import {
     auto_program_for,
+    auto_target_for,
     ConsoleTarget,
     effective_target,
     is_detectable_program,
@@ -31,6 +32,7 @@ import {
     ConsolePick,
     detect_consoles,
     detected_consoles,
+    is_vscode_r_installed,
     PickerOptions,
     run_in_login_shell,
     show_console_picker,
@@ -42,16 +44,17 @@ import { R_CONSOLE_FEATURE, refuse_in_restricted_mode, RestrictedModeError } fro
 /**
  * Raven-managed R terminals and which console sends go to.
  *
- * `raven.rTerminal.program` is `auto` (default), `ask`, or a fixed target.
+ * `raven.rTerminal.program` is `ask` (default), `auto`, or a fixed target.
  * The effective target is the session choice (set by the console picker) if
  * any, else the setting; see `effective_target`. A choice is authoritative:
  * sends only reuse a managed terminal running the chosen program, never one
- * that merely was active more recently. Without one (`auto` or `ask`), sends
+ * that merely was active more recently. Without one (`ask` or `auto`), sends
  * follow the managed terminal the user was last in, so once the debugger has
  * opened Raven's console, code goes there and can hit breakpoints.
  *
- * `auto` launches arf if it is installed, else Raven's console, and so does
- * every launch that can't ask (`resolve_program`).
+ * `auto` sends to the first console available in `CONSOLE_ORDER`. A terminal
+ * Raven opens without asking (`resolve_program`) runs the first one Raven can
+ * launch itself: arf if it is installed, else Raven's console.
  *
  * In Restricted Mode no R console starts or is handed out: see
  * `workspace-trust.ts`. R started in the workspace loads its `.Rprofile`.
@@ -132,7 +135,7 @@ export function is_raven_terminal(terminal: vscode.Terminal): boolean {
 
 /**
  * The program a terminal opened without asking would run, without prompting:
- * the effective target if it's a terminal program, else what `auto` launches.
+ * the effective target if it's a terminal program, else `auto_program_for`.
  * Undefined while that isn't known yet, before the search for arf is done.
  */
 export function terminal_program_now(): TerminalProgram | undefined {
@@ -243,7 +246,9 @@ export async function resolve_send_target(): Promise<SendTarget | null> {
                 await detect_consoles();
                 continue;
             }
-            return { kind: 'terminal', terminal: await get_or_create_terminal_for(auto_program_for(detected)) };
+            const auto = auto_target_for(detected, is_vscode_r_installed());
+            if (auto === 'vscode-R') return { kind: 'vscode-r' };
+            return { kind: 'terminal', terminal: await get_or_create_terminal_for(auto) };
         }
         if (target === 'vscode-R') return { kind: 'vscode-r' };
         return { kind: 'terminal', terminal: await get_or_create_terminal_for(target) };
@@ -540,7 +545,7 @@ async function launch_program_for(target: TerminalProgram): Promise<TerminalProg
 /**
  * Program for a new terminal opened without asking (the package-tasks
  * terminal, test hooks): the effective target if it's a terminal program,
- * else what `auto` launches.
+ * else `auto_program_for`.
  */
 export async function resolve_program(): Promise<TerminalProgram> {
     return launch_program_for(await terminal_program_wanted());
@@ -615,7 +620,7 @@ function handle_terminal_closed(terminal: vscode.Terminal): void {
     terminal_to_session_id.delete(terminal);
 }
 
-/** The **R** terminal profile: the chosen program, or what `auto` launches. */
+/** The **R** terminal profile; see `resolve_profile_program`. */
 async function provide_r_terminal_profile(token: vscode.CancellationToken): Promise<vscode.TerminalProfile> {
     if (token.isCancellationRequested) {
         throw new vscode.CancellationError();
@@ -703,8 +708,8 @@ export async function get_or_create_terminal_for(
 /**
  * A managed terminal for callers that can't ask (test hooks, recreating a
  * terminal after Install and Restart): the effective target's terminal if it's
- * a terminal program, else the most recent managed terminal, else what `auto`
- * launches. Throws `RestrictedModeError` in Restricted Mode.
+ * a terminal program, else the most recent managed terminal, else
+ * `auto_program_for`. Throws `RestrictedModeError` in Restricted Mode.
  */
 export async function get_or_create_r_terminal(): Promise<vscode.Terminal> {
     assert_console_allowed();

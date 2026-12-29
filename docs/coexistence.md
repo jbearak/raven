@@ -2,13 +2,13 @@
 
 [Docs](README.md) › Understanding Raven
 
-Raven's language server runs next to any other R tool. Its R console and viewers run next to vscode-R too, and you can send code to either extension's terminal. In Positron, which has its own console, they turn themselves off by default. <a id="coexistence-with-other-r-extensions"></a>
+Raven's language server runs next to any other R tool. Its R console and viewers run next to vscode-R too, and Raven asks which console to send code to. In Positron, which has its own console, they turn themselves off by default. <a id="coexistence-with-other-r-extensions"></a>
 
 | You run | Raven's language server and help viewer | Raven's R console, viewers, chunk and preview commands |
 |---|---|---|
 | VS Code with Raven only | On | On |
 | VS Code with Raven and the Quarto extension | On | On |
-| VS Code with Raven and vscode-R (REditorSupport) enabled | On | On; code you send with Raven goes to [arf or Raven's console](r-console.md#open-the-console) unless you choose vscode-R's |
+| VS Code with Raven and vscode-R (REditorSupport) enabled | On | On; you [choose the console](r-console.md#open-the-console) when you first send code |
 | Positron with Raven | On | Off by default |
 | Any of the above, with `raven.rConsole.activation` set to `"enabled"` | On | On |
 | Any of the above, with `raven.rConsole.activation` set to `"disabled"` | On | Off |
@@ -22,7 +22,7 @@ The notification appears once and offers three choices: **Learn more** opens thi
 
 To use Raven's console anyway, set `raven.rConsole.activation` to `"enabled"` and reload the window. [Who benefits from Raven's R console](#who-benefits-from-ravens-r-console) helps you decide.
 
-With vscode-R installed, Raven's console stays on. A one-time notification says so: "Raven's R console runs alongside vscode-R. Code you send with Raven's commands goes to arf if it's installed, otherwise to Raven's own console. To send it to vscode-R's terminal instead, choose vscode-R." Its **Choose R Console** button opens the menu to do that. See [Run Raven next to vscode-R](#run-raven-next-to-vscode-r).
+With vscode-R installed, Raven's console stays on. A one-time notification says so: "Raven's R console now runs alongside vscode-R. When you first send code, Raven asks which console to use, unless raven.rTerminal.program is set." See [Run Raven next to vscode-R](#run-raven-next-to-vscode-r).
 
 ## The `raven.rConsole.activation` setting
 
@@ -84,8 +84,9 @@ See [How Raven compares: R session integration](comparison.md#r-session-integrat
 | vscode-R's language server without its lintr style diagnostics | Set `"r.lsp.diagnostics": false`. You keep Raven's syntax and scope diagnostics. |
 | Raven's style lints instead of lintr | Turn off vscode-R's diagnostics as above, then set `raven.linting.enabled` to `true`. See [Linting](linting.md). |
 | Both linters on the same project, on purpose | Set `raven.linting.enabled` to `true`. |
-| Send code to vscode-R's R terminal | Run **Raven: Choose R Console** and pick **vscode-R**, or set `raven.rTerminal.program` to `"vscode-R"`. |
-| Send code to Raven's R console | Without [arf](https://github.com/eitsupi/arf) installed, this is the default. With arf, run **Raven: Choose R Console** and pick **Raven's R console**, or set `raven.rTerminal.program` to `"raven"`. See also [Cmd+Enter next to vscode-R](#cmdenter-next-to-vscode-r). |
+| Send code to vscode-R's R terminal | Pick **vscode-R** when Raven asks, or set `raven.rTerminal.program` to `"vscode-R"`. |
+| Send code to [arf](https://github.com/eitsupi/arf), which Raven recommends | Install it, then pick **arf** when Raven asks, or set `raven.rTerminal.program` to `"arf"`. |
+| Send code to Raven's R console | Pick **Raven's R console** when Raven asks, or set `raven.rTerminal.program` to `"raven"`. See also [Cmd+Enter next to vscode-R](#cmdenter-next-to-vscode-r). |
 | Hide Raven's chunk CodeLens row in `.Rmd` files | Set `raven.chunks.codeLens.commands` to `[]`. Both extensions otherwise show a row. |
 | No Raven console at all | Set `raven.rConsole.activation` to `"disabled"`. |
 
@@ -99,7 +100,7 @@ To turn off vscode-R's language server, add this to your VS Code settings:
 
 ### Cmd+Enter next to vscode-R
 
-Raven and vscode-R both bind `Cmd+Enter` (`Ctrl+Enter` on Windows and Linux) in R files, and VS Code decides which extension's binding wins. Neither extension can change that. If vscode-R's wins, `Cmd+Enter` runs vscode-R's command, whichever console you chose in Raven. vscode-R 3.2 and later may then ask where to run the code, in a **Run R code** menu with choices such as **New R Interactive window** and **Create R terminal**; earlier versions send straight to vscode-R's terminal. Raven's `▶` menu, CodeLens buttons, and Command Palette commands still send to the console you chose.
+Raven and vscode-R both bind `Cmd+Enter` (`Ctrl+Enter` on Windows and Linux) in R files, and VS Code decides which extension's binding wins. Neither extension can change that. If vscode-R's wins, `Cmd+Enter` runs vscode-R's command and Raven's menu never appears. vscode-R 3.2 and later may then ask where to run the code, in a **Run R code** menu with choices such as **New R Interactive window** and **Create R terminal**; earlier versions send straight to vscode-R's terminal. Raven's `▶` menu, CodeLens buttons, and Command Palette commands still ask.
 
 To make `Cmd+Enter` run Raven's command, add user keybindings, which win over extension ones. Run **Raven: Use Raven's Keyboard Shortcuts Instead of vscode-R's** from the Command Palette. It adds entries to your keybindings.json for `Cmd+Enter`, `Shift+Cmd+Enter`, and `Cmd+Alt+P`, the shortcuts vscode-R also binds. They apply only in R and R Markdown files, so Quarto files keep the Quarto extension's shortcuts.
 
@@ -177,7 +178,7 @@ The override replaces only the keys it lists.
 | Setting | What it controls |
 |---|---|
 | `raven.rConsole.activation` | Whether Raven's R console, viewers, chunk commands, and preview commands activate. |
-| `raven.rTerminal.program` | Which console Raven sends code to. The default, `"auto"`, is arf if it's installed, otherwise Raven's console. |
+| `raven.rTerminal.program` | Which console Raven sends code to. The default, `"ask"`, lets you choose each session. |
 | `raven.linting.enabled` | Whether Raven's style lints run, and whether `"auto"` defers to vscode-R or Positron. |
 | `raven.chunks.codeLens.commands` | Which run commands appear in Raven's chunk CodeLens row. |
 | `raven.rmdKnit.enabled` | Whether Knit Preview is available, together with the console activation. |

@@ -35,6 +35,38 @@ export type FakeTerminal = {
 
 export type Warning = { message: string; items: string[] };
 
+type QuickPickRow = { label: string };
+
+/**
+ * A quick pick like VS Code's: setting `items` highlights the first one, and
+ * Enter with nothing highlighted still fires `onDidAccept`.
+ */
+export class FakeQuickPick {
+    title = '';
+    placeholder = '';
+    busy = false;
+    open = false;
+    activeItems: QuickPickRow[] = [];
+    private rows: QuickPickRow[] = [];
+    private accepted = new Emitter<void>();
+    private hidden = new Emitter<void>();
+    onDidAccept = this.accepted.event;
+    onDidHide = this.hidden.event;
+    get items(): QuickPickRow[] { return this.rows; }
+    set items(rows: QuickPickRow[]) {
+        this.rows = rows;
+        this.activeItems = rows.slice(0, 1);
+    }
+    get selectedItems(): QuickPickRow[] { return this.activeItems; }
+    get labels(): string[] { return this.rows.map((row) => row.label); }
+    show(): void { this.open = true; }
+    dispose(): void { this.open = false; }
+    /** The user highlights `label`. */
+    highlight(label: string): void { this.activeItems = this.rows.filter((row) => row.label === label); }
+    press_enter(): void { this.accepted.fire(); }
+    press_escape(): void { this.open = false; this.hidden.fire(); }
+}
+
 export function make_fake_vscode() {
     const settings = new Map<string, { global?: unknown; workspace?: unknown }>();
     const terminals: FakeTerminal[] = [];
@@ -52,6 +84,10 @@ export function make_fake_vscode() {
         /** Whether `terminal.show()` makes the terminal active. */
         show_activates: true,
         extensions: new Map<string, unknown>(),
+        /** Every `createQuickPick` menu, oldest first. */
+        quick_picks: [] as FakeQuickPick[],
+        /** Answers `showQuickPick`; the default cancels it. */
+        answer_quick_pick: (_items: unknown[]): unknown => undefined,
         /** The terminal profile providers registered, by profile id. */
         profile_providers: new Map<string, { provideTerminalProfile(token: unknown): unknown }>(),
     };
@@ -100,7 +136,12 @@ export function make_fake_vscode() {
         },
         showErrorMessage: async (message: string) => { errors.push(message); return undefined; },
         showInformationMessage: async (message: string) => { infos.push(message); return undefined; },
-        showQuickPick: async () => undefined,
+        showQuickPick: async (items: unknown[]) => state.answer_quick_pick(items),
+        createQuickPick: () => {
+            const quick_pick = new FakeQuickPick();
+            state.quick_picks.push(quick_pick);
+            return quick_pick;
+        },
         createOutputChannel: () => ({ append() {}, appendLine() {}, show() {}, dispose() {} }),
         createWebviewPanel: () => { throw new Error('not stubbed'); },
         withProgress: async (_o: unknown, task: (p: unknown, t: unknown) => Promise<unknown>) =>
@@ -239,6 +280,8 @@ export function make_fake_vscode() {
             state.answer_warning = () => undefined;
             state.show_activates = true;
             state.extensions.clear();
+            state.quick_picks.splice(0);
+            state.answer_quick_pick = () => undefined;
             state.profile_providers.clear();
             workspace.isTrusted = true;
             workspace.workspaceFolders = undefined;

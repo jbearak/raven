@@ -360,7 +360,92 @@ describe('vscode-R sends never reach Raven\'s terminal', () => {
 
 // ---------------------------------------------------------------------------
 
-describe("raven.rTerminal.program unset: arf, else Raven's console", () => {
+describe("raven.rTerminal.program unset: the menu", () => {
+    const search = (ms: number) => picker._set_detector_for_test(async () => {
+        await settle(ms);
+        return new Map([['radian', '/bin/radian'], ['arf', '/bin/arf']] as const);
+    });
+    const menu = () => fake.state.quick_picks.at(-1)!;
+    const shells = () => fake.window.terminals.map((t) => t.creationOptions.shellPath);
+
+    beforeEach(() => {
+        fake.state.extensions.set('REditorSupport.r', {});
+        // "This session".
+        fake.state.answer_quick_pick = (items) => items[0];
+    });
+
+    test("the first send asks, listing arf, vscode-R, then Raven's console", async () => {
+        search(20);
+        const sending = send.send_to_r_console('a <- 1');
+        await settle();
+        // Enter before the list is there neither picks nor cancels.
+        expect(menu().labels).toEqual([]);
+        expect(menu().busy).toBe(true);
+        menu().press_enter();
+        await settle(40);
+        expect(menu().open).toBe(true);
+        expect(menu().busy).toBe(false);
+        expect(menu().labels).toEqual(['arf', 'vscode-R', "Raven's R console", 'R command line', 'radian']);
+        menu().press_enter();
+        expect(await sending).toBe(true);
+        expect(shells()).toEqual(['/bin/arf']);
+
+        await send.send_to_r_console('b <- 2');
+        expect(fake.state.quick_picks.length).toBe(1);
+
+        // The search is done, so the list is there at once.
+        const choosing = rtm.choose_r_console();
+        await settle();
+        expect(menu().labels[0]).toBe('arf');
+        menu().press_escape();
+        expect(await choosing).toBeUndefined();
+    });
+
+    test('Escape during the search cancels the send', async () => {
+        search(20);
+        const sending = send.send_to_r_console('a <- 1');
+        await settle();
+        menu().press_escape();
+        expect(await sending).toBe(false);
+        await settle(40);
+        expect(menu().labels).toEqual([]);
+        expect(shells()).toEqual([]);
+    });
+
+    test('a slow search holds the other consoles back for a second, and arf joins without moving the highlight', async () => {
+        search(1300);
+        const choosing = rtm.choose_r_console();
+        await settle(1150);
+        expect(menu().labels).toEqual(['vscode-R', "Raven's R console", 'R command line']);
+        expect(menu().busy).toBe(true);
+        menu().highlight("Raven's R console");
+        await settle(300);
+        expect(menu().labels[0]).toBe('arf');
+        expect(menu().busy).toBe(false);
+        menu().press_enter();
+        expect(await choosing).toEqual({ target: 'raven', scope: 'session' });
+    });
+
+    test('the terminal profile asks without vscode-R', async () => {
+        search(0);
+        const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
+        const opening = Promise.resolve(fake.state.profile_providers.get('raven.rTerminal')!.provideTerminalProfile(token));
+        await settle(20);
+        expect(menu().labels).toEqual(['arf', "Raven's R console", 'R command line', 'radian']);
+        menu().press_enter();
+        expect((await opening as { options: { shellPath: string } }).options.shellPath).toBe('/bin/arf');
+    });
+
+    test('vscode-R users are told once that Raven asks', async () => {
+        await activation.notifyVscodeRCoexistence(context as never);
+        await activation.notifyVscodeRCoexistence(context as never);
+        expect(fake.infos).toEqual([expect.stringContaining('Raven asks which console to use')]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+
+describe("raven.rTerminal.program auto: arf, then vscode-R, then Raven's console", () => {
     const ARF = '/opt/homebrew/bin/arf';
     let searches = 0;
 
@@ -374,6 +459,7 @@ describe("raven.rTerminal.program unset: arf, else Raven's console", () => {
     }
 
     beforeEach(() => {
+        fake.set_setting('raven.rTerminal.program', 'global', 'auto');
         picker._set_picker_for_test(async () => { throw new Error('asked which console to use'); });
         // Only a program the setting names is checked, and prompted for.
         rtm._set_validator_for_test(async () => { throw new Error('checked PATH again'); });
@@ -400,15 +486,37 @@ describe("raven.rTerminal.program unset: arf, else Raven's console", () => {
         expect(fake.warnings).toEqual([]);
     });
 
+    const open_profile = async () => {
+        const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
+        const profile = await fake.state.profile_providers.get('raven.rTerminal')!.provideTerminalProfile(token);
+        return (profile as { options: { shellPath: string } }).options.shellPath;
+    };
+
     test('the terminal profile and package tasks follow the same rule', async () => {
         install('arf');
-        const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
-        const profile = await fake.state.profile_providers.get('raven.rTerminal')!.provideTerminalProfile(token) as { options: { shellPath: string } };
-        expect(profile.options.shellPath).toBe(ARF);
+        expect(await open_profile()).toBe(ARF);
 
         const first = await build.get_or_create_tasks_terminal();
         expect((first as unknown as FakeTerminal).creationOptions.shellPath).toBe(ARF);
         expect(await build.get_or_create_tasks_terminal()).toBe(first);
+    });
+
+    test("vscode-R comes after arf and before Raven's console, except in terminals Raven opens itself", async () => {
+        fake.state.extensions.set('REditorSupport.r', {});
+        install('arf');
+        expect((await rtm.resolve_send_target())?.kind).toBe('terminal');
+        expect(shells()).toEqual([ARF]);
+
+        rtm._dispose_cached_r_terminal_for_test();
+        install();
+        expect(await rtm.resolve_send_target()).toEqual({ kind: 'vscode-r' });
+        expect(await open_profile()).toBe(BUNDLED);
+        const tasks = await build.get_or_create_tasks_terminal() as unknown as FakeTerminal;
+        expect(tasks.creationOptions.shellPath).toBe(BUNDLED);
+
+        // Raven's console, once the debugger has opened it.
+        const console_terminal = await rtm.get_or_create_raven_console();
+        expect(await rtm.resolve_send_target()).toEqual({ kind: 'terminal', terminal: console_terminal });
     });
 
     test("once the debugger has opened Raven's console, code goes there", async () => {
@@ -554,28 +662,6 @@ describe("raven.rTerminal.program unset: arf, else Raven's console", () => {
         }
     });
 
-    test('vscode-R users are told once where code goes, unless the setting says', async () => {
-        await activation.notifyVscodeRCoexistence(context as never);
-        expect(fake.infos).toEqual([]);
-
-        fake.state.extensions.set('REditorSupport.r', {});
-        fake.set_setting('raven.rTerminal.program', 'global', 'ask');
-        await activation.notifyVscodeRCoexistence(context as never);
-        expect(fake.infos).toEqual([]);
-
-        fake.set_setting('raven.rTerminal.program', 'global', undefined);
-        await activation.notifyVscodeRCoexistence(context as never);
-        await activation.notifyVscodeRCoexistence(context as never);
-        expect(fake.infos).toEqual([expect.stringContaining('goes to arf')]);
-    });
-
-    test('ask still asks', async () => {
-        install('arf');
-        fake.set_setting('raven.rTerminal.program', 'global', 'ask');
-        picker._set_picker_for_test(async () => ({ target: 'raven', scope: 'session' }));
-        await send.send_to_r_console('a <- 1');
-        expect(shells()).toEqual([BUNDLED]);
-    });
 });
 
 // ---------------------------------------------------------------------------
