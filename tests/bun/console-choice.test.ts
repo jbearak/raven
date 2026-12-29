@@ -3,7 +3,6 @@ import { existsSync } from 'node:fs';
 import manifest from '../../editors/vscode/package.json';
 import {
     auto_program_for,
-    auto_target_for,
     available_consoles,
     CONSOLE_ORDER,
     detection_script,
@@ -72,13 +71,7 @@ describe('the recommended order', () => {
         expect(available_consoles(new Map(), false)).toEqual(['raven', 'R']);
     });
 
-    test('auto sends to the first console there is', () => {
-        expect(auto_target_for(both, true)).toBe('arf');
-        expect(auto_target_for(radian, true)).toBe('vscode-R');
-        expect(auto_target_for(radian, false)).toBe('raven');
-    });
-
-    test("a terminal Raven opens itself skips vscode-R, which it can't launch", () => {
+    test("auto is arf when it is installed, else Raven's console", () => {
         expect(auto_program_for(both)).toBe('arf');
         expect(auto_program_for(radian)).toBe('raven');
         expect(auto_program_for(new Map())).toBe('raven');

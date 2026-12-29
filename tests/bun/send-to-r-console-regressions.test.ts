@@ -415,7 +415,8 @@ describe("raven.rTerminal.program unset: the menu", () => {
     test('loading the extension does not search for arf', async () => {
         let searches = 0;
         picker._set_detector_for_test(async () => { searches += 1; return new Map(); });
-        // `beforeEach` registered the terminals; the rest of what loading does.
+        // What loading does with consoles.
+        rtm.register_r_terminal(context as never, plot_services as never, () => ({ configured: undefined, bundled: BUNDLED }));
         build.register_build_commands(context as never);
         await activation.notifyVscodeRCoexistence(context as never);
         await fake.module.workspace.getConfiguration('raven').update('rTerminal.program', 'auto', fake.module.ConfigurationTarget.Global);
@@ -442,7 +443,7 @@ describe("raven.rTerminal.program unset: the menu", () => {
 
 // ---------------------------------------------------------------------------
 
-describe("raven.rTerminal.program auto: arf, then vscode-R, then Raven's console", () => {
+describe("raven.rTerminal.program auto: arf, else Raven's console", () => {
     const ARF = '/opt/homebrew/bin/arf';
     let searches = 0;
 
@@ -475,7 +476,8 @@ describe("raven.rTerminal.program auto: arf, then vscode-R, then Raven's console
         expect(fake.warnings).toEqual([]);
     });
 
-    test("arf missing: Raven's console, without a prompt", async () => {
+    test("arf missing: Raven's console, without a prompt, even next to vscode-R", async () => {
+        fake.state.extensions.set('REditorSupport.r', {});
         install('radian');
         await send.send_to_r_console('a <- 1');
         expect(shells()).toEqual([BUNDLED]);
@@ -483,54 +485,15 @@ describe("raven.rTerminal.program auto: arf, then vscode-R, then Raven's console
         expect(fake.warnings).toEqual([]);
     });
 
-    const open_profile = async () => {
-        const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
-        const profile = await fake.state.profile_providers.get('raven.rTerminal')!.provideTerminalProfile(token);
-        return (profile as { options: { shellPath: string } }).options.shellPath;
-    };
-
     test('the terminal profile and package tasks follow the same rule', async () => {
         install('arf');
-        expect(await open_profile()).toBe(ARF);
+        const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
+        const profile = await fake.state.profile_providers.get('raven.rTerminal')!.provideTerminalProfile(token) as { options: { shellPath: string } };
+        expect(profile.options.shellPath).toBe(ARF);
 
         const first = await build.get_or_create_tasks_terminal();
         expect((first as unknown as FakeTerminal).creationOptions.shellPath).toBe(ARF);
         expect(await build.get_or_create_tasks_terminal()).toBe(first);
-    });
-
-    test("vscode-R comes after arf and before Raven's console, except in terminals Raven opens itself", async () => {
-        fake.state.extensions.set('REditorSupport.r', {});
-        install('arf');
-        expect((await rtm.resolve_send_target())?.kind).toBe('terminal');
-        expect(shells()).toEqual([ARF]);
-
-        rtm._dispose_cached_r_terminal_for_test();
-        install();
-        expect(await rtm.resolve_send_target()).toEqual({ kind: 'vscode-r' });
-        expect(await open_profile()).toBe(BUNDLED);
-        const tasks = await build.get_or_create_tasks_terminal() as unknown as FakeTerminal;
-        expect(tasks.creationOptions.shellPath).toBe(BUNDLED);
-
-    });
-
-    test('auto as vscode-R: sends follow the user between its terminal and one Raven opened', async () => {
-        fake.state.extensions.set('REditorSupport.r', {});
-        install();
-        const theirs = fake.window.createTerminal({ name: 'R' }) as FakeTerminal;
-        const console_terminal = await rtm.get_or_create_raven_console() as unknown as FakeTerminal;
-        const click = async (terminal: FakeTerminal) => { terminal.show(); await settle(); };
-
-        await click(console_terminal);
-        expect(await rtm.resolve_send_target()).toEqual({ kind: 'terminal', terminal: console_terminal as never });
-        await click(theirs);
-        expect(await rtm.resolve_send_target()).toEqual({ kind: 'vscode-r' });
-        await click(console_terminal);
-        expect(await rtm.resolve_send_target()).toEqual({ kind: 'terminal', terminal: console_terminal as never });
-
-        // With arf, `auto` never means vscode-R, so its terminal changes nothing.
-        install('arf');
-        await click(theirs);
-        expect(await rtm.resolve_send_target()).toEqual({ kind: 'terminal', terminal: console_terminal as never });
     });
 
     test("once the debugger has opened Raven's console, code goes there", async () => {
@@ -675,7 +638,6 @@ describe("raven.rTerminal.program auto: arf, then vscode-R, then Raven's console
             process.env.SHELL = before;
         }
     });
-
 });
 
 // ---------------------------------------------------------------------------

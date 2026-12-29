@@ -51,14 +51,14 @@ To skip the menu, set `raven.rTerminal.program`:
 | Value | Console |
 |-------|-------------|
 | `ask` (default) | Ask the first time you send code in each session. |
-| `auto` | Don't ask. Use arf if it's installed, otherwise vscode-R if you have that extension, otherwise Raven's console. |
+| `auto` | Don't ask. Use arf if it's installed, otherwise Raven's console. It never picks vscode-R; set `vscode-R` for that. |
 | `arf` | Rust-based R console with syntax highlighting, fuzzy history search (`Ctrl+R`), interactive help, and rig integration |
 | `vscode-R` | vscode-R's R terminal; see [Send to vscode-R](#send-to-vscode-r) |
 | `raven` | [Raven's console](#ravens-console) |
 | `R` | Plain R, as when you type `R` in a shell |
 | `radian` | Python-based R console with syntax highlighting, multiline editing, and mouse support |
 
-With `auto`, as with `ask` before you've picked, code goes to the console you were last in, if Raven opened it. For example, once the debugger has opened Raven's console, your code goes there too. To go back to arf, click its terminal. Clicking vscode-R's terminal does the same when `auto` means vscode-R on your machine. When Raven has to open a terminal itself, as the **R** profile does, `auto` leaves vscode-R out.
+With `auto`, as with `ask` before you've picked, code goes to the console you were last in, if Raven opened it. For example, once the debugger has opened Raven's console, your code goes there too. To go back to arf, click its terminal.
 
 A choice made for this session wins over the setting, so **Raven: Choose R Console** can switch consoles without changing your settings. arf and radian must be on your PATH. Raven's console needs only R itself.
 

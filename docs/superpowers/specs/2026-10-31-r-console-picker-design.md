@@ -2,7 +2,7 @@
 
 Status: approved plan (three review rounds with Terra and Sonnet).
 
-Update, 2026-12-28: the menu now lists arf first, then vscode-R, then Raven's console, and lists nothing until the search for arf is done. A new value, `auto`, uses the first of those three that is there without asking. The switch offered for a missing program is to Raven's console, not plain R. See "Choosing the R console (VS Code)" in `docs/development.md`.
+Update, 2026-12-28: the menu now lists arf first, then vscode-R, then Raven's console, and lists nothing until the search for arf is done. A new value, `auto`, uses arf if it is installed and Raven's console otherwise, without asking. The switch offered for a missing program is to Raven's console, not plain R. See "Choosing the R console (VS Code)" in `docs/development.md`.
 
 ## Problem
 

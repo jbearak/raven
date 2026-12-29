@@ -1093,7 +1093,7 @@
           ],
           "enumDescriptions": [
             "Ask which console to use the first time you send code in a session. The menu lists arf, vscode-R, Raven's R console, the R command line, and radian, in that order. It leaves out arf, vscode-R, or radian if you don't have it.",
-            "Don't ask. Use arf if it's installed, otherwise vscode-R's R terminal if you have that extension, otherwise Raven's R console.",
+            "Don't ask. Use arf if it's installed, otherwise Raven's R console. Never uses vscode-R; choose vscode-R below for that.",
             "arf, a third-party Rust R console (install separately). Recommended: arf is a project devoted to the R console, while Raven's own console is one part of a larger extension.",
             "vscode-R's R terminal, with its own viewers (needs the vscode-R extension). Raven's plot viewer, data viewer, and debugger don't apply there.",
             "Raven's built-in R console, for when you don't have arf or want the debugger, which works in no other console. It also has syntax highlighting, multi-line editing, Tab completion, and colored output. Runs the same R you get by typing R, and falls back to plain R if it can't.",
@@ -1101,7 +1101,7 @@
             "radian, a third-party Python R console (install separately)."
           ],
           "default": "ask",
-          "description": "Which R console Raven sends code to. 'ask' (the default) shows a menu the first time you send code in a session, where you choose for this session or for all sessions; choosing 'All sessions' saves your choice here. Run 'Raven: Choose R Console' to change it. 'auto' uses the first of arf, vscode-R, and Raven's console that you have, without asking. On macOS and Linux, if arf or radian is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
+          "description": "Which R console Raven sends code to. 'ask' (the default) shows a menu the first time you send code in a session, where you choose for this session or for all sessions; choosing 'All sessions' saves your choice here. Run 'Raven: Choose R Console' to change it. 'auto' uses arf if it's installed, otherwise Raven's own console, without asking. On macOS and Linux, if arf or radian is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
         },
         "raven.console.editMode": {
           "type": "string",
