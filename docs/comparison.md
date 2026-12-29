@@ -92,11 +92,10 @@ Raven's `raven.sendToR.sendMethod` (default `auto`) pastes short blocks directly
 
 You choose the console Raven sends code to. Raven recommends [arf](https://github.com/eitsupi/arf), a separate project devoted to the R console, then vscode-R's terminal if you use that extension. [Raven's own console](r-console.md#ravens-console) is there for when you don't have arf, or want the [debugger](debugger.md), which works in no other.
 
-Raven's console doesn't simulate typing at all. It embeds your R and accepts editor sends over a local socket, so a block of any size starts at once, appears in the console as a highlighted transcript, and stops at the first error instead of running the remaining lines. Compared with the third-party consoles it can also launch:
+Raven's console doesn't simulate typing at all. It embeds your R and accepts editor sends over a local socket, so a block of any size starts at once, appears in the console as a highlighted transcript, and stops at the first error instead of running the remaining lines. Compared with arf, which is also a Rust console that embeds R:
 
-- [radian](https://github.com/randy3k/radian) runs R inside Python, which ties the session to a Python runtime (relevant for reticulate and fork-based parallelism). Raven's console is a native binary that ships with the extension.
-- arf, also a Rust console that embeds R, decides when input is complete with tree-sitter heuristics. Raven's console asks R's own parser, and colors errors, warnings, and messages distinctly; arf colors all stderr output alike ([reported upstream](https://github.com/eitsupi/arf/issues/490)).
-- Both have features Raven's console doesn't yet: arf's fuzzy history search, and richer prompt customization in radian and arf.
+- arf decides when input is complete with tree-sitter heuristics. Raven's console asks R's own parser, and colors errors, warnings, and messages distinctly; arf colors all stderr output alike ([reported upstream](https://github.com/eitsupi/arf/issues/490)).
+- arf has features Raven's console doesn't yet: fuzzy history search and richer prompt customization.
 
 ### Debugger
 

@@ -269,7 +269,7 @@ Each command starts R in the workspace or sends code to it, so none of them runs
 
 `Load All`, `Document`, and `Install and Restart` change the R session, so they run in the same R terminal that Send-to-R uses, where you'd expect their effects.
 
-`Test Package`, `Check Package`, and `Build Source Package` can take 20 to 60 seconds or more, so they run in a separate `R: Package Tasks` terminal. That keeps your interactive prompt free and separates exploration from batch checks. Raven reuses the tasks terminal across runs, so it doesn't pay R's startup cost on every `devtools::test()`. The tasks terminal runs the console you chose, so `radian` or `arf` carries over. If you haven't chosen one, or chose vscode-R, it runs arf if it's installed, otherwise Raven's console. It never asks.
+`Test Package`, `Check Package`, and `Build Source Package` can take 20 to 60 seconds or more, so they run in a separate `R: Package Tasks` terminal. That keeps your interactive prompt free and separates exploration from batch checks. Raven reuses the tasks terminal across runs, so it doesn't pay R's startup cost on every `devtools::test()`. The tasks terminal runs the console you chose, so `arf` carries over. If you haven't chosen one, or chose vscode-R, it runs arf if it's installed, otherwise Raven's console. It never asks.
 
 ### Install and Restart semantics
 

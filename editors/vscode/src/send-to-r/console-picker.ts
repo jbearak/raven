@@ -78,8 +78,8 @@ function default_detector(): Promise<DetectedPrograms> {
 let detector: () => Promise<DetectedPrograms> = default_detector;
 // Detection runs once per session, when a console is first needed, never while
 // the extension loads. It runs again only when the user opens the terminal
-// profile of a program it didn't find (`search_consoles_again`). It isn't persisted, so a program uninstalled since is
-// noticed next session.
+// profile of a program it didn't find (`search_consoles_again`). It isn't
+// persisted, so a program uninstalled since is noticed next session.
 let detection: Promise<DetectedPrograms> | null = null;
 // What it found, once it has finished.
 let detected_programs: DetectedPrograms | null = null;
@@ -93,15 +93,14 @@ export function detect_consoles(): Promise<DetectedPrograms> {
 
 /**
  * `detect_consoles`, searching again if that has finished, for a program
- * installed since. Keeps what was found before, in case this search times out.
+ * installed since.
  */
 export function search_consoles_again(): Promise<DetectedPrograms> {
-    const before = detected_programs;
-    if (!before) return detect_consoles();
+    if (!detected_programs) return detect_consoles();
     repeat_detection ??= detector().then((found) => {
-        detected_programs = new Map([...before, ...found]);
-        detection = Promise.resolve(detected_programs);
-        return detected_programs;
+        detected_programs = found;
+        detection = Promise.resolve(found);
+        return found;
     }).finally(() => { repeat_detection = null; });
     return repeat_detection;
 }
@@ -144,7 +143,6 @@ const TARGET_ITEMS: Record<ConsoleTarget, TargetItem> = {
         detail: "Built in, for when you don't have arf or want the debugger",
     },
     R: { target: 'R', label: 'R command line', detail: 'The standard R console' },
-    radian: { target: 'radian', label: 'radian', detail: 'Python-based R console' },
 };
 
 /** Display label for a target, as the picker shows it. */
@@ -162,7 +160,7 @@ function target_items(
 
 /**
  * Step 1: which console. Opens at once, and lists the consoles when the search
- * for arf and radian is done (at most `DETECTION_TIMEOUT_MS`). arf goes first,
+ * for arf is done (at most `DETECTION_TIMEOUT_MS`). arf goes first,
  * so it can't join a list already on screen: VS Code identifies rows by
  * position, and an Enter on its way would pick the row that moved there.
  */

@@ -44,6 +44,8 @@ describe('parse_program_setting', () => {
         expect(parse_program_setting('auto')).toBe('auto');
         expect(parse_program_setting(undefined)).toBe('ask');
         expect(parse_program_setting('emacs')).toBe('ask');
+        // A value older versions could save.
+        expect(parse_program_setting('radian')).toBe('ask');
     });
 
     test('the manifest has the same values and default', () => {
@@ -60,21 +62,19 @@ describe('parse_program_setting', () => {
 });
 
 describe('the recommended order', () => {
-    const both = new Map([['radian', '/bin/radian'], ['arf', '/bin/arf']] as const);
-    const radian = new Map([['radian', '/bin/radian']] as const);
+    const arf = new Map([['arf', '/bin/arf']] as const);
 
     test("arf, then vscode-R, then Raven's console", () => {
-        expect(available_consoles(both, true)).toEqual(['arf', 'vscode-R', 'raven', 'R', 'radian']);
+        expect(available_consoles(arf, true)).toEqual(['arf', 'vscode-R', 'raven', 'R']);
     });
 
     test('leaves out what is not installed', () => {
-        expect(available_consoles(radian, true)).toEqual(['vscode-R', 'raven', 'R', 'radian']);
+        expect(available_consoles(new Map(), true)).toEqual(['vscode-R', 'raven', 'R']);
         expect(available_consoles(new Map(), false)).toEqual(['raven', 'R']);
     });
 
     test("auto is arf when it is installed, else Raven's console", () => {
-        expect(auto_program_for(both)).toBe('arf');
-        expect(auto_program_for(radian)).toBe('raven');
+        expect(auto_program_for(arf)).toBe('arf');
         expect(auto_program_for(new Map())).toBe('raven');
     });
 });
@@ -90,7 +90,7 @@ describe('keep_session_choice_after_setting_change', () => {
     });
 
     test('an outside edit to a different value clears the choice', () => {
-        expect(keep_session_choice_after_setting_change('arf', 'radian', 'radian')).toBe(false);
+        expect(keep_session_choice_after_setting_change('arf', 'R', 'R')).toBe(false);
         expect(keep_session_choice_after_setting_change('raven', undefined, 'auto')).toBe(false);
     });
 
@@ -104,7 +104,6 @@ describe('terminal_name_for', () => {
         expect(terminal_name_for('raven')).toBe('R (Raven)');
         expect(terminal_name_for('R')).toBe('R (plain)');
         expect(terminal_name_for('arf')).toBe('R (arf)');
-        expect(terminal_name_for('radian')).toBe('R (radian)');
     });
 
     test('every console Raven opens has a terminal profile with its name', () => {
@@ -117,7 +116,7 @@ describe('terminal_name_for', () => {
 
     // vscode-R sends to terminals named `R`; Raven's must not look like one.
     test("no Raven terminal name is one vscode-R picks by name", () => {
-        for (const program of ['raven', 'R', 'arf', 'radian'] as const) {
+        for (const program of TERMINAL_PROGRAMS) {
             const ours = { name: terminal_name_for(program) };
             expect(vscode_r_terminal_pick([ours], ours, false)).toBeUndefined();
         }
@@ -129,31 +128,25 @@ describe('console detection', () => {
         expect([...parse_detection_output('/opt/homebrew/bin/arf\n')]).toEqual([['arf', '/opt/homebrew/bin/arf']]);
     });
 
-    test('radian alone', () => {
-        expect([...parse_detection_output('/usr/local/bin/radian\n')]).toEqual([['radian', '/usr/local/bin/radian']]);
-    });
-
-    test('both, among rc-file noise', () => {
+    test('arf among rc-file noise', () => {
         const stdout = [
             'Welcome to zsh',
             '/opt/homebrew/bin/arf',
             'conda activated',
-            '/Users/me/Library/Python/3.12/bin/radian',
         ].join('\n');
-        expect([...parse_detection_output(stdout)].sort()).toEqual([
+        expect([...parse_detection_output(stdout)]).toEqual([
             ['arf', '/opt/homebrew/bin/arf'],
-            ['radian', '/Users/me/Library/Python/3.12/bin/radian'],
         ]);
     });
 
-    test('neither', () => {
+    test('not installed', () => {
         expect(parse_detection_output('').size).toBe(0);
         expect(parse_detection_output('motd only\n').size).toBe(0);
     });
 
     test('an alias or shell function is not a launchable program', () => {
         expect(parse_detection_output("alias arf='cargo run'\n").size).toBe(0);
-        expect(parse_detection_output('radian\n').size).toBe(0);
+        expect(parse_detection_output('arf\n').size).toBe(0);
         // A path that merely contains the name doesn't count.
         expect(parse_detection_output('/opt/arf/bin/arf-helper\n').size).toBe(0);
     });

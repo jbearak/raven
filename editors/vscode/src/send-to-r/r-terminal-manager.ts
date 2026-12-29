@@ -303,8 +303,8 @@ async function resolve_profile_program(): Promise<TerminalProgram> {
 
 /**
  * `program` for its own terminal profile, once it is known to be installed.
- * VS Code lists every profile an extension declares, so arf and radian are in
- * the dropdown without being installed: then this throws an error that says
+ * VS Code lists every profile an extension declares, so arf is in the
+ * dropdown even when it isn't installed: then this throws an error that says
  * so, which VS Code shows. A program the session's search missed is searched for
  * again, because the user may have installed it since.
  */
