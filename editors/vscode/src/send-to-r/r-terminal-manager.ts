@@ -42,11 +42,11 @@ import { R_CONSOLE_FEATURE, refuse_in_restricted_mode, RestrictedModeError } fro
 /**
  * Raven-managed R terminals and which console sends go to.
  *
- * `raven.rTerminal.program` is `auto` (default), `ask`, or a fixed target.
+ * `raven.rTerminal.program` is `ask` (default), `auto`, or a fixed target.
  * The effective target is the session choice (set by the console picker) if
  * any, else the setting; see `effective_target`. A choice is authoritative:
  * sends only reuse a managed terminal running the chosen program, never one
- * that merely was active more recently. Without one (`auto` or `ask`), sends
+ * that merely was active more recently. Without one (`ask` or `auto`), sends
  * follow the managed terminal the user was last in, so once the debugger has
  * opened Raven's console, code goes there and can hit breakpoints.
  *

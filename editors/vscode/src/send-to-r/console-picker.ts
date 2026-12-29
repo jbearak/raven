@@ -2,6 +2,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import * as vscode from 'vscode';
 import {
+    available_consoles,
     ConsoleTarget,
     DETECTABLE_PROGRAMS,
     DetectableProgram,
@@ -75,8 +76,9 @@ function default_detector(): Promise<DetectedPrograms> {
 }
 
 let detector: () => Promise<DetectedPrograms> = default_detector;
-// Detection runs once per session, on the first picker or `auto` launch. It
-// isn't persisted, so a program uninstalled since is noticed next session.
+// Detection runs once per session, when a console is first needed, never while
+// the extension loads. It isn't persisted, so a program uninstalled since is
+// noticed next session.
 let detection: Promise<DetectedPrograms> | null = null;
 // What it found, once it has finished.
 let detected_programs: DetectedPrograms | null = null;
@@ -106,20 +108,25 @@ export function is_vscode_r_installed(): boolean {
 
 type TargetItem = vscode.QuickPickItem & { target: ConsoleTarget };
 
+// The details of the first three say why they come in that order.
 const TARGET_ITEMS: Record<ConsoleTarget, TargetItem> = {
-    raven: {
-        target: 'raven',
-        label: "Raven's R console",
-        detail: 'Completions, debugger, and syntax coloring',
+    arf: {
+        target: 'arf',
+        label: 'arf',
+        detail: 'Recommended: a separate project devoted to the R console',
     },
-    R: { target: 'R', label: 'R command line', detail: 'The standard R console' },
-    arf: { target: 'arf', label: 'arf', detail: 'Rust-based R console' },
-    radian: { target: 'radian', label: 'radian', detail: 'Python-based R console' },
     'vscode-R': {
         target: 'vscode-R',
         label: 'vscode-R',
-        detail: "vscode-R's R terminal",
+        detail: "vscode-R's R terminal, with its plot, data, and workspace viewers",
     },
+    raven: {
+        target: 'raven',
+        label: "Raven's R console",
+        detail: "Built in, for when you don't have arf or want the debugger",
+    },
+    R: { target: 'R', label: 'R command line', detail: 'The standard R console' },
+    radian: { target: 'radian', label: 'radian', detail: 'Python-based R console' },
 };
 
 /** Display label for a target, as the picker shows it. */
@@ -131,27 +138,21 @@ function target_items(
     options: PickerOptions,
     detected: DetectedPrograms,
 ): TargetItem[] {
-    const items = [TARGET_ITEMS.raven, TARGET_ITEMS.R];
-    for (const program of DETECTABLE_PROGRAMS) {
-        if (detected.has(program)) items.push(TARGET_ITEMS[program]);
-    }
-    if (options.include_vscode_r && is_vscode_r_installed()) {
-        items.push(TARGET_ITEMS['vscode-R']);
-    }
-    return items;
+    return available_consoles(detected, options.include_vscode_r && is_vscode_r_installed())
+        .map((target) => TARGET_ITEMS[target]);
 }
 
 /**
- * Step 1: which console. Opens at once with the always-available items and
- * appends arf / radian when detection finishes, so a slow login shell never
- * delays the menu.
+ * Step 1: which console. Opens at once, and lists the consoles when the search
+ * for arf and radian is done (at most `DETECTION_TIMEOUT_MS`). arf goes first,
+ * so it can't join a list already on screen: VS Code identifies rows by
+ * position, and an Enter on its way would pick the row that moved there.
  */
 function pick_target(options: PickerOptions): Promise<ConsoleTarget | undefined> {
     return new Promise((resolve) => {
         const quick_pick = vscode.window.createQuickPick<TargetItem>();
         quick_pick.title = 'Send R code to';
-        quick_pick.placeholder = 'Choose an R console';
-        quick_pick.items = target_items(options, new Map());
+        quick_pick.placeholder = 'Looking for R consoles…';
         quick_pick.busy = true;
         let settled = false;
         const finish = (target: ConsoleTarget | undefined) => {
@@ -162,13 +163,15 @@ function pick_target(options: PickerOptions): Promise<ConsoleTarget | undefined>
         };
         void detect_consoles().then((detected) => {
             if (settled) return;
-            const active = quick_pick.activeItems[0]?.target;
+            quick_pick.placeholder = 'Choose an R console (recommended first)';
             quick_pick.items = target_items(options, detected);
-            const keep = quick_pick.items.find((item) => item.target === active);
-            if (keep) quick_pick.activeItems = [keep];
             quick_pick.busy = false;
         });
-        quick_pick.onDidAccept(() => finish(quick_pick.selectedItems[0]?.target));
+        quick_pick.onDidAccept(() => {
+            // Nothing is selected while the list is empty.
+            const target = quick_pick.selectedItems[0]?.target;
+            if (target) finish(target);
+        });
         quick_pick.onDidHide(() => finish(undefined));
         quick_pick.show();
     });

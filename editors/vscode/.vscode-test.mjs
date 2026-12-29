@@ -13,11 +13,10 @@ import { fileURLToPath } from 'node:url';
 // state from earlier runs doesn't leak in.
 const userDataDir = join(tmpdir(), `raven-vscode-test-ud-${process.pid}`);
 mkdirSync(join(userDataDir, 'User'), { recursive: true });
-// `raven.rTerminal.program` defaults to `auto`, which opens arf on a machine
-// that has it, where the suites that need Raven's console would fail. Pin
-// Raven's console at the user level; suites that change it restore this value.
-// `send-to-r/console-picker.test.ts` covers `ask`, and
-// `tests/bun/send-to-r-console-regressions.test.ts` covers `auto`.
+// `raven.rTerminal.program` defaults to `ask`, which opens a quick pick on
+// the first send and would stall every suite that sends code. Pin Raven's
+// console at the user level; suites that change it restore this value, and
+// `send-to-r/console-picker.test.ts` covers `ask`.
 writeFileSync(
     join(userDataDir, 'User', 'settings.json'),
     JSON.stringify({ 'raven.rTerminal.program': 'raven' }, null, 4),

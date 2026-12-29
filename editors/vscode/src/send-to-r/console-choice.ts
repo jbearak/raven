@@ -2,16 +2,25 @@
  * Pure rules for choosing which R console Raven sends code to. No `vscode`
  * import, so the bun suite can test them directly.
  *
- * `raven.rTerminal.program` is `auto` (default), `ask`, or a fixed target. A
+ * `raven.rTerminal.program` is `ask` (default), `auto`, or a fixed target. A
  * *target* is a console Raven can send to; a *terminal program* is a target
  * Raven launches in its own terminal (every target except `vscode-R`, whose
- * terminal vscode-R owns). `auto` is arf when it is installed, else Raven's
- * console (see `auto_program_for`).
+ * terminal vscode-R owns). The menu `ask` shows is in `CONSOLE_ORDER`; `auto`
+ * is arf when it is installed, else Raven's console (see `auto_program_for`).
  */
 
 export type TerminalProgram = 'raven' | 'R' | 'arf' | 'radian';
 export type ConsoleTarget = TerminalProgram | 'vscode-R';
 export type ProgramSetting = ConsoleTarget | 'auto' | 'ask';
+
+/**
+ * Every target, in the order Raven recommends them. arf comes first because it
+ * is a project devoted to the R console, while Raven's console is one part of
+ * a larger one. vscode-R is next: a user who installed it has an R terminal
+ * with its own viewers. Raven's console is the fallback that needs no install,
+ * and the one the debugger works in.
+ */
+export const CONSOLE_ORDER: readonly ConsoleTarget[] = ['arf', 'vscode-R', 'raven', 'R', 'radian'];
 
 /** Programs that count as installed only when they are found on PATH. */
 export type DetectableProgram = 'arf' | 'radian';
@@ -34,9 +43,9 @@ export function is_console_target(value: unknown): value is ConsoleTarget {
     return is_terminal_program(value) || value === 'vscode-R';
 }
 
-/** Reads a raw setting value; anything unknown means the default, `auto`. */
+/** Reads a raw setting value; anything unknown means the default, `ask`. */
 export function parse_program_setting(raw: unknown): ProgramSetting {
-    return is_console_target(raw) || raw === 'ask' ? raw : 'auto';
+    return is_console_target(raw) || raw === 'auto' ? raw : 'ask';
 }
 
 /**
@@ -52,7 +61,20 @@ export function effective_target(
     return setting === 'ask' ? undefined : setting;
 }
 
-/** What `auto` launches: arf if it is installed, else Raven's console. */
+/** The targets this machine has, in `CONSOLE_ORDER`. */
+export function available_consoles(detected: DetectedPrograms, vscode_r_installed: boolean): ConsoleTarget[] {
+    return CONSOLE_ORDER.filter((target) => {
+        if (target === 'vscode-R') return vscode_r_installed;
+        return !is_detectable_program(target) || detected.has(target);
+    });
+}
+
+/**
+ * What `auto` launches: arf if it is installed, else Raven's console. Never
+ * vscode-R, though that comes before Raven's console in `CONSOLE_ORDER`: with
+ * `auto`, sends follow the user from one Raven terminal to another, and Raven
+ * doesn't track vscode-R's terminals, so it couldn't follow them back there.
+ */
 export function auto_program_for(detected: DetectedPrograms): TerminalProgram {
     return detected.has('arf') ? 'arf' : 'raven';
 }

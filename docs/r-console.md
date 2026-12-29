@@ -16,16 +16,23 @@ Run R inside VS Code and send code to it from the editor.
 
 ## Open the console
 
-Send some code. If no console is running, Raven opens one in VS Code's terminal panel:
+The first time you send code in a session, Raven asks where to send it. A menu titled "Send R code to" lists the consoles you have, with the recommended ones first:
 
-- [arf](https://github.com/eitsupi/arf), if it's installed. arf is a separate project, an R console written in Rust. Its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows.
-- [Raven's console](#ravens-console), if arf isn't installed. It comes with the extension and needs only R. It's also the only console the [debugger](debugger.md) works in.
+| Menu item | Shown when | Why pick it |
+|---|---|---|
+| arf | [arf](https://github.com/eitsupi/arf) is on your shell's PATH. | Raven recommends it. arf is a separate project devoted to the R console, while Raven's own console is one part of a larger extension. `plot()` and `View()` still open Raven's viewers. |
+| vscode-R | The vscode-R (REditorSupport) extension is installed. | You already use vscode-R's R terminal, or want its workspace, htmlwidget, and Shiny viewers. Raven sends the code to that terminal. |
+| Raven's R console | Always. | You don't have arf, or you want the [debugger](debugger.md), which works only here. [Raven's console](#ravens-console) comes with the extension and needs only R. |
+| R command line | Always. | You want plain R, as when you type `R` in a shell. |
+| radian | [radian](https://github.com/randy3k/radian) is on your shell's PATH. | You already use radian. |
 
-Raven looks for arf on your shell's PATH once per session, so reload the window after you install it. On Windows, restart VS Code instead.
+Then pick **This session** to use that console until you close or reload the window, or **All sessions** to save it in your user settings as `raven.rTerminal.program`. Press Escape at either step to cancel the send. Nothing runs and the cursor stays where it was.
 
-Every command that sends code uses the same console: Run Line or Selection, the chunk commands, Source File, the [quick inspection commands](#quick-inspection-commands), and the [package commands](r-package-dev.md) that run in your console. You can also open a console yourself by choosing **R** from the terminal panel's profile dropdown.
+If you don't have arf yet, its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows. Raven looks for arf and radian once per session, when you first need a console and not while the extension loads. Reload the window after you install one. On Windows, restart VS Code instead.
 
-Until you [choose a console](#choosing-the-r-program), code goes to the console you were last in, if Raven opened it. For example, once the debugger has opened Raven's console, your code goes there too. To go back to arf, click its terminal.
+Every command that sends code asks this way: Run Line or Selection, the chunk commands, Source File, the [quick inspection commands](#quick-inspection-commands), and the [package commands](r-package-dev.md) that run in your console. The console opens in VS Code's terminal panel when you send code and none is running.
+
+You can also open a console yourself by choosing **R** from the terminal panel's profile dropdown. If you haven't chosen a console yet, the same menu appears, without vscode-R. If a console Raven opened is already running when you first send code (from the dropdown, or one the debugger opened), Raven sends to it without asking.
 
 > [!NOTE]
 > In Positron, Raven leaves R sessions to Positron and turns off its R console, its send-code commands, and its plot and data viewers. To use them anyway, set `raven.rConsole.activation` to `"enabled"`. See [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
@@ -37,31 +44,21 @@ Until you [choose a console](#choosing-the-r-program), code goes to the console 
 
 ### Choose a console
 
-To use another console, run **Raven: Choose R Console** from the Command Palette, or pick **Choose R Console** at the bottom of the editor toolbar's `▶` menu. A menu titled "Send R code to" lists the consoles Raven can use:
+To change your choice, run **Raven: Choose R Console** from the Command Palette, or pick **Choose R Console** at the bottom of the editor toolbar's `▶` menu. It opens the [same menu](#open-the-console), and Escape changes nothing. Consoles that are already running keep running. The next send goes to a terminal running the console you picked, and Raven opens one if none is running.
 
-| Menu item | Shown when |
-|---|---|
-| Raven's R console | Always. This is [Raven's console](#ravens-console), the one with the debugger. |
-| R command line | Always. Plain R, as when you type `R` in a shell. |
-| arf | arf is on your shell's PATH. |
-| radian | radian is on your shell's PATH. |
-| vscode-R | The vscode-R (REditorSupport) extension is installed. Raven sends the code to vscode-R's R terminal. |
-
-Then pick **This session** to use that console until you close or reload the window, or **All sessions** to save it in your user settings as `raven.rTerminal.program`. Press Escape at either step to change nothing.
-
-Consoles that are already running keep running. The next send goes to a terminal running the console you picked, and Raven opens one if none is running.
-
-You can also set `raven.rTerminal.program` yourself:
+To skip the menu, set `raven.rTerminal.program`:
 
 | Value | Console |
 |-------|-------------|
-| `auto` (default) | arf if it's installed, otherwise Raven's console. |
-| `ask` | Show the menu the first time you send code in each session. Escape cancels the send: nothing runs, and the cursor stays where it was. |
-| `raven` | [Raven's console](#ravens-console). |
-| `R` | Plain R, as when you type `R` in a shell |
+| `ask` (default) | Ask the first time you send code in each session. |
+| `auto` | Don't ask. Use arf if it's installed, otherwise Raven's console. It never picks vscode-R; set `vscode-R` for that. |
 | `arf` | Rust-based R console with syntax highlighting, fuzzy history search (`Ctrl+R`), interactive help, and rig integration |
-| `radian` | Python-based R console with syntax highlighting, multiline editing, and mouse support |
 | `vscode-R` | vscode-R's R terminal; see [Send to vscode-R](#send-to-vscode-r) |
+| `raven` | [Raven's console](#ravens-console) |
+| `R` | Plain R, as when you type `R` in a shell |
+| `radian` | Python-based R console with syntax highlighting, multiline editing, and mouse support |
+
+With `auto`, as with `ask` before you've picked, code goes to the console you were last in, if Raven opened it. For example, once the debugger has opened Raven's console, your code goes there too. To go back to arf, click its terminal.
 
 A choice made for this session wins over the setting, so **Raven: Choose R Console** can switch consoles without changing your settings. arf and radian must be on your PATH. Raven's console needs only R itself.
 
@@ -79,7 +76,7 @@ Raven's plot viewer, data viewer, and debugger work only in terminals Raven open
 
 ## Raven's console
 
-Raven opens its own console when arf isn't installed, when you choose it, and when you start the debugger. The rest of this section is about this console only; for arf, see [its README](https://github.com/eitsupi/arf#readme).
+Raven has its own console so that you can send code without installing anything else, and because the [debugger](debugger.md) needs one it can control. For everyday work Raven recommends arf; see [its README](https://github.com/eitsupi/arf#readme) for how it works. The rest of this section is about Raven's console only.
 
 Raven's console runs the same R you get by typing `R` in a terminal: the one on your `PATH`, or `R_HOME` if you set it. On Windows, where the installer doesn't put R on `PATH`, it also finds the R recorded in the registry; it needs R 4.2 or later there. It loads that installation's R library into its own process and drives R's own read–eval–print loop. Everything R does at its prompt works as usual: autoprinting, `.Last.value`, `browser()`, `readline()`, `menu()`, error recovery, and your `.Rprofile` and `.Renviron`. If the console can't embed your R (for example, R built without `--enable-R-shlib`), it says why in one line and starts plain R instead, so you always get a working session.
 
@@ -239,7 +236,7 @@ The default threshold of 25 lines is arbitrary but reasonable: most blocks below
 | Setting | Default | Effect |
 |---------|---------|--------|
 | `raven.rConsole.activation` | `"auto"` | Whether Raven's R console activates; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting) |
-| `raven.rTerminal.program` | `"auto"` | Which console to send code to: `"auto"`, `"ask"`, `"raven"`, `"R"`, `"arf"`, `"radian"`, or `"vscode-R"` |
+| `raven.rTerminal.program` | `"ask"` | Which console to send code to: `"ask"`, `"auto"`, `"arf"`, `"vscode-R"`, `"raven"`, `"R"`, or `"radian"` |
 | `raven.console.editMode` | `"emacs"` | Key bindings in Raven's console: `"emacs"` or `"vi"`; see [Console key bindings](console-key-bindings.md) |
 | `raven.console.colorOutput` | `"streams"` | Output colors in Raven's console: `"streams"`, `"values"`, or `"off"` |
 | `raven.sendToR.advanceCursorOnSend` | `true` | Move the cursor to the next line after sending a single statement |

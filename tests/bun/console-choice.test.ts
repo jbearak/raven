@@ -3,6 +3,8 @@ import { existsSync } from 'node:fs';
 import manifest from '../../editors/vscode/package.json';
 import {
     auto_program_for,
+    available_consoles,
+    CONSOLE_ORDER,
     detection_script,
     effective_target,
     keep_session_choice_after_setting_change,
@@ -34,13 +36,13 @@ describe('effective_target', () => {
 });
 
 describe('parse_program_setting', () => {
-    test('known values pass through; anything else means auto', () => {
+    test('known values pass through; anything else means ask', () => {
         expect(parse_program_setting('vscode-R')).toBe('vscode-R');
         expect(parse_program_setting('raven')).toBe('raven');
         expect(parse_program_setting('ask')).toBe('ask');
         expect(parse_program_setting('auto')).toBe('auto');
-        expect(parse_program_setting(undefined)).toBe('auto');
-        expect(parse_program_setting('emacs')).toBe('auto');
+        expect(parse_program_setting(undefined)).toBe('ask');
+        expect(parse_program_setting('emacs')).toBe('ask');
     });
 
     test('the manifest has the same values and default', () => {
@@ -48,15 +50,30 @@ describe('parse_program_setting', () => {
         expect(setting.default).toBe(parse_program_setting(undefined));
         for (const value of setting.enum) expect(parse_program_setting(value) as string).toBe(value);
     });
+
+    test('Settings lists the consoles in the recommended order, after ask and auto', () => {
+        const setting = manifest.contributes.configuration.properties['raven.rTerminal.program'];
+        expect(setting.enum).toEqual(['ask', 'auto', ...CONSOLE_ORDER]);
+        expect(setting.enumDescriptions.length).toBe(setting.enum.length);
+    });
 });
 
-describe('auto_program_for', () => {
-    test('arf when it is installed', () => {
-        expect(auto_program_for(new Map([['radian', '/bin/radian'], ['arf', '/bin/arf']]))).toBe('arf');
+describe('the recommended order', () => {
+    const both = new Map([['radian', '/bin/radian'], ['arf', '/bin/arf']] as const);
+    const radian = new Map([['radian', '/bin/radian']] as const);
+
+    test("arf, then vscode-R, then Raven's console", () => {
+        expect(available_consoles(both, true)).toEqual(['arf', 'vscode-R', 'raven', 'R', 'radian']);
     });
 
-    test("Raven's console otherwise, even with radian installed", () => {
-        expect(auto_program_for(new Map([['radian', '/bin/radian']]))).toBe('raven');
+    test('leaves out what is not installed', () => {
+        expect(available_consoles(radian, true)).toEqual(['vscode-R', 'raven', 'R', 'radian']);
+        expect(available_consoles(new Map(), false)).toEqual(['raven', 'R']);
+    });
+
+    test("auto is arf when it is installed, else Raven's console", () => {
+        expect(auto_program_for(both)).toBe('arf');
+        expect(auto_program_for(radian)).toBe('raven');
         expect(auto_program_for(new Map())).toBe('raven');
     });
 });

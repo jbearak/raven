@@ -12,9 +12,9 @@ The debugger is built into [Raven's console](r-console.md#ravens-console) and dr
 
 ## Getting started
 
-The debugger works only in Raven's console, on macOS, Linux, and Windows alike. If you have [arf](https://github.com/eitsupi/arf) installed, Raven sends your code there unless you choose otherwise, and a breakpoint never stops code that runs in arf. So choose Raven's console first.
+The debugger works only in Raven's console, on macOS, Linux, and Windows alike. Raven recommends [arf](https://github.com/eitsupi/arf) for everyday work, but a breakpoint never stops code that runs there or in any other console. Choose Raven's console when you want to debug.
 
-1. Run **Raven: Choose R Console** and pick **Raven's R console**. Skip this if you don't have arf and haven't chosen another console.
+1. Run **Raven: Choose R Console** and pick **Raven's R console**. If Raven asks which console to use when you send code, you can pick it there instead.
 2. Open an R file and click in the gutter to set a breakpoint.
 3. Run the code that defines it with Run Line or Selection, Run Chunk, or Source File (`Cmd+Enter`, `Shift+Cmd+Enter`).
 4. Call the code. When R reaches the breakpoint, VS Code switches to the debugger, showing the stopped line, the call stack and the variables.

@@ -27,14 +27,14 @@ RStudio-style `# Section ----` comments become entries in the [document outline]
 
 ## From vscode-R
 
-Keep vscode-R installed if you like it. Raven's language server runs next to vscode-R's. Code you send with Raven's commands goes to [arf or Raven's console](r-console.md#open-the-console). To keep vscode-R's terminal and viewers, run **Raven: Choose R Console** and pick vscode-R.
+Keep vscode-R installed if you like it. Raven's language server runs next to vscode-R's. The first time you send code, Raven [asks which console to use](r-console.md#open-the-console). Pick vscode-R to keep its terminal and viewers.
 
 Two vscode-R settings let you trim the overlap:
 
 - To have only Raven's completions and navigation, set `r.lsp.enabled` to `false`.
 - To keep vscode-R's language server but drop its lintr diagnostics, set `r.lsp.diagnostics` to `false`.
 
-If vscode-R's `Cmd+Enter` binding wins over Raven's, see [Cmd+Enter next to vscode-R](coexistence.md#cmdenter-next-to-vscode-r). [Using Raven with other R tools](coexistence.md#run-raven-next-to-vscode-r) covers every combination.
+To switch later, run **Raven: Choose R Console**. If vscode-R's `Cmd+Enter` binding wins over Raven's, see [Cmd+Enter next to vscode-R](coexistence.md#cmdenter-next-to-vscode-r). [Using Raven with other R tools](coexistence.md#run-raven-next-to-vscode-r) covers every combination.
 
 ## From Positron
 

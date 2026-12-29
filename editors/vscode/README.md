@@ -56,7 +56,7 @@ To try new features early, click **Switch to Pre-Release Version** on this exten
 <a id="r-session-integration"></a>
 **R session (VS Code)**
 
-- Code sent straight from the editor to an [R console](https://github.com/jbearak/raven/blob/main/docs/r-console.md) running your installed R: [arf](https://github.com/eitsupi/arf) if you have it, otherwise Raven's own.
+- An [R console](https://github.com/jbearak/raven/blob/main/docs/r-console.md) that runs your installed R, with code sent straight from the editor. You choose the console: [arf](https://github.com/eitsupi/arf) (recommended), vscode-R's, or Raven's own.
 - A [debugger](https://github.com/jbearak/raven/blob/main/docs/debugger.md) with breakpoints, stepping, variables, and the Debug Console.
 - [Plot](https://github.com/jbearak/raven/blob/main/docs/plot-viewer.md), [data](https://github.com/jbearak/raven/blob/main/docs/data-viewer.md), and [help](https://github.com/jbearak/raven/blob/main/docs/help-viewer.md) viewers. The data viewer stays fast on millions of rows.
 
@@ -68,7 +68,7 @@ To try new features early, click **Switch to Pre-Release Version** on this exten
 <a id="coexistence-with-vscode-r-and-positron"></a>
 ## Works with vscode-R and Positron
 
-Raven adds to the tools you already use. Its language server runs alongside vscode-R's; set `r.lsp.enabled` to `false` if you'd rather have only Raven's completions. Raven's console runs next to vscode-R's, and you can send code to either extension's terminal. In Positron, Raven's console and viewers stay off, controlled by `raven.rConsole.activation`. [Using Raven with other R tools](https://github.com/jbearak/raven/blob/main/docs/coexistence.md) explains each combination, and [How Raven compares](https://github.com/jbearak/raven/blob/main/docs/comparison.md) covers the differences.
+Raven adds to the tools you already use. Its language server runs alongside vscode-R's; set `r.lsp.enabled` to `false` if you'd rather have only Raven's completions. Raven's console runs next to vscode-R's, and Raven asks which one to send code to. In Positron, Raven's console and viewers stay off, controlled by `raven.rConsole.activation`. [Using Raven with other R tools](https://github.com/jbearak/raven/blob/main/docs/coexistence.md) explains each combination, and [How Raven compares](https://github.com/jbearak/raven/blob/main/docs/comparison.md) covers the differences.
 
 Raven's [style lints](https://github.com/jbearak/raven/blob/main/docs/linting.md) are opt-in and cover a subset of lintr's rules ([what's not covered](https://github.com/jbearak/raven/blob/main/docs/linting.md#gaps-vs-lintr)).
 

@@ -501,8 +501,8 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
     // R-console activation gating. The R console, plot viewer, and data viewer
     // share one umbrella — `raven.rConsole.activation`. Default `auto` steps
     // aside only in Positron, which has its own R console. Next to vscode-R
-    // they stay on, and `raven.rTerminal.program` says which console sends go
-    // to (vscode-R's terminal is one choice). The help viewer activates regardless and is wired above.
+    // they stay on, and sends ask which console to use (vscode-R's terminal
+    // is one choice). The help viewer activates regardless and is wired above.
     const r_console_resolved = resolveRConsoleActivation();
     void vscode.commands.executeCommand(
         'setContext',
