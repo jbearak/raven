@@ -29,10 +29,13 @@ export const DETECTABLE_PROGRAMS: readonly DetectableProgram[] = ['arf', 'radian
 /** The detected programs, each with the command that launches it. */
 export type DetectedPrograms = ReadonlyMap<DetectableProgram, string>;
 
-const TERMINAL_PROGRAMS: readonly string[] = ['raven', 'R', 'arf', 'radian'];
+/** The targets Raven launches in its own terminal, in `CONSOLE_ORDER`. */
+export const TERMINAL_PROGRAMS: readonly TerminalProgram[] = CONSOLE_ORDER.filter(
+    (target) => target !== 'vscode-R',
+);
 
 export function is_terminal_program(value: unknown): value is TerminalProgram {
-    return typeof value === 'string' && TERMINAL_PROGRAMS.includes(value);
+    return (TERMINAL_PROGRAMS as readonly unknown[]).includes(value);
 }
 
 export function is_detectable_program(value: unknown): value is DetectableProgram {
@@ -98,7 +101,8 @@ export function keep_session_choice_after_setting_change(
 }
 
 /**
- * Terminal tab name for a program. Raven's console is `R (Raven)`, not `R`:
+ * Terminal tab name for a program, also the title of its terminal profile in
+ * `package.json`. Raven's console is `R (Raven)`, not `R`:
  * vscode-R sends to terminals named `R` (`VSCODE_R_TERMINAL_NAMES`), and a
  * tab named `R` can't be told apart from vscode-R's own.
  */
@@ -106,8 +110,8 @@ export function terminal_name_for(program: TerminalProgram): string {
     switch (program) {
         case 'raven': return 'R (Raven)';
         case 'R': return 'R (plain)';
-        case 'arf': return 'arf';
-        case 'radian': return 'radian';
+        case 'arf': return 'R (arf)';
+        case 'radian': return 'R (radian)';
     }
 }
 

@@ -17,7 +17,7 @@ The data viewer works only when Raven's R console is active, which by default it
 ## Requirements
 
 - The R [`arrow`](https://arrow.apache.org/docs/r/) package (`install.packages("arrow")`). If it's missing, Raven prints a warning in R and shows a VS Code warning notification when you call `View()`, then returns without interrupting the rest of your code.
-- An R terminal Raven manages (the "R" terminal profile, or one launched by Raven's send-to-R commands). Plain R terminals you opened outside Raven don't have Raven's `View()`.
+- An R terminal Raven manages (from one of the "R" terminal profiles, or one launched by Raven's send-to-R commands). Plain R terminals you opened outside Raven don't have Raven's `View()`.
 
 <a id="triggering"></a>
 
@@ -438,7 +438,7 @@ If the new data has the same columns (same names and types, in the same order), 
 
 ## Troubleshooting
 
-- Nothing happens when you call `View(df)`. Check that Raven started the terminal (the "R" entry in the terminal profile dropdown, or a send-to-R command), and that `requireNamespace("arrow")` returns `TRUE`. Also check that Raven's R console is active; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
+- Nothing happens when you call `View(df)`. Check that Raven started the terminal (an "R" entry in the terminal profile dropdown, or a send-to-R command), and that `requireNamespace("arrow")` returns `TRUE`. Also check that Raven's R console is active; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
 - You see "Raven data viewer requires the 'arrow' package". Run `install.packages("arrow")` in the same R installation.
 - The Labels toggle doesn't change a column. The column has no label metadata. For `haven_labelled` columns, this means `attr(col, "labels")` is empty.
 - A frame with zero rows shows "No rows" under its column headers.

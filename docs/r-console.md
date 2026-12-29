@@ -28,25 +28,41 @@ The first time you send code in a session, Raven asks where to send it. A menu t
 
 Then pick **This session** to use that console until you close or reload the window, or **All sessions** to save it in your user settings as `raven.rTerminal.program`. Press Escape at either step to cancel the send. Nothing runs and the cursor stays where it was.
 
-If you don't have arf yet, its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows. Raven looks for arf and radian once per session, when you first need a console and not while the extension loads. Reload the window after you install one. On Windows, restart VS Code instead.
+If you don't have arf yet, its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows. Raven looks for arf and radian once per session, when you first need a console and not while the extension loads. After you install one, reload the window or open it from the terminal profile dropdown. On Windows, restart VS Code instead.
 
 Every command that sends code asks this way: Run Line or Selection, the chunk commands, Source File, the [quick inspection commands](#quick-inspection-commands), and the [package commands](r-package-dev.md) that run in your console. The console opens in VS Code's terminal panel when you send code and none is running.
 
-You can also open a console yourself by choosing **R** from the terminal panel's profile dropdown. If you haven't chosen a console yet, the same menu appears, without vscode-R. If a console Raven opened is already running when you first send code (from the dropdown, or one the debugger opened), Raven sends to it without asking.
+You can also open a console yourself from the terminal panel's profile dropdown:
+
+| Profile | Opens |
+|---|---|
+| **R** | The console you chose or set. If you haven't chosen one yet, the same menu appears, without vscode-R. |
+| **R (arf)** | arf |
+| **R (Raven)** | [Raven's console](#ravens-console) |
+| **R (plain)** | Plain R, as when you type `R` in a shell |
+| **R (radian)** | radian |
+
+VS Code always lists all of them, so Raven tells you if you open arf or radian without having it. To hide a profile you don't use, set its name to `null` in VS Code's `terminal.integrated.profiles.osx` (or `.linux` or `.windows`) setting, for example `"R (radian)": null`.
 
 > [!NOTE]
 > In Positron, Raven leaves R sessions to Positron and turns off its R console, its send-code commands, and its plot and data viewers. To use them anyway, set `raven.rConsole.activation` to `"enabled"`. See [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
 
 > [!NOTE]
-> In an untrusted workspace (VS Code's Restricted Mode), Raven starts no R console and sends no code to one. R started in a workspace reads that workspace's `.Rprofile` and `.Renviron`, which can activate the project's renv library or run any other code. Instead of running, the send-code and chunk commands, the quick inspection commands, Choose R Console, and the **R** terminal profile show a message with a Manage Workspace Trust button. The Send to R menu in the editor title bar is hidden. Once you trust the workspace, they work without a reload.
+> In an untrusted workspace (VS Code's Restricted Mode), Raven starts no R console and sends no code to one. R started in a workspace reads that workspace's `.Rprofile` and `.Renviron`, which can activate the project's renv library or run any other code. Instead of running, the send-code and chunk commands, the quick inspection commands, Choose R Console, and the R terminal profiles show a message with a Manage Workspace Trust button. The Send to R menu in the editor title bar is hidden. Once you trust the workspace, they work without a reload.
+
+### Which console your code goes to
+
+If no R console is open, Raven opens the one you chose, or asks. If you have R consoles open, code goes to the one you used last: the one you last clicked into, or a newer one you've opened since. It doesn't matter which program it runs or how you opened it, so you can open **R (arf)** from the dropdown and send code to it without choosing it anywhere. Raven never asks while a console is open.
+
+This covers the consoles Raven opens, including one the [debugger](debugger.md) opened. If you chose vscode-R, code always goes to vscode-R instead. To send code to an R you started yourself, use the [Terminal submenu](#editor-toolbar).
 
 <a id="choosing-the-r-program"></a>
 
 ### Choose a console
 
-To change your choice, run **Raven: Choose R Console** from the Command Palette, or pick **Choose R Console** at the bottom of the editor toolbar's `▶` menu. It opens the [same menu](#open-the-console), and Escape changes nothing. Consoles that are already running keep running. The next send goes to a terminal running the console you picked, and Raven opens one if none is running.
+To change your choice, run **Raven: Choose R Console** from the Command Palette, or pick **Choose R Console** at the bottom of the editor toolbar's `▶` menu. It opens the [same menu](#open-the-console), and Escape changes nothing. Consoles that are already running keep running. The next send goes to a terminal running the console you picked, and Raven opens one if none is running. After that, code again goes to [the console you used last](#which-console-your-code-goes-to).
 
-To skip the menu, set `raven.rTerminal.program`:
+To skip the menu, set `raven.rTerminal.program` to the console Raven should open when none is open:
 
 | Value | Console |
 |-------|-------------|
@@ -58,13 +74,13 @@ To skip the menu, set `raven.rTerminal.program`:
 | `R` | Plain R, as when you type `R` in a shell |
 | `radian` | Python-based R console with syntax highlighting, multiline editing, and mouse support |
 
-With `auto`, as with `ask` before you've picked, code goes to the console you were last in, if Raven opened it. For example, once the debugger has opened Raven's console, your code goes there too. To go back to arf, click its terminal.
+Once the debugger has opened Raven's console, your code goes there too, unless you chose vscode-R. To go back to another console, click its terminal.
 
 A choice made for this session wins over the setting, so **Raven: Choose R Console** can switch consoles without changing your settings. arf and radian must be on your PATH. Raven's console needs only R itself.
 
 If you set `raven.rTerminal.program` to `arf` or `radian`, Raven checks your PATH for it on macOS and Linux until it has found it once, and offers to switch to its own console if it isn't there. The switch lasts for the rest of the session. Raven also saves `raven` in your user settings when the missing console came from there, but never changes a workspace setting.
 
-The terminals are named `R (Raven)` for Raven's console, `R (plain)` for plain R, and `arf` and `radian` for those consoles. The [debugger](debugger.md) always uses Raven's console. It opens one if none is running, and doesn't change your choice.
+The terminals have the same names as their profiles: `R (arf)`, `R (Raven)`, `R (plain)`, and `R (radian)`. The [debugger](debugger.md) always uses Raven's console. It opens one if none is running, and doesn't change your choice.
 
 ### Send to vscode-R
 
@@ -236,7 +252,7 @@ The default threshold of 25 lines is arbitrary but reasonable: most blocks below
 | Setting | Default | Effect |
 |---------|---------|--------|
 | `raven.rConsole.activation` | `"auto"` | Whether Raven's R console activates; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting) |
-| `raven.rTerminal.program` | `"ask"` | Which console to send code to: `"ask"`, `"auto"`, `"arf"`, `"vscode-R"`, `"raven"`, `"R"`, or `"radian"` |
+| `raven.rTerminal.program` | `"ask"` | Which console to open when you send code and none is open: `"ask"`, `"auto"`, `"arf"`, `"vscode-R"`, `"raven"`, `"R"`, or `"radian"` |
 | `raven.console.editMode` | `"emacs"` | Key bindings in Raven's console: `"emacs"` or `"vi"`; see [Console key bindings](console-key-bindings.md) |
 | `raven.console.colorOutput` | `"streams"` | Output colors in Raven's console: `"streams"`, `"values"`, or `"off"` |
 | `raven.sendToR.advanceCursorOnSend` | `true` | Move the cursor to the next line after sending a single statement |

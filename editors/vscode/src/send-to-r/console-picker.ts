@@ -77,16 +77,33 @@ function default_detector(): Promise<DetectedPrograms> {
 
 let detector: () => Promise<DetectedPrograms> = default_detector;
 // Detection runs once per session, when a console is first needed, never while
-// the extension loads. It isn't persisted, so a program uninstalled since is
+// the extension loads. It runs again only when the user opens the terminal
+// profile of a program it didn't find (`search_consoles_again`). It isn't persisted, so a program uninstalled since is
 // noticed next session.
 let detection: Promise<DetectedPrograms> | null = null;
 // What it found, once it has finished.
 let detected_programs: DetectedPrograms | null = null;
+let repeat_detection: Promise<DetectedPrograms> | null = null;
 
 /** The third-party consoles installed on this machine. */
 export function detect_consoles(): Promise<DetectedPrograms> {
     detection ??= detector().then((found) => (detected_programs = found));
     return detection;
+}
+
+/**
+ * `detect_consoles`, searching again if that has finished, for a program
+ * installed since. Keeps what was found before, in case this search times out.
+ */
+export function search_consoles_again(): Promise<DetectedPrograms> {
+    const before = detected_programs;
+    if (!before) return detect_consoles();
+    repeat_detection ??= detector().then((found) => {
+        detected_programs = new Map([...before, ...found]);
+        detection = Promise.resolve(detected_programs);
+        return detected_programs;
+    }).finally(() => { repeat_detection = null; });
+    return repeat_detection;
 }
 
 /** What `detect_consoles` found, or undefined if it hasn't finished. */
@@ -100,6 +117,7 @@ export function _set_detector_for_test(
     detector = fn ?? default_detector;
     detection = null;
     detected_programs = null;
+    repeat_detection = null;
 }
 
 export function is_vscode_r_installed(): boolean {

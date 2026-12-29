@@ -178,7 +178,7 @@ The override replaces only the keys it lists.
 | Setting | What it controls |
 |---|---|
 | `raven.rConsole.activation` | Whether Raven's R console, viewers, chunk commands, and preview commands activate. |
-| `raven.rTerminal.program` | Which console Raven sends code to. The default, `"ask"`, lets you choose each session. |
+| `raven.rTerminal.program` | Which console Raven opens when you send code and none is open. The default, `"ask"`, lets you choose each session. |
 | `raven.linting.enabled` | Whether Raven's style lints run, and whether `"auto"` defers to vscode-R or Positron. |
 | `raven.chunks.codeLens.commands` | Which run commands appear in Raven's chunk CodeLens row. |
 | `raven.rmdKnit.enabled` | Whether Knit Preview is available, together with the console activation. |

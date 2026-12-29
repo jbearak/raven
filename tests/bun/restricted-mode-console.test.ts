@@ -209,9 +209,9 @@ describe('in Restricted Mode', () => {
         });
     }
 
-    test('the R terminal profile opens no terminal', async () => {
+    for (const id of ['raven.rTerminal', 'raven.rTerminal.R']) test(`the ${id} terminal profile opens no terminal`, async () => {
         fake.module.workspace.isTrusted = false;
-        const provider = fake.state.profile_providers.get('raven.rTerminal');
+        const provider = fake.state.profile_providers.get(id);
         expect(provider).toBeDefined();
         const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
         await expect(Promise.resolve(provider!.provideTerminalProfile(token))).rejects.toBeInstanceOf(fake.module.CancellationError);

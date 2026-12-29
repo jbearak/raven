@@ -470,7 +470,7 @@ describe("raven.rTerminal.program auto: arf, else Raven's console", () => {
         install('radian', 'arf');
         await Promise.all([send.send_to_r_console('a <- 1'), send.send_to_r_console('b <- 2')]);
         expect(shells()).toEqual([ARF]);
-        expect(fake.window.terminals[0].name).toBe('arf');
+        expect(fake.window.terminals[0].name).toBe('R (arf)');
         expect(fake.window.terminals[0].typed).toEqual(['a <- 1', 'b <- 2']);
         expect(searches).toBe(1);
         expect(fake.warnings).toEqual([]);
@@ -637,6 +637,118 @@ describe("raven.rTerminal.program auto: arf, else Raven's console", () => {
         } finally {
             process.env.SHELL = before;
         }
+    });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('a terminal profile for each console, and sends that follow the open one', () => {
+    const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
+    const names = () => fake.window.terminals.map((t) => t.name);
+    const profile_of = (id: string) =>
+        Promise.resolve(fake.state.profile_providers.get(`raven.rTerminal.${id}`)!.provideTerminalProfile(token));
+
+    /** Opens a profile from the dropdown, as VS Code does. */
+    async function open_profile(id: string): Promise<FakeTerminal> {
+        const profile = await profile_of(id) as { options: Record<string, unknown> };
+        const terminal = fake.window.createTerminal(profile.options);
+        terminal.show();
+        await settle();
+        return terminal;
+    }
+    const choose = async (target: 'arf' | 'raven' | 'R' | 'vscode-R') => {
+        picker._set_picker_for_test(async () => ({ target, scope: 'session' }));
+        await rtm.choose_r_console();
+        no_menu();
+    };
+    const no_menu = () => picker._set_picker_for_test(async () => { throw new Error('asked which console to use'); });
+
+    beforeEach(() => {
+        no_menu();
+        picker._set_detector_for_test(async () => new Map([['arf', '/bin/arf']] as const));
+    });
+    afterEach(() => picker._set_picker_for_test(null));
+
+    test('each profile opens its own console, whatever the setting', async () => {
+        fake.set_setting('raven.rTerminal.program', 'global', 'raven');
+        for (const id of ['arf', 'raven', 'R']) await open_profile(id);
+        expect(names()).toEqual(['R (arf)', 'R (Raven)', 'R (plain)']);
+        expect(fake.window.terminals.map((t) => t.creationOptions.shellPath)).toEqual(['/bin/arf', BUNDLED, 'R']);
+    });
+
+    for (const setting of ['ask', 'auto', 'raven']) {
+        test(`with ${setting}, code goes to the console last opened or used`, async () => {
+            fake.set_setting('raven.rTerminal.program', 'global', setting);
+            const arf = await open_profile('arf');
+            await send.send_to_r_console('a');
+            const plain = await open_profile('R');
+            await send.send_to_r_console('b');
+            arf.show();
+            await settle();
+            await send.send_to_r_console('c');
+            arf.dispose();
+            await send.send_to_r_console('d');
+            expect(arf.typed).toEqual(['a', 'c']);
+            expect(plain.typed).toEqual(['b', 'd']);
+            expect(names()).toEqual(['R (plain)']);
+        });
+    }
+
+    test('Choose R Console opens the chosen console next to an open one', async () => {
+        await open_profile('arf');
+        await choose('R');
+        await send.send_to_r_console('a');
+        expect(names()).toEqual(['R (arf)', 'R (plain)']);
+        expect(fake.window.terminals[1].typed).toEqual(['a']);
+    });
+
+    test('Choose R Console goes back to an open console of that kind', async () => {
+        const plain = await open_profile('R');
+        await open_profile('arf');
+        await choose('R');
+        await send.send_to_r_console('a');
+        expect(plain.typed).toEqual(['a']);
+        expect(names()).toEqual(['R (plain)', 'R (arf)']);
+    });
+
+    test('a console opened from the dropdown after choosing another one wins', async () => {
+        await open_profile('arf');
+        await choose('raven');
+        const plain = await open_profile('R');
+        await send.send_to_r_console('a');
+        expect(plain.typed).toEqual(['a']);
+    });
+
+    test('a chosen console the user has since left is not reopened', async () => {
+        const arf = await open_profile('arf');
+        await choose('R');
+        await send.send_to_r_console('a');
+        arf.show();
+        await settle();
+        await send.send_to_r_console('b');
+        expect(arf.typed).toEqual(['b']);
+    });
+
+    test('with vscode-R chosen, code goes there even while a Raven console is open', async () => {
+        await open_profile('arf');
+        await choose('vscode-R');
+        expect(await rtm.resolve_send_target()).toEqual({ kind: 'vscode-r' });
+    });
+
+    test("a console that isn't installed says so and opens nothing", async () => {
+        // VS Code shows the error, so Raven shows none of its own.
+        await expect(profile_of('radian')).rejects.toThrow("radian wasn't found on your shell's PATH");
+        expect(fake.errors).toEqual([]);
+        expect(names()).toEqual([]);
+    });
+
+    test('a console installed since the search opens, and the search keeps what it had found', async () => {
+        let found = new Map<'arf' | 'radian', string>([['arf', '/bin/arf']]);
+        picker._set_detector_for_test(async () => found);
+        await picker.detect_consoles();
+        found = new Map([['radian', '/bin/radian']]);
+        expect((await open_profile('radian')).creationOptions.shellPath).toBe('/bin/radian');
+        expect([...(await picker.detect_consoles()).keys()]).toEqual(['arf', 'radian']);
     });
 });
 
