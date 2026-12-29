@@ -1,4 +1,4 @@
-import { exec, execFile } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 import * as vscode from 'vscode';
 import {
@@ -26,20 +26,31 @@ export type PickerOptions = {
     include_vscode_r: boolean;
 };
 
-const exec_async = promisify(exec);
 const exec_file_async = promisify(execFile);
 const DETECTION_TIMEOUT_MS = 5000;
 
+/**
+ * Runs `script` in the user's interactive login shell, which sees rc-file PATH
+ * additions (conda, pyenv, homebrew shellenv) that the extension host's own
+ * PATH may lack, and returns what it printed. Rejects if it fails or takes
+ * longer than `timeout_ms`.
+ *
+ * Sends wait for this, so an rc file must not be able to hold it up: a shell
+ * that waits for input reads end of file, and one that takes too long is
+ * killed with SIGKILL, because interactive shells ignore SIGTERM.
+ */
+export async function run_in_login_shell(script: string, timeout_ms = DETECTION_TIMEOUT_MS): Promise<string> {
+    const running = exec_file_async(process.env.SHELL ?? '/bin/sh', ['-ilc', script], {
+        timeout: timeout_ms,
+        killSignal: 'SIGKILL',
+    });
+    running.child.stdin?.end();
+    return (await running).stdout;
+}
+
 async function detect_unix(): Promise<DetectedPrograms> {
-    // An interactive login shell sees rc-file PATH additions (conda, pyenv,
-    // homebrew shellenv) that the extension host's own PATH may lack.
-    const shell = process.env.SHELL ?? '/bin/sh';
     try {
-        const { stdout } = await exec_async(
-            `${JSON.stringify(shell)} -ilc ${JSON.stringify(detection_script())}`,
-            { timeout: DETECTION_TIMEOUT_MS },
-        );
-        return parse_detection_output(stdout);
+        return parse_detection_output(await run_in_login_shell(detection_script()));
     } catch {
         return new Map();
     }

@@ -6,6 +6,8 @@ export {
     terminal_for_session,
     terminal_program_now,
     terminal_program_of,
+    terminal_program_wanted,
+    register_tasks_terminal,
     resolve_program,
     build_r_terminal_launch,
     RAVEN_CONSOLE_PROGRAM,

@@ -4,9 +4,11 @@ import {
     forget_console_terminal,
     get_or_create_terminal_for,
     register_console_terminal,
+    register_tasks_terminal,
     resolve_program,
     terminal_program_now,
     terminal_program_of,
+    terminal_program_wanted,
 } from './send-to-r';
 import type { TerminalProgram } from './send-to-r/console-choice';
 import { deliver_to_target, send_to_r_console, vscode_r_restart_hint, with_send_queue } from './send-to-r/console-send';
@@ -135,6 +137,7 @@ async function create_tasks_terminal(): Promise<vscode.Terminal> {
         shellArgs: launch.shellArgs,
         isTransient: true,
     });
+    register_tasks_terminal(terminal);
     if (launch.consoleSocket) register_console_terminal(terminal, launch.consoleSocket);
     // `resolve_program()` can yield for seconds (shell `which` validation,
     // or the not-found dialog). If the program changed during that
@@ -142,7 +145,7 @@ async function create_tasks_terminal(): Promise<vscode.Terminal> {
     // launch a fresh one with the updated program. The dialog itself can
     // change the setting, so compare programs rather than relying on the
     // config handler having cleared `tasks_creation_in_flight`.
-    if (program === terminal_program_now()) {
+    if (program === await terminal_program_wanted()) {
         tasks_terminal = terminal;
         tasks_program = program;
     }
@@ -160,9 +163,12 @@ export async function get_or_create_tasks_terminal(): Promise<vscode.Terminal> {
     // A console chosen for this session changes the program without a
     // settings event, so check on every use. The old terminal keeps running
     // for its scrollback, as after a settings change.
-    if (tasks_terminal && tasks_program !== terminal_program_now()) {
-        tasks_terminal = null;
-        tasks_program = null;
+    if (tasks_terminal) {
+        const program = await terminal_program_wanted();
+        if (tasks_program !== program) {
+            tasks_terminal = null;
+            tasks_program = null;
+        }
     }
     if (tasks_terminal) return tasks_terminal;
     // Join a creation already under way, then check its terminal the same
@@ -291,12 +297,12 @@ export function register_build_commands(context: vscode.ExtensionContext): void 
         // `r-terminal-manager.ts`: clear the slot so the next build command
         // launches a fresh terminal with the newly-configured program. The
         // existing terminal keeps running so the user can read scrollback;
-        // they close it themselves when they're done with it.
+        // they close it themselves when they're done with it. Before the
+        // search for arf is done, `get_or_create_tasks_terminal` compares.
         vscode.workspace.onDidChangeConfiguration((event) => {
-            if (
-                event.affectsConfiguration('raven.rTerminal.program')
-                && terminal_program_now() !== tasks_program
-            ) {
+            if (!event.affectsConfiguration('raven.rTerminal.program')) return;
+            const program = terminal_program_now();
+            if (program !== undefined && program !== tasks_program) {
                 tasks_terminal = null;
                 tasks_program = null;
                 tasks_creation_in_flight = null;

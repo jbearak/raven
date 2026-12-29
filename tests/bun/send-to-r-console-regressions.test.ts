@@ -161,6 +161,19 @@ describe('vscode-R sends never reach Raven\'s terminal', () => {
         expect(fake.window.activeTerminal).toBe(t);
     }
 
+    test('with the package-tasks terminal active, running arf', async () => {
+        picker._set_detector_for_test(async () => new Map([['arf', '/opt/homebrew/bin/arf'] as const]));
+        install_vscode_r();
+        const theirs = fake.window.createTerminal({ name: 'R Interactive' }) as FakeTerminal;
+        fake.set_setting('raven.rTerminal.program', 'global', 'vscode-R');
+        fake.set_setting('r.alwaysUseActiveTerminal', 'global', true);
+        const tasks = await build.get_or_create_tasks_terminal() as unknown as FakeTerminal;
+        await make_active(tasks);
+        expect(await send.send_to_r_console('x <- 1')).toBe(true);
+        expect(tasks.typed).toEqual([]);
+        expect(theirs.typed).toEqual(['x <- 1']);
+    });
+
     // Raven's console tab is `R (Raven)`, which vscode-R doesn't pick by name.
     test("with vscode-R's terminal open and Raven's active", async () => {
         install_vscode_r();
@@ -418,6 +431,59 @@ describe("raven.rTerminal.program unset: arf, else Raven's console", () => {
         expect(shells()).toEqual(['R']);
     });
 
+    test('a terminal profile opened while Raven looks for arf follows a console chosen meanwhile', async () => {
+        install('arf');
+        const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
+        const opening = Promise.resolve(fake.state.profile_providers.get('raven.rTerminal')!.provideTerminalProfile(token));
+        await settle();
+        picker._set_picker_for_test(async () => ({ target: 'R', scope: 'session' }));
+        await rtm.choose_r_console();
+        expect((await opening as { options: { shellPath: string } }).options.shellPath).toBe('R');
+    });
+
+    test('cancelling Choose R Console while Raven looks for arf keeps the send', async () => {
+        install('arf');
+        const sending = send.send_to_r_console('a <- 1');
+        await settle();
+        picker._set_picker_for_test(async () => { await settle(20); return undefined; });
+        const choosing = rtm.choose_r_console();
+        expect(await choosing).toBeUndefined();
+        expect(await sending).toBe(true);
+        expect(shells()).toEqual([ARF]);
+    });
+
+    test("package tasks keep Raven's console when the setting goes from raven to unset without arf", async () => {
+        install();
+        build.register_build_commands(context as never);
+        fake.set_setting('raven.rTerminal.program', 'global', 'raven');
+        const first = await build.get_or_create_tasks_terminal();
+        await fake.module.workspace.getConfiguration('raven').update('rTerminal.program', undefined, fake.module.ConfigurationTarget.Global);
+        expect(await build.get_or_create_tasks_terminal()).toBe(first);
+        expect(shells()).toEqual([BUNDLED]);
+    });
+
+    // The fixtures are shell scripts.
+    test.skipIf(process.platform === 'win32')('a login shell that stalls or waits for input cannot hold sends up', async () => {
+        const shell = (name: string, body: string) => {
+            const file = path.join(storage, name);
+            fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+            return file;
+        };
+        const before = process.env.SHELL;
+        try {
+            process.env.SHELL = shell('asks', 'read answer\nexec /bin/sh -c "$2"');
+            expect(await picker.run_in_login_shell('echo found', 4000)).toBe('found\n');
+
+            // Interactive shells ignore SIGTERM.
+            process.env.SHELL = shell('stalls', 'trap "" TERM\nsleep 4');
+            const started = performance.now();
+            await expect(picker.run_in_login_shell('echo found', 200)).rejects.toThrow();
+            expect(performance.now() - started).toBeLessThan(2000);
+        } finally {
+            process.env.SHELL = before;
+        }
+    });
+
     test('vscode-R users are told once where code goes, unless the setting says', async () => {
         await activation.notifyVscodeRCoexistence(context as never);
         expect(fake.infos).toEqual([]);
@@ -473,6 +539,15 @@ describe("Switch to Raven's console after a missing program", () => {
         expect(fake.warnings.length).toBe(1);
         expect(names()).toEqual(['R (Raven)']);
         expect(fake.setting('raven.rTerminal.program', 'global')).toBe('raven');
+    });
+
+    test("a Raven console the debugger opened is reused, not joined by a second", async () => {
+        fake.set_setting('raven.rTerminal.program', 'global', 'arf');
+        rtm._set_validator_for_test(async () => false);
+        fake.state.answer_warning = (w) => (w.items.includes(SWITCH) ? SWITCH : undefined);
+        const console_terminal = await rtm.get_or_create_raven_console();
+        expect(await rtm.resolve_send_target()).toEqual({ kind: 'terminal', terminal: console_terminal });
+        expect(names()).toEqual(['R (Raven)']);
     });
 
     test('package tasks after switching a user setting reuse one terminal', async () => {

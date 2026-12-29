@@ -65,7 +65,7 @@ You can also set `raven.rTerminal.program` yourself:
 
 A choice made for this session wins over the setting, so **Raven: Choose R Console** can switch consoles without changing your settings. arf and radian must be on your PATH. Raven's console needs only R itself.
 
-If you set `raven.rTerminal.program` to `arf` or `radian` and it isn't on your PATH, Raven offers to switch to its own console. The switch lasts for the rest of the session. Raven also saves `raven` in your user settings when the missing console came from there, but never changes a workspace setting.
+If you set `raven.rTerminal.program` to `arf` or `radian`, Raven checks your PATH for it on macOS and Linux until it has found it once, and offers to switch to its own console if it isn't there. The switch lasts for the rest of the session. Raven also saves `raven` in your user settings when the missing console came from there, but never changes a workspace setting.
 
 The terminals are named `R (Raven)` for Raven's console, `R (plain)` for plain R, and `arf` and `radian` for those consoles. The [debugger](debugger.md) always uses Raven's console. It opens one if none is running, and doesn't change your choice.
 

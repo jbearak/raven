@@ -1,6 +1,4 @@
 import * as crypto from 'crypto';
-import { exec } from 'child_process';
-import { promisify } from 'util';
 import * as vscode from 'vscode';
 import { PlotServices } from '../plot';
 import {
@@ -34,6 +32,7 @@ import {
     detect_consoles,
     detected_consoles,
     PickerOptions,
+    run_in_login_shell,
     show_console_picker,
     target_label,
 } from './console-picker';
@@ -77,6 +76,8 @@ const creation_in_flight = new Map<TerminalProgram, Promise<vscode.Terminal>>();
 // Profile launches VS Code hasn't opened yet, keyed by RAVEN_TERMINAL_ID.
 const pending_profiles = new Map<string, PendingProfile>();
 const terminal_to_session_id = new WeakMap<vscode.Terminal, string>();
+// The package-tasks terminals `build-commands.ts` opened.
+const tasks_terminals = new WeakSet<vscode.Terminal>();
 
 // What the user picked this session; beats the setting. In memory only.
 let session_choice: ConsoleTarget | null = null;
@@ -124,6 +125,16 @@ async function resolve_auto_program(): Promise<TerminalProgram> {
     return auto_program_for(await detect_consoles());
 }
 
+/** Records a package-tasks terminal, which sends never use. */
+export function register_tasks_terminal(terminal: vscode.Terminal): void {
+    tasks_terminals.add(terminal);
+}
+
+/** Whether Raven opened `terminal`, whatever it runs. */
+export function is_raven_terminal(terminal: vscode.Terminal): boolean {
+    return managed_terminals.has(terminal) || tasks_terminals.has(terminal) || console_socket_of(terminal) !== undefined;
+}
+
 /**
  * The program a terminal opened without asking would run, without prompting:
  * the effective target if it's a terminal program, else what `auto` launches.
@@ -134,6 +145,11 @@ export function terminal_program_now(): TerminalProgram | undefined {
     if (is_terminal_program(target)) return target;
     const detected = detected_consoles();
     return detected && auto_program_for(detected);
+}
+
+/** `terminal_program_now`, after the search for arf if that decides it. */
+export async function terminal_program_wanted(): Promise<TerminalProgram> {
+    return terminal_program_now() ?? resolve_auto_program();
 }
 
 /** The managed terminal whose R reports as plot/data-viewer `session_id`. */
@@ -195,7 +211,9 @@ export type SendTarget =
 
 /**
  * Where code sent from the editor goes, asking if the setting is `ask` and no
- * console is chosen. Returns null when the user cancels the picker.
+ * console is chosen. Returns null when the user cancels that question.
+ * Cancelling **Raven: Choose R Console** changes nothing, so a send that has
+ * somewhere to go doesn't stop for it.
  *
  * With `ask` or `auto` and no choice, a live managed terminal (opened from the
  * profile dropdown or by the debugger) is used as it is: opening it was the
@@ -205,7 +223,7 @@ export async function resolve_send_target(): Promise<SendTarget | null> {
     if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return null;
     for (;;) {
         if (open_picker) {
-            if (!(await open_picker)) return null;
+            if (!(await open_picker) && current_target() === undefined && !most_recent()) return null;
             continue;
         }
         const target = current_target();
@@ -216,12 +234,13 @@ export async function resolve_send_target(): Promise<SendTarget | null> {
                 if (!(await open_console_picker({ include_vscode_r: true }))) return null;
                 continue;
             }
-            if (!detected_consoles()) {
+            const detected = detected_consoles();
+            if (!detected) {
                 // The user may choose or open a console during the search.
                 await detect_consoles();
                 continue;
             }
-            return { kind: 'terminal', terminal: await get_or_create_terminal_for(await resolve_auto_program()) };
+            return { kind: 'terminal', terminal: await get_or_create_terminal_for(auto_program_for(detected)) };
         }
         if (target === 'vscode-R') return { kind: 'vscode-r' };
         return { kind: 'terminal', terminal: await get_or_create_terminal_for(target) };
@@ -236,12 +255,18 @@ export async function resolve_send_target(): Promise<SendTarget | null> {
 async function resolve_profile_program(): Promise<TerminalProgram> {
     for (;;) {
         if (open_picker) {
-            if (!(await open_picker)) throw new vscode.CancellationError();
+            if (!(await open_picker) && current_target() === undefined) throw new vscode.CancellationError();
             continue;
         }
         const target = current_target();
         if (is_terminal_program(target)) return launch_program_for(target);
-        if (target === 'auto') return resolve_auto_program();
+        if (target === 'auto') {
+            const detected = detected_consoles();
+            if (detected) return auto_program_for(detected);
+            // The user may choose a console during the search.
+            await detect_consoles();
+            continue;
+        }
         if (!(await open_console_picker({ include_vscode_r: false }))) {
             throw new vscode.CancellationError();
         }
@@ -344,9 +369,7 @@ function console_args(socket: string): string[] {
     ];
 }
 
-const exec_async = promisify(exec);
 const SAFE_PROGRAM_NAME = /^[A-Za-z0-9._-]+$/;
-const SHELL_VALIDATION_TIMEOUT_MS = 5000;
 
 // Per-machine "shell found this program" record (ExtensionContext.globalState,
 // which doesn't sync). Only successes are persisted: once the shell has
@@ -412,12 +435,8 @@ export function _dispose_cached_r_terminal_for_test(): void {
 async function shell_can_find_program(program: string): Promise<boolean> {
     if (process.platform === 'win32') return true; // skip; cmd/pwsh/wsl shells vary too much
     if (!SAFE_PROGRAM_NAME.test(program)) return false;
-    const shell = process.env.SHELL ?? '/bin/sh';
     try {
-        await exec_async(
-            `${JSON.stringify(shell)} -ilc 'command -v ${program} >/dev/null 2>&1'`,
-            { timeout: SHELL_VALIDATION_TIMEOUT_MS },
-        );
+        await run_in_login_shell(`command -v ${program} >/dev/null 2>&1`);
         return true;
     } catch {
         return false;
@@ -707,6 +726,8 @@ export async function get_or_create_raven_console(): Promise<vscode.Terminal> {
 
 async function create_r_terminal(target: TerminalProgram): Promise<vscode.Terminal> {
     const program = await launch_program_for(target);
+    // The user switched to another program, which may already be running.
+    if (program !== target) return get_or_create_terminal_for(program);
     const plot_env = await get_plot_terminal_env();
     // Opt out of VS Code's terminal restoration. Without isTransient, a restart
     // replays scrollback and relaunches R in the same pane, but the R process
