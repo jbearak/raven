@@ -10,6 +10,7 @@ import {
     keep_session_choice_after_setting_change,
     parse_detection_output,
     parse_program_setting,
+    TERMINAL_PROGRAMS,
     terminal_name_for,
     vscode_r_terminal_pick,
 } from '../../editors/vscode/src/send-to-r/console-choice';
@@ -102,8 +103,16 @@ describe('terminal_name_for', () => {
     test("Raven's console is R (Raven)", () => {
         expect(terminal_name_for('raven')).toBe('R (Raven)');
         expect(terminal_name_for('R')).toBe('R (plain)');
-        expect(terminal_name_for('arf')).toBe('arf');
-        expect(terminal_name_for('radian')).toBe('radian');
+        expect(terminal_name_for('arf')).toBe('R (arf)');
+        expect(terminal_name_for('radian')).toBe('R (radian)');
+    });
+
+    test('every console Raven opens has a terminal profile with its name', () => {
+        const profiles = manifest.contributes.terminal.profiles as { id: string; title: string }[];
+        expect(profiles).toEqual([
+            { id: 'raven.rTerminal', title: 'R' },
+            ...TERMINAL_PROGRAMS.map((p) => ({ id: `raven.rTerminal.${p}`, title: terminal_name_for(p) })),
+        ]);
     });
 
     // vscode-R sends to terminals named `R`; Raven's must not look like one.

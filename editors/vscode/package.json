@@ -31,6 +31,10 @@
   "activationEvents": [
     "onLanguage:markdown",
     "onTerminalProfile:raven.rTerminal",
+    "onTerminalProfile:raven.rTerminal.arf",
+    "onTerminalProfile:raven.rTerminal.raven",
+    "onTerminalProfile:raven.rTerminal.R",
+    "onTerminalProfile:raven.rTerminal.radian",
     "onWebviewPanel:raven.knitOutput",
     "onWebviewPanel:raven.quartoPreview",
     "onDebugResolve:raven-r"
@@ -39,7 +43,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "These Raven features run workspace code and are disabled in untrusted workspaces: Knit Preview and export, Quarto Preview and Render, the R console (sending code, running chunks, quick inspection, Choose R Console, the R terminal profile), the debugger, the R package build commands, and Generate Package Database for CI. R started in the workspace loads its .Rprofile and .Renviron, and through them renv; Pandoc and Quarto run programs a document names. The language server runs no workspace code: it doesn't activate the project's renv library or load the workspace .Rprofile and .Renviron for help, and it ignores R and library paths set in raven.toml. Executable-path settings are read from user/global settings only. Trusting the workspace restarts the server and turns these features on.",
+      "description": "These Raven features run workspace code and are disabled in untrusted workspaces: Knit Preview and export, Quarto Preview and Render, the R console (sending code, running chunks, quick inspection, Choose R Console, the R terminal profiles), the debugger, the R package build commands, and Generate Package Database for CI. R started in the workspace loads its .Rprofile and .Renviron, and through them renv; Pandoc and Quarto run programs a document names. The language server runs no workspace code: it doesn't activate the project's renv library or load the workspace .Rprofile and .Renviron for help, and it ignores R and library paths set in raven.toml. Executable-path settings are read from user/global settings only. Trusting the workspace restarts the server and turns these features on.",
       "restrictedConfigurations": [
         "raven.rTerminal.program",
         "raven.server.path",
@@ -765,6 +769,22 @@
         {
           "id": "raven.rTerminal",
           "title": "R"
+        },
+        {
+          "id": "raven.rTerminal.arf",
+          "title": "R (arf)"
+        },
+        {
+          "id": "raven.rTerminal.raven",
+          "title": "R (Raven)"
+        },
+        {
+          "id": "raven.rTerminal.R",
+          "title": "R (plain)"
+        },
+        {
+          "id": "raven.rTerminal.radian",
+          "title": "R (radian)"
         }
       ]
     },
@@ -1101,7 +1121,7 @@
             "radian, a third-party Python R console (install separately)."
           ],
           "default": "ask",
-          "description": "Which R console Raven sends code to. 'ask' (the default) shows a menu the first time you send code in a session, where you choose for this session or for all sessions; choosing 'All sessions' saves your choice here. Run 'Raven: Choose R Console' to change it. 'auto' uses arf if it's installed, otherwise Raven's own console, without asking. On macOS and Linux, if arf or radian is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
+          "description": "Which R console Raven opens when you send code and none is open. While R consoles are open, code goes to the one you used last; with 'vscode-R' it always goes to vscode-R. 'ask' (the default) shows a menu the first time you send code in a session, where you choose for this session or for all sessions; choosing 'All sessions' saves your choice here. Run 'Raven: Choose R Console' to change it. 'auto' uses arf if it's installed, otherwise Raven's own console, without asking. On macOS and Linux, if arf or radian is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
         },
         "raven.console.editMode": {
           "type": "string",

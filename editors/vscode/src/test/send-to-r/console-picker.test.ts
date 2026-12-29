@@ -139,7 +139,7 @@ suite('R console choice', () => {
         assert.strictEqual(terminal_program_of(target.terminal), 'raven');
     });
 
-    test('a choice never routes to a terminal running another program', async () => {
+    test('the send after a choice never goes to a terminal running another program', async () => {
         await set_program('R');
         const plain = await resolve_send_target();
         assert.ok(plain?.kind === 'terminal');
@@ -291,7 +291,10 @@ suite('R console choice: bundled commands', () => {
         await set_program(original_program);
     });
 
-    test('a terminal opened from the R profile exposes its id in creationOptions.env', async function () {
+    for (const [id, title, name] of [
+        ['raven.rTerminal', 'R', 'R (Raven)'],
+        ['raven.rTerminal.R', 'R (plain)', 'R (plain)'],
+    ]) test(`a terminal opened from the ${title} profile exposes its id in creationOptions.env`, async function () {
         // Profile association relies on this (see pending-profiles.ts).
         const all = new Set(await vscode.commands.getCommands(true));
         if (!all.has('raven.runLineOrSelection')) this.skip();
@@ -303,15 +306,15 @@ suite('R console choice: bundled commands', () => {
             });
         });
         await vscode.commands.executeCommand('workbench.action.terminal.newWithProfile', {
-            config: { extensionIdentifier: 'jbearak.raven-r', id: 'raven.rTerminal', title: 'R' },
+            config: { extensionIdentifier: 'jbearak.raven-r', id, title },
         });
         const terminal = await Promise.race([
             opened,
             new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 20_000)),
         ]);
-        assert.ok(terminal, 'the R profile opened a terminal');
+        assert.ok(terminal, `the ${title} profile opened a terminal`);
         try {
-            assert.strictEqual(terminal.name, 'R (Raven)');
+            assert.strictEqual(terminal.name, name);
             const env = (terminal.creationOptions as vscode.TerminalOptions).env;
             assert.strictEqual(typeof env?.[TERMINAL_ID_ENV], 'string');
         } finally {

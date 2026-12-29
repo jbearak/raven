@@ -25,7 +25,7 @@ import * as vscode from 'vscode';
  *   `packages-freeze.ts`. `raven packages freeze` runs R in the workspace.
  * - The R console, in `send-to-r/`: `resolve_send_target` (every send to the
  *   chosen console), the `get_or_create_*` terminal functions (a new or
- *   existing managed terminal for any caller), the R terminal profile,
+ *   existing managed terminal for any caller), the R terminal profiles,
  *   `send_code` (the last step of every write to a terminal, including the
  *   user's own active terminal), and `send_to_vscode_r`. Choose R Console
  *   refuses too: its picker probes the user's shell for consoles.
