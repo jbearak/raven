@@ -36,7 +36,7 @@ You can also open a console yourself from the terminal panel's profile dropdown:
 
 | Profile | Opens |
 |---|---|
-| **R** | The console you chose or set. If you haven't chosen one yet, the same menu appears, without vscode-R. |
+| **R** | The console you chose or set. If you haven't chosen one yet, the same menu appears, without vscode-R. It also appears if you chose vscode-R, which Raven can't open from here. |
 | **R (arf)** | arf |
 | **R (Raven)** | [Raven's console](#ravens-console) |
 | **R (plain)** | Plain R, as when you type `R` in a shell |

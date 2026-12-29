@@ -118,7 +118,7 @@ To add a binding by hand instead, open **Preferences: Open Keyboard Shortcuts (J
 
 Use `ctrl+enter` on Windows and Linux. For R Markdown and Quarto files, add entries with `editorLangId == rmd` or `editorLangId == quarto`.
 
-Raven still sends to whichever console you chose, so with this binding `Cmd+Enter` can reach vscode-R's terminal through Raven. Raven's plot viewer, data viewer, and debugger work only in terminals Raven opens; `plot()` and `View()` in vscode-R's terminal go to vscode-R's viewers.
+Raven still decides [which console your code goes to](r-console.md#which-console-your-code-goes-to), so if you chose vscode-R, `Cmd+Enter` with this binding reaches vscode-R's terminal through Raven. Raven's plot viewer, data viewer, and debugger work only in terminals Raven opens; `plot()` and `View()` in vscode-R's terminal go to vscode-R's viewers.
 
 ### Language servers: Raven alone vs. both
 
@@ -142,8 +142,8 @@ Raven's language server and help viewer activate in Positron as in VS Code. Unde
 
 If the [Quarto extension](https://marketplace.visualstudio.com/items?itemName=quarto.quarto) is installed and Raven's R console is active, every R chunk in a `.qmd` file shows two CodeLens rows: Quarto's (**Run Cell · Run Next Cell · Run Above**) and Raven's (**▷ Run Chunk · ↘ Run Next Chunk · ↥ Run Above**, configurable with `raven.chunks.codeLens.commands`). Under `"auto"`, this happens in VS Code with or without vscode-R.
 
-- **Without vscode-R**, Quarto's row says "Executing r cells requires the R extension" and does nothing. Raven's row works: **▷ Run Chunk** sends the chunk to the console you chose.
-- **With vscode-R**, both rows work. Quarto's sends to vscode-R; Raven's sends the chunk to the console you chose.
+- **Without vscode-R**, Quarto's row says "Executing r cells requires the R extension" and does nothing. Raven's row works: **▷ Run Chunk** sends the chunk to [your R console](r-console.md#which-console-your-code-goes-to).
+- **With vscode-R**, both rows work. Quarto's sends to vscode-R; Raven's sends the chunk to your R console.
 
 VS Code doesn't let one extension hide another's CodeLens, and Quarto checks for vscode-R by extension ID, so Raven can't fix the duplicate row from its side.
 

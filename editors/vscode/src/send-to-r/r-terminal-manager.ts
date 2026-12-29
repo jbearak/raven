@@ -216,9 +216,11 @@ function open_console_picker(options: PickerOptions): Promise<ConsolePick | unde
 
 /**
  * **Raven: Choose R Console**. Sets the session choice (and the setting, for
- * "All sessions"); existing terminals keep running, and the next send goes to
- * a terminal running the new choice, unless the user goes to another managed
- * terminal first. Joins a picker that is already open.
+ * "All sessions"); existing terminals keep running. If none runs the new
+ * choice, the next send opens one, even if the user goes to another managed
+ * terminal first; opening one from the profile dropdown supersedes that.
+ * Otherwise sends go to the running one until the user goes to another.
+ * Joins a picker that is already open.
  */
 export async function choose_r_console(): Promise<ConsolePick | undefined> {
     if (open_picker) return open_picker;
