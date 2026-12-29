@@ -2,6 +2,8 @@
 
 Status: approved plan (three review rounds with Terra and Sonnet).
 
+Update, 2026-12-28: `ask` is no longer the default. The new default, `auto`, uses arf if it is installed and Raven's console otherwise, and the switch offered for a missing program is to Raven's console, not plain R. See "Choosing the R console (VS Code)" in `docs/development.md`.
+
 ## Problem
 
 Where Raven's send-code commands go is decided by two settings and a rule that's hard to explain:

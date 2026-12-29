@@ -2,7 +2,7 @@
 
 [Docs](README.md) › R session (VS Code)
 
-See plots from Raven's R console in a VS Code panel, with plot history and export to PNG, SVG, or PDF.
+See plots from the R consoles Raven opens in a VS Code panel, with plot history and export to PNG, SVG, or PDF.
 
 | You do | Raven does |
 |---|---|

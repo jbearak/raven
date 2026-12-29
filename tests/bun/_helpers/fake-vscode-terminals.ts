@@ -178,6 +178,7 @@ export function make_fake_vscode() {
             },
         },
         env: {
+            appName: 'Visual Studio Code',
             remoteName: undefined,
             openExternal: async () => true,
             clipboard: { writeText: async () => undefined },

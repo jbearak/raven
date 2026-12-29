@@ -18,8 +18,10 @@ import {
     register_console_terminal,
 } from './console-ipc';
 import {
+    auto_program_for,
     ConsoleTarget,
     effective_target,
+    is_detectable_program,
     is_terminal_program,
     keep_session_choice_after_setting_change,
     parse_program_setting,
@@ -29,6 +31,8 @@ import {
 } from './console-choice';
 import {
     ConsolePick,
+    detect_consoles,
+    detected_consoles,
     PickerOptions,
     show_console_picker,
     target_label,
@@ -39,11 +43,16 @@ import { R_CONSOLE_FEATURE, refuse_in_restricted_mode, RestrictedModeError } fro
 /**
  * Raven-managed R terminals and which console sends go to.
  *
- * `raven.rTerminal.program` is `ask` (default) or a fixed target. The
- * effective target is the session choice (set by the console picker) if any,
- * else the setting; see `effective_target`. A choice is authoritative: sends
- * only reuse a managed terminal running the chosen program, never one that
- * merely was active more recently.
+ * `raven.rTerminal.program` is `auto` (default), `ask`, or a fixed target.
+ * The effective target is the session choice (set by the console picker) if
+ * any, else the setting; see `effective_target`. A choice is authoritative:
+ * sends only reuse a managed terminal running the chosen program, never one
+ * that merely was active more recently. Without one (`auto` or `ask`), sends
+ * follow the managed terminal the user was last in, so once the debugger has
+ * opened Raven's console, code goes there and can hit breakpoints.
+ *
+ * `auto` launches arf if it is installed, else Raven's console, and so does
+ * every launch that can't ask (`resolve_program`).
  *
  * In Restricted Mode no R console starts or is handed out: see
  * `workspace-trust.ts`. R started in the workspace loads its `.Rprofile`.
@@ -83,8 +92,8 @@ function read_program_setting(): ProgramSetting {
     );
 }
 
-/** The target sends use right now, or `undefined` to ask. */
-export function current_target(): ConsoleTarget | undefined {
+/** The target sends use right now, `auto`, or `undefined` to ask. */
+export function current_target(): ConsoleTarget | 'auto' | undefined {
     return effective_target(session_choice, read_program_setting());
 }
 
@@ -110,13 +119,21 @@ export function terminal_program_of(terminal: vscode.Terminal): TerminalProgram 
     return managed_terminals.get(terminal);
 }
 
+/** What `auto` launches, searching for arf once per session. */
+async function resolve_auto_program(): Promise<TerminalProgram> {
+    return auto_program_for(await detect_consoles());
+}
+
 /**
  * The program a terminal opened without asking would run, without prompting:
- * the effective target if it's a terminal program, else Raven's console.
+ * the effective target if it's a terminal program, else what `auto` launches.
+ * Undefined while that isn't known yet, before the search for arf is done.
  */
-export function terminal_program_now(): TerminalProgram {
+export function terminal_program_now(): TerminalProgram | undefined {
     const target = current_target();
-    return is_terminal_program(target) ? target : RAVEN_CONSOLE_PROGRAM;
+    if (is_terminal_program(target)) return target;
+    const detected = detected_consoles();
+    return detected && auto_program_for(detected);
 }
 
 /** The managed terminal whose R reports as plot/data-viewer `session_id`. */
@@ -177,12 +194,12 @@ export type SendTarget =
     | { kind: 'vscode-r' };
 
 /**
- * Where code sent from the editor goes, asking if no console is chosen.
- * Returns null when the user cancels the picker.
+ * Where code sent from the editor goes, asking if the setting is `ask` and no
+ * console is chosen. Returns null when the user cancels the picker.
  *
- * With no choice and no `ask`-overriding setting, a live managed terminal
- * (opened from the profile dropdown or by the debugger) is used without
- * asking: opening it was the choice.
+ * With `ask` or `auto` and no choice, a live managed terminal (opened from the
+ * profile dropdown or by the debugger) is used as it is: opening it was the
+ * choice.
  */
 export async function resolve_send_target(): Promise<SendTarget | null> {
     if (refuse_in_restricted_mode(R_CONSOLE_FEATURE)) return null;
@@ -192,11 +209,19 @@ export async function resolve_send_target(): Promise<SendTarget | null> {
             continue;
         }
         const target = current_target();
-        if (target === undefined) {
+        if (target === undefined || target === 'auto') {
             const recent = most_recent();
             if (recent) return { kind: 'terminal', terminal: recent };
-            if (!(await open_console_picker({ include_vscode_r: true }))) return null;
-            continue;
+            if (target === undefined) {
+                if (!(await open_console_picker({ include_vscode_r: true }))) return null;
+                continue;
+            }
+            if (!detected_consoles()) {
+                // The user may choose or open a console during the search.
+                await detect_consoles();
+                continue;
+            }
+            return { kind: 'terminal', terminal: await get_or_create_terminal_for(await resolve_auto_program()) };
         }
         if (target === 'vscode-R') return { kind: 'vscode-r' };
         return { kind: 'terminal', terminal: await get_or_create_terminal_for(target) };
@@ -205,8 +230,8 @@ export async function resolve_send_target(): Promise<SendTarget | null> {
 
 /**
  * Program for the terminal profile dropdown: the effective target if it's a
- * terminal program, else the picker without vscode-R (which isn't a program
- * Raven can launch). Throws `CancellationError` when the user cancels.
+ * terminal program or `auto`, else the picker without vscode-R (which isn't a
+ * program Raven can launch). Throws `CancellationError` when the user cancels.
  */
 async function resolve_profile_program(): Promise<TerminalProgram> {
     for (;;) {
@@ -216,6 +241,7 @@ async function resolve_profile_program(): Promise<TerminalProgram> {
         }
         const target = current_target();
         if (is_terminal_program(target)) return launch_program_for(target);
+        if (target === 'auto') return resolve_auto_program();
         if (!(await open_console_picker({ include_vscode_r: false }))) {
             throw new vscode.CancellationError();
         }
@@ -280,10 +306,10 @@ async function resolve_console_binary(): Promise<string | undefined> {
  * the server binary's `console` subcommand; it finds R itself and falls back
  * to plain R if it can't embed it, so it needs no PATH check.
  */
-export async function build_r_terminal_launch(program: string): Promise<RTerminalLaunch> {
+export async function build_r_terminal_launch(program: TerminalProgram): Promise<RTerminalLaunch> {
     const binary = program === RAVEN_CONSOLE_PROGRAM ? await resolve_console_binary() : undefined;
     if (binary === undefined) {
-        return { shellPath: program, shellArgs: R_ARGS };
+        return { shellPath: detected_command(program) ?? program, shellArgs: R_ARGS };
     }
     const socket = make_console_socket_path();
     return {
@@ -291,6 +317,11 @@ export async function build_r_terminal_launch(program: string): Promise<RTermina
         shellArgs: console_args(socket),
         consoleSocket: socket,
     };
+}
+
+/** The command this session's search found `program` at, if it did. */
+function detected_command(program: TerminalProgram): string | undefined {
+    return is_detectable_program(program) ? detected_consoles()?.get(program) : undefined;
 }
 
 const R_ARGS = ['--no-save', '--no-restore'];
@@ -407,10 +438,10 @@ export function _set_validator_for_test(
 // and we never re-spawn the shell. Otherwise we re-validate on every launch:
 // the user may have installed the program mid-session, and the next launch
 // should pick that up and persist. If validation still fails, we prompt at
-// most once per session — Switch to R makes plain R the session choice and,
-// when the missing program is the user value, updates the Global (==
-// per-machine in Remote-SSH) setting (see `switch_to_plain_r`); Keep / dismiss
-// proceeds with the configured value and VS Code surfaces any real launch
+// most once per session — the switch makes Raven's console the session choice
+// and, when the missing program is the user value, updates the Global (==
+// per-machine in Remote-SSH) setting (see `switch_to_raven_console`); Keep /
+// dismiss proceeds with the configured value and VS Code surfaces any real launch
 // failure (e.g. for setups where terminal.integrated.env.* extends PATH only
 // inside the terminal).
 async function validate_program(configured: TerminalProgram): Promise<TerminalProgram> {
@@ -429,67 +460,69 @@ async function validate_program(configured: TerminalProgram): Promise<TerminalPr
     // install gets picked up and persisted.
     if (session_user_kept.has(configured)) return configured;
 
-    const SWITCH = 'Switch to R';
+    const SWITCH = "Switch to Raven's console";
     const KEEP = 'Keep';
     const choice = await vscode.window.showWarningMessage(
-        `Raven: '${configured}' was not found in your shell PATH. The R terminal will likely fail to launch. Switch to R on this machine?`,
+        `Raven: '${configured}' was not found in your shell PATH. The R terminal will likely fail to launch. Switch to Raven's R console on this machine?`,
         SWITCH,
         KEEP,
     );
     if (choice === SWITCH) {
-        await switch_to_plain_r(configured);
-        return 'R';
+        await switch_to_raven_console(configured);
+        return RAVEN_CONSOLE_PROGRAM;
     }
     session_user_kept.add(configured);
     return configured;
 }
 
 /**
- * "Switch to R" for a `missing` program from the setting. Plain R becomes the
- * session choice, so later sends reuse the R terminal instead of prompting
- * again and opening another one. The user setting is changed only when the
+ * "Switch to Raven's console" for a `missing` program from the setting. It
+ * becomes the session choice, so later sends reuse its terminal instead of
+ * prompting again and opening another one. The user setting is changed only when the
  * missing program is the user (Global) value; when a workspace value names
  * it, writing Global would change every other workspace and still lose to the
  * workspace value, so the switch lasts for this session.
  */
-async function switch_to_plain_r(missing: TerminalProgram): Promise<void> {
-    session_choice = 'R';
+async function switch_to_raven_console(missing: TerminalProgram): Promise<void> {
+    session_choice = RAVEN_CONSOLE_PROGRAM;
     const config = vscode.workspace.getConfiguration('raven.rTerminal');
     const inspected = config.inspect<string>('program');
     const from_workspace = inspected?.workspaceFolderValue !== undefined || inspected?.workspaceValue !== undefined;
     if (from_workspace || inspected?.globalValue !== missing) {
         void vscode.window.showInformationMessage(
-            `Raven: using plain R instead of '${missing}' for the rest of this session; the workspace's raven.rTerminal.program setting is unchanged.`,
+            `Raven: using Raven's R console instead of '${missing}' for the rest of this session; the workspace's raven.rTerminal.program setting is unchanged.`,
         );
         return;
     }
     try {
-        await config.update('program', 'R', vscode.ConfigurationTarget.Global);
+        await config.update('program', RAVEN_CONSOLE_PROGRAM, vscode.ConfigurationTarget.Global);
     } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         void vscode.window.showWarningMessage(
-            `Raven: couldn't save raven.rTerminal.program to your user settings (${message}). Raven uses plain R for this session.`,
+            `Raven: couldn't save raven.rTerminal.program to your user settings (${message}). Raven uses its own R console for this session.`,
         );
     }
 }
 
 /**
  * Program to launch for a target. A picked target was already found on PATH
- * (or is Raven's console / plain R), so only a program that comes from the
- * setting goes through the not-found prompt.
+ * (or is Raven's console / plain R), as is one this session's search found,
+ * so only another program that comes from the setting goes through the
+ * not-found prompt.
  */
 async function launch_program_for(target: TerminalProgram): Promise<TerminalProgram> {
-    if (session_choice === target) return target;
+    if (session_choice === target || detected_command(target) !== undefined) return target;
     return validate_program(target);
 }
 
 /**
  * Program for a new terminal opened without asking (the package-tasks
  * terminal, test hooks): the effective target if it's a terminal program,
- * else Raven's console.
+ * else what `auto` launches.
  */
 export async function resolve_program(): Promise<TerminalProgram> {
-    return launch_program_for(terminal_program_now());
+    const target = current_target();
+    return is_terminal_program(target) ? launch_program_for(target) : resolve_auto_program();
 }
 
 async function get_plot_terminal_env(): Promise<{ env: RavenPlotEnv; sessionId: string } | null> {
@@ -561,7 +594,7 @@ function handle_terminal_closed(terminal: vscode.Terminal): void {
     terminal_to_session_id.delete(terminal);
 }
 
-/** The **R** terminal profile: Raven's console, or the chosen program. */
+/** The **R** terminal profile: the chosen program, or what `auto` launches. */
 async function provide_r_terminal_profile(token: vscode.CancellationToken): Promise<vscode.TerminalProfile> {
     if (token.isCancellationRequested) {
         throw new vscode.CancellationError();
@@ -649,14 +682,14 @@ export async function get_or_create_terminal_for(
 /**
  * A managed terminal for callers that can't ask (test hooks, recreating a
  * terminal after Install and Restart): the effective target's terminal if it's
- * a terminal program, else the most recent managed terminal, else Raven's
- * console. Throws `RestrictedModeError` in Restricted Mode.
+ * a terminal program, else the most recent managed terminal, else what `auto`
+ * launches. Throws `RestrictedModeError` in Restricted Mode.
  */
 export async function get_or_create_r_terminal(): Promise<vscode.Terminal> {
     assert_console_allowed();
     const target = current_target();
     if (is_terminal_program(target)) return get_or_create_terminal_for(target);
-    return most_recent() ?? get_or_create_terminal_for(RAVEN_CONSOLE_PROGRAM);
+    return most_recent() ?? get_or_create_terminal_for(await resolve_auto_program());
 }
 
 /**

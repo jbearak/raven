@@ -4,7 +4,7 @@
 
 Set breakpoints, step through code, and inspect variables in R scripts, R Markdown, and Quarto files from VS Code.
 
-The debugger is built into Raven's [R console](r-console.md) and driven by R's own `browser()`, so everything you know from the console still works: typing `n` in the terminal and clicking Step Over do the same thing. You get breakpoints in `.R`, `.Rmd` and `.qmd` files, stepping, the call stack, a Variables view, watch expressions and the Debug Console.
+The debugger is built into [Raven's console](r-console.md#ravens-console) and driven by R's own `browser()`, so everything you know from the console still works: typing `n` in the terminal and clicking Step Over do the same thing. You get breakpoints in `.R`, `.Rmd` and `.qmd` files, stepping, the call stack, a Variables view, watch expressions and the Debug Console.
 
 ![The VS Code debugger stopped at a breakpoint in an R function, with local variables avg and scores in the Variables view and the R console below](images/debugger.png)
 
@@ -12,15 +12,16 @@ The debugger is built into Raven's [R console](r-console.md) and driven by R's o
 
 ## Getting started
 
-The debugger always runs in Raven's console, whichever console you chose for sending code. If none is running, it opens one. It works the same on macOS, Linux, and Windows.
+The debugger works only in Raven's console, on macOS, Linux, and Windows alike. If you have [arf](https://github.com/eitsupi/arf) installed, Raven sends your code there unless you choose otherwise, and a breakpoint never stops code that runs in arf. So choose Raven's console first.
 
-1. Open an R file and click in the gutter to set a breakpoint.
-2. Run the code that defines it with Run Line or Selection, Run Chunk, or Source File (`Cmd+Enter`, `Shift+Cmd+Enter`).
-3. Call the code. When R reaches the breakpoint, VS Code switches to the debugger, showing the stopped line, the call stack and the variables.
+1. Run **Raven: Choose R Console** and pick **Raven's R console**. Skip this if you don't have arf and haven't chosen another console.
+2. Open an R file and click in the gutter to set a breakpoint.
+3. Run the code that defines it with Run Line or Selection, Run Chunk, or Source File (`Cmd+Enter`, `Shift+Cmd+Enter`).
+4. Call the code. When R reaches the breakpoint, VS Code switches to the debugger, showing the stopped line, the call stack and the variables.
 
 You don't need a `launch.json`. VS Code attaches when R stops, whether at a breakpoint, at a `browser()` you wrote, or in a function you `debug()`ed, and detaches when R gets back to the `>` prompt. When you run several expressions at once (a selection, Run All Chunks, a sourced file), the session lasts until all of them have run, so stopping again in a later one doesn't restart the debugger.
 
-To attach before anything stops, run Raven: Start R Debugging. You need this to change an exception filter (for example, to stop on warnings) for the first time, because the filters live in the Breakpoints view of a running session (Raven remembers them per workspace after that).
+To attach before anything stops, run Raven: Start R Debugging. It opens Raven's console if none is running, but doesn't change a console you chose for sending code. You need this to change an exception filter (for example, to stop on warnings) for the first time, because the filters live in the Breakpoints view of a running session (Raven remembers them per workspace after that).
 
 F5 with an `.R` file open attaches and `source()`s that file, like running a Python script under the debugger; the session ends when the file has run. A `launch.json` entry with `"request": "launch"` and `"program"` does the same for a fixed script. Add `"consoleSocket"` to run it in a console you started yourself (`raven console --ipc DIR/s --dap DIR/d`; `consoleSocket` is the `--ipc` path). Stop ends the run, including one waiting at a `readline()` or `menu()` prompt, and returns R to the `>` prompt. On Windows, one exception: if the prompt comes from code running in the background (a `later` or `httpuv` callback) and you've started typing an answer, Stop takes effect when you press Enter.
 

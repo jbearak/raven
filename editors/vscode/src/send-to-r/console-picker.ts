@@ -5,14 +5,16 @@ import {
     ConsoleTarget,
     DETECTABLE_PROGRAMS,
     DetectableProgram,
+    DetectedPrograms,
     detection_script,
     parse_detection_output,
 } from './console-choice';
 
 /**
  * The "Send R code to" quick pick: which console sends go to, for this
- * session or for all sessions. Resolution and session state live in
- * `r-terminal-manager.ts`; this module only asks.
+ * session or for all sessions, and the search for installed consoles that the
+ * picker and `auto` share. Resolution and session state live in
+ * `r-terminal-manager.ts`.
  */
 
 export const REDITORSUPPORT_EXTENSION_ID = 'REditorSupport.r';
@@ -28,7 +30,7 @@ const exec_async = promisify(exec);
 const exec_file_async = promisify(execFile);
 const DETECTION_TIMEOUT_MS = 5000;
 
-async function detect_unix(): Promise<Set<DetectableProgram>> {
+async function detect_unix(): Promise<DetectedPrograms> {
     // An interactive login shell sees rc-file PATH additions (conda, pyenv,
     // homebrew shellenv) that the extension host's own PATH may lack.
     const shell = process.env.SHELL ?? '/bin/sh';
@@ -39,42 +41,52 @@ async function detect_unix(): Promise<Set<DetectableProgram>> {
         );
         return parse_detection_output(stdout);
     } catch {
-        return new Set();
+        return new Map();
     }
 }
 
-async function detect_windows(): Promise<Set<DetectableProgram>> {
-    const found = new Set<DetectableProgram>();
+async function detect_windows(): Promise<DetectedPrograms> {
+    const found = new Map<DetectableProgram, string>();
     await Promise.all(DETECTABLE_PROGRAMS.map(async (program) => {
         try {
             await exec_file_async('where.exe', [program], { timeout: DETECTION_TIMEOUT_MS });
-            found.add(program);
+            // `where` searches the PATH VS Code launches terminals with.
+            found.set(program, program);
         } catch {
-            // Not found (or `where` timed out): leave it out of the picker.
+            // Not found (or `where` timed out): not installed.
         }
     }));
     return found;
 }
 
-function default_detector(): Promise<Set<DetectableProgram>> {
+function default_detector(): Promise<DetectedPrograms> {
     return process.platform === 'win32' ? detect_windows() : detect_unix();
 }
 
-let detector: () => Promise<Set<DetectableProgram>> = default_detector;
-// Detection runs once per session, on the first picker. It isn't persisted, so
-// a program uninstalled since is noticed next session.
-let detection: Promise<Set<DetectableProgram>> | null = null;
+let detector: () => Promise<DetectedPrograms> = default_detector;
+// Detection runs once per session, on the first picker or `auto` launch. It
+// isn't persisted, so a program uninstalled since is noticed next session.
+let detection: Promise<DetectedPrograms> | null = null;
+// What it found, once it has finished.
+let detected_programs: DetectedPrograms | null = null;
 
-function detect_consoles(): Promise<Set<DetectableProgram>> {
-    detection ??= detector();
+/** The third-party consoles installed on this machine. */
+export function detect_consoles(): Promise<DetectedPrograms> {
+    detection ??= detector().then((found) => (detected_programs = found));
     return detection;
 }
 
+/** What `detect_consoles` found, or undefined if it hasn't finished. */
+export function detected_consoles(): DetectedPrograms | undefined {
+    return detected_programs ?? undefined;
+}
+
 export function _set_detector_for_test(
-    fn: (() => Promise<Set<DetectableProgram>>) | null,
+    fn: (() => Promise<DetectedPrograms>) | null,
 ): void {
     detector = fn ?? default_detector;
     detection = null;
+    detected_programs = null;
 }
 
 export function is_vscode_r_installed(): boolean {
@@ -106,7 +118,7 @@ export function target_label(target: ConsoleTarget): string {
 
 function target_items(
     options: PickerOptions,
-    detected: Set<DetectableProgram>,
+    detected: DetectedPrograms,
 ): TargetItem[] {
     const items = [TARGET_ITEMS.raven, TARGET_ITEMS.R];
     for (const program of DETECTABLE_PROGRAMS) {
@@ -128,7 +140,7 @@ function pick_target(options: PickerOptions): Promise<ConsoleTarget | undefined>
         const quick_pick = vscode.window.createQuickPick<TargetItem>();
         quick_pick.title = 'Send R code to';
         quick_pick.placeholder = 'Choose an R console';
-        quick_pick.items = target_items(options, new Set());
+        quick_pick.items = target_items(options, new Map());
         quick_pick.busy = true;
         let settled = false;
         const finish = (target: ConsoleTarget | undefined) => {

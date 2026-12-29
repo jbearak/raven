@@ -833,7 +833,7 @@ $ raven parse broken.R
 
 ## `raven console`
 
-An R console with syntax highlighting, multi-line editing, Tab completion, and colored output. It runs the same R as typing `R` would (the `R` on your `PATH`, or `R_HOME`), embedded in its own process. It is the default R console in Raven's VS Code extension; see [R Console](r-console.md#ravens-console) for how it behaves. On Windows it needs R 4.2 or later, and also finds R through the registry.
+An R console with syntax highlighting, multi-line editing, Tab completion, and colored output. It runs the same R as typing `R` would (the `R` on your `PATH`, or `R_HOME`), embedded in its own process. Raven's VS Code extension opens it when [arf](https://github.com/eitsupi/arf) isn't installed, and for the debugger; see [R console](r-console.md#ravens-console) for how it behaves. On Windows it needs R 4.2 or later, and also finds R through the registry.
 
 ```sh
 raven console                  # like `R`

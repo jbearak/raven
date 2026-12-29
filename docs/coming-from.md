@@ -15,7 +15,7 @@ What stays the same and what changes when you add Raven to the way you already w
 
 Raven's VS Code extension covers the parts of RStudio most people use day to day:
 
-- **Run code.** `Cmd+Enter` / `Ctrl+Enter` sends the line or selection to Raven's [R console](r-console.md). Chunk shortcuts follow Quarto and RStudio; see the [keybinding comparison](keybinding-comparison.md).
+- **Run code.** `Cmd+Enter` / `Ctrl+Enter` sends the line or selection to an [R console](r-console.md). Chunk shortcuts follow Quarto and RStudio; see the [keybinding comparison](keybinding-comparison.md).
 - **Plots and data.** `plot()` output appears in the [plot viewer](plot-viewer.md), and `View(df)` opens the [data viewer](data-viewer.md).
 - **R Markdown.** **Knit Preview** shows a live HTML preview, and you can export to HTML, PDF, or Word. See [R Markdown preview and export](knit.md). For `.qmd`, see [Quarto](quarto.md).
 - **Help.** Hover a function and follow the help link, or use the [help viewer](help-viewer.md).
@@ -27,14 +27,14 @@ RStudio-style `# Section ----` comments become entries in the [document outline]
 
 ## From vscode-R
 
-Keep vscode-R installed if you like it. Raven's language server runs next to vscode-R's. The first time you send code, Raven asks which console to use; pick vscode-R to keep its terminal and viewers.
+Keep vscode-R installed if you like it. Raven's language server runs next to vscode-R's. Code you send with Raven's commands goes to [arf or Raven's console](r-console.md#open-the-console). To keep vscode-R's terminal and viewers, run **Raven: Choose R Console** and pick vscode-R.
 
 Two vscode-R settings let you trim the overlap:
 
 - To have only Raven's completions and navigation, set `r.lsp.enabled` to `false`.
 - To keep vscode-R's language server but drop its lintr diagnostics, set `r.lsp.diagnostics` to `false`.
 
-To switch later, run **Raven: Choose R Console**. If vscode-R's `Cmd+Enter` binding wins over Raven's, see [Cmd+Enter next to vscode-R](coexistence.md#cmdenter-next-to-vscode-r). [Using Raven with other R tools](coexistence.md#run-raven-next-to-vscode-r) covers every combination.
+If vscode-R's `Cmd+Enter` binding wins over Raven's, see [Cmd+Enter next to vscode-R](coexistence.md#cmdenter-next-to-vscode-r). [Using Raven with other R tools](coexistence.md#run-raven-next-to-vscode-r) covers every combination.
 
 ## From Positron
 

@@ -71,7 +71,7 @@ To run Raven on every pull request, see [Raven in CI](docs/ci.md). GitHub Action
 <a id="r-session-integration"></a>
 **R session (VS Code)**
 
-- An [R console](docs/r-console.md) that runs your installed R, with code sent straight from the editor.
+- Code sent straight from the editor to an [R console](docs/r-console.md) running your installed R: [arf](https://github.com/eitsupi/arf) if you have it, otherwise Raven's own.
 - A [debugger](docs/debugger.md) with breakpoints, stepping, variables, and the Debug Console.
 - [Plot](docs/plot-viewer.md), [data](docs/data-viewer.md), and [help](docs/help-viewer.md) viewers. The data viewer stays fast on millions of rows.
 
@@ -94,7 +94,7 @@ Raven reads your files instead of asking a running R session what exists. That h
 
 ## Works with your setup
 
-Raven adds to the R tools you already use. Its language server and R console run alongside vscode-R's, and Raven asks which console to send code to. In Positron, Raven's console and viewers step aside. [Using Raven with other R tools](docs/coexistence.md) explains each combination.
+Raven adds to the R tools you already use. Its language server and R console run alongside vscode-R's, and you can send code to either extension's terminal. In Positron, Raven's console and viewers step aside. [Using Raven with other R tools](docs/coexistence.md) explains each combination.
 
 ## Documentation
 
