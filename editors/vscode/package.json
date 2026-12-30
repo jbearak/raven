@@ -1754,7 +1754,7 @@
             "Turn them all on. In Positron, turn on only the commands that send code to R, and leave keyboard shortcuts, chunk buttons and navigation, document previews, and debugging to Positron."
           ],
           "default": "auto",
-          "description": "Controls Raven's R console features: the commands that send code to R, their keyboard shortcuts, the plot and data viewers, chunk buttons and navigation, the debugger, and the R Markdown and Quarto previews. In Positron, code goes to Positron's R console, and the default `auto` leaves on only the commands that send code. Next to vscode-R (REditorSupport) everything stays on, and sending code asks which console to use (see raven.rTerminal.program). Code intelligence and the help viewer are unaffected by this setting. See https://github.com/jbearak/raven/blob/main/docs/coexistence.md."
+          "description": "Controls Raven's R console features: the commands that send code to R, their keyboard shortcuts, the plot and data viewers, chunk buttons and navigation, the debugger, and the R Markdown and Quarto previews. In Positron, code goes to Positron's R console, and the default `auto` leaves on only the commands that send code, and the viewers for any console Raven opens. Next to vscode-R (REditorSupport) everything stays on, and sending code asks which console to use (see raven.rTerminal.program). Code intelligence and the help viewer are unaffected by this setting. See https://github.com/jbearak/raven/blob/main/docs/coexistence.md."
         },
         "raven.knit.workingDirectory": {
           "type": "string",

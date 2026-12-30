@@ -70,8 +70,8 @@ function report_not_sent(err: unknown): void {
 }
 
 /**
- * How long a send waits for the R it had to start. Only code R never starts on
- * (incomplete, or R is stuck) waits this long.
+ * How long a send waits for the R it had to start, so that code R never starts
+ * on (incomplete, or R is stuck) doesn't hold up later sends for good.
  */
 const START_TIMEOUT_MS = 15_000;
 

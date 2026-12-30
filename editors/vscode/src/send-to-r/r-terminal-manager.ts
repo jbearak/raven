@@ -38,6 +38,7 @@ import {
     show_console_picker,
     target_label,
 } from './console-picker';
+import { resolveRConsoleActivation } from '../r-console-activation';
 import { has_positron_console } from './positron-console';
 import { console_binary, ServerBinaries } from './console-binary';
 import { R_CONSOLE_FEATURE, refuse_in_restricted_mode, RestrictedModeError } from '../workspace-trust';
@@ -404,8 +405,9 @@ const R_ARGS = ['--no-save', '--no-restore'];
 function console_args(socket: string): string[] {
     const config = vscode.workspace.getConfiguration('raven.console');
     // The debugger's DAP socket sits next to the IPC socket (see
-    // debugger/index.ts `dap_socket_for`).
-    const dap = vscode.workspace.getConfiguration('raven.debugger').get<boolean>('enabled', true)
+    // debugger/index.ts `dap_socket_for`). Without the extension's half of the
+    // debugger, which `auto` leaves off in Positron, nothing would connect.
+    const dap = resolveRConsoleActivation() === 'enabled' && vscode.workspace.getConfiguration('raven.debugger').get<boolean>('enabled', true)
         ? ['--dap', path.join(path.dirname(socket), 'd')]
         : [];
     return [

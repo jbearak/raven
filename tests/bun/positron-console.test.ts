@@ -119,6 +119,15 @@ describe("sends in Positron", () => {
         expect(fake.window.terminals.map((t) => t.name)).toEqual(['R (plain)']);
     });
 
+    test("Raven's console runs the debugger only when the extension's half is on", async () => {
+        rtm._set_server_binaries_for_test(() => ({ configured: undefined, bundled: '/ext/bin/raven' }));
+        const has_dap = async () => (await rtm.build_r_terminal_launch('raven')).shellArgs.includes('--dap');
+        expect(await has_dap()).toBe(false);
+        fake.set_setting('raven.rConsole.activation', 'global', 'enabled');
+        expect(await has_dap()).toBe(true);
+        rtm._set_server_binaries_for_test(null);
+    });
+
     test("the menu lists Positron's console first, and not for a terminal profile", async () => {
         const choosing = rtm.choose_r_console();
         await settle(5);

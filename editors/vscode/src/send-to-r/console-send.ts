@@ -225,7 +225,8 @@ export async function deliver_to_target(
 /**
  * Sends `code` to the chosen R console, asking which one if none is chosen.
  * Returns false if nothing was sent (the user cancelled the picker, or
- * Positron's or vscode-R's console wasn't available), so callers move the cursor only after a send.
+ * Positron's or vscode-R's console wasn't available), so callers move the
+ * cursor only after a send.
  */
 export function send_to_r_console(
     code: string,
