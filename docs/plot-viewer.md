@@ -12,7 +12,7 @@ See plots from the R consoles Raven opens in a VS Code panel, with plot history 
 
 The viewer uses [httpgd](https://nx10.dev/httpgd/), a headless graphics device for R that serves plots over a local HTTP/WebSocket server. Each R session gets its own panel with independent history.
 
-The plot viewer works only when Raven's R console is active, which by default it isn't in Positron; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
+The plot viewer shows plots from the R consoles Raven opens. In Positron, code goes to Positron's console, whose plots open in Positron's Plots pane; see [Coexistence](coexistence.md#run-raven-in-positron).
 
 ## Prerequisites
 

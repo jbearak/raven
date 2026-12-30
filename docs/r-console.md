@@ -43,7 +43,7 @@ You can also open a console yourself from the terminal panel's profile dropdown:
 VS Code lists **R (arf)** even if you don't have arf, so Raven tells you when you open it. To hide a profile you don't use, set its name to `null` in VS Code's `terminal.integrated.profiles.osx` (or `.linux` or `.windows`) setting, for example `"R (arf)": null`.
 
 > [!NOTE]
-> In Positron, Raven leaves R sessions to Positron and turns off its R console, its send-code commands, and its plot and data viewers. To use them anyway, set `raven.rConsole.activation` to `"enabled"`. See [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
+> In Positron, Raven sends your code to Positron's own R console, without showing this menu, and leaves the keyboard shortcuts to Positron. See [Run Raven in Positron](coexistence.md#run-raven-in-positron).
 
 > [!NOTE]
 > In an untrusted workspace (VS Code's Restricted Mode), Raven starts no R console and sends no code to one. R started in a workspace reads that workspace's `.Rprofile` and `.Renviron`, which can activate the project's renv library or run any other code. Instead of running, the send-code and chunk commands, the quick inspection commands, Choose R Console, and the R terminal profiles show a message with a Manage Workspace Trust button. The Send to R menu in the editor title bar is hidden. Once you trust the workspace, they work without a reload.
@@ -52,7 +52,7 @@ VS Code lists **R (arf)** even if you don't have arf, so Raven tells you when yo
 
 If no R console is open, Raven opens the one you chose, or asks. If you have R consoles open, code goes to the one you used last: the one you last clicked into, or a newer one you've opened since. It doesn't matter which program it runs or how you opened it, so you can open **R (arf)** from the dropdown and send code to it without choosing it anywhere. Raven never asks while a console is open.
 
-This covers the consoles Raven opens, including one the [debugger](debugger.md) opened. If you chose vscode-R, code always goes to vscode-R instead. To send code to an R you started yourself, use the [Terminal submenu](#editor-toolbar).
+This covers the consoles Raven opens, including one the [debugger](debugger.md) opened. If you chose vscode-R or Positron's console, code always goes there instead. To send code to an R you started yourself, use the [Terminal submenu](#editor-toolbar).
 
 <a id="choosing-the-r-program"></a>
 
@@ -66,6 +66,7 @@ To skip the menu, set `raven.rTerminal.program` to the console Raven should open
 |-------|-------------|
 | `ask` (default) | Ask the first time you send code in each session. |
 | `auto` | Don't ask. Use arf if it's installed, otherwise Raven's console. It never picks vscode-R; set `vscode-R` for that. |
+| `positron` | Positron's R console. This is what `ask` and `auto` mean in Positron; in other editors it is the same as `ask`. |
 | `arf` | Rust-based R console with syntax highlighting, fuzzy history search (`Ctrl+R`), interactive help, and rig integration |
 | `vscode-R` | vscode-R's R terminal; see [Send to vscode-R](#send-to-vscode-r) |
 | `raven` | [Raven's console](#ravens-console) |
@@ -249,7 +250,7 @@ The default threshold of 25 lines is arbitrary but reasonable: most blocks below
 | Setting | Default | Effect |
 |---------|---------|--------|
 | `raven.rConsole.activation` | `"auto"` | Whether Raven's R console activates; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting) |
-| `raven.rTerminal.program` | `"ask"` | Which console to open when you send code and none is open: `"ask"`, `"auto"`, `"arf"`, `"vscode-R"`, `"raven"`, or `"R"` |
+| `raven.rTerminal.program` | `"ask"` | Which console to open when you send code and none is open: `"ask"`, `"auto"`, `"positron"`, `"arf"`, `"vscode-R"`, `"raven"`, or `"R"` |
 | `raven.console.editMode` | `"emacs"` | Key bindings in Raven's console: `"emacs"` or `"vi"`; see [Console key bindings](console-key-bindings.md) |
 | `raven.console.colorOutput` | `"streams"` | Output colors in Raven's console: `"streams"`, `"values"`, or `"off"` |
 | `raven.sendToR.advanceCursorOnSend` | `true` | Move the cursor to the next line after sending a single statement |

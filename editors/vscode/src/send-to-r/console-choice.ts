@@ -4,23 +4,26 @@
  *
  * `raven.rTerminal.program` is `ask` (default), `auto`, or a fixed target. A
  * *target* is a console Raven can send to; a *terminal program* is a target
- * Raven launches in its own terminal (every target except `vscode-R`, whose
- * terminal vscode-R owns). The menu `ask` shows is in `CONSOLE_ORDER`; `auto`
- * is arf when it is installed, else Raven's console (see `auto_program_for`).
+ * Raven launches in its own terminal (every target except `positron` and
+ * `vscode-R`, whose consoles belong to Positron and vscode-R). The menu `ask`
+ * shows is in `CONSOLE_ORDER`; `auto` is arf when it is installed, else Raven's
+ * console (see `auto_program_for`). In Positron, both mean Positron's own
+ * console (see `effective_target`).
  */
 
 export type TerminalProgram = 'raven' | 'R' | 'arf';
-export type ConsoleTarget = TerminalProgram | 'vscode-R';
+export type ConsoleTarget = TerminalProgram | 'positron' | 'vscode-R';
 export type ProgramSetting = ConsoleTarget | 'auto' | 'ask';
 
 /**
- * Every target, in the order Raven recommends them. arf comes first because it
- * is a project devoted to the R console, while Raven's console is one part of
- * a larger one. vscode-R is next: a user who installed it has an R terminal
- * with its own viewers. Raven's console is the fallback that needs no install,
- * and the one the debugger works in.
+ * Every target, in the order Raven recommends them. Positron's console, which
+ * only Positron has, is the one its plots, variables, and data explorer follow.
+ * arf comes next because it is a project devoted to the R console, while
+ * Raven's console is one part of a larger one. vscode-R is next: a user who
+ * installed it has an R terminal with its own viewers. Raven's console is the
+ * fallback that needs no install, and the one the debugger works in.
  */
-export const CONSOLE_ORDER: readonly ConsoleTarget[] = ['arf', 'vscode-R', 'raven', 'R'];
+export const CONSOLE_ORDER: readonly ConsoleTarget[] = ['positron', 'arf', 'vscode-R', 'raven', 'R'];
 
 /** Programs that count as installed only when they are found on PATH. */
 export type DetectableProgram = 'arf';
@@ -31,7 +34,7 @@ export type DetectedPrograms = ReadonlyMap<DetectableProgram, string>;
 
 /** The targets Raven launches in its own terminal, in `CONSOLE_ORDER`. */
 export const TERMINAL_PROGRAMS: readonly TerminalProgram[] = CONSOLE_ORDER.filter(
-    (target) => target !== 'vscode-R',
+    (target) => target !== 'positron' && target !== 'vscode-R',
 );
 
 export function is_terminal_program(value: unknown): value is TerminalProgram {
@@ -43,7 +46,7 @@ export function is_detectable_program(value: unknown): value is DetectableProgra
 }
 
 export function is_console_target(value: unknown): value is ConsoleTarget {
-    return is_terminal_program(value) || value === 'vscode-R';
+    return is_terminal_program(value) || value === 'positron' || value === 'vscode-R';
 }
 
 /** Reads a raw setting value; anything unknown means the default, `ask`. */
@@ -55,19 +58,31 @@ export function parse_program_setting(raw: unknown): ProgramSetting {
  * The target sends use right now, `auto` if that is up to Raven, or
  * `undefined` to ask. The session choice beats the setting so **Raven: Choose
  * R Console** can override an explicit setting for one session.
+ *
+ * In Positron, `ask` and `auto` mean Positron's console: the window already has
+ * an R console, so there is nothing to ask or look for. Naming another console
+ * still uses that one. Outside Positron, `positron` means `ask`, because the
+ * setting can come from a workspace shared with Positron.
  */
 export function effective_target(
     session_choice: ConsoleTarget | null,
     setting: ProgramSetting,
+    in_positron: boolean,
 ): ConsoleTarget | 'auto' | undefined {
     if (session_choice) return session_choice;
+    if (in_positron) return is_console_target(setting) ? setting : 'positron';
+    if (setting === 'positron') return undefined;
     return setting === 'ask' ? undefined : setting;
 }
 
+/** Consoles Raven doesn't launch: which of them this window has. */
+export type ExternalConsoles = { positron: boolean; vscode_r: boolean };
+
 /** The targets this machine has, in `CONSOLE_ORDER`. */
-export function available_consoles(detected: DetectedPrograms, vscode_r_installed: boolean): ConsoleTarget[] {
+export function available_consoles(detected: DetectedPrograms, external: ExternalConsoles): ConsoleTarget[] {
     return CONSOLE_ORDER.filter((target) => {
-        if (target === 'vscode-R') return vscode_r_installed;
+        if (target === 'positron') return external.positron;
+        if (target === 'vscode-R') return external.vscode_r;
         return !is_detectable_program(target) || detected.has(target);
     });
 }

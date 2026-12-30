@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import type { SendLocation } from './console-ipc';
 import { vscode_r_terminal_pick } from './console-choice';
 import { REDITORSUPPORT_EXTENSION_ID } from './console-picker';
+import { send_to_positron } from './positron-console';
 import { is_raven_terminal, resolve_send_target, SendTarget } from './r-terminal-manager';
 import { get_send_options, send_code, type SendOptions } from './send-code';
 import { R_CONSOLE_FEATURE, refuse_in_restricted_mode } from '../workspace-trust';
@@ -215,6 +216,7 @@ export async function deliver_to_target(
     code: string,
     options: ConsoleSendOptions = {},
 ): Promise<boolean> {
+    if (target.kind === 'positron') return send_to_positron(code);
     if (target.kind === 'vscode-r') return send_to_vscode_r(code);
     target.terminal.show(true);
     return send_code(target.terminal, code, send_options_for(options.how), options.location);
@@ -223,7 +225,7 @@ export async function deliver_to_target(
 /**
  * Sends `code` to the chosen R console, asking which one if none is chosen.
  * Returns false if nothing was sent (the user cancelled the picker, or
- * vscode-R wasn't available), so callers move the cursor only after a send.
+ * Positron's or vscode-R's console wasn't available), so callers move the cursor only after a send.
  */
 export function send_to_r_console(
     code: string,

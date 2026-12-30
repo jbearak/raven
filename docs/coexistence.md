@@ -2,27 +2,19 @@
 
 [Docs](README.md) › Understanding Raven
 
-Raven's language server runs next to any other R tool. Its R console and viewers run next to vscode-R too, and Raven asks which console to send code to. In Positron, which has its own console, they turn themselves off by default. <a id="coexistence-with-other-r-extensions"></a>
+Raven's language server runs next to any other R tool. Its R console and viewers run next to vscode-R too, and Raven asks which console to send code to. In Positron, Raven sends code to Positron's own R console. <a id="coexistence-with-other-r-extensions"></a>
 
 | You run | Raven's language server and help viewer | Raven's R console, viewers, chunk and preview commands |
 |---|---|---|
 | VS Code with Raven only | On | On |
 | VS Code with Raven and the Quarto extension | On | On |
 | VS Code with Raven and vscode-R (REditorSupport) enabled | On | On; you [choose the console](r-console.md#open-the-console) when you first send code |
-| Positron with Raven | On | Off by default |
+| Positron with Raven | On | The commands that send code are on and use Positron's R console. The rest are off by default; see [Run Raven in Positron](#run-raven-in-positron) |
 | Any of the above, with `raven.rConsole.activation` set to `"enabled"` | On | On |
 | Any of the above, with `raven.rConsole.activation` set to `"disabled"` | On | Off |
 | Neovim, Zed, Helix, Emacs, or another LSP editor | Language server only | Not available; these are part of the VS Code extension |
 
-## Why Raven's console stepped aside
-
-If you saw a notification saying Raven left its R console, plot viewer, and data viewer turned off, Raven found it was running inside Positron. Positron already gives you an R session, so under the default `raven.rConsole.activation` value, `"auto"`, Raven doesn't add a second one. Its completions, diagnostics, and navigation work either way.
-
-The notification appears once and offers three choices: **Learn more** opens this page, **Open setting** jumps to `raven.rConsole.activation`, and **Don't show again** silences it.
-
-To use Raven's console anyway, set `raven.rConsole.activation` to `"enabled"` and reload the window. [Who benefits from Raven's R console](#who-benefits-from-ravens-r-console) helps you decide.
-
-With vscode-R installed, Raven's console stays on. A one-time notification says so: "Raven's R console now runs alongside vscode-R. When you first send code, Raven asks which console to use, unless you've changed raven.rTerminal.program." See [Run Raven next to vscode-R](#run-raven-next-to-vscode-r).
+<a id="why-ravens-console-stepped-aside"></a>
 
 ## The `raven.rConsole.activation` setting
 
@@ -30,28 +22,34 @@ This setting decides whether Raven's R-session features activate. It is the only
 
 | Value | What Raven does |
 |---|---|
-| `"auto"` (default) | Activates the R-session features unless VS Code is running as Positron. vscode-R doesn't turn them off. |
-| `"enabled"` | Always activates them, including in Positron. |
+| `"auto"` (default) | Activates all of them, including next to vscode-R. In Positron, activates only the commands that send code to R. |
+| `"enabled"` | Activates all of them, including in Positron. Code still goes to Positron's R console there. |
 | `"disabled"` | Never activates them. |
 
 Raven doesn't start or stop these features mid-session. When you change the setting, Raven asks you to reload the window.
 
-The setting decides whether Raven's console exists at all. Which console your code goes to is a separate choice; see [Choose a console](r-console.md#choosing-the-r-program).
+Which console your code goes to is a separate choice; see [Choose a console](r-console.md#choosing-the-r-program).
+
+With vscode-R installed, a one-time notification says that everything stays on: "Raven's R console now runs alongside vscode-R. When you first send code, Raven asks which console to use, unless you've changed raven.rTerminal.program." See [Run Raven next to vscode-R](#run-raven-next-to-vscode-r).
 
 ### What steps aside and what doesn't
 
-The setting turns these on or off together:
+`"disabled"` turns off everything below. In Positron, `"auto"` keeps these on:
 
-- Raven's [R console](r-console.md).
-- The [plot viewer](plot-viewer.md) and [data viewer](data-viewer.md). Both are reached through Raven's R console: the console starts a profile that overrides `View()` and starts httpgd. When the console is off, `View(df)` and `plot(...)` go to whatever R session your other extension manages.
+- The commands that send code to your [R console](r-console.md): Run Line or Selection, Source File, the [chunk](chunks.md) run commands, and the quick inspection commands. They stay in the Command Palette and the editor toolbar's `▶` menu.
+- The [R package build commands](r-package-dev.md) (Load All, Document, Test Package, Check Package, and the rest).
+- The [plot viewer](plot-viewer.md) and [data viewer](data-viewer.md), for the consoles Raven opens. Such a console starts a profile that overrides `View()` and starts httpgd. In any other R session, such as Positron's console, `View(df)` and `plot(...)` use that session's own viewers.
+
+In Positron, `"auto"` turns these off, because Positron and its Quarto extension have their own:
+
+- The keyboard shortcuts for running code and chunks.
 - [Chunk](chunks.md) navigation commands and keybindings (Go to Next Chunk, Go to Previous Chunk, Select Current Chunk).
 - Chunk background highlighting and the active-cell indicator in `.Rmd`, `.Rmarkdown`, and `.qmd` files.
 - `.R` cell mode: `# %%` cell markers and RStudio-style `# Section ----` dividers in plain `.R` files.
-- Chunk run commands and every chunk CodeLens button, including the **Run Chunk** lens on R code blocks in plain Markdown files.
+- Every chunk CodeLens button, including the **Run Chunk** lens on R code blocks in plain Markdown files.
 - Raven's R [snippets](snippets.md) (`if`, `fun`, `for`, and others) inside R chunks of `.Rmd`, `.Rmarkdown`, and `.qmd` files.
 - [Knit Preview](knit.md), its command, and its `Shift+Cmd+Enter` / `Shift+Ctrl+Enter` keybinding. Knit Preview also needs `raven.rmdKnit.enabled`.
 - [Quarto Preview and Render](quarto.md): the commands, the editor-title button, and the Preview keybinding. **Stop Quarto Preview** stays in the Command Palette so you can always stop a running preview.
-- The [R package build commands](r-package-dev.md) (Load All, Document, Test Package, Check Package, and the rest).
 - The [debugger](debugger.md): the R (Raven console) debug type and Raven's breakpoints in R, R Markdown, and Quarto files. Another R debugger you have installed still gets F5 and its own breakpoints.
 
 These stay on regardless of the setting:
@@ -134,7 +132,19 @@ See [Editor setup](editor-integrations.md) for other editors.
 
 ## Run Raven in Positron
 
-Raven's language server and help viewer activate in Positron as in VS Code. Under the default `"auto"`, Raven's R console, viewers, chunk commands, and preview commands stay off, and Positron's own R session handles them. Raven's lints also don't turn on automatically from a `.lintr` in Positron. To use Raven's console in Positron, set `raven.rConsole.activation` to `"enabled"`.
+In Positron, Raven sends code to Positron's own R console. It doesn't ask, and it opens no R of its own. Your variables, plots, and data frames show up in Positron's Variables pane, Plots pane, and Data Explorer. If no R session is running, Positron starts one.
+
+The default `"auto"` leaves these to Positron: the keyboard shortcuts for running code, chunk buttons and navigation, document previews, and the debugger. `Cmd+Enter` (`Ctrl+Enter`) stays Positron's, so it runs whole statements the way Positron does and stops at Positron's breakpoints. Raven's commands are in the Command Palette and the editor toolbar's `▶` menu, and you can bind any of them to a key. To turn on the rest of Raven's features too, set `raven.rConsole.activation` to `"enabled"`.
+
+A few things differ from Raven in VS Code:
+
+- `raven.sendToR.sendMethod` doesn't apply, because no code is typed into a terminal.
+- Code sent by Raven's commands doesn't stop at breakpoints in the file you sent it from. Use Positron's `Cmd+Enter` for that. [Raven's debugger](debugger.md) works only in Raven's own console.
+- Test Package, Check Package, and Build Source Package run in the same console as your other code, so it is busy until they finish. Install and Restart restarts your R session after a successful install.
+
+To use another console, run **Raven: Choose R Console**, or set `raven.rTerminal.program` to `"arf"`, `"raven"`, or `"R"`.
+
+Raven's lints don't turn on automatically from a `.lintr` in Positron; see [Linting](linting.md#auto-and-reditorsupport--positron).
 
 <a id="coexistence-with-the-quarto-extension"></a>
 
@@ -177,8 +187,8 @@ The override replaces only the keys it lists.
 
 | Setting | What it controls |
 |---|---|
-| `raven.rConsole.activation` | Whether Raven's R console, viewers, chunk commands, and preview commands activate. |
-| `raven.rTerminal.program` | Which console Raven opens when you send code and none is open. The default, `"ask"`, lets you choose each session. |
+| `raven.rConsole.activation` | Which of Raven's R console features are on: send commands, viewers, chunk buttons, and previews. |
+| `raven.rTerminal.program` | Which console Raven opens when you send code and none is open. The default, `"ask"`, lets you choose each session. In Positron, it is Positron's console. |
 | `raven.linting.enabled` | Whether Raven's style lints run, and whether `"auto"` defers to vscode-R or Positron. |
 | `raven.chunks.codeLens.commands` | Which run commands appear in Raven's chunk CodeLens row. |
 | `raven.rmdKnit.enabled` | Whether Knit Preview is available, together with the console activation. |

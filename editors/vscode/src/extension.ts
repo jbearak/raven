@@ -52,8 +52,8 @@ import {
 import { _reset_console_choice_for_test } from './send-to-r/r-terminal-manager';
 import { register_build_commands } from './build-commands';
 import {
-    register_chunks_navigation_and_highlight,
-    register_chunks_with_terminal,
+    register_chunk_run_commands,
+    register_chunk_surfaces,
 } from './chunks';
 import { registerRSnippetCompletionsForRmdAndQuarto } from './r-snippet-provider';
 import { register_r_package_detection } from './r-package-detection';
@@ -61,10 +61,8 @@ import { PlotServices } from './plot';
 import { registerDataViewer, dataViewerDirOf } from './data-viewer';
 import type { DataViewerManager } from './data-viewer/manager';
 import {
-    detectAutoDisableReason,
-    notifyAutoDisable,
     notifyVscodeRCoexistence,
-    readRConsoleActivation,
+    rCommandsEnabled,
     registerActivationReactivity,
     resolveRConsoleActivation,
 } from './r-console-activation';
@@ -123,6 +121,7 @@ async function restartAfterTrustGrant(): Promise<void> {
 }
 
 const R_CONSOLE_ENABLED_CONTEXT = 'raven.rConsoleEnabled';
+const R_COMMANDS_ENABLED_CONTEXT = 'raven.rCommandsEnabled';
 const WORD_SEPARATORS = "`~!@#$%^&*()-=+[{]}\\|;:'\",<>/?";
 
 /**
@@ -498,19 +497,20 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
     // Activate help viewer (registers raven.openHelpPanel, raven.help.back, raven.help.forward).
     activateHelpViewer(context, client);
 
-    // R-console activation gating. The R console, plot viewer, and data viewer
-    // share one umbrella — `raven.rConsole.activation`. Default `auto` steps
-    // aside only in Positron, which has its own R console. Next to vscode-R
-    // they stay on, and sends ask which console to use (vscode-R's terminal
-    // is one choice). The help viewer activates regardless and is wired above.
+    // R-console activation gating (`raven.rConsole.activation`). The commands
+    // that send code to R are one part; the features Positron doubles, which
+    // `auto` leaves off there, are the other. See `r-console-activation.ts`.
+    // The help viewer activates regardless and is wired above.
     const r_console_resolved = resolveRConsoleActivation();
+    const r_commands_enabled = rCommandsEnabled();
+    void vscode.commands.executeCommand('setContext', R_COMMANDS_ENABLED_CONTEXT, r_commands_enabled);
     void vscode.commands.executeCommand(
         'setContext',
         R_CONSOLE_ENABLED_CONTEXT,
         r_console_resolved === 'enabled',
     );
     let data_viewer_manager: DataViewerManager | undefined;
-    if (r_console_resolved === 'enabled') {
+    if (r_commands_enabled) {
         // Plot services (session server + viewer panel) for managed R terminals.
         // Constructed before raven.restart registration so the closure has a live
         // reference, not just a temporal-dead-zone forward binding.
@@ -533,15 +533,14 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
         // Register R terminal and send-to-R commands
         register_r_terminal(context, plot_services, () => getServerBinaries(context));
         register_send_to_r_commands(context);
-        register_vscode_r_keybindings(context);
-        register_debugger(context);
         register_inspection_commands(context);
         register_build_commands(context);
-        register_chunks_with_terminal(context);
-
-        // Chunk navigation and highlighting overlap with Positron's chunk
-        // surfaces, so they're gated behind R-console activation.
-        register_chunks_navigation_and_highlight(context);
+        register_chunk_run_commands(context);
+    }
+    if (r_console_resolved === 'enabled') {
+        register_vscode_r_keybindings(context);
+        register_debugger(context);
+        register_chunk_surfaces(context);
 
         // R snippets for `rmd` / `quarto` are registered programmatically here
         // (rather than statically in package.json) so they only appear when
@@ -555,8 +554,8 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
 
     // Package-mode context key. The `raven.isRPackage` key gates the
     // Build commands' palette entries and editor-title submenu — every
-    // `when` clause that uses it is also gated on `raven.rConsoleEnabled`,
-    // so the key has no visible effect when R-console is disabled. We
+    // `when` clause that uses it is also gated on `raven.rCommandsEnabled`,
+    // so the key has no visible effect when those are off. We
     // still register the detection unconditionally so the key is
     // populated for whichever surfaces (current or future) consult it.
     register_r_package_detection(context);
@@ -637,18 +636,13 @@ export function activate(context: vscode.ExtensionContext): RavenExtensionApi {
         }),
     );
 
-    // If `auto` chose to disable, surface a one-time popover so the user knows
-    // why their R console / plot viewer / data viewer didn't activate.
-    if (r_console_resolved === 'disabled' && readRConsoleActivation() === 'auto') {
-        void notifyAutoDisable(context, detectAutoDisableReason());
-    }
     if (r_console_resolved === 'enabled') {
         void notifyVscodeRCoexistence(context);
     }
 
     // Listen for setting changes and prompt the user to reload when the
     // resolved activation flips.
-    registerActivationReactivity(context, r_console_resolved);
+    registerActivationReactivity(context);
 
     // Register activity, tab-ownership and indent-unit listeners.
     const indentUnits = registerEditorStateSync(

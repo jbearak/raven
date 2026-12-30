@@ -10,9 +10,10 @@ import {
     terminal_program_of,
     terminal_program_wanted,
 } from './send-to-r';
+import { send_to_positron_then_restart } from './send-to-r/positron-console';
 import type { TerminalProgram } from './send-to-r/console-choice';
 import { deliver_to_target, send_to_r_console, vscode_r_restart_hint, with_send_queue } from './send-to-r/console-send';
-import { resolve_send_target } from './send-to-r/r-terminal-manager';
+import { current_target, resolve_send_target } from './send-to-r/r-terminal-manager';
 import { refuse_in_restricted_mode, RestrictedModeError } from './workspace-trust';
 
 /**
@@ -27,7 +28,9 @@ import { refuse_in_restricted_mode, RestrictedModeError } from './workspace-trus
  *     interactive session are the point of these commands.
  *   - `Test Package`, `Check Package`, `Build Source Package` run in a
  *     dedicated "R: Package Tasks" terminal so they don't tie up the
- *     interactive prompt for the 20-60s+ they take.
+ *     interactive prompt for the 20-60s+ they take. With Positron's console
+ *     chosen they run there instead: Raven opens no R of its own, which might
+ *     not be the R the user picked in Positron.
  */
 
 export interface BuildCommand {
@@ -188,7 +191,7 @@ export async function get_or_create_tasks_terminal(): Promise<vscode.Terminal> {
 }
 
 async function run_simple(code: string, target: 'r-console' | 'tasks'): Promise<void> {
-    if (target === 'r-console') {
+    if (target === 'r-console' || current_target() === 'positron') {
         await send_to_r_console(code);
         return;
     }
@@ -215,6 +218,10 @@ async function run_install_and_restart(
         const target = await resolve_send_target();
         if (!target) return;
         const pkg_arg = get_package_path_arg();
+        if (target.kind === 'positron') {
+            await send_to_positron_then_restart(`devtools::install(${pkg_arg})`);
+            return;
+        }
         if (target.kind === 'vscode-r') {
             // Raven can't restart vscode-R's session, and can't see when
             // the install finishes, so send only the install and say what's

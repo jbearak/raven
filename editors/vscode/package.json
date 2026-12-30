@@ -468,7 +468,7 @@
         },
         {
           "command": "raven.chooseRConsole",
-          "when": "raven.rConsoleEnabled"
+          "when": "raven.rCommandsEnabled"
         },
         {
           "command": "raven.useRavenKeybindingsOverVscodeR",
@@ -496,27 +496,27 @@
         },
         {
           "command": "raven.build.loadAll",
-          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
+          "when": "raven.rCommandsEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.document",
-          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
+          "when": "raven.rCommandsEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.installAndRestart",
-          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
+          "when": "raven.rCommandsEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.testPackage",
-          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
+          "when": "raven.rCommandsEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.checkPackage",
-          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
+          "when": "raven.rCommandsEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.build.buildSource",
-          "when": "raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted"
+          "when": "raven.rCommandsEnabled && raven.isRPackage && isWorkspaceTrusted"
         },
         {
           "command": "raven.knit",
@@ -575,12 +575,12 @@
       "editor/title": [
         {
           "submenu": "raven.sendToR",
-          "when": "(editorLangId == r || editorLangId == rmd || editorLangId == quarto) && raven.rConsoleEnabled && isWorkspaceTrusted",
+          "when": "(editorLangId == r || editorLangId == rmd || editorLangId == quarto) && raven.rCommandsEnabled && isWorkspaceTrusted",
           "group": "navigation"
         },
         {
           "submenu": "raven.build",
-          "when": "(editorLangId == r || editorLangId == rmd || editorLangId == quarto) && raven.rConsoleEnabled && raven.isRPackage && isWorkspaceTrusted",
+          "when": "(editorLangId == r || editorLangId == rmd || editorLangId == quarto) && raven.rCommandsEnabled && raven.isRPackage && isWorkspaceTrusted",
           "group": "navigation"
         },
         {
@@ -1100,21 +1100,23 @@
           "enum": [
             "ask",
             "auto",
+            "positron",
             "arf",
             "vscode-R",
             "raven",
             "R"
           ],
           "enumDescriptions": [
-            "Ask which console to use the first time you send code in a session. The menu lists arf, vscode-R, Raven's R console, and the R command line, in that order. It leaves out arf or vscode-R if you don't have it.",
-            "Don't ask. Use arf if it's installed, otherwise Raven's R console. Never uses vscode-R; choose vscode-R below for that.",
+            "Ask which console to use the first time you send code in a session. The menu lists arf, vscode-R, Raven's R console, and the R command line, in that order. It leaves out arf or vscode-R if you don't have it. In Positron, Raven uses Positron's R console without asking.",
+            "Don't ask. Use arf if it's installed, otherwise Raven's R console. Never uses vscode-R; choose vscode-R below for that. In Positron, Raven uses Positron's R console.",
+            "Positron's R console, with its plots, variables, and data explorer. Outside Positron this is the same as 'ask'.",
             "arf, a third-party Rust R console (install separately). Recommended: arf is a project devoted to the R console, while Raven's own console is one part of a larger extension.",
             "vscode-R's R terminal, with its own viewers (needs the vscode-R extension). Raven's plot viewer, data viewer, and debugger don't apply there.",
             "Raven's built-in R console, for when you don't have arf or want the debugger, which works in no other console. It also has syntax highlighting, multi-line editing, Tab completion, and colored output. Runs the same R you get by typing R, and falls back to plain R if it can't.",
             "The standard R console."
           ],
           "default": "ask",
-          "description": "Which R console Raven opens when you send code and none is open. While R consoles are open, code goes to the one you used last; with 'vscode-R' it always goes to vscode-R. 'ask' (the default) shows a menu the first time you send code in a session, where you choose for this session or for all sessions; choosing 'All sessions' saves your choice here. Run 'Raven: Choose R Console' to change it. 'auto' uses arf if it's installed, otherwise Raven's own console, without asking. On macOS and Linux, if arf is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
+          "description": "Which R console Raven opens when you send code and none is open. While R consoles are open, code goes to the one you used last; with 'vscode-R' it always goes to vscode-R. In Positron, 'ask' and 'auto' send code to Positron's own R console. 'ask' (the default) shows a menu the first time you send code in a session, where you choose for this session or for all sessions; choosing 'All sessions' saves your choice here. Run 'Raven: Choose R Console' to change it. 'auto' uses arf if it's installed, otherwise Raven's own console, without asking. On macOS and Linux, if arf is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
         },
         "raven.console.editMode": {
           "type": "string",
@@ -1747,12 +1749,12 @@
             "auto"
           ],
           "enumDescriptions": [
-            "Always activate Raven's R console, plot viewer, and data viewer.",
-            "Never activate Raven's R console, plot viewer, or data viewer.",
-            "Activate Raven's R console, plot viewer, and data viewer unless VS Code is running as Positron."
+            "Turn on all of Raven's R console features, including in Positron the ones Positron has its own versions of.",
+            "Turn them all off, including the commands that send code to R.",
+            "Turn them all on. In Positron, turn on only the commands that send code to R, and leave keyboard shortcuts, chunk buttons and navigation, document previews, and debugging to Positron."
           ],
           "default": "auto",
-          "description": "Controls when Raven activates its R-language IDE surfaces: the R console, plot/data viewers, chunk run commands, and the .Rmd / .Rmarkdown knit command. The default `auto` resolves to `disabled` when VS Code is running as Positron, which has its own R console. Next to vscode-R (REditorSupport) they stay on, and sending code asks which console to use (see raven.rTerminal.program). Code intelligence and the help viewer are unaffected by this setting. See https://github.com/jbearak/raven/blob/main/docs/coexistence.md."
+          "description": "Controls Raven's R console features: the commands that send code to R, their keyboard shortcuts, the plot and data viewers, chunk buttons and navigation, the debugger, and the R Markdown and Quarto previews. In Positron, code goes to Positron's R console, and the default `auto` leaves on only the commands that send code. Next to vscode-R (REditorSupport) everything stays on, and sending code asks which console to use (see raven.rTerminal.program). Code intelligence and the help viewer are unaffected by this setting. See https://github.com/jbearak/raven/blob/main/docs/coexistence.md."
         },
         "raven.knit.workingDirectory": {
           "type": "string",

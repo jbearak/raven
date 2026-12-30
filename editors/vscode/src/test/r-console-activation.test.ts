@@ -3,8 +3,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
-    detectAutoDisableReason,
     isPositron,
+    rCommandsEnabled,
     readRConsoleActivation,
     resolveRConsoleActivation,
 } from '../r-console-activation';
@@ -46,13 +46,13 @@ suite('Raven R-console activation', () => {
         assert.strictEqual(resolveRConsoleActivation('disabled'), 'disabled');
     });
 
-    test('"auto" steps aside only in Positron, not for vscode-R', () => {
-        // We can't fully control the test environment, but we can assert the
-        // resolution is consistent with the detection helper.
-        const resolved = resolveRConsoleActivation('auto');
-        assert.strictEqual(resolved, isPositron() ? 'disabled' : 'enabled');
-        assert.strictEqual(detectAutoDisableReason('Visual Studio Code'), null);
-        assert.strictEqual(detectAutoDisableReason('Positron'), 'positron');
+    test('"auto" leaves what Positron doubles to Positron, and keeps the commands on', () => {
+        assert.strictEqual(resolveRConsoleActivation('auto', false), 'enabled');
+        assert.strictEqual(resolveRConsoleActivation('auto', true), 'disabled');
+        assert.strictEqual(resolveRConsoleActivation('enabled', true), 'enabled');
+        assert.strictEqual(rCommandsEnabled('auto'), true);
+        assert.strictEqual(rCommandsEnabled('enabled'), true);
+        assert.strictEqual(rCommandsEnabled('disabled'), false);
     });
 
     test('isPositron is case-insensitive on the appName substring', () => {
@@ -77,8 +77,8 @@ suite('Raven R-console activation', () => {
             .find(item => item.submenu === 'raven.sendToR');
         assert.ok(editor_menu, 'editor/title should contribute the Send to R submenu');
         assert.ok(
-            editor_menu.when?.includes('raven.rConsoleEnabled'),
-            'Send to R editor toolbar submenu must require the resolved R-console context key',
+            editor_menu.when?.includes('raven.rCommandsEnabled'),
+            'Send to R editor toolbar submenu must require the R commands context key',
         );
 
         for (const command of ['raven.runLineOrSelection', 'raven.sourceFile']) {
