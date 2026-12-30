@@ -717,7 +717,8 @@ fn box_module_code_that_may_see_the_search_path_is_not_reported() {
         (
             "mod.R",
             "run <- function(x, agg = median) {
-  # A comment isn't a statement.
+  stopifnot(is.numeric(x))
+  box::use(utils[...])
   box::use(stats[median])
   agg(x)
 }
@@ -725,6 +726,14 @@ any <- function(x, agg = quantile, other = medain) {
   box::use(stats[...])
   agg(other(x))
 }
+wrong <- function(x, agg = var) {
+  box::use(utils[...])
+  agg(x)
+}
+load('inputs.rda')
+# raven: var df
+# raven: func sd
+sd(df)
 if (is.null(box::name())) {
   print(head(rnorm(5)))
 }
@@ -733,12 +742,13 @@ tail(1)
         ),
     ]);
     for expected in [
-        "mod.R:6:44 warning: medain is not defined",
-        "mod.R:13:1 warning: tail is not defined",
+        "mod.R:7:44 warning: medain is not defined",
+        "mod.R:11:28 warning: var is not defined",
+        "mod.R:22:1 warning: tail is not defined",
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
-    assert_eq!(output.matches("undefined-variable").count(), 2, "{output}");
+    assert_eq!(output.matches("undefined-variable").count(), 3, "{output}");
 
     // testthat sources its helpers, even one that shares a module's name.
     let dir = tempfile::tempdir().unwrap();

@@ -2456,11 +2456,6 @@ impl DiagnosticsSnapshot {
         };
     }
 
-    /// Whether a bare `name` can come from `package`, attached whole.
-    fn package_exports(&self, package: &str, name: &str) -> bool {
-        is_package_export(name, &[package.to_string()], &self.package_library)
-    }
-
     /// Shared with `raven parse`. Apply diagnostic-only visibility rules
     /// after computing startup withholding from the complete contribution.
     pub(crate) fn build_for_resolution(
@@ -10795,10 +10790,8 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         // closures inside defaults are excluded by `containing_default_parameter_in`
         // and therefore follow the ordinary late-bound function path.
         let default_expression = *in_default;
-        let default_body_binding = default_expression
-            && default_body_binding_precedes_force(*usage_node, text, name, &|package, name| {
-                snapshot.package_exports(package, name)
-            });
+        let default_body_binding =
+            default_expression && default_body_binding_precedes_force(*usage_node, text, name);
         let in_scope = visible[idx];
         let default_eof_source_uri = default_expression
             .then(|| {
@@ -11993,10 +11986,22 @@ fn collect_undefined_variables_from_snapshot(
         .as_ref()
         .filter(|module| module.hides_search_path)
         .and_then(|_| snapshot.package_library.base_package());
+    // `# raven: var` and `exists()` don't replace the seed, so look them up here.
+    let declared: HashSet<&str> = base
+        .iter()
+        .filter_map(|_| snapshot.artifacts_map.get(uri))
+        .flat_map(|artifacts| &artifacts.timeline)
+        .filter_map(|event| match event {
+            scope::ScopeEvent::Declaration { symbol, .. } => Some(symbol.name.as_ref()),
+            _ => None,
+        })
+        .collect();
     let hidden_default = |name: &str| {
         base.as_ref().is_some_and(|base| {
             let bare = unquote_backtick_name(name).unwrap_or(name);
-            snapshot.base_exports.contains(bare) && !base.exports.contains(bare)
+            snapshot.base_exports.contains(bare)
+                && !base.exports.contains(bare)
+                && !declared.contains(bare)
         })
     };
     let visible_symbol = |sym: &ScopedSymbol| {
@@ -12252,7 +12257,6 @@ fn collect_undefined_variables_from_snapshot(
                 usage_col_utf16,
                 &top_level_defs_by_name,
                 local_opt.as_ref().map(|(exports, _)| exports),
-                &|package, name| snapshot.package_exports(package, name),
             ) {
                 continue;
             }
@@ -12500,12 +12504,23 @@ fn collect_undefined_variables_from_snapshot(
 
             let bare = unquoted_usage_name.as_deref().unwrap_or(&name);
             let hidden = hidden_default(bare);
-            if hidden
-                && script_only
-                    .iter()
-                    .any(|range| range.contains(&usage_node.start_byte()))
-            {
-                continue;
+            if hidden {
+                let at = usage_node.start_byte();
+                if script_only.iter().any(|check| check.contains(&at)) {
+                    continue;
+                }
+                // R reads a default argument when the function first uses it, so
+                // an import or definition in the body can provide it.
+                let body = containing_default_parameter_in(usage)
+                    .and_then(containing_function_definition)
+                    .and_then(function_body_node);
+                if let Some(end) = body.map(|body| body.end_position()) {
+                    let column = lines.utf16_column(end.row, end.column.saturating_sub(1));
+                    let scope = snapshot.get_scope(uri, end.row as u32, column, cancel);
+                    if scope.symbols.get(bare).is_some_and(visible_symbol) {
+                        continue;
+                    }
+                }
             }
 
             // A suppressed diagnostic is discarded below, so compute the (cheap but
@@ -13136,7 +13151,6 @@ fn default_expression_resolves_lazily(
     usage_col_utf16: u32,
     top_level_defs_by_name: &HashMap<String, Vec<(u32, u32)>>,
     live_top_level_exports: Option<&HashSet<String>>,
-    exports: &dyn Fn(&str, &str) -> bool,
 ) -> bool {
     let node = usage.node();
     if containing_default_parameter_in(usage).is_none() {
@@ -13153,7 +13167,7 @@ fn default_expression_resolves_lazily(
         return true;
     }
 
-    default_body_binding_precedes_force(node, text, name, exports)
+    default_body_binding_precedes_force(node, text, name)
 }
 
 /// Each function-local definition in `artifacts`, by name: its function
@@ -13322,12 +13336,7 @@ fn containing_function_definition_in<'a>(lineage: Lineage<'_, 'a>) -> Option<Nod
 /// hide one when the promise may be forced first. A sibling formal default that
 /// names the owning formal also fails closed because forcing that sibling can
 /// transitively force this promise.
-fn default_body_binding_precedes_force(
-    default_usage: Node,
-    text: &str,
-    name: &str,
-    exports: &dyn Fn(&str, &str) -> bool,
-) -> bool {
+fn default_body_binding_precedes_force(default_usage: Node, text: &str, name: &str) -> bool {
     let Some(parameter) = containing_default_parameter(default_usage) else {
         return false;
     };
@@ -13345,27 +13354,20 @@ fn default_body_binding_precedes_force(
         return false;
     }
 
-    let Some(binding_effect) = direct_body_assignment_effect(body, text, name, exports) else {
+    let Some(binding_effect) = direct_body_assignment_effect(body, text, name) else {
         return false;
     };
     !body_has_formal_reference_before(body, text, formal_name, binding_effect)
 }
 
-/// Effect byte of a proven first-statement local binding of `name`: an
-/// assignment, or a `box::use()` call that attaches it. `exports` tells whether a
-/// package exports a name.
+/// Effect byte of a proven first-statement local assignment to `name`.
 ///
 /// Superassignment, parenthesized/nested assignments, and every RHS except one
 /// atomic self-evaluating literal fail closed. In particular, R operators are
 /// callable and shadowable, so even literal-looking `1 + 2` / `-1` expressions
 /// are not proof-safe. The assignment primitives themselves are assumed to keep
 /// their language-defined binding semantics, as elsewhere in the scope model.
-fn direct_body_assignment_effect(
-    body: Node,
-    text: &str,
-    name: &str,
-    exports: &dyn Fn(&str, &str) -> bool,
-) -> Option<usize> {
+fn direct_body_assignment_effect(body: Node, text: &str, name: &str) -> Option<usize> {
     fn assignment_effect(statement: Node, text: &str, name: &str) -> Option<usize> {
         let target = assignment_target_node(statement)?;
         let operator = statement.child_by_field_name("operator")?;
@@ -13396,30 +13398,10 @@ fn direct_body_assignment_effect(
         .then_some(statement.end_byte())
     }
 
-    let import_effect = |statement: Node| {
-        use crate::box_use::{BoxAttach, BoxSpec, detect};
-        let imports = detect::is_box_use_call(statement, text)
-            .then(|| detect::parse_use_call_node(statement, text, true))?;
-        let binds = imports.iter().any(|import| {
-            import.effective_alias().as_deref() == Some(name)
-                || import.attach.iter().any(|attach| match attach {
-                    BoxAttach::Named(local) | BoxAttach::Renamed { local, .. } => local == name,
-                    BoxAttach::Wildcard => {
-                        matches!(&import.spec, BoxSpec::Package(package) if exports(package, name))
-                    }
-                })
-        });
-        binds.then_some(statement.end_byte())
-    };
-
     if body.kind() == "binary_operator" {
         return assignment_effect(body, text, name);
     }
-    let mut cursor = body.walk();
-    let first = body
-        .named_children(&mut cursor)
-        .find(|child| child.kind() != "comment")?;
-    assignment_effect(first, text, name).or_else(|| import_effect(first))
+    assignment_effect(body.named_child(0)?, text, name)
 }
 
 fn body_has_formal_reference_before(
