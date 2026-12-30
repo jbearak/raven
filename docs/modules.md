@@ -6,6 +6,9 @@ Raven understands [`box::use()`](https://klmr.me/box/) and [`import::from()`](ht
 
 <!-- example: diag-box-export-not-found file=main.R -->
 ```r
+box::use(./modules/summaries)
+summaries$winsorize(c(1, 2, 3, 100))
+
 box::use(./modules/summaries[trimmed_mean, winsorize])
 
 trimmed_mean(c(1, 2, 3, 100))
@@ -20,8 +23,9 @@ trimmed_mean <- function(x) mean(x, trim = 0.1)
 <!-- example: diag-box-export-not-found -->
 ```console
 $ raven check .
-main.R:1:44 warning: 'winsorize' is not exported by this box import source [box-export-not-found]
-1 issues (0 errors, 1 warnings, 0 infos, 0 hints, 0 notes)
+main.R:2:11 warning: 'winsorize' is not exported by box import 'summaries' [box-export-not-found]
+main.R:4:44 warning: 'winsorize' is not exported by this box import source [box-export-not-found]
+2 issues (0 errors, 2 warnings, 0 infos, 0 hints, 0 notes)
 ```
 
 Both systems are **selective imports**. Raven never merges a whole file's definitions the way `source()` does, and never adds a package's entire export set as bare names the way `library()` does. Everything is static: Raven doesn't run your code to find what a module exports or where it lives. Forms it can't read statically are left inert, so they neither bind names nor produce misleading diagnostics.
@@ -52,7 +56,9 @@ box::use(
 
 ### Exports
 
-`box::export()` calls and `#' @export` tags define a module's exports. When either is present, the export list is authoritative, so a missing member (`module$typo`) is reported. A module with no export markers falls back to "every top-level name that doesn't start with a dot", which isn't authoritative: Raven doesn't conclude a name is missing, since a dynamic binding might supply it. Private names, and names the module only imports itself, never cross the boundary.
+`box::export()` calls and `#' @export` tags define a module's exports. Raven checks attach lists and direct lookups like `module$typo` against those exports. When a name is missing, box raises an error for `module$typo` but returns `NULL` for `module[["typo"]]`, so Raven skips `[[` lookups. In `module$inner$typo`, Raven checks only `inner`. Private names, and names the module only imports itself, never cross the boundary.
+
+Without export markers, box exports top-level names that don't start with a dot. Raven can flag a private name like `module$.helper`, but it can't rule out other names that the module might create at runtime.
 
 Imported namespaces and attached members work wherever Raven's analysis does: diagnostics, completion, hover, signatures, go-to-definition, and find references, in open and indexed files, in the editor and in `raven check`. Editing a local module's exports rechecks the files that import it. A box import never lends ordinary `source()` scope or `# raven: nse` / `# raven: func` declarations. The `/` inside a box spec is exempt from the `infix_spaces` lint; ordinary `/` expressions are unaffected.
 

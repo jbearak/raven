@@ -1,2 +1,3 @@
-main.R:1:44 warning: 'winsorize' is not exported by this box import source [box-export-not-found]
-1 issues (0 errors, 1 warnings, 0 infos, 0 hints, 0 notes)
+main.R:2:11 warning: 'winsorize' is not exported by box import 'summaries' [box-export-not-found]
+main.R:4:44 warning: 'winsorize' is not exported by this box import source [box-export-not-found]
+2 issues (0 errors, 2 warnings, 0 infos, 0 hints, 0 notes)

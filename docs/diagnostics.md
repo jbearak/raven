@@ -679,12 +679,15 @@ Write the module name with the file's exact case: `box::use(./mods/util)`.
 
 ### `box-export-not-found`
 
-A name attached by `box::use()`, directly or renamed, is not in the module's or package's export list. Raven reports it only when it knows the complete export list.
+Raven reports a name when it can tell that a box module or package doesn't export it. It checks names in a `box::use()` attach list, including names you rename, and direct lookups like `module$name`.
 
 **Example**
 
 <!-- example: diag-box-export-not-found file=main.R -->
 ```r
+box::use(./modules/summaries)
+summaries$winsorize(c(1, 2, 3, 100))
+
 box::use(./modules/summaries[trimmed_mean, winsorize])
 
 trimmed_mean(c(1, 2, 3, 100))
@@ -699,13 +702,14 @@ trimmed_mean <- function(x) mean(x, trim = 0.1)
 <!-- example: diag-box-export-not-found -->
 ```console
 $ raven check .
-main.R:1:44 warning: 'winsorize' is not exported by this box import source [box-export-not-found]
-1 issues (0 errors, 1 warnings, 0 infos, 0 hints, 0 notes)
+main.R:2:11 warning: 'winsorize' is not exported by box import 'summaries' [box-export-not-found]
+main.R:4:44 warning: 'winsorize' is not exported by this box import source [box-export-not-found]
+2 issues (0 errors, 2 warnings, 0 infos, 0 hints, 0 notes)
 ```
 
 **Fix**
 
-Remove the name from the attach list, correct its spelling, or export it from the module with `#' @export`.
+Check the spelling after `$` or in the attach list. Use a name the module exports, or export the missing name with `#' @export`.
 
 **Suppressible**: yes, with `# raven: ignore[box-export-not-found]`.
 

@@ -104,7 +104,8 @@ fn static_local_imports_resolve_and_preserve_privacy() {
         dir.path().join("main.R"),
         "box::use(./mod, ./mod[attached = public])\n\
          value <- mod$public() + attached()\n\
-         leaked <- private()\n",
+         leaked <- private()\n\
+         mod$typo()\n",
     )
     .unwrap();
 
@@ -119,6 +120,45 @@ fn static_local_imports_resolve_and_preserve_privacy() {
         output.contains("private is not defined"),
         "a non-exported module binding must not leak into the importer:\n{output}"
     );
+    assert!(
+        output.contains(
+            "main.R:4:5 warning: 'typo' is not exported by box import 'mod' [box-export-not-found]"
+        ),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_sourced_file_that_may_rebind_a_module_name_ends_member_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
+    write("births.R", "#' @export\nload <- function() 1\n");
+    write("data.R", "births <- list(year = 1)\n");
+    write(
+        "main.R",
+        "box::use(./births)\nf <- function() births$year\nbirths$typo\nsource('data.R')\nbirths$year\n",
+    );
+    write("setup.R", "if (test) box::use(births = ./data)\n");
+    write(
+        "maybe.R",
+        "box::use(./births)\nsource('setup.R')\nbirths$year\n",
+    );
+    // Importing the same module again changes nothing.
+    write("helper.R", "box::use(./births)\n");
+    write("nested.R", "source('helper.R')\n");
+    write(
+        "same.R",
+        "box::use(./births)\nsource('nested.R')\nbirths$typo\n",
+    );
+
+    let output = run_check(dir.path());
+    let mut found: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("box-export-not-found"))
+        .filter_map(|line| line.split(" warning").next())
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, ["main.R:3:8", "same.R:3:8"], "{output}");
 }
 
 #[test]
@@ -185,4 +225,32 @@ fn rhino_qualified_imports_and_reexports_work_from_nested_files() {
     let output = run_check(dir.path());
     assert!(output.contains("box-module-not-found"), "{output}");
     assert!(output.contains("box-export-not-found"), "{output}");
+}
+
+#[test]
+fn markers_that_may_not_take_effect_leave_the_default_exports_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
+    write(
+        "generics.R",
+        "#' @export\nsetGeneric(\"area\", function(x) standardGeneric(\"area\"))\n#' @export\nsetGeneric(\".area\", function(x) standardGeneric(\".area\"))\n",
+    );
+    write(
+        "maybe.R",
+        "box::use(./generics[area])\n.trace <- function() 1\nrun <- function() 2\nif (debug) box::export(.trace, area)\n",
+    );
+    write(
+        "main.R",
+        "box::use(./maybe[...], m = ./maybe)\narea(1)\nrun()\n.trace()\nm$.trace()\nm$run()\n",
+    );
+    write(
+        "main_generics.R",
+        "box::use(./generics[...], g = ./generics)\narea(1)\ng$.area(1)\n",
+    );
+
+    let output = run_check(dir.path());
+    assert!(
+        !output.contains("main"),
+        "every name is an export: {output}"
+    );
 }

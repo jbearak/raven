@@ -45,6 +45,10 @@ Raw strings that never close can slow parsing too. At each `r"(` and the like, t
 Raven understands the statically analyzable subset of [box](https://klmr.me/box/) modules in diagnostics, completion, hover, navigation, and `raven check`. See [box and import modules](modules.md#box-modules-boxuse).
 
 - **Only literal `box::use()` calls.** Raven recognizes `box::use(...)` and `box:::use(...)` written out in the code, but not `do.call(box::use, ...)`, an alias for `box::use`, or arguments built at runtime.
+- **Only direct `$` lookups.** Raven checks `module$name` while `module` refers to a box import. It skips `[[` and `@` and checks only the first member in `module$inner$name`.
+- **A module name must have one meaning.** After `if (fast) box::use(io = ./a) else box::use(io = ./b)`, Raven can't tell which module `io` is, so it doesn't check `io$name`. The same goes for a name you also assign, such as `births <- births$load()`, in this file or in one it sources: Raven checks top-level code above the assignment, and nothing below it or in functions that might run later. It doesn't notice `births <<- ...` inside another function.
+- **Data columns can share a module's name.** In `with(df, births$n)`, Raven reads `births` as the module even if `df` has a column called `births`.
+- **Some export lists can't be read in full.** When `#' @export` marks a call such as `setGeneric("area", ...)`, or `box::export()` runs inside an `if`, Raven doesn't report names missing from that module.
 - **Module search paths must be static.** Raven reads the nearest `rhino.yml`, the project's `box.searchPaths`, `R_BOX_PATH` at startup, and simple top-level assignments in the project `.Rprofile`. It ignores dynamic or conditional values, startup helpers, your home `.Rprofile`, `.Renviron`, and changes made while R runs. See [box and import modules](modules.md).
 - **Relative module paths work differently from `source()`.** They resolve from the importing file's own directory, are case-sensitive, and ignore `# raven: cd`, the testthat working directory, and the workspace-root fallback.
 

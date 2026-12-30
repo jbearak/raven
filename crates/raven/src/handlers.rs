@@ -3185,7 +3185,7 @@ fn diagnostics_from_snapshot_counting(
     }
 
     // Static `box::use()` module/export diagnostics.
-    collect_box_import_diagnostics_from_snapshot(
+    let box_namespaces = collect_box_import_diagnostics_from_snapshot(
         snapshot,
         tree,
         uri,
@@ -3250,6 +3250,24 @@ fn diagnostics_from_snapshot_counting(
     let mut scopes = PassScopes::new();
 
     let scope_start = std::time::Instant::now();
+
+    // Only the $ form depends on scope. Keep it separate from attach-list
+    // findings with the same code until all scope queries have finished.
+    let mut box_members = Vec::new();
+    if !box_namespaces.is_empty()
+        && !snapshot.scope_truncated()
+        && !snapshot.undefined_variables_deferred()
+    {
+        collect_box_member_diagnostics_from_snapshot(
+            snapshot,
+            tree,
+            uri,
+            &box_namespaces,
+            cancel,
+            &mut box_members,
+            track_unused.then_some(&mut suppressed_pairs),
+        );
+    }
 
     // Out-of-scope diagnostics
     collect_out_of_scope_diagnostics_from_snapshot(
@@ -3318,6 +3336,8 @@ fn diagnostics_from_snapshot_counting(
                 .iter()
                 .any(|code| crate::diagnostic_code::diagnostic_has_code(&d.code, code))
         });
+    } else {
+        diagnostics.extend(box_members);
     }
     *scope_counts = PassScopeCounts::of(&scopes);
     log::trace!(
@@ -3378,9 +3398,12 @@ fn diagnostics_from_snapshot_counting(
             .iter()
             .filter(|d| {
                 !skipped
-                    || !SCOPE_DEPENDENT_CODES
+                    || !(SCOPE_DEPENDENT_CODES
                         .iter()
                         .any(|code| d.what.covers(Some(code)))
+                        || (!box_namespaces.is_empty()
+                            && d.what
+                                .covers(Some(crate::diagnostic_code::BOX_EXPORT_NOT_FOUND))))
             });
         collect_unused_suppression_diagnostics(
             checkable,
@@ -9235,18 +9258,187 @@ fn collect_report_document_diagnostics_from_snapshot(
     }
 }
 
-/// Diagnose statically recognizable `{box}` imports without evaluating R.
-/// Missing/case-mismatched local modules use the existing path severity policies;
-/// selected-member absence is emitted only from a complete effective export set.
-/// Unsupported/dynamic specs, wildcard attaches, and partial/unknown absence all
-/// fail conservatively and remain silent.
+/// The export set of each import that can bind a box alias in this document, by
+/// alias. Only the scope at a use can tell which import, if any, is current.
+type BoxNamespaceExports = HashMap<String, Vec<crate::selective_import::ExportSet>>;
+
+/// One place that binds a box alias, in this file or in a file it sources.
+struct AliasBinding {
+    /// The module, when this is an import of one under the alias.
+    module: Option<crate::selective_import::ImportSource>,
+    /// The function it is local to, or `None` at top level.
+    function: Option<scope::FunctionScopeInterval>,
+    /// Where the binding expression starts, and where the binding takes effect.
+    start: (u32, u32),
+    from: (u32, u32),
+}
+
+impl AliasBinding {
+    /// Whether this may be what the alias means at `at`. Top-level code runs in
+    /// order. A function can run at any time, so there only the use that starts
+    /// this assignment's own value (`data <- data$load()`) surely comes first;
+    /// `assigned_from` is where such an assignment starts.
+    fn may_reach(
+        &self,
+        at: (u32, u32),
+        in_function: bool,
+        assigned_from: Option<(u32, u32)>,
+    ) -> bool {
+        self.function
+            .is_none_or(|function| function.contains(scope::Position::new(at.0, at.1)))
+            && if in_function {
+                assigned_from != Some(self.start)
+            } else {
+                self.from <= at
+            }
+    }
+}
+
+/// The assignment whose value starts with `node`, as `x <- data$load()` does for
+/// `data`.
+fn assignment_of_leading_value(node: Node) -> Option<Node> {
+    crate::parser_pool::ancestors(node)
+        .find(|ancestor| ancestor.start_byte() != node.start_byte())
+        .filter(|ancestor| {
+            ancestor.kind() == "binary_operator"
+                && ancestor
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| matches!(operator.kind(), "<-" | "=" | "<<-"))
+                && ancestor
+                    .child_by_field_name("rhs")
+                    .is_some_and(|value| value.start_byte() == node.start_byte())
+        })
+}
+
+/// Every binding of `aliases` in `uri` and in the files it sources, directly or
+/// not. A sourced file's binding takes effect at the call that reaches it first.
+fn alias_bindings(
+    snapshot: &DiagnosticsSnapshot,
+    uri: &Url,
+    aliases: &HashSet<&str>,
+    env: &dyn crate::selective_import::ImportEnv,
+) -> HashMap<String, Vec<AliasBinding>> {
+    let mut bindings: HashMap<String, Vec<AliasBinding>> = HashMap::new();
+    let mut collect = |file: &Url, call_site: Option<(u32, u32)>| {
+        let Some(artifacts) = snapshot.artifacts_map.get(file) else {
+            return;
+        };
+        let mut push =
+            |name: &str, module, function: Option<scope::FunctionScopeInterval>, start, from| {
+                // Only a sourced file's top level reaches this file.
+                if call_site.is_none() || function.is_none() {
+                    bindings
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(AliasBinding {
+                            module,
+                            function,
+                            start: call_site.unwrap_or(start),
+                            from: call_site.unwrap_or(from),
+                        });
+                }
+            };
+        for event in &artifacts.timeline {
+            match event {
+                scope::ScopeEvent::Def {
+                    line,
+                    column,
+                    visible_from_line,
+                    visible_from_column,
+                    symbol,
+                    function_scope,
+                    ..
+                } if aliases.contains(symbol.name.as_ref()) => push(
+                    &symbol.name,
+                    None,
+                    *function_scope,
+                    (*line, *column),
+                    (*visible_from_line, *visible_from_column),
+                ),
+                scope::ScopeEvent::SelectiveImport {
+                    line,
+                    column,
+                    request,
+                    function_scope,
+                    ..
+                } => {
+                    let attached = request
+                        .has_wildcard_attach()
+                        .then(|| request.resolve(env).exports);
+                    for alias in aliases {
+                        if request.binds_local_name(alias)
+                            || attached
+                                .as_ref()
+                                .is_some_and(|attached| attached.exports(alias))
+                        {
+                            let module = request
+                                .namespace
+                                .as_ref()
+                                .filter(|namespace| namespace.alias == *alias)
+                                .map(|_| request.source.clone());
+                            let at = (*line, *column);
+                            push(alias, module, *function_scope, at, at);
+                        }
+                    }
+                }
+                scope::ScopeEvent::FunctionScope {
+                    start_line,
+                    start_column,
+                    end_line,
+                    end_column,
+                    parameters,
+                } => {
+                    let start = (*start_line, *start_column);
+                    let function = scope::FunctionScopeInterval::new(
+                        scope::Position::new(start.0, start.1),
+                        scope::Position::new(*end_line, *end_column),
+                    );
+                    for parameter in parameters {
+                        if aliases.contains(parameter.name.as_ref()) {
+                            push(&parameter.name, None, Some(function), start, start);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    collect(uri, None);
+
+    let sourced = |file: &Url| {
+        let mut edges = snapshot.cross_file_graph.get_dependencies(file);
+        edges.retain(|edge| edge.lends_scope());
+        edges
+    };
+    let mut calls = sourced(uri);
+    calls.sort_by_key(|edge| (edge.call_site_line, edge.call_site_column));
+    let mut visited = HashSet::from([uri.clone()]);
+    for call in calls {
+        let call_site = (
+            call.call_site_line.unwrap_or(0),
+            call.call_site_column.unwrap_or(0),
+        );
+        let mut pending = vec![call.to.clone()];
+        while let Some(file) = pending.pop() {
+            if visited.insert(file.clone()) {
+                collect(&file, Some(call_site));
+                pending.extend(sourced(&file).into_iter().map(|edge| edge.to.clone()));
+            }
+        }
+    }
+    bindings
+}
+
+/// Diagnose static box paths and provably absent attach-list names, independent
+/// of scope. Reuse the resolved exports to screen `alias$member` candidates.
 fn collect_box_import_diagnostics_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
     tree: &tree_sitter::Tree,
     uri: &Url,
     diagnostics: &mut Vec<Diagnostic>,
     mut suppressed_out: Option<&mut Vec<(u32, String)>>,
-) {
+) -> BoxNamespaceExports {
+    let mut namespaces = BoxNamespaceExports::new();
     let get_artifacts = |target_uri: &Url| snapshot.artifacts_map.get(target_uri).cloned();
     let get_metadata = |target_uri: &Url| snapshot.metadata_map.get(target_uri).cloned();
     let env = crate::selective_import::ArtifactSelectiveImportEnv::new(
@@ -9324,8 +9516,11 @@ fn collect_box_import_diagnostics_from_snapshot(
         else {
             continue;
         };
-        let attachment_ranges =
-            crate::box_use::detect::attachment_token_ranges(tree, &snapshot.text, import);
+        let attachment_ranges = if request.attach.is_empty() {
+            Vec::new()
+        } else {
+            crate::box_use::detect::attachment_token_ranges(tree, &snapshot.text, import)
+        };
         let mut diagnosed = HashSet::new();
         for attach in &request.attach {
             let Some(exported) = attach.exported_name() else {
@@ -9340,31 +9535,178 @@ fn collect_box_import_diagnostics_from_snapshot(
                 .iter()
                 .find(|token| token.exported == exported)
                 .map_or(range, |token| token.range);
-            let diagnostic_line = member_range.start.line;
-            if crate::cross_file::directive::is_line_ignored_for_code(
-                &snapshot.directive_meta,
-                diagnostic_line,
-                Some(crate::diagnostic_code::BOX_EXPORT_NOT_FOUND),
-            ) {
-                if let Some(out) = suppressed_out.as_deref_mut() {
-                    out.push((
-                        diagnostic_line,
-                        crate::diagnostic_code::BOX_EXPORT_NOT_FOUND.to_string(),
-                    ));
-                }
-                continue;
-            }
-            diagnostics.push(Diagnostic {
-                range: member_range,
-                severity: Some(severity),
-                message: format!("'{exported}' is not exported by this box import source"),
-                code: Some(NumberOrString::String(
-                    crate::diagnostic_code::BOX_EXPORT_NOT_FOUND.to_string(),
-                )),
-                ..Default::default()
-            });
+            push_box_export_diagnostic(
+                snapshot,
+                member_range,
+                severity,
+                format!("'{exported}' is not exported by this box import source"),
+                diagnostics,
+                suppressed_out.as_deref_mut(),
+            );
+        }
+        if let Some(namespace) = request.namespace {
+            namespaces
+                .entry(namespace.alias)
+                .or_default()
+                .push(resolved.exports);
         }
     }
+    namespaces
+}
+
+/// Check direct `alias$member` accesses only. A missing `[[` lookup returns
+/// NULL, and a chained access may refer to an entirely different object.
+/// Report one only when the alias can mean nothing but the current import: any
+/// other binding that may be in effect at the use ([`AliasBinding::may_reach`]),
+/// such as the other branch of an `if`, keeps it silent.
+/// Walk in document order so a single forward scope stream can resolve all
+/// candidates. Do not start it for files with only valid or unknown members.
+fn collect_box_member_diagnostics_from_snapshot(
+    snapshot: &DiagnosticsSnapshot,
+    tree: &tree_sitter::Tree,
+    uri: &Url,
+    namespaces: &BoxNamespaceExports,
+    cancel: &DiagCancelToken,
+    diagnostics: &mut Vec<Diagnostic>,
+    mut suppressed_out: Option<&mut Vec<(u32, String)>>,
+) {
+    let Some(severity) = snapshot
+        .cross_file_config
+        .packages_namespace_member_severity
+    else {
+        return;
+    };
+    let identifier = |node| {
+        let raw = node_text(node, &snapshot.text);
+        unquote_backtick_name(raw).unwrap_or(raw)
+    };
+    let mut candidates = Vec::new();
+    let mut cursor = tree.walk();
+    'walk: loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let node = cursor.node();
+        if node.kind() == "extract_operator"
+            && let Some(rhs) = node.child_by_field_name("rhs")
+            && !rhs.is_missing()
+            && let Some((lhs, crate::extract_op::ExtractOp::Dollar)) =
+                crate::extract_op::extract_operator_rhs_under(rhs, Some(node))
+            && lhs.kind() == "identifier"
+            && let Some(exports) = namespaces.get(identifier(lhs))
+            && exports
+                .iter()
+                .any(|set| set.membership(identifier(rhs)) == Some(false))
+        {
+            candidates.push((lhs, rhs));
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let lines = scope::LineIndex::new(&snapshot.text);
+    let position = |p: Point| Position::new(p.row as u32, lines.utf16_column(p.row, p.column));
+    let aliases = candidates.iter().map(|(lhs, _)| identifier(*lhs)).collect();
+    let get_artifacts = |target_uri: &Url| snapshot.artifacts_map.get(target_uri).cloned();
+    let get_metadata = |target_uri: &Url| snapshot.metadata_map.get(target_uri).cloned();
+    let env = crate::selective_import::ArtifactSelectiveImportEnv::new(
+        &get_artifacts,
+        &get_metadata,
+        (snapshot.cross_file_config.packages_enabled && snapshot.package_library_ready)
+            .then_some(snapshot.package_library.as_ref()),
+    );
+    let resolver = crate::box_use::resolve::ImportResolver::new(&env);
+    let bindings = alias_bindings(snapshot, uri, &aliases, &resolver);
+    let functions = snapshot
+        .artifacts_map
+        .get(uri)
+        .map(|artifacts| &artifacts.function_scope_tree);
+    snapshot.with_scope_stream(uri, cancel, |mut stream| {
+        for (lhs, rhs) in candidates {
+            if cancel.is_cancelled() || snapshot.scope_truncated() {
+                return;
+            }
+            let (line, column) = scope::node_start_position_utf16(lhs, &lines);
+            let alias = identifier(lhs);
+            let member = identifier(rhs);
+            let scope;
+            let binding = if let Some(stream) = stream.as_deref_mut() {
+                stream.advance_to(line, column);
+                stream.namespace_import_alias(alias)
+            } else {
+                scope = snapshot.get_scope(uri, line, column, cancel);
+                scope.namespace_import_aliases.get(alias)
+            };
+            let Some(binding) = binding else {
+                continue;
+            };
+            if let crate::selective_import::ImportSource::Package(package) = &binding.source
+                && (!snapshot.cross_file_config.packages_enabled
+                    || !snapshot.package_library_ready
+                    || package_available_outside_active_renv(snapshot, package))
+            {
+                continue;
+            }
+            let in_function = functions.is_some_and(|functions| {
+                functions.any_deferring(&functions.query_point(scope::Position::new(line, column)))
+            });
+            let assigned_from = assignment_of_leading_value(lhs)
+                .map(|assignment| scope::node_start_position_utf16(assignment, &lines));
+            let ambiguous = bindings.get(alias).is_some_and(|bindings| {
+                bindings.iter().any(|other| {
+                    other.module.as_ref() != Some(&binding.source)
+                        && other.may_reach((line, column), in_function, assigned_from)
+                })
+            });
+            if !ambiguous && binding.exports.membership(member) == Some(false) {
+                push_box_export_diagnostic(
+                    snapshot,
+                    Range::new(position(rhs.start_position()), position(rhs.end_position())),
+                    severity,
+                    format!("'{member}' is not exported by box import '{alias}'"),
+                    diagnostics,
+                    suppressed_out.as_deref_mut(),
+                );
+            }
+        }
+    });
+}
+
+fn push_box_export_diagnostic(
+    snapshot: &DiagnosticsSnapshot,
+    range: Range,
+    severity: DiagnosticSeverity,
+    message: String,
+    diagnostics: &mut Vec<Diagnostic>,
+    suppressed_out: Option<&mut Vec<(u32, String)>>,
+) {
+    use crate::diagnostic_code::BOX_EXPORT_NOT_FOUND;
+    let line = range.start.line;
+    if crate::cross_file::directive::is_line_ignored_for_code(
+        &snapshot.directive_meta,
+        line,
+        Some(BOX_EXPORT_NOT_FOUND),
+    ) {
+        if let Some(out) = suppressed_out {
+            out.push((line, BOX_EXPORT_NOT_FOUND.to_string()));
+        }
+        return;
+    }
+    diagnostics.push(Diagnostic {
+        range,
+        severity: Some(severity),
+        message,
+        code: Some(NumberOrString::String(BOX_EXPORT_NOT_FOUND.to_string())),
+        ..Default::default()
+    });
 }
 
 fn collect_import_pkg_diagnostics_from_snapshot(
@@ -33421,6 +33763,7 @@ mod tests {
         let importer_uri = Url::from_file_path(&importer_path).expect("importer uri");
         let mut state = WorldState::new();
         state.workspace_scan_complete = true;
+        state.cross_file_config.report_unused_suppressions = true;
         state.open_document(importer_uri.clone(), importer_code, Some(1));
         let mut importer_meta = crate::cross_file::extract_metadata(importer_code);
         crate::cross_file::enrich_box_import_resolutions(&mut importer_meta, &importer_uri);
@@ -33510,6 +33853,115 @@ mod tests {
                     crate::diagnostic_code::BOX_EXPORT_NOT_FOUND.to_string(),
                 ))
         }));
+    }
+
+    #[test]
+    fn box_member_reports_each_missing_or_private_token() {
+        use crate::diagnostic_code::{BOX_EXPORT_NOT_FOUND, diagnostic_has_code};
+        let diagnostics = box_fixture_diagnostics(
+            Some("mod.r"),
+            "box::export(public)\npublic <- 1\nprivate <- 2\n",
+            "box::use(b = ./mod)\n'😀'; b$typo(); b$typo\nf <- function() `b`$`private`\n",
+        );
+        let members: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| diagnostic_has_code(&d.code, BOX_EXPORT_NOT_FOUND))
+            .map(|d| (d.range, d.message.as_str()))
+            .collect();
+        let typo = "'typo' is not exported by box import 'b'";
+        assert_eq!(
+            members,
+            [
+                (Range::new(Position::new(1, 8), Position::new(1, 12)), typo),
+                (Range::new(Position::new(1, 18), Position::new(1, 22)), typo),
+                (
+                    Range::new(Position::new(2, 20), Position::new(2, 29)),
+                    "'private' is not exported by box import 'b'"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn box_member_requires_a_current_namespace_and_proven_absence() {
+        use crate::diagnostic_code::{BOX_EXPORT_NOT_FOUND, diagnostic_has_code};
+        let module =
+            "box::export(load, inner)\nload <- function() list(year = 1)\ninner <- list()\n";
+        for (source, code) in [
+            (
+                module,
+                "mod$load()\nmod[[\"typo\"]]\nmod@typo\nmod$inner$typo\n",
+            ),
+            (module, "f <- function(mod) mod$year\n"),
+            (
+                module,
+                "f <- function() mod$year\nmod <- mod$load(); mod$year\n",
+            ),
+            ("public <- 1\n", "mod$typo\n"),
+            // A closure can run after its enclosing function rebinds the name.
+            (
+                module,
+                "f <- function() {\n  g <- function() mod$year\n  mod <- mod$load()\n  g()\n}\n",
+            ),
+            (
+                module,
+                "f <- function() {\n  g <- function() mod$year\n  box::use(mod = other)\n  g()\n}\n",
+            ),
+            (
+                module,
+                "f <- function() {\n  mod <- mod$load(function() mod$year)\n  mod$year\n}\n",
+            ),
+            (
+                module,
+                "f <- function(mod = NULL) {\n  if (is.null(mod)) {\n    box::use(./mod)\n  }\n  mod$year\n}\n",
+            ),
+            // Raven can't tell which of two bindings ran.
+            (
+                module,
+                "if (fast) box::use(io = ./mod) else box::use(io = other)\nio$fread\n",
+            ),
+            (
+                module,
+                "switch(k, a = box::use(m = other), b = box::use(m = ./mod))\nm$fa\n",
+            ),
+            (
+                module,
+                "db <- list(n = 1)\nif (live) {\n  box::use(db = ./mod)\n}\ndb$n\n",
+            ),
+        ] {
+            let diagnostics =
+                box_fixture_diagnostics(Some("mod.r"), source, &format!("box::use(./mod)\n{code}"));
+            assert!(
+                !diagnostics
+                    .iter()
+                    .any(|d| diagnostic_has_code(&d.code, BOX_EXPORT_NOT_FOUND)),
+                "{code}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn box_member_function_import_respects_scope_and_suppression() {
+        use crate::diagnostic_code::{
+            BOX_EXPORT_NOT_FOUND, UNUSED_SUPPRESSION, diagnostic_has_code,
+        };
+        let diagnostics = box_fixture_diagnostics(
+            Some("mod.r"),
+            "box::export(public)\npublic <- 1\n",
+            "f <- function() {\n  box::use(./mod)\n  mod$typo # raven: ignore[box-export-not-found]\n  mod$typo\n}\nmod$typo\nif (x) {\n  box::use(./mod)\n  mod$typo\n}\n",
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| diagnostic_has_code(&d.code, UNUSED_SUPPRESSION)),
+            "{diagnostics:?}"
+        );
+        let lines: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| diagnostic_has_code(&d.code, BOX_EXPORT_NOT_FOUND))
+            .map(|d| d.range.start.line)
+            .collect();
+        assert_eq!(lines, [3, 8], "{diagnostics:?}");
     }
 
     #[tokio::test]
@@ -67851,6 +68303,28 @@ pacman::p_load(__qualified_missing_package__)";
             .documents
             .insert(main_url.clone(), Document::new(code, None));
         DiagnosticsSnapshot::build(&state, &main_url).expect("snapshot built for main.R")
+    }
+
+    #[tokio::test]
+    async fn box_member_checks_complete_package_exports() {
+        use crate::diagnostic_code::{BOX_EXPORT_NOT_FOUND, diagnostic_has_code};
+        use crate::package_library::MemberCompleteness;
+        let uri = Url::parse("file:///workspace/main.R").unwrap();
+        let mut snapshot = build_member_test_snapshot(
+            "box::use(mypkg)\nmypkg$foo\nmypkg$typo\n",
+            &["foo"],
+            MemberCompleteness::Complete,
+        )
+        .await;
+        snapshot.workspace_scan_complete = true;
+        let diagnostics =
+            diagnostics_from_snapshot(&snapshot, &uri, &DiagCancelToken::never()).unwrap();
+        let lines: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| diagnostic_has_code(&d.code, BOX_EXPORT_NOT_FOUND))
+            .map(|d| d.range.start.line)
+            .collect();
+        assert_eq!(lines, [2], "{diagnostics:?}");
     }
 
     #[tokio::test]

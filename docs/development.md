@@ -852,6 +852,16 @@ streaming resolution, diagnostics, interactive requests, and parameter
 resolution. Namespace aliases retain source identity separately from their
 visible symbol so shadowing and removal cannot leave stale member resolution.
 
+The box diagnostics pass reuses the attach-list resolver's export sets to
+screen direct `alias$member` accesses. For each possible miss, it checks
+`namespace_import_aliases` at the use and requires `membership` to return
+`Some(false)`. This includes private dot names in marker-less modules. Scope
+resolution lets the last binding win, so `AliasBinding::may_reach` separately
+drops a finding when any other binding of the alias, here or in a sourced file,
+may be in effect at the use. Importing the same module again doesn't count.
+Deferred or truncated scope suppresses these findings and their unused
+suppression hints. Attach-list findings share the code but need no scope.
+
 Local module imports produce `DependencyEdgeKind::SelectiveModule`. These edges
 are present in full and trimmed graphs and participate in interface-driven
 revalidation, but `lends_scope()` is false and ordinary-source-only traversal

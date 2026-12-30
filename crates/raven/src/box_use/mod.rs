@@ -329,8 +329,9 @@ impl BoxExports {
     /// Convert the *statically-known* part to the syntax-agnostic [`ExportSet`].
     ///
     /// [`ExportMode::Explicit`] sets are `Complete` (box export markers are
-    /// authoritative, so member absence can be diagnosed). A
-    /// [`ExportMode::LegacyDefault`] set is `Partial`: statically-collected
+    /// authoritative, so member absence can be diagnosed).
+    /// [`ExportMode::ExplicitIncomplete`] sets are `Partial`: one tagged name
+    /// is unknown. A [`ExportMode::LegacyDefault`] set is `Partial`: statically-collected
     /// top-level names may miss dynamically-created bindings, so absence is
     /// **not** authoritative for a marker-less module.
     ///
@@ -341,7 +342,9 @@ impl BoxExports {
     pub fn to_export_set(&self) -> ExportSet {
         let completeness = match self.mode {
             ExportMode::Explicit => ExportCompleteness::Complete,
-            ExportMode::LegacyDefault => ExportCompleteness::Partial,
+            ExportMode::ExplicitIncomplete | ExportMode::LegacyDefault => {
+                ExportCompleteness::Partial
+            }
         };
         ExportSet {
             members: self.members.clone(),

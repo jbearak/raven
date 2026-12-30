@@ -342,6 +342,7 @@ fn find_import_value<'a>(node: Node<'a>, content: &str, import: &BoxImport) -> O
 }
 
 fn parse_spec_detailed(spec_text: &str) -> (BoxSpec, Vec<ParsedAttach>) {
+    let spec_text = &blank_comments(spec_text);
     let leading = spec_text.len().saturating_sub(spec_text.trim_start().len());
     let trimmed = spec_text.trim();
     match find_unquoted(trimmed, '[') {
@@ -540,6 +541,21 @@ fn split_unquoted_ranges(text: &str, delimiter: char) -> Vec<(usize, usize)> {
         ranges.push((start, end));
     }
     ranges
+}
+
+/// `text` with each comment replaced by spaces, so byte offsets still hold. A
+/// comment can hold commas, brackets, and unpaired quotes.
+fn blank_comments(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut blanked = std::borrow::Cow::Borrowed(text);
+    let mut from = 0;
+    while let Some(start) = find_unquoted(&blanked[from..], '#').map(|found| from + found) {
+        let end = text[start..].find('\n').map_or(text.len(), |n| start + n);
+        blanked
+            .to_mut()
+            .replace_range(start..end, &" ".repeat(end - start));
+        from = end;
+    }
+    blanked
 }
 
 /// Scan characters outside matching single/double/backtick quotes. Backslash
@@ -844,5 +860,25 @@ mod tests {
         assert!(imports("library(dplyr)").is_empty());
         assert!(imports("modules::use(foo)").is_empty());
         assert!(imports("use(dplyr)").is_empty());
+    }
+
+    #[test]
+    fn comments_in_an_attach_list_are_skipped() {
+        let code = "box::use(./math[\n  total, # don't, [rename] é\n  `a#b`, # last\n  average\n])";
+        let tree = crate::parser_pool::with_parser(|p| p.parse(code, None)).unwrap();
+        let import = &detect_box_imports(&tree, code)[0];
+        let ranges = attachment_token_ranges(&tree, code, import);
+        let found: Vec<_> = ranges
+            .iter()
+            .map(|token| (token.exported.as_str(), token.range.start))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("total", Position::new(1, 2)),
+                ("a#b", Position::new(2, 2)),
+                ("average", Position::new(3, 2)),
+            ]
+        );
     }
 }

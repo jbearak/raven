@@ -63,7 +63,7 @@ pub const NAMESPACE_MEMBER_NOT_FOUND: &str = "namespace-member-not-found";
 pub const BOX_MODULE_NOT_FOUND: &str = "box-module-not-found";
 /// A static local `box::use()` spec whose on-disk spelling differs only by case.
 pub const BOX_MODULE_CASE_MISMATCH: &str = "box-module-case-mismatch";
-/// A selected `box::use()` attachment that is absent from a complete export set.
+/// A `box::use()` attachment or `alias$member` that the source provably does not export.
 pub const BOX_EXPORT_NOT_FOUND: &str = "box-export-not-found";
 /// A literal `{import}` script module that resolves to no exact `.R`/`.r` file.
 pub const IMPORT_MODULE_NOT_FOUND: &str = "import-module-not-found";

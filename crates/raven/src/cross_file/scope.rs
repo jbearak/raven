@@ -7409,6 +7409,7 @@ fn compute_interface_hash(
             match exports.mode {
                 crate::box_use::ExportMode::Explicit => 0u8.hash(&mut hasher),
                 crate::box_use::ExportMode::LegacyDefault => 1u8.hash(&mut hasher),
+                crate::box_use::ExportMode::ExplicitIncomplete => 2u8.hash(&mut hasher),
             }
             hasher.write_usize(exports.reexports.len());
             for reexport in &exports.reexports {
@@ -7605,22 +7606,32 @@ pub struct NamespaceImportAlias {
     pub provenance: crate::selective_import::ImportProvenance,
 }
 
+impl NamespaceImportAlias {
+    /// Whether `symbol` is the binding this import made, not a later one.
+    fn is_bound_by(&self, symbol: &ScopedSymbol) -> bool {
+        symbol.source_uri == self.provenance.uri
+            && symbol.defined_line == self.provenance.line
+            && symbol.defined_column == self.provenance.column
+    }
+}
+
 /// Drop retained namespace identities whose alias binding was subsequently
 /// shadowed, removed, or replaced by an attached member with the same local name.
 ///
 /// `namespace_import_aliases` is auxiliary qualified-member state; `symbols` is
 /// authoritative for ordinary R source-order semantics. Filtering at the final
 /// projection chokepoint keeps recursive and streaming resolution aligned across
-/// every kind of later binding (`Def`, `source()`, `data()`, tar batches, and
-/// `rm()`) without duplicating invalidation logic in each event arm.
+/// every kind of later binding (`Def`, `data()`, tar batches, and `rm()`)
+/// without duplicating invalidation logic in each event arm. Ordinary `source()`
+/// is not covered: it keeps the first symbol for a name, so an alias outlives a
+/// sourced file that rebinds it. A caller that must not mistake one for the
+/// other has to look at the sourced files itself.
 fn retain_current_namespace_import_aliases(scope: &mut ScopeAtPosition) {
     let symbols = &scope.symbols;
     scope.namespace_import_aliases.retain(|name, alias| {
-        symbols.get(name).is_some_and(|symbol| {
-            symbol.source_uri == alias.provenance.uri
-                && symbol.defined_line == alias.provenance.line
-                && symbol.defined_column == alias.provenance.column
-        })
+        symbols
+            .get(name)
+            .is_some_and(|symbol| alias.is_bound_by(symbol))
     });
 }
 
@@ -13385,6 +13396,22 @@ where
     /// frame wins, then global frame, then prefix.
     pub fn symbol_for(&mut self, name: &str) -> Option<ScopedSymbol> {
         self.symbol_with_layer(name).map(|(symbol, _)| symbol)
+    }
+
+    /// The module import that `name` refers to at the cursor, if any. Building
+    /// a [`Self::snapshot`] to read one name from
+    /// [`ScopeAtPosition::namespace_import_aliases`] would copy the whole scope.
+    /// The two differ after a global `rm()` of a name that a function then
+    /// imports: this lookup finds the import, as R does.
+    pub(crate) fn namespace_import_alias(&mut self, name: &str) -> Option<&NamespaceImportAlias> {
+        let symbol = self.symbol_for(name)?;
+        self.function_stack
+            .iter()
+            .rev()
+            .map(|(_, frame)| frame)
+            .chain(std::iter::once(self.choose_global_frame()))
+            .find_map(|frame| frame.namespace_import_aliases.get(name))
+            .filter(|alias| alias.is_bound_by(&symbol))
     }
 
     /// [`Self::symbol_for`], with the layer that bound the name.
@@ -42785,7 +42812,13 @@ mod package_contribution_tests {
         )
         .expect("selective-import stream");
         stream.advance_to(line, column);
-        (recursive, stream.snapshot())
+        let streamed = stream.snapshot();
+        assert_eq!(
+            stream.namespace_import_alias("ns"),
+            streamed.namespace_import_aliases.get("ns"),
+            "{code}"
+        );
+        (recursive, streamed)
     }
 
     #[test]
