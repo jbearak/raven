@@ -296,6 +296,10 @@ fn a_missing_module_is_not_reported_where_box_looks_elsewhere() {
         ("box::set_script_path(NULL)\n", true),
         // Only the function itself looks elsewhere.
         ("f <- function(x) box::set_script_path(x)\n", true),
+        (
+            "box::set_script_path('lib/x.R')\nbox::set_script_path(NULL)\n",
+            true,
+        ),
     ] {
         let code = format!("{before}box::use(./absent)\nabsent$go()\n");
         let output = check_files(&[("main.R", &code)]);
@@ -308,7 +312,14 @@ fn a_missing_module_is_not_reported_where_box_looks_elsewhere() {
     }
 
     for silent in [
-        "f <- function(x) {\n  box::set_script_path(x)\n  box::use(./absent)\n}\n".to_string(),
+        // The reset runs when the function ends.
+        "f <- function(x) {
+  box::set_script_path(x)
+  on.exit(box::set_script_path(NULL))
+  box::use(./absent)
+}
+"
+        .to_string(),
         // The function may run after the call below it.
         format!("f <- function() box::use(./absent)\n{changed}"),
     ] {
@@ -329,6 +340,45 @@ fn a_missing_module_is_not_reported_where_box_looks_elsewhere() {
 
     let output = check_files(&[("main.R", &format!("box::use(./absent)\n{changed}"))]);
     assert!(output.contains("box-module-not-found"), "{output}");
+}
+
+#[test]
+fn an_imported_function_keeps_its_own_argument_rules() {
+    // stats has a filter() too, which reads its arguments as ordinary values.
+    let output = check_files(&[
+        (
+            "main.R",
+            "box::use(dplyr[filter, keep = filter], stats[quantile])
+d <- data.frame(year = 1)
+filter(d, year > 2)
+d |> keep(is.na(year))
+wrap <- function(d, ...) filter(d, ...)
+wrap(d, year > 2)
+filter(missing_data, year > 2)
+quantile(missing_values)
+",
+        ),
+        (
+            "all.R",
+            "box::use(dplyr[...])\nd <- data.frame(year = 1)\nfilter(d, year > 2)\n",
+        ),
+        (
+            "from.R",
+            "import::from(dplyr, filter)\nd <- data.frame(year = 1)\nfilter(d, year > 2)\n",
+        ),
+        (
+            "local.R",
+            "box::use(stats[filter])\nfilter(missing_series, 1)\n",
+        ),
+    ]);
+    for expected in [
+        "local.R:2:8 warning: missing_series",
+        "main.R:7:8 warning: missing_data",
+        "main.R:8:10 warning: missing_values",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert_eq!(output.matches("undefined-variable").count(), 3, "{output}");
 }
 
 #[test]

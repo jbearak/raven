@@ -9448,13 +9448,13 @@ fn collect_box_import_diagnostics_from_snapshot(
             .then_some(snapshot.package_library.as_ref()),
     );
     let resolver = crate::box_use::resolve::ImportResolver::new(&env);
-    let script_path_changes = std::cell::LazyCell::new(|| {
+    let script_path_calls = std::cell::LazyCell::new(|| {
         let path = uri.to_file_path().ok();
         let root = snapshot.workspace_folders.first();
         let root = root.and_then(|root| root.to_file_path().ok());
         let path = path.as_deref().zip(root.as_deref());
         let path = path.and_then(|(path, root)| path.strip_prefix(root).ok());
-        crate::box_use::detect::script_path_changes(tree, &snapshot.text, path)
+        crate::box_use::detect::script_path_calls(tree, &snapshot.text, path)
     });
 
     for import in &snapshot.directive_meta.box_imports {
@@ -9499,9 +9499,7 @@ fn collect_box_import_diagnostics_from_snapshot(
                 }
                 Some(crate::box_use::LocalModuleResolution::Missing) => {
                     if let Some(severity) = snapshot.cross_file_config.missing_file_severity
-                        && !script_path_changes
-                            .iter()
-                            .any(|change| change.may_affect(import))
+                        && !crate::box_use::detect::may_look_elsewhere(&script_path_calls, import)
                     {
                         diagnostics.push(Diagnostic {
                             range,
@@ -11796,6 +11794,7 @@ fn collect_undefined_variables_from_snapshot(
         &cross_file_nse.funcs,
         &cross_file_nse.deferred_nse,
         &cross_file_nse.deferred_funcs,
+        ImportedCallees::new(&snapshot.directive_meta, uri),
     );
     nse_analysis.uncached_alias_policies = Arc::clone(&snapshot.alias_declarations);
     nse_analysis.infix_sites =
@@ -22572,6 +22571,57 @@ enum CallQualifier<'a> {
     BareInPlayQualified,
 }
 
+/// The functions a file attaches with `box::use(pkg[name])` or
+/// `import::from(pkg, name)`. Read for the whole file, whatever function an
+/// import is in, like the other facts in [`NseAnalysis`].
+#[derive(Default)]
+struct ImportedCallees {
+    /// The package and function behind each attached name, or `None` when it
+    /// comes from another file. R's default packages are left out: their
+    /// functions are what a bare name means anyway.
+    by_name: HashMap<String, Option<(String, String)>>,
+    /// Packages the file attaches every export of (`pkg[...]`).
+    whole_packages: Vec<String>,
+}
+
+impl ImportedCallees {
+    fn new(metadata: &crate::cross_file::CrossFileMetadata, uri: &Url) -> Self {
+        use crate::selective_import::{AttachBinding, ImportSource};
+        let default_packages = crate::r_subprocess::get_fallback_base_packages();
+        let mut imported = Self::default();
+        for import in &metadata.box_imports {
+            for name in import.unresolved_names() {
+                imported.by_name.insert(name, None);
+            }
+        }
+        for request in metadata.selective_import_requests(uri) {
+            let package = match &request.source {
+                ImportSource::Package(package) => Some(package),
+                ImportSource::LocalModule(_) => None,
+            };
+            let is_default = package.is_some_and(|package| default_packages.contains(package));
+            for attach in &request.attach {
+                let (local, function) = match attach {
+                    AttachBinding::Named(name) => (name, name),
+                    AttachBinding::Renamed { local, exported } => (local, exported),
+                    AttachBinding::Wildcard => {
+                        imported.whole_packages.extend(package.cloned());
+                        continue;
+                    }
+                };
+                let local = crate::r_names::canonical_use_name(local).to_string();
+                if is_default && local == *function {
+                    imported.by_name.remove(&local);
+                } else {
+                    let target = package.map(|package| (package.clone(), function.clone()));
+                    imported.by_name.insert(local, target);
+                }
+            }
+        }
+        imported
+    }
+}
+
 /// Pre-computed inputs the undefined-variable collector needs to decide, per
 /// `call` / `subset` / `subset2`, which argument subtrees are NSE and should be
 /// suppressed (issue #398). All AST-derived facts are owned, so this carries no
@@ -22615,6 +22665,9 @@ pub(crate) struct NseAnalysis<'a> {
     /// that it applies only where the binding it was read from is the one
     /// the call runs under.
     local_callee_bindings: HashMap<String, CalleeBindingSite>,
+    /// Names attached by selective imports. They shadow the packages in play and
+    /// base, but not the file's own definitions.
+    imported_callees: ImportedCallees,
     /// Packages detectably in play across the file/workspace: `library()` /
     /// `require()` calls, DESCRIPTION `Imports`, `importFrom`, and test-attached
     /// packages. A loaded package shadows base when classifying a bare callee.
@@ -22833,6 +22886,7 @@ impl<'a> NseAnalysis<'a> {
         foreign_funcs: &[crate::cross_file::types::DeclaredSymbol],
         deferred_foreign_nse_declarations: &[crate::cross_file::types::NseDeclaration],
         deferred_foreign_funcs: &[crate::cross_file::types::DeclaredSymbol],
+        imported_callees: ImportedCallees,
     ) -> Self {
         let mut local_function_defs: HashMap<String, Node> = HashMap::new();
         let mut local_callee_shadows = HashSet::new();
@@ -22944,6 +22998,7 @@ impl<'a> NseAnalysis<'a> {
             local_callee_shadows,
             local_callee_aliases,
             local_callee_bindings,
+            imported_callees,
             in_play_packages,
             policy_packages,
             self_nse_package,
@@ -24345,6 +24400,19 @@ fn table_verb_policy(
     // so the built-in policy tables, keyed on bare names, are reached.
     let name = crate::r_names::canonical_use_name(node_text(func, text));
 
+    // 1.5. A name attached by a selective import is that function, whatever a
+    //      package in play or base calls by the same name.
+    if let Some(target) = analysis.imported_callees.by_name.get(name) {
+        return target
+            .as_ref()
+            .and_then(|(package, function)| package_arg_policy(package, function, analysis));
+    }
+    for package in &analysis.imported_callees.whole_packages {
+        if let Some(policy) = package_arg_policy(package, name, analysis) {
+            return Some(policy);
+        }
+    }
+
     // 2. A loaded/imported package's NSE policy shadows base. Only the
     //    in-play packages that have a policy can contribute one.
     for pkg in &analysis.policy_packages {
@@ -24950,6 +25018,11 @@ fn resolve_call_arg_policy(
         analysis.foreign_directive_nse_policy(name, CallQualifier::BareInPlayQualified, deferred)
     {
         return policy;
+    }
+    // 3.7. An imported function with no known policy is unresolved, even when
+    //      base has a function of the same name.
+    if analysis.imported_callees.by_name.contains_key(name) {
+        return ArgPolicy::WholeCall;
     }
     // 4. Resolvable standard-eval: builtin, base export, or a confirmed in-play
     //    package export -> check arguments.
@@ -26224,6 +26297,7 @@ fn collect_usages_with_context<'a>(
         &[],
         &[],
         &[],
+        ImportedCallees::default(),
     );
     collect_usages_with_analysis(node, text, &analysis, context, used);
 }
@@ -35511,6 +35585,7 @@ mod tests {
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         collect_usages_with_analysis(root, text, &analysis, &UsageContext::default(), used);
     }
@@ -35538,6 +35613,7 @@ mod tests {
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         collect_usages_with_analysis(root, text, &analysis, &UsageContext::default(), used);
     }
@@ -35835,6 +35911,7 @@ mod tests {
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -35885,6 +35962,7 @@ mod tests {
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let collect = || {
             let mut used = Vec::new();
@@ -35954,6 +36032,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                ImportedCallees::default(),
             )
             .policy_packages
         };
@@ -35989,6 +36068,7 @@ mod tests {
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -36030,6 +36110,7 @@ mod tests {
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -36369,6 +36450,7 @@ d[n > 1, older] := 1
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -36495,6 +36577,7 @@ d[n > 1, older] := 1
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         collect_usages_with_analysis(root, text, &analysis, &UsageContext::default(), used);
     }
@@ -36787,6 +36870,7 @@ d[n > 1, older] := 1
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -36907,6 +36991,7 @@ d[n > 1, older] := 1
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -36953,6 +37038,7 @@ d[n > 1, older] := 1
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -37175,6 +37261,7 @@ d[n > 1, older] := 1
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -37233,6 +37320,7 @@ d[n > 1, older] := 1
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -37566,6 +37654,7 @@ d[n > 1, older] := 1
             &[],
             &[],
             &[],
+            ImportedCallees::default(),
         );
         let mut used = Vec::new();
         collect_usages_with_analysis(
@@ -78618,6 +78707,7 @@ my_func <- function(a = default_value) {
             foreign_funcs,
             foreign_nse,
             foreign_funcs,
+            super::ImportedCallees::default(),
         );
         let mut used = Vec::new();
         super::collect_usages_with_analysis(
@@ -78686,6 +78776,7 @@ my_func <- function(a = default_value) {
             &[],
             &deferred,
             &[],
+            super::ImportedCallees::default(),
         );
         let mut used = Vec::new();
         super::collect_usages_with_analysis(
@@ -78833,6 +78924,7 @@ my_func <- function(a = default_value) {
             &[],
             &foreign,
             &[],
+            super::ImportedCallees::default(),
         );
         // Locate the `undefined_b` identifier node.
         fn find_ident<'t>(
@@ -78902,6 +78994,7 @@ my_func <- function(a = default_value) {
             &[],
             &[],
             &[],
+            super::ImportedCallees::default(),
         );
         let usage = find_ident(root, code, "undefined_other").expect("usage node");
         assert!(
@@ -78951,6 +79044,7 @@ my_func <- function(a = default_value) {
             &[],
             &[],
             &[],
+            super::ImportedCallees::default(),
         );
         let usage = find_ident(root, code, "missing_obj").expect("usage node");
         assert!(
