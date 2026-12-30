@@ -226,3 +226,27 @@ fn rhino_qualified_imports_and_reexports_work_from_nested_files() {
     assert!(output.contains("box-module-not-found"), "{output}");
     assert!(output.contains("box-export-not-found"), "{output}");
 }
+
+#[test]
+fn markers_that_may_not_take_effect_leave_the_default_exports_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
+    write(
+        "generics.R",
+        "#' @export\nsetGeneric(\"area\", function(x) standardGeneric(\"area\"))\n",
+    );
+    write(
+        "maybe.R",
+        "box::use(./generics[area])\n.trace <- function() 1\nrun <- function() 2\nif (debug) box::export(.trace, area)\n",
+    );
+    write(
+        "main.R",
+        "box::use(./generics[...], ./maybe[...], m = ./maybe)\narea(1)\nrun()\nm$.trace()\nm$run()\n",
+    );
+
+    let output = run_check(dir.path());
+    assert!(
+        !output.contains("main.R:"),
+        "every name is an export: {output}"
+    );
+}

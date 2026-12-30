@@ -22,8 +22,8 @@
 //! module contains no `box::export()` call. So when any top-level
 //! `box::export()` call is present, the export set is exactly the union of
 //! those calls' names and every `#' @export` tag is ignored (issue #662, draft
-//! problem #3). Only when there is no `box::export()` call at all do `#' @export`
-//! tags define the interface. A call in a block, such as an `if`, may not run:
+//! problem #3). Only when there is no such call do `#' @export` tags define the
+//! interface. A call in a block, such as an `if`, may not run:
 //! it overrides nothing, but no name can then be proved absent.
 //!
 //! If **either** explicit mechanism appears, the export set is authoritative
@@ -69,14 +69,15 @@ pub enum ExportMode {
     /// whose name can't be read, such as `setGeneric("area", ...)`, or a
     /// `box::export()` call or a tag may not take effect.
     ExplicitIncomplete,
-    /// No explicit export marker; the set is every default-visible top-level
-    /// name. Not authoritative for absence (dynamic bindings may be missed).
+    /// No export marker is sure to take effect, so the set is every
+    /// default-visible top-level name, which resolution adds. Not authoritative
+    /// for absence (dynamic bindings may be missed).
     LegacyDefault,
 }
 
 /// Parse a module's *explicit* export set.
 ///
-/// Returns `Some` only when the file uses an explicit export mechanism
+/// Returns `Some` only when the file names an export with an explicit mechanism
 /// (`box::export()` and/or `#' @export`). Returns `None` for a marker-less
 /// file; the marker-less legacy default is derived at resolution time from live
 /// top-level artifacts, not here (see [`super::resolve::resolve_module_export_set`]).
@@ -121,12 +122,12 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
         let Some(tag) = export_tag_above(&lines, start_line) else {
             continue;
         };
-        if tag == ExportTag::TrailingSpace {
+        let plain = tag == ExportTag::Plain;
+        if !plain {
             mode = ExportMode::ExplicitIncomplete;
-        } else {
-            saw_export_tag = true;
         }
         if is_box_use_call(child, content) {
+            saw_export_tag |= plain;
             // Re-export: the local names this import binds. Re-exports are
             // module-level, so function_scoped is false here.
             for imp in parse_use_call_node(child, content, false) {
@@ -142,21 +143,27 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
                 }
             }
         } else if let Some(name) = top_level_defined_name(child, content) {
+            saw_export_tag |= plain;
             members.insert(name);
         } else {
             mode = ExportMode::ExplicitIncomplete;
         }
     }
 
-    if saw_export_tag {
-        Some(BoxExports {
-            members,
-            mode,
-            reexports,
-        })
-    } else {
-        None
+    if !saw_export_tag {
+        // Nothing certain replaces the marker-less rule. Names from markers that
+        // may take effect still add to it, since it leaves out dot names and
+        // imports.
+        if members.is_empty() && reexports.is_empty() {
+            return None;
+        }
+        mode = ExportMode::LegacyDefault;
     }
+    Some(BoxExports {
+        members,
+        mode,
+        reexports,
+    })
 }
 
 /// The `box::export(...)` calls outside function bodies.
@@ -495,8 +502,11 @@ mod tests {
             "if (x) box::export(a)\na <- 1\n",
             "#' @export \na <- 1\nb <- 2\n",
         ] {
-            assert_eq!(explicit(code), None, "{code:?}");
+            let ex = explicit(code).unwrap();
+            assert_eq!(ex.mode, ExportMode::LegacyDefault, "{code:?}");
+            assert!(ex.members.iter().eq(["a"]), "{code:?}");
         }
+        assert_eq!(explicit("#' @export\nsetGeneric(\"area\", g)\n"), None);
         for code in [
             "#' @export\na <- 1\nif (x) box::export(b)\n",
             "#' @export\na <- 1\n#' @export \nb <- 2\n",

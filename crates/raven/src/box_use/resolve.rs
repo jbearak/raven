@@ -472,6 +472,9 @@ fn resolve_module_inner(
     let result = match env.box_exports(uri) {
         Some(box_exports) => {
             let mut set = box_exports.to_export_set();
+            if box_exports.mode == super::ExportMode::LegacyDefault {
+                set.union_with(&env.legacy_exports(uri));
+            }
             for reexport in &box_exports.reexports {
                 let contribution = resolve_reexport_source(reexport, env, visited, depth + 1);
                 set.union_with(&contribution);
