@@ -11794,7 +11794,7 @@ fn collect_undefined_variables_from_snapshot(
         &cross_file_nse.funcs,
         &cross_file_nse.deferred_nse,
         &cross_file_nse.deferred_funcs,
-        ImportedCallees::new(&snapshot.directive_meta, uri, node, text),
+        ImportedCallees::new(snapshot, uri, node, text),
     );
     nse_analysis.uncached_alias_policies = Arc::clone(&snapshot.alias_declarations);
     nse_analysis.infix_sites =
@@ -11883,6 +11883,18 @@ fn collect_undefined_variables_from_snapshot(
         .get(uri)
         .map(|artifacts| function_defs_by_name(artifacts))
         .unwrap_or_default();
+    // Each function that has an import in it, with the names in scope at its end.
+    let mut importing_functions: HashMap<scope::FunctionScopeInterval, Option<_>> = snapshot
+        .artifacts_map
+        .get(uri)
+        .into_iter()
+        .flat_map(|artifacts| &artifacts.timeline)
+        .filter_map(|event| match event {
+            scope::ScopeEvent::SelectiveImport { function_scope, .. } => *function_scope,
+            _ => None,
+        })
+        .map(|function| (function, None))
+        .collect();
 
     let parent_symbol_names: HashSet<String> = {
         let scope_0_0 = full_pass_scope(scopes, (0, 0), || snapshot.get_scope(uri, 0, 0, cancel));
@@ -12232,6 +12244,25 @@ fn collect_undefined_variables_from_snapshot(
                 usage_node.end_position().row,
                 usage_node.end_position().column,
             );
+
+            // A closure can also use what an enclosing function imports after it.
+            if let Some((_, tree)) = &local_opt
+                && !importing_functions.is_empty()
+                && late_binding_scopes(usage, usage_line, usage_col_utf16, tree)
+                    .iter()
+                    .any(|function| {
+                        importing_functions.get_mut(function).is_some_and(|names| {
+                            let (line, column) = (function.end.line, function.end.column);
+                            names
+                                .get_or_insert_with(|| {
+                                    snapshot.get_scope(uri, line, column, cancel).symbols
+                                })
+                                .contains_key(name.as_str())
+                        })
+                    })
+            {
+                continue;
+            }
 
             // If the name is defined later in this same file at top level, point
             // the user at that line — R does not hoist top-level bindings, so the
@@ -12951,6 +12982,29 @@ fn nested_closure_late_binding_resolves(
                 && function_scope_contains(*def_scope, innermost)
         })
     })
+}
+
+/// The function scopes whose later bindings the name `usage` can see: those
+/// around the closure it is in, since R looks the name up when the closure runs.
+/// A default argument is evaluated when its function first uses it, so it can
+/// also see that function's own.
+fn late_binding_scopes(
+    usage: Lineage,
+    line: u32,
+    column: u32,
+    tree: &scope::FunctionScopeTree,
+) -> Vec<scope::FunctionScopeInterval> {
+    let mut active = tree.query_point(scope::Position::new(line, column));
+    let mut functions = active.clone();
+    functions.retain(|scope| !tree.is_immediate(scope));
+    let Some(innermost) = innermost_function_scope(&functions) else {
+        return Vec::new();
+    };
+    let in_default = containing_default_parameter_in(usage).is_some();
+    active.retain(|scope| {
+        function_scope_contains(*scope, innermost) && (in_default || *scope != innermost)
+    });
+    active
 }
 
 fn innermost_function_scope(
@@ -22571,38 +22625,41 @@ enum CallQualifier<'a> {
     BareInPlayQualified,
 }
 
-/// The functions a file attaches with `box::use(pkg[name])` or
-/// `import::from(pkg, name)`.
+/// The functions a file attaches with `box::use(pkg[name])`, `box::use(pkg[...])`
+/// or `import::from(pkg, name)`: one entry per import, in file order.
 #[derive(Default)]
-struct ImportedCallees {
-    /// The function behind each attached name, or `None` when it comes from
-    /// another file.
-    by_name: HashMap<String, Vec<(ImportScope, Option<PackageFunction>)>>,
-    /// Packages the file attaches every export of (`pkg[...]`).
-    whole_packages: Vec<(ImportScope, String)>,
+struct ImportedCallees(Vec<ImportedNames>);
+
+struct ImportedNames {
+    /// The bytes of the function the import is in, or `None` at top level. Like
+    /// the other facts in [`NseAnalysis`], an import counts throughout its scope,
+    /// also above it.
+    scope: Option<std::ops::Range<usize>>,
+    /// The package, or `None` for another file.
+    package: Option<String>,
+    /// Whether R attaches the package by default, so that the base table has its
+    /// functions' argument rules.
+    is_default: bool,
+    /// Each name in the attach list, with the function it stands for.
+    listed: HashMap<String, String>,
+    /// The names `[...]` adds.
+    rest: HashSet<String>,
 }
 
-/// The bytes of the function an import is in, or `None` at top level. Like the
-/// other facts in [`NseAnalysis`], an import counts throughout its scope, also
-/// above it.
-type ImportScope = Option<std::ops::Range<usize>>;
-
-struct PackageFunction {
-    package: String,
-    name: String,
-    /// Whether R attaches the package by default, so that the base table has the
-    /// function's argument rules.
+/// What a bare callee is attached as.
+struct ImportedCallee<'a> {
+    /// The package, or `None` for another file.
+    package: Option<&'a str>,
     is_default: bool,
+    function: &'a str,
+    /// Whether the import names the function, rather than `[...]`.
+    is_listed: bool,
 }
 
 impl ImportedCallees {
-    fn new(
-        metadata: &crate::cross_file::CrossFileMetadata,
-        uri: &Url,
-        root: Node,
-        text: &str,
-    ) -> Self {
+    fn new(snapshot: &DiagnosticsSnapshot, uri: &Url, root: Node, text: &str) -> Self {
         use crate::selective_import::{AttachBinding, ImportSource};
+        let metadata = &snapshot.directive_meta;
         let default_packages = crate::r_subprocess::get_fallback_base_packages();
         let functions = std::cell::LazyCell::new(|| function_ranges(root, text));
         let scope_of = |function_scoped: bool, at: (u32, u32)| {
@@ -22616,61 +22673,77 @@ impl ImportedCallees {
             });
             enclosing.flatten().cloned()
         };
-        let mut imported = Self::default();
+        let mut imports = Vec::new();
         for import in &metadata.box_imports {
-            let scope = scope_of(import.function_scoped, (import.line, import.column));
-            for name in import.unresolved_names() {
-                let same_name = imported.by_name.entry(name).or_default();
-                same_name.push((scope.clone(), None));
+            let names = import.unresolved_names();
+            if !names.is_empty() {
+                let at = (import.line, import.column);
+                imports.push(ImportedNames {
+                    scope: scope_of(import.function_scoped, at),
+                    package: None,
+                    is_default: false,
+                    listed: names.into_iter().map(|name| (name.clone(), name)).collect(),
+                    rest: HashSet::new(),
+                });
             }
         }
         for request in metadata.selective_import_requests(uri) {
             let at = (request.provenance.line, request.provenance.column);
-            let scope = scope_of(request.function_scoped, at);
             let package = match &request.source {
-                ImportSource::Package(package) => Some(package),
+                ImportSource::Package(package) => Some(package.clone()),
                 ImportSource::LocalModule(_) => None,
             };
-            let is_default = package.is_some_and(|package| default_packages.contains(package));
+            let mut listed = HashMap::new();
             for attach in &request.attach {
-                let (local, function) = match attach {
-                    AttachBinding::Named(name) => (name, name),
-                    AttachBinding::Renamed { local, exported } => (local, exported),
-                    AttachBinding::Wildcard => {
-                        let whole = package.map(|package| (scope.clone(), package.clone()));
-                        imported.whole_packages.extend(whole);
-                        continue;
-                    }
-                };
-                let local = crate::r_names::canonical_use_name(local).to_string();
-                let target = package.map(|package| PackageFunction {
-                    package: package.clone(),
-                    name: function.clone(),
-                    is_default,
-                });
-                let same_name = imported.by_name.entry(local).or_default();
-                same_name.push((scope.clone(), target));
+                if let (Some(local), Some(function)) = (attach.local_name(), attach.exported_name())
+                {
+                    let local = crate::r_names::canonical_use_name(local).to_string();
+                    listed.insert(local, function.to_string());
+                }
             }
+            let mut rest = HashSet::new();
+            if let Some(package) = &package
+                && request.attach.contains(&AttachBinding::Wildcard)
+            {
+                let library = &snapshot.package_library;
+                rest = library.namespace_exports_snapshot_sync(package).members;
+                rest.retain(|name| {
+                    !request.excluded_exports.contains(name)
+                        && !listed.values().any(|function| function == name)
+                });
+            }
+            imports.push(ImportedNames {
+                scope: scope_of(request.function_scoped, at),
+                is_default: package
+                    .as_ref()
+                    .is_some_and(|package| default_packages.contains(package)),
+                package,
+                listed,
+                rest,
+            });
         }
-        imported
+        Self(imports)
     }
 
     /// What `name` is attached as at byte `at`: the innermost import wins, then
     /// the last one.
-    fn get(&self, name: &str, at: usize) -> Option<&Option<PackageFunction>> {
-        let same_name = self.by_name.get(name)?.iter().rev();
-        same_name
-            .filter(|(scope, _)| scope.as_ref().is_none_or(|bytes| bytes.contains(&at)))
-            .min_by_key(|(scope, _)| scope.as_ref().map_or(usize::MAX, |bytes| bytes.len()))
-            .map(|(_, target)| target)
-    }
-
-    /// The packages attached whole at byte `at`.
-    fn whole_packages_at(&self, at: usize) -> impl Iterator<Item = &String> {
-        self.whole_packages
-            .iter()
-            .filter(move |(scope, _)| scope.as_ref().is_none_or(|bytes| bytes.contains(&at)))
-            .map(|(_, package)| package)
+    fn get<'a>(&'a self, name: &'a str, at: usize) -> Option<ImportedCallee<'a>> {
+        let visible = self.0.iter().rev().filter(|import| {
+            let scope = import.scope.as_ref();
+            scope.is_none_or(|bytes| bytes.contains(&at))
+                && (import.listed.contains_key(name) || import.rest.contains(name))
+        });
+        let import = visible.min_by_key(|import| {
+            let scope = import.scope.as_ref();
+            scope.map_or(usize::MAX, |bytes| bytes.len())
+        })?;
+        let listed = import.listed.get(name);
+        Some(ImportedCallee {
+            package: import.package.as_deref(),
+            is_default: import.is_default,
+            function: listed.map_or(name, String::as_str),
+            is_listed: listed.is_some(),
+        })
     }
 }
 
@@ -24478,18 +24551,17 @@ fn table_verb_policy(
     let name = crate::r_names::canonical_use_name(node_text(func, text));
 
     // 1.5. A name attached by a selective import is that function, whatever a
-    //      package in play or base calls by the same name.
-    let at = func.start_byte();
-    if let Some(target) = analysis.imported_callees.get(name, at) {
-        let function = target.as_ref()?;
-        return package_arg_policy(&function.package, &function.name, analysis).or_else(|| {
-            let base = function.is_default.then_some(&function.name)?;
+    //      package in play or base calls by the same name. A function that only
+    //      `[...]` attaches may be another package's, so without rules of its own
+    //      it is looked up as if nothing had attached it.
+    if let Some(import) = analysis.imported_callees.get(name, func.start_byte()) {
+        let package = import.package?;
+        let policy = package_arg_policy(package, import.function, analysis).or_else(|| {
+            let base = import.is_default.then_some(import.function)?;
             crate::nse::base_policy(base)
         });
-    }
-    for package in analysis.imported_callees.whole_packages_at(at) {
-        if let Some(policy) = package_arg_policy(package, name, analysis) {
-            return Some(policy);
+        if policy.is_some() || import.is_listed {
+            return policy;
         }
     }
 
@@ -25101,7 +25173,8 @@ fn resolve_call_arg_policy(
     }
     // 3.7. A function imported from another file is unresolved, even when base
     //      has a function of the same name.
-    if let Some(None) = analysis.imported_callees.get(name, func.start_byte()) {
+    let import = analysis.imported_callees.get(name, func.start_byte());
+    if import.is_some_and(|import| import.package.is_none()) {
         return ArgPolicy::WholeCall;
     }
     // 4. Resolvable standard-eval: builtin, base export, or a confirmed in-play

@@ -874,7 +874,7 @@ mod tests {
             attach: vec![AttachBinding::Wildcard],
             destination: crate::selective_import::ImportDestination::CurrentEnvironment,
             excluded_exports: Default::default(),
-            wildcard_skips_explicit_exports: false,
+            later_exports_overwrite: false,
             function_scoped: false,
             provenance: ImportProvenance {
                 uri: url("file:///importer.r"),
@@ -1034,7 +1034,7 @@ mod tests {
             attach: vec![],
             destination: crate::selective_import::ImportDestination::CurrentEnvironment,
             excluded_exports: Default::default(),
-            wildcard_skips_explicit_exports: false,
+            later_exports_overwrite: false,
             function_scoped: false,
             provenance: ImportProvenance {
                 uri: url("file:///importer.r"),

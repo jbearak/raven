@@ -390,18 +390,50 @@ smooth <- function(x) filter(x, missing_kernel)
             "both.R",
             "box::use(dplyr[..., lag], stats[filter])\nfilter(missing_series, 1)\nlag(missing_lag)\n",
         ),
+        (
+            // `[...]` follows the same order, and leaves out a renamed function.
+            "rest.R",
+            "box::use(stats[filter])
+recent <- function(d) {
+  box::use(dplyr[...])
+  filter(d, year > 2)
+}
+smooth <- function(x) {
+  box::use(dplyr[..., keep = filter])
+  keep(x, year > 2)
+  filter(x, missing_rest)
+}
+",
+        ),
     ]);
     for expected in [
         "inside.R:5:13 warning: missing_weights",
         "outside.R:5:33 warning: missing_kernel",
         "both.R:3:5 warning: missing_lag",
         "both.R:2:8 warning: missing_series",
+        "rest.R:9:13 warning: missing_rest",
         "main.R:7:8 warning: missing_data",
         "main.R:8:10 warning: missing_values",
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
-    assert_eq!(output.matches("undefined-variable").count(), 6, "{output}");
+    assert_eq!(output.matches("undefined-variable").count(), 7, "{output}");
+}
+
+#[test]
+fn a_closure_can_use_what_its_enclosing_function_imports_later() {
+    let output = check_files(&[(
+        "main.R",
+        "f <- function(x, change = str_to_upper, twice = function(y) str_dup(y, 2)) {
+  helper <- function(x) str_to_title(x)
+  too_early <- str_trim(x)
+  box::use(stringr[str_to_upper, str_dup, str_to_title, str_trim])
+  helper(twice(change(too_early)))
+}
+",
+    )]);
+    assert!(output.contains("main.R:3:16 warning: str_trim"), "{output}");
+    assert_eq!(output.matches("undefined-variable").count(), 1, "{output}");
 }
 
 #[test]

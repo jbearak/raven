@@ -289,7 +289,7 @@ impl BoxImport {
             attach,
             destination: ImportDestination::CurrentEnvironment,
             excluded_exports: Default::default(),
-            wildcard_skips_explicit_exports: false,
+            later_exports_overwrite: false,
             function_scoped: self.function_scoped,
             provenance: ImportProvenance {
                 uri: importing_uri.clone(),

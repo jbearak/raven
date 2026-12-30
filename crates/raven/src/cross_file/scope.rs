@@ -42854,15 +42854,19 @@ mod package_contribution_tests {
     #[test]
     fn selective_import_bindings_privacy_and_streaming_parity() {
         let code = "box::use(ns = pkg[a, renamed = b, ...])\nprobe";
-        let exports = crate::selective_import::ExportSet::complete(["a", "b"]);
+        let exports = crate::selective_import::ExportSet::complete(["a", "b", "c"]);
         let (recursive, streamed) = selective_scope_pair(code, 1, u32::MAX, exports);
 
-        for name in ["ns", "a", "b", "renamed"] {
+        for name in ["ns", "a", "c", "renamed"] {
             assert!(
                 recursive.symbols.contains_key(name),
                 "missing binding {name}"
             );
         }
+        assert!(
+            !recursive.symbols.contains_key("b"),
+            "attached as `renamed`"
+        );
         assert_eq!(
             recursive
                 .namespace_import_aliases
@@ -43203,7 +43207,7 @@ mod package_contribution_tests {
             }],
             destination: crate::selective_import::ImportDestination::CurrentEnvironment,
             excluded_exports: Default::default(),
-            wildcard_skips_explicit_exports: false,
+            later_exports_overwrite: false,
             function_scoped: false,
             provenance: crate::selective_import::ImportProvenance {
                 uri: importing_uri.clone(),
