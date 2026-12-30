@@ -724,7 +724,7 @@ fn box_module_code_that_may_see_the_search_path_is_not_reported() {
   agg(x) + spread(x) + centre(x)
 }
 any <- function(x, agg = quantile, other = medain) {
-  box::use(stats[...])
+  if (missing(agg)) box::use(stats[...])
   agg(other(x))
 }
 wrong <- function(x, agg = var) {

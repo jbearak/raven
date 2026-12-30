@@ -1046,9 +1046,9 @@ pub fn is_testthat_or_testit_test(path: &Path, workspace_root: &Path) -> bool {
 }
 
 /// Whether a test runner itself runs `path`, so that the file sees the search
-/// path. Runners read only the files directly in a test directory, and testthat
-/// only those named for a test or a helper. A fixture is a [`RFileKind::Test`]
-/// file too, but it runs only when a test loads it.
+/// path. Runners read only the files directly in a test directory, and most only
+/// those named for a test or a helper. A fixture is a [`RFileKind::Test`] file
+/// too, but it runs only when a test loads it.
 pub(crate) fn is_run_by_test_runner(path: &Path, workspace_root: &Path) -> bool {
     if is_r_source_path(path, workspace_root) != Some(RFileKind::Test) {
         return false;
@@ -1056,13 +1056,23 @@ pub(crate) fn is_run_by_test_runner(path: &Path, workspace_root: &Path) -> bool 
     let directory = path
         .parent()
         .and_then(|parent| parent.strip_prefix(workspace_root).ok());
-    let name = path.file_name().and_then(|name| name.to_str());
-    if directory == Some(Path::new("tests/testthat")) {
-        let runs = ["test", "helper", "setup", "teardown"];
-        return name.is_some_and(|name| runs.iter().any(|prefix| name.starts_with(prefix)));
-    }
-    // `tests`, `tests/testit`, `inst/tinytest` or `inst/unitTests`.
-    directory.is_some_and(|directory| directory.components().count() <= 2)
+    let (Some(directory), Some(name)) =
+        (directory, path.file_name().and_then(|name| name.to_str()))
+    else {
+        return false;
+    };
+    let runs: &[&str] = if directory == Path::new("tests/testthat") {
+        &["test", "helper", "setup", "teardown"]
+    } else if directory == Path::new("tests/testit") {
+        &["test-", "helper"]
+    } else if directory == Path::new("inst/tinytest") {
+        &["test"]
+    } else if directory == Path::new("tests") || directory == Path::new("inst/unitTests") {
+        &[""]
+    } else {
+        &[]
+    };
+    runs.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Returns `true` when `path` is an R file under one of the package's
@@ -1532,6 +1542,31 @@ mod path_tests {
             is_r_source_path(Path::new("/work/pkg/tests/other/foo.R"), root),
             None
         );
+    }
+
+    #[test]
+    fn test_runners_run_tests_and_helpers_but_not_fixtures() {
+        for (path, runs) in [
+            ("tests/testthat/test-a.R", true),
+            ("tests/testthat/helper.R", true),
+            ("tests/testthat/model.R", false),
+            ("tests/testthat/fixtures/test-a.R", false),
+            ("tests/testit/test-a.R", true),
+            ("tests/testit/helpers.R", true),
+            ("tests/testit/model.R", false),
+            ("inst/tinytest/test_a.R", true),
+            ("inst/tinytest/model.R", false),
+            ("inst/unitTests/runit.a.R", true),
+            ("tests/all.R", true),
+            ("R/test-a.R", false),
+        ] {
+            let path = Path::new("/w").join(path);
+            assert_eq!(
+                is_run_by_test_runner(&path, Path::new("/w")),
+                runs,
+                "{path:?}"
+            );
+        }
     }
 
     #[test]
