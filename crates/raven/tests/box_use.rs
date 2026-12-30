@@ -260,19 +260,23 @@ fn a_module_without_markers_exports_imported_modules_but_not_attached_names() {
         ("real.R", "go <- function() 1\n"),
         (
             "mod.R",
-            "box::use(app/dep[far], r = ./real[go])\nown <- function() far() + go()\n",
+            "box::use(app/dep[far], r = ./real[go], gone = ./real)
+own <- function() far() + go()
+work <- function() { far <- far(); far }
+rm(gone)
+",
         ),
         (
             "main.R",
-            "box::use(./mod[...])\nown()\nr$go()\ndep$far()\ngo()\nfar()\n",
+            "box::use(./mod[...])\nown()\nr$go()\ndep$far()\ngo()\nfar()\ngone$go()\n",
         ),
     ]);
     // An attach list binds no namespace, so `dep` isn't there either.
-    for (line, name) in [(4, "dep"), (5, "go"), (6, "far")] {
+    for (line, name) in [(4, "dep"), (5, "go"), (6, "far"), (7, "gone")] {
         let expected = format!("main.R:{line}:1 warning: {name} is not defined");
         assert!(output.contains(&expected), "{output}");
     }
-    assert_eq!(output.matches("undefined-variable").count(), 3, "{output}");
+    assert_eq!(output.matches("undefined-variable").count(), 4, "{output}");
 
     let output = check_files(&[
         ("mod.R", "box::use(app/dep)\n"),
@@ -303,8 +307,24 @@ fn a_missing_module_is_not_reported_where_box_looks_elsewhere() {
         assert!(!output.contains("undefined-variable"), "{before}: {output}");
     }
 
-    let inside = "f <- function(x) {\n  box::set_script_path(x)\n  box::use(./absent)\n}\n";
-    let output = check_files(&[("main.R", inside)]);
+    for silent in [
+        "f <- function(x) {\n  box::set_script_path(x)\n  box::use(./absent)\n}\n".to_string(),
+        // The function may run after the call below it.
+        format!("f <- function() box::use(./absent)\n{changed}"),
+    ] {
+        let output = check_files(&[("main.R", &silent)]);
+        assert!(output.contains("0 issues"), "{output}");
+    }
+
+    // From the workspace root, "main.R" is another file than this one.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("tests")).unwrap();
+    std::fs::write(
+        dir.path().join("tests/main.R"),
+        "box::set_script_path('main.R')\nbox::use(./absent)\n",
+    )
+    .unwrap();
+    let output = run_check(dir.path());
     assert!(output.contains("0 issues"), "{output}");
 
     let output = check_files(&[("main.R", &format!("box::use(./absent)\n{changed}"))]);

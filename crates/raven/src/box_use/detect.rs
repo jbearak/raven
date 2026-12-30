@@ -100,17 +100,19 @@ pub(crate) struct ScriptPathChange {
 }
 
 impl ScriptPathChange {
-    /// Whether the call may have run before an import at `import`: it comes first
-    /// and, inside a function, the import is in the same function.
-    pub(crate) fn may_affect(&self, import: (u32, u32)) -> bool {
-        self.at < import
-            && self
-                .function
-                .is_none_or(|(start, end)| start <= import && import < end)
+    /// Whether the call may have run before `import`. A call in a function affects
+    /// imports after it in that function. A top-level call affects imports after
+    /// it, and those in functions above it, which may run later.
+    pub(crate) fn may_affect(&self, import: &BoxImport) -> bool {
+        let at = (import.line, import.column);
+        match self.function {
+            Some((start, end)) => self.at < at && start <= at && at < end,
+            None => self.at < at || import.function_scoped,
+        }
     }
 }
 
-/// Every [`ScriptPathChange`] in the file at `path`.
+/// Every [`ScriptPathChange`] in the file at `path`, relative to the workspace.
 pub(crate) fn script_path_changes(
     tree: &Tree,
     content: &str,
@@ -148,7 +150,8 @@ pub(crate) fn script_path_changes(
 /// Whether a `box::set_script_path()` call may name another file than `path`.
 ///
 /// Without an argument, or with `NULL`, box goes back to the running file. A
-/// string such as `"_targets.R"` in `_targets.R` names that file too.
+/// string names that file when it is the file's path from the workspace root, as
+/// `"_targets.R"` is in `_targets.R`. From another directory it wouldn't be.
 fn names_another_file(call: Node, content: &str, path: Option<&std::path::Path>) -> bool {
     let Some(arguments) = call.child_by_field_name("arguments") else {
         return false;
@@ -163,7 +166,7 @@ fn names_another_file(call: Node, content: &str, path: Option<&std::path::Path>)
         Some(("string", text)) => {
             let name = strip_delims(text);
             let name = name.strip_prefix("./").unwrap_or(name);
-            path.is_none_or(|path| !path.ends_with(name))
+            path != Some(std::path::Path::new(name))
         }
         Some(_) => true,
     }

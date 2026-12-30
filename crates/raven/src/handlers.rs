@@ -9450,7 +9450,11 @@ fn collect_box_import_diagnostics_from_snapshot(
     let resolver = crate::box_use::resolve::ImportResolver::new(&env);
     let script_path_changes = std::cell::LazyCell::new(|| {
         let path = uri.to_file_path().ok();
-        crate::box_use::detect::script_path_changes(tree, &snapshot.text, path.as_deref())
+        let root = snapshot.workspace_folders.first();
+        let root = root.and_then(|root| root.to_file_path().ok());
+        let path = path.as_deref().zip(root.as_deref());
+        let path = path.and_then(|(path, root)| path.strip_prefix(root).ok());
+        crate::box_use::detect::script_path_changes(tree, &snapshot.text, path)
     });
 
     for import in &snapshot.directive_meta.box_imports {
@@ -9497,7 +9501,7 @@ fn collect_box_import_diagnostics_from_snapshot(
                     if let Some(severity) = snapshot.cross_file_config.missing_file_severity
                         && !script_path_changes
                             .iter()
-                            .any(|change| change.may_affect((import.line, import.column)))
+                            .any(|change| change.may_affect(import))
                     {
                         diagnostics.push(Diagnostic {
                             range,

@@ -38,7 +38,7 @@
 //! in each [`BoxImport`]; package re-exports go through `package_exports`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use tower_lsp::lsp_types::Url;
@@ -294,32 +294,66 @@ impl ModuleExportEnv for ArtifactModuleExportEnv<'_> {
     }
 
     fn legacy_exports(&self, uri: &Url) -> ExportSet {
-        let Some(interface) = self.top_level_interface(uri) else {
+        use crate::cross_file::scope::ScopeEvent;
+        let Some(artifacts) = (self.get_artifacts)(uri) else {
             return ExportSet::unresolved();
         };
-        // box exports the modules and packages that the module imports under a
-        // name, but not the names it attaches. Those of an import Raven can't
-        // find are definitions in the interface, at the position of the import.
+        // An import Raven can't find defines its names at the import's position.
         let metadata = (self.get_metadata)(uri);
-        let imports: Vec<_> = metadata
+        let unresolved: HashMap<(u32, u32), Option<String>> = metadata
             .iter()
             .flat_map(|metadata| &metadata.box_imports)
-            .filter(|import| !import.function_scoped)
-            .collect();
-        let unresolved: HashSet<(u32, u32)> = imports
-            .iter()
             .filter(|import| import.resolved_source().is_none())
-            .map(|import| (import.line, import.column))
+            .map(|import| ((import.line, import.column), import.effective_alias()))
             .collect();
-        let members = interface
-            .iter()
-            .filter(|(_, symbol)| {
-                !unresolved.contains(&(symbol.defined_line, symbol.defined_column))
-            })
-            .map(|(name, _)| name.to_string())
-            .chain(imports.iter().filter_map(|import| import.effective_alias()))
-            .filter(|name| !name.starts_with('.'))
-            .collect();
+        // box exports every name that is still defined at the end of the file,
+        // including the modules and packages imported under a name. It keeps the
+        // names in attach lists out of the module's own environment.
+        let mut members = BTreeSet::new();
+        for event in &artifacts.timeline {
+            match event {
+                ScopeEvent::Def {
+                    line,
+                    column,
+                    symbol,
+                    function_scope: None,
+                    ..
+                } => {
+                    let name = symbol.name.as_ref();
+                    let is_attached = unresolved
+                        .get(&(*line, *column))
+                        .is_some_and(|alias| alias.as_deref() != Some(name));
+                    if !is_attached {
+                        members.insert(name.to_string());
+                    }
+                }
+                ScopeEvent::Declaration {
+                    symbol,
+                    function_scope: None,
+                    ..
+                } => {
+                    members.insert(symbol.name.to_string());
+                }
+                ScopeEvent::SelectiveImport {
+                    request,
+                    function_scope: None,
+                    ..
+                } => {
+                    members.extend(request.namespace.iter().map(|bound| bound.alias.clone()));
+                }
+                ScopeEvent::Removal {
+                    symbols,
+                    function_scope: None,
+                    ..
+                } => {
+                    for name in symbols {
+                        members.remove(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        members.retain(|name| !name.starts_with('.'));
         ExportSet {
             members,
             completeness: crate::selective_import::ExportCompleteness::Partial,
