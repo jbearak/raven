@@ -46,6 +46,9 @@ Raven understands the statically analyzable subset of [box](https://klmr.me/box/
 
 - **Only literal `box::use()` calls.** Raven recognizes `box::use(...)` and `box:::use(...)` written out in the code, but not `do.call(box::use, ...)`, an alias for `box::use`, or arguments built at runtime.
 - **Only direct `$` lookups.** Raven checks `module$name` while `module` refers to a box import. It skips `[[` and `@` and checks only the first member in `module$inner$name`.
+- **Conditional imports count only inside their branch.** After `if (fast) box::use(io = ./a) else box::use(io = ./b)`, Raven can't tell which module `io` is, so it doesn't check `io$name` below. It does check uses inside the same branch.
+- **Data columns can share a module's name.** In `with(df, births$n)`, Raven reads `births` as the module even if `df` has a column called `births`.
+- **Some exports have no readable name.** When `#' @export` marks a call such as `setGeneric("area", ...)`, Raven treats the module's export list as incomplete and doesn't report missing names.
 - **Module search paths must be static.** Raven reads the nearest `rhino.yml`, the project's `box.searchPaths`, `R_BOX_PATH` at startup, and simple top-level assignments in the project `.Rprofile`. It ignores dynamic or conditional values, startup helpers, your home `.Rprofile`, `.Renviron`, and changes made while R runs. See [box and import modules](modules.md).
 - **Relative module paths work differently from `source()`.** They resolve from the importing file's own directory, are case-sensitive, and ignore `# raven: cd`, the testthat working directory, and the workspace-root fallback.
 

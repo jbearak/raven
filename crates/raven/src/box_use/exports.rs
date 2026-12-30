@@ -62,6 +62,10 @@ pub enum ExportMode {
     /// At least one `box::export()` call or `#' @export` tag was present; the
     /// set is authoritative (absence may be diagnosed).
     Explicit,
+    /// A `#' @export` tag marks an expression whose name can't be read, such as
+    /// `setGeneric("area", ...)`. Untagged names stay private, but the set is
+    /// not authoritative for absence.
+    ExplicitIncomplete,
     /// No explicit export marker; the set is every default-visible top-level
     /// name. Not authoritative for absence (dynamic bindings may be missed).
     LegacyDefault,
@@ -106,12 +110,12 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
     let mut members: BTreeSet<String> = BTreeSet::new();
     let mut reexports: Vec<BoxImport> = Vec::new();
     let mut saw_export_tag = false;
+    let mut mode = ExportMode::Explicit;
     for child in root.children(&mut root.walk()) {
-        // Only a `box::use()` call or an assignment can be exported. Skip
-        // everything else (comments above all) before scanning upward for a
-        // tag: each scan crosses every comment line above, so scanning from
-        // each of N consecutive comments was quadratic.
-        if !matches!(child.kind(), "call" | "binary_operator") {
+        // Skip comments before scanning upward for a tag: each scan crosses
+        // every comment line above, so scanning from each of N consecutive
+        // comments was quadratic.
+        if child.kind() == "comment" {
             continue;
         }
         let start_line = child.start_position().row;
@@ -137,13 +141,16 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
         } else if let Some(name) = top_level_defined_name(child, content) {
             saw_export_tag = true;
             members.insert(name);
+        } else {
+            saw_export_tag = true;
+            mode = ExportMode::ExplicitIncomplete;
         }
     }
 
     if saw_export_tag {
         Some(BoxExports {
             members,
-            mode: ExportMode::Explicit,
+            mode,
             reexports,
         })
     } else {
@@ -437,5 +444,14 @@ mod tests {
         let code = "#' @export\n\n# explanatory comment\n\nfoo <- 1\n";
         let ex = explicit(code).expect("blank/comment-only lines stay in the export region");
         assert_eq!(ex.members, ["foo"].into_iter().map(String::from).collect());
+    }
+
+    #[test]
+    fn a_tagged_expression_without_a_readable_name_makes_the_set_incomplete() {
+        let code = "#' @export\nf <- 1\n#' @export\nsetGeneric(\"area\", g)\nprivate <- 2\n";
+        let ex = explicit(code).unwrap();
+        assert_eq!(ex.mode, ExportMode::ExplicitIncomplete);
+        assert!(ex.members.iter().eq(["f"]));
+        assert_eq!(ex.to_export_set().membership("area"), None);
     }
 }

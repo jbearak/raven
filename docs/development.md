@@ -855,7 +855,9 @@ visible symbol so shadowing and removal cannot leave stale member resolution.
 The box diagnostics pass reuses the attach-list resolver's export sets to
 screen direct `alias$member` accesses. For each possible miss, it checks
 `namespace_import_aliases` at the use and requires `membership` to return
-`Some(false)`. This includes private dot names in marker-less modules.
+`Some(false)`. This includes private dot names in marker-less modules. An
+import inside an `if`, loop, or `switch()` branch counts only for uses in that
+branch, and a name that an enclosing function also assigns is never checked.
 Deferred or truncated scope suppresses these findings and their unused
 suppression hints. Attach-list findings share the code but need no scope.
 

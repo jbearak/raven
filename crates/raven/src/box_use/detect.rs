@@ -306,6 +306,40 @@ pub(crate) fn module_spec_range(tree: &Tree, content: &str, import: &BoxImport) 
     ))
 }
 
+/// The byte range of the innermost `if` or loop branch, or `switch()` argument,
+/// that contains `import`. Outside that range the import may not have run.
+/// `None` when nothing in the enclosing function makes the import conditional.
+pub(crate) fn conditional_branch(
+    tree: &Tree,
+    content: &str,
+    import: &BoxImport,
+) -> Option<std::ops::Range<usize>> {
+    let point = crate::handlers::lsp_position_to_ts_point(
+        content,
+        Position::new(import.line, import.column),
+    );
+    let node = tree.root_node().descendant_for_point_range(point, point)?;
+    let (mut child, mut grandchild) = (node, node);
+    for parent in crate::parser_pool::ancestors(node) {
+        match parent.kind() {
+            "function_definition" => return None,
+            "if_statement" | "for_statement" | "while_statement" => {
+                return Some(child.byte_range());
+            }
+            "call"
+                if parent
+                    .child_by_field_name("function")
+                    .is_some_and(|callee| &content[callee.byte_range()] == "switch") =>
+            {
+                return Some(grandchild.byte_range());
+            }
+            _ => {}
+        }
+        (grandchild, child) = (child, parent);
+    }
+    None
+}
+
 fn module_byte_span(raw: &str) -> Option<(usize, usize)> {
     let leading = raw.len().saturating_sub(raw.trim_start().len());
     let trimmed = raw.trim();

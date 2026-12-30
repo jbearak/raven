@@ -7409,6 +7409,7 @@ fn compute_interface_hash(
             match exports.mode {
                 crate::box_use::ExportMode::Explicit => 0u8.hash(&mut hasher),
                 crate::box_use::ExportMode::LegacyDefault => 1u8.hash(&mut hasher),
+                crate::box_use::ExportMode::ExplicitIncomplete => 2u8.hash(&mut hasher),
             }
             hasher.write_usize(exports.reexports.len());
             for reexport in &exports.reexports {
@@ -7614,6 +7615,22 @@ impl NamespaceImportAlias {
     }
 }
 
+/// The module or package that `symbol` names, when a `box::use()` bound it.
+fn box_namespace_source(
+    name: &str,
+    symbol: &ScopedSymbol,
+    get_metadata: &impl Fn(&Url) -> Option<Arc<super::types::CrossFileMetadata>>,
+) -> Option<ImportSource> {
+    get_metadata(&symbol.source_uri)?
+        .box_imports
+        .iter()
+        .find(|import| {
+            (import.line, import.column) == (symbol.defined_line, symbol.defined_column)
+                && import.effective_alias().as_deref() == Some(name)
+        })?
+        .resolved_source()
+}
+
 /// Drop retained namespace identities whose alias binding was subsequently
 /// shadowed, removed, or replaced by an attached member with the same local name.
 ///
@@ -7623,7 +7640,8 @@ impl NamespaceImportAlias {
 /// every kind of later binding (`Def`, `data()`, tar batches, and `rm()`)
 /// without duplicating invalidation logic in each event arm. Ordinary `source()`
 /// is the exception: it keeps the first symbol for a name, so its two merge
-/// sites drop the alias themselves.
+/// sites drop the alias themselves, unless the sourced file imported the same
+/// module under that name.
 fn retain_current_namespace_import_aliases(scope: &mut ScopeAtPosition) {
     let symbols = &scope.symbols;
     scope.namespace_import_aliases.retain(|name, alias| {
@@ -11219,7 +11237,16 @@ where
                             }
                             // Ordinary sources keep the first symbol, which may
                             // be a module alias that R has now rebound.
-                            scope.namespace_import_aliases.remove(&name);
+                            if scope
+                                .namespace_import_aliases
+                                .get(&name)
+                                .is_some_and(|alias| {
+                                    box_namespace_source(&name, &symbol, get_metadata).as_ref()
+                                        != Some(&alias.source)
+                                })
+                            {
+                                scope.namespace_import_aliases.remove(&name);
+                            }
                             // This name is genuinely produced by executing this
                             // file's forward source() (it passed the child leak
                             // filter). Record it BEFORE the identical-binding
@@ -11670,6 +11697,9 @@ struct ScopeFrame {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChildSourceContribution {
     pub symbols: HashMap<Arc<str>, ScopedSymbol>,
+    /// The module behind each contributed name that both files import with
+    /// `box::use()`.
+    box_namespaces: HashMap<Arc<str>, ImportSource>,
     named_search_path: NamedSearchPath,
     pub removed_names: HashSet<Arc<str>>,
     pub packages: HashSet<String>,
@@ -11726,7 +11756,13 @@ fn merge_source_into_frame(frame: &mut ScopeFrame, contribution: &ChildSourceCon
     for (name, symbol) in &contribution.symbols {
         frame.removed_names.remove(name);
         // The kept symbol may be a module alias, which R has now rebound.
-        frame.namespace_import_aliases.remove(name);
+        if frame
+            .namespace_import_aliases
+            .get(name)
+            .is_some_and(|alias| contribution.box_namespaces.get(name) != Some(&alias.source))
+        {
+            frame.namespace_import_aliases.remove(name);
+        }
         frame
             .symbols
             .entry(name.clone())
@@ -13401,8 +13437,9 @@ where
         self.symbol_with_layer(name).map(|(symbol, _)| symbol)
     }
 
-    /// The entry [`Self::snapshot`] keeps for `name` in
-    /// [`ScopeAtPosition::namespace_import_aliases`], without copying the scope.
+    /// The module import that `name` refers to at the cursor, if any: the
+    /// single-name form of [`ScopeAtPosition::namespace_import_aliases`].
+    /// Building a [`Self::snapshot`] for one name would copy the whole scope.
     pub(crate) fn namespace_import_alias(&mut self, name: &str) -> Option<&NamespaceImportAlias> {
         let symbol = self.symbol_for(name)?;
         self.function_stack
@@ -14284,6 +14321,16 @@ where
                     continue;
                 }
                 contrib.symbols.entry(name).or_insert(symbol);
+            }
+            if let Some(metadata) = (self.get_metadata)(self.queried_uri) {
+                for import in &metadata.box_imports {
+                    if let Some(alias) = import.effective_alias()
+                        && let Some((name, symbol)) = contrib.symbols.get_key_value(alias.as_str())
+                        && let Some(source) = box_namespace_source(name, symbol, self.get_metadata)
+                    {
+                        contrib.box_namespaces.insert(name.clone(), source);
+                    }
+                }
             }
         }
         contrib.chain.extend(child_scope.chain);
@@ -43253,7 +43300,8 @@ mod package_contribution_tests {
             );
         }
 
-        // `source()` rebinds the alias too, but only a name the file defines.
+        // `source()` rebinds the alias too, unless the file doesn't define the
+        // name or imports the same module under it.
         for (code, child, kept) in [
             (
                 "box::use(ns = pkg)\nsource('child.R')\nns",
@@ -43262,6 +43310,16 @@ mod package_contribution_tests {
             ),
             ("box::use(ns = pkg)\nsource('child.R')\nns", "x <- 1", true),
             ("source('child.R')\nbox::use(ns = pkg)\nns", "ns <- 1", true),
+            (
+                "box::use(ns = pkg)\nsource('child.R')\nns",
+                "box::use(ns = pkg)",
+                true,
+            ),
+            (
+                "box::use(ns = pkg)\nsource('child.R')\nns",
+                "box::use(ns = other)",
+                false,
+            ),
         ] {
             let (recursive, streamed) =
                 selective_scope_pair_with_child(code, child, 2, u32::MAX, exports.clone());
