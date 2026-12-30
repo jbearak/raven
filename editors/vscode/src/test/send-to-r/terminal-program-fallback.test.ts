@@ -96,14 +96,14 @@ suite('rTerminal.program shell-validated fallback', () => {
     test('shell finds program: returns it, persists, never re-validates', async () => {
         await vscode.workspace
             .getConfiguration('raven.rTerminal')
-            .update('program', 'radian', vscode.ConfigurationTarget.Global);
+            .update('program', 'arf', vscode.ConfigurationTarget.Global);
         _set_validator_for_test(async (name) => {
             validator_calls.push(name);
             return true;
         });
-        assert.strictEqual(await resolve_program(), 'radian');
-        assert.strictEqual(await resolve_program(), 'radian');
-        assert.deepStrictEqual(validator_calls, ['radian'], 'second call hits persisted state');
+        assert.strictEqual(await resolve_program(), 'arf');
+        assert.strictEqual(await resolve_program(), 'arf');
+        assert.deepStrictEqual(validator_calls, ['arf'], 'second call hits persisted state');
         assert.deepStrictEqual(warnings, []);
     });
 

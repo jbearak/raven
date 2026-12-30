@@ -222,7 +222,7 @@ describe('in Restricted Mode', () => {
         const open = await rtm.get_or_create_terminal_for('R');
         fake.module.workspace.isTrusted = false;
         await expect(rtm.get_or_create_terminal_for('R')).rejects.toThrow();
-        await expect(rtm.get_or_create_terminal_for('radian')).rejects.toThrow();
+        await expect(rtm.get_or_create_terminal_for('arf')).rejects.toThrow();
         await expect(rtm.get_or_create_r_terminal()).rejects.toThrow();
         await expect(rtm.get_or_create_raven_console()).rejects.toThrow();
         expect(fake.window.terminals).toEqual([open]);

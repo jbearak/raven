@@ -363,7 +363,7 @@ describe('vscode-R sends never reach Raven\'s terminal', () => {
 describe("raven.rTerminal.program unset: the menu", () => {
     const search = (ms: number) => picker._set_detector_for_test(async () => {
         await settle(ms);
-        return new Map([['radian', '/bin/radian'], ['arf', '/bin/arf']] as const);
+        return new Map([['arf', '/bin/arf']] as const);
     });
     const menu = () => fake.state.quick_picks.at(-1)!;
     const shells = () => fake.window.terminals.map((t) => t.creationOptions.shellPath);
@@ -385,7 +385,7 @@ describe("raven.rTerminal.program unset: the menu", () => {
         await settle(40);
         expect(menu().open).toBe(true);
         expect(menu().busy).toBe(false);
-        expect(menu().labels).toEqual(['arf', 'vscode-R', "Raven's R console", 'R command line', 'radian']);
+        expect(menu().labels).toEqual(['arf', 'vscode-R', "Raven's R console", 'R command line']);
         menu().press_enter();
         expect(await sending).toBe(true);
         expect(shells()).toEqual(['/bin/arf']);
@@ -429,7 +429,7 @@ describe("raven.rTerminal.program unset: the menu", () => {
         const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
         const opening = Promise.resolve(fake.state.profile_providers.get('raven.rTerminal')!.provideTerminalProfile(token));
         await settle(20);
-        expect(menu().labels).toEqual(['arf', "Raven's R console", 'R command line', 'radian']);
+        expect(menu().labels).toEqual(['arf', "Raven's R console", 'R command line']);
         menu().press_enter();
         expect((await opening as { options: { shellPath: string } }).options.shellPath).toBe('/bin/arf');
     });
@@ -447,7 +447,7 @@ describe("raven.rTerminal.program auto: arf, else Raven's console", () => {
     const ARF = '/opt/homebrew/bin/arf';
     let searches = 0;
 
-    function install(...programs: ('arf' | 'radian')[]): void {
+    function install(...programs: 'arf'[]): void {
         searches = 0;
         picker._set_detector_for_test(async () => {
             searches += 1;
@@ -467,7 +467,7 @@ describe("raven.rTerminal.program auto: arf, else Raven's console", () => {
     const shells = () => fake.window.terminals.map((t) => t.creationOptions.shellPath);
 
     test('arf installed: sends open it by its full path and reuse it', async () => {
-        install('radian', 'arf');
+        install('arf');
         await Promise.all([send.send_to_r_console('a <- 1'), send.send_to_r_console('b <- 2')]);
         expect(shells()).toEqual([ARF]);
         expect(fake.window.terminals[0].name).toBe('R (arf)');
@@ -478,7 +478,7 @@ describe("raven.rTerminal.program auto: arf, else Raven's console", () => {
 
     test("arf missing: Raven's console, without a prompt, even next to vscode-R", async () => {
         fake.state.extensions.set('REditorSupport.r', {});
-        install('radian');
+        install();
         await send.send_to_r_console('a <- 1');
         expect(shells()).toEqual([BUNDLED]);
         expect(fake.window.terminals[0].name).toBe('R (Raven)');
@@ -736,19 +736,20 @@ describe('a terminal profile for each console, and sends that follow the open on
     });
 
     test("a console that isn't installed says so and opens nothing", async () => {
+        picker._set_detector_for_test(async () => new Map());
         // VS Code shows the error, so Raven shows none of its own.
-        await expect(profile_of('radian')).rejects.toThrow("radian wasn't found on your shell's PATH");
+        await expect(profile_of('arf')).rejects.toThrow("arf wasn't found on your shell's PATH");
         expect(fake.errors).toEqual([]);
         expect(names()).toEqual([]);
     });
 
-    test('a console installed since the search opens, and the search keeps what it had found', async () => {
-        let found = new Map<'arf' | 'radian', string>([['arf', '/bin/arf']]);
+    test('a console installed since the search opens', async () => {
+        let found = new Map<'arf', string>();
         picker._set_detector_for_test(async () => found);
         await picker.detect_consoles();
-        found = new Map([['radian', '/bin/radian']]);
-        expect((await open_profile('radian')).creationOptions.shellPath).toBe('/bin/radian');
-        expect([...(await picker.detect_consoles()).keys()]).toEqual(['arf', 'radian']);
+        found = new Map([['arf', '/bin/arf']]);
+        expect((await open_profile('arf')).creationOptions.shellPath).toBe('/bin/arf');
+        expect([...(await picker.detect_consoles()).keys()]).toEqual(['arf']);
     });
 });
 
@@ -760,7 +761,7 @@ describe("Switch to Raven's console after a missing program", () => {
 
     test('a workspace setting: one prompt, one terminal, user setting untouched', async () => {
         fake.set_setting('raven.rTerminal.program', 'global', 'R');
-        fake.set_setting('raven.rTerminal.program', 'workspace', 'radian');
+        fake.set_setting('raven.rTerminal.program', 'workspace', 'arf');
         rtm._set_validator_for_test(async () => false);
         fake.state.answer_warning = (w) => (w.items.includes(SWITCH) ? SWITCH : undefined);
 
@@ -773,7 +774,7 @@ describe("Switch to Raven's console after a missing program", () => {
     });
 
     test('a user setting: saved as raven there, one terminal', async () => {
-        fake.set_setting('raven.rTerminal.program', 'global', 'radian');
+        fake.set_setting('raven.rTerminal.program', 'global', 'arf');
         rtm._set_validator_for_test(async () => false);
         fake.state.answer_warning = (w) => (w.items.includes(SWITCH) ? SWITCH : undefined);
 
@@ -796,7 +797,7 @@ describe("Switch to Raven's console after a missing program", () => {
 
     test('package tasks after switching a user setting reuse one terminal', async () => {
         build.register_build_commands(context as never);
-        fake.set_setting('raven.rTerminal.program', 'global', 'radian');
+        fake.set_setting('raven.rTerminal.program', 'global', 'arf');
         rtm._set_validator_for_test(async () => false);
         fake.state.answer_warning = (w) => (w.items.includes(SWITCH) ? SWITCH : undefined);
 
@@ -807,7 +808,7 @@ describe("Switch to Raven's console after a missing program", () => {
     });
 
     test('package tasks after the switch reuse one terminal', async () => {
-        fake.set_setting('raven.rTerminal.program', 'workspace', 'radian');
+        fake.set_setting('raven.rTerminal.program', 'workspace', 'arf');
         rtm._set_validator_for_test(async () => false);
         fake.state.answer_warning = (w) => (w.items.includes(SWITCH) ? SWITCH : undefined);
 
@@ -912,9 +913,9 @@ describe('package tasks follow a session console choice', () => {
         fake.set_setting('raven.rTerminal.program', 'global', 'raven');
         const a = build.get_or_create_tasks_terminal();
         await settle(20);
-        // radian's PATH check outlasts the first creation.
+        // arf's PATH check outlasts the first creation.
         rtm._set_validator_for_test(async () => { await settle(700); return true; });
-        await fake.module.workspace.getConfiguration('raven').update('rTerminal.program', 'radian', fake.module.ConfigurationTarget.Global);
+        await fake.module.workspace.getConfiguration('raven').update('rTerminal.program', 'arf', fake.module.ConfigurationTarget.Global);
         const b = build.get_or_create_tasks_terminal();
         await a;
         const c = build.get_or_create_tasks_terminal();

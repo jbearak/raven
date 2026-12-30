@@ -9,7 +9,7 @@
  * is arf when it is installed, else Raven's console (see `auto_program_for`).
  */
 
-export type TerminalProgram = 'raven' | 'R' | 'arf' | 'radian';
+export type TerminalProgram = 'raven' | 'R' | 'arf';
 export type ConsoleTarget = TerminalProgram | 'vscode-R';
 export type ProgramSetting = ConsoleTarget | 'auto' | 'ask';
 
@@ -20,11 +20,11 @@ export type ProgramSetting = ConsoleTarget | 'auto' | 'ask';
  * with its own viewers. Raven's console is the fallback that needs no install,
  * and the one the debugger works in.
  */
-export const CONSOLE_ORDER: readonly ConsoleTarget[] = ['arf', 'vscode-R', 'raven', 'R', 'radian'];
+export const CONSOLE_ORDER: readonly ConsoleTarget[] = ['arf', 'vscode-R', 'raven', 'R'];
 
 /** Programs that count as installed only when they are found on PATH. */
-export type DetectableProgram = 'arf' | 'radian';
-export const DETECTABLE_PROGRAMS: readonly DetectableProgram[] = ['arf', 'radian'];
+export type DetectableProgram = 'arf';
+export const DETECTABLE_PROGRAMS: readonly DetectableProgram[] = ['arf'];
 
 /** The detected programs, each with the command that launches it. */
 export type DetectedPrograms = ReadonlyMap<DetectableProgram, string>;
@@ -111,7 +111,6 @@ export function terminal_name_for(program: TerminalProgram): string {
         case 'raven': return 'R (Raven)';
         case 'R': return 'R (plain)';
         case 'arf': return 'R (arf)';
-        case 'radian': return 'R (radian)';
     }
 }
 

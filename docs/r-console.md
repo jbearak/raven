@@ -24,11 +24,10 @@ The first time you send code in a session, Raven asks where to send it. A menu t
 | vscode-R | The vscode-R (REditorSupport) extension is installed. | You already use vscode-R's R terminal, or want its workspace, htmlwidget, and Shiny viewers. Raven sends the code to that terminal. |
 | Raven's R console | Always. | You don't have arf, or you want the [debugger](debugger.md), which works only here. [Raven's console](#ravens-console) comes with the extension and needs only R. |
 | R command line | Always. | You want plain R, as when you type `R` in a shell. |
-| radian | [radian](https://github.com/randy3k/radian) is on your shell's PATH. | You already use radian. |
 
 Then pick **This session** to use that console until you close or reload the window, or **All sessions** to save it in your user settings as `raven.rTerminal.program`. Press Escape at either step to cancel the send. Nothing runs and the cursor stays where it was.
 
-If you don't have arf yet, its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows. Raven looks for arf and radian once per session, when you first need a console and not while the extension loads. After you install one, reload the window or open it from the terminal profile dropdown. On Windows, restart VS Code instead.
+If you don't have arf yet, its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows. Raven looks for arf once per session, when you first need a console and not while the extension loads. After you install it, reload the window or open it from the terminal profile dropdown. On Windows, restart VS Code instead.
 
 Every command that sends code asks this way: Run Line or Selection, the chunk commands, Source File, the [quick inspection commands](#quick-inspection-commands), and the [package commands](r-package-dev.md) that run in your console. The console opens in VS Code's terminal panel when you send code and none is running.
 
@@ -40,9 +39,8 @@ You can also open a console yourself from the terminal panel's profile dropdown:
 | **R (arf)** | arf |
 | **R (Raven)** | [Raven's console](#ravens-console) |
 | **R (plain)** | Plain R, as when you type `R` in a shell |
-| **R (radian)** | radian |
 
-VS Code always lists all of them, so Raven tells you if you open arf or radian without having it. To hide a profile you don't use, set its name to `null` in VS Code's `terminal.integrated.profiles.osx` (or `.linux` or `.windows`) setting, for example `"R (radian)": null`.
+VS Code lists **R (arf)** even if you don't have arf, so Raven tells you when you open it. To hide a profile you don't use, set its name to `null` in VS Code's `terminal.integrated.profiles.osx` (or `.linux` or `.windows`) setting, for example `"R (arf)": null`.
 
 > [!NOTE]
 > In Positron, Raven leaves R sessions to Positron and turns off its R console, its send-code commands, and its plot and data viewers. To use them anyway, set `raven.rConsole.activation` to `"enabled"`. See [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
@@ -72,15 +70,14 @@ To skip the menu, set `raven.rTerminal.program` to the console Raven should open
 | `vscode-R` | vscode-R's R terminal; see [Send to vscode-R](#send-to-vscode-r) |
 | `raven` | [Raven's console](#ravens-console) |
 | `R` | Plain R, as when you type `R` in a shell |
-| `radian` | Python-based R console with syntax highlighting, multiline editing, and mouse support |
 
 Once the debugger has opened Raven's console, your code goes there too, unless you chose vscode-R. To go back to another console, click its terminal.
 
-A choice made for this session wins over the setting, so **Raven: Choose R Console** can switch consoles without changing your settings. arf and radian must be on your PATH. Raven's console needs only R itself.
+A choice made for this session wins over the setting, so **Raven: Choose R Console** can switch consoles without changing your settings. arf must be on your PATH. Raven's console needs only R itself.
 
-If you set `raven.rTerminal.program` to `arf` or `radian`, Raven checks your PATH for it on macOS and Linux until it has found it once, and offers to switch to its own console if it isn't there. The switch lasts for the rest of the session. Raven also saves `raven` in your user settings when the missing console came from there, but never changes a workspace setting.
+If you set `raven.rTerminal.program` to `arf`, Raven checks your PATH for it on macOS and Linux until it has found it once, and offers to switch to its own console if it isn't there. The switch lasts for the rest of the session. Raven also saves `raven` in your user settings when `arf` was set there, but never changes a workspace setting.
 
-The terminals have the same names as their profiles: `R (arf)`, `R (Raven)`, `R (plain)`, and `R (radian)`. The [debugger](debugger.md) always uses Raven's console. It opens one if none is running, and doesn't change your choice.
+The terminals have the same names as their profiles: `R (arf)`, `R (Raven)`, and `R (plain)`. The [debugger](debugger.md) always uses Raven's console. It opens one if none is running, and doesn't change your choice.
 
 ### Send to vscode-R
 
@@ -232,7 +229,7 @@ By default, the cursor moves to the next line after you send a single statement 
 
 ## Send method
 
-This section applies to plain R, arf, and radian, and to the Terminal submenu. Raven's console [receives code directly](#running-code-from-the-editor) instead, and vscode-R uses [its own setting](#send-to-vscode-r).
+This section applies to plain R and arf, and to the Terminal submenu. Raven's console [receives code directly](#running-code-from-the-editor) instead, and vscode-R uses [its own setting](#send-to-vscode-r).
 
 By default (`auto`), Raven pastes short blocks directly and switches to a temporary file once a block has at least `raven.sendToR.autoTempFileThresholdLines` lines, running it with `source()`. The default threshold is 25, so blocks of up to 24 lines are pasted and blocks of 25 or more go through a temp file. Override this with `raven.sendToR.sendMethod`:
 
@@ -252,7 +249,7 @@ The default threshold of 25 lines is arbitrary but reasonable: most blocks below
 | Setting | Default | Effect |
 |---------|---------|--------|
 | `raven.rConsole.activation` | `"auto"` | Whether Raven's R console activates; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting) |
-| `raven.rTerminal.program` | `"ask"` | Which console to open when you send code and none is open: `"ask"`, `"auto"`, `"arf"`, `"vscode-R"`, `"raven"`, `"R"`, or `"radian"` |
+| `raven.rTerminal.program` | `"ask"` | Which console to open when you send code and none is open: `"ask"`, `"auto"`, `"arf"`, `"vscode-R"`, `"raven"`, or `"R"` |
 | `raven.console.editMode` | `"emacs"` | Key bindings in Raven's console: `"emacs"` or `"vi"`; see [Console key bindings](console-key-bindings.md) |
 | `raven.console.colorOutput` | `"streams"` | Output colors in Raven's console: `"streams"`, `"values"`, or `"off"` |
 | `raven.sendToR.advanceCursorOnSend` | `true` | Move the cursor to the next line after sending a single statement |

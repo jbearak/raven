@@ -34,7 +34,6 @@
     "onTerminalProfile:raven.rTerminal.arf",
     "onTerminalProfile:raven.rTerminal.raven",
     "onTerminalProfile:raven.rTerminal.R",
-    "onTerminalProfile:raven.rTerminal.radian",
     "onWebviewPanel:raven.knitOutput",
     "onWebviewPanel:raven.quartoPreview",
     "onDebugResolve:raven-r"
@@ -781,10 +780,6 @@
         {
           "id": "raven.rTerminal.R",
           "title": "R (plain)"
-        },
-        {
-          "id": "raven.rTerminal.radian",
-          "title": "R (radian)"
         }
       ]
     },
@@ -1108,20 +1103,18 @@
             "arf",
             "vscode-R",
             "raven",
-            "R",
-            "radian"
+            "R"
           ],
           "enumDescriptions": [
-            "Ask which console to use the first time you send code in a session. The menu lists arf, vscode-R, Raven's R console, the R command line, and radian, in that order. It leaves out arf, vscode-R, or radian if you don't have it.",
+            "Ask which console to use the first time you send code in a session. The menu lists arf, vscode-R, Raven's R console, and the R command line, in that order. It leaves out arf or vscode-R if you don't have it.",
             "Don't ask. Use arf if it's installed, otherwise Raven's R console. Never uses vscode-R; choose vscode-R below for that.",
             "arf, a third-party Rust R console (install separately). Recommended: arf is a project devoted to the R console, while Raven's own console is one part of a larger extension.",
             "vscode-R's R terminal, with its own viewers (needs the vscode-R extension). Raven's plot viewer, data viewer, and debugger don't apply there.",
             "Raven's built-in R console, for when you don't have arf or want the debugger, which works in no other console. It also has syntax highlighting, multi-line editing, Tab completion, and colored output. Runs the same R you get by typing R, and falls back to plain R if it can't.",
-            "The standard R console.",
-            "radian, a third-party Python R console (install separately)."
+            "The standard R console."
           ],
           "default": "ask",
-          "description": "Which R console Raven opens when you send code and none is open. While R consoles are open, code goes to the one you used last; with 'vscode-R' it always goes to vscode-R. 'ask' (the default) shows a menu the first time you send code in a session, where you choose for this session or for all sessions; choosing 'All sessions' saves your choice here. Run 'Raven: Choose R Console' to change it. 'auto' uses arf if it's installed, otherwise Raven's own console, without asking. On macOS and Linux, if arf or radian is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
+          "description": "Which R console Raven opens when you send code and none is open. While R consoles are open, code goes to the one you used last; with 'vscode-R' it always goes to vscode-R. 'ask' (the default) shows a menu the first time you send code in a session, where you choose for this session or for all sessions; choosing 'All sessions' saves your choice here. Run 'Raven: Choose R Console' to change it. 'auto' uses arf if it's installed, otherwise Raven's own console, without asking. On macOS and Linux, if arf is set here but not found in your shell PATH, Raven offers to switch to its own console on this machine."
         },
         "raven.console.editMode": {
           "type": "string",
@@ -1607,7 +1600,7 @@
           "type": "string",
           "default": "",
           "scope": "machine-overridable",
-          "description": "Path to the R executable used for non-interactive subprocess calls such as package introspection and library-path discovery; if empty, Raven searches for R on the system PATH. Specify this setting if R is installed in a non-standard location or if you want to use a specific R installation. Must point to vanilla R, not radian or arf — those are interactive REPL wrappers and cannot run the non-interactive scripts Raven uses. For the interactive terminal program, see raven.rTerminal.program."
+          "description": "Path to the R executable used for non-interactive subprocess calls such as package introspection and library-path discovery; if empty, Raven searches for R on the system PATH. Specify this setting if R is installed in a non-standard location or if you want to use a specific R installation. Must point to vanilla R, not arf — that is an interactive REPL wrapper and cannot run the non-interactive scripts Raven uses. For the interactive terminal program, see raven.rTerminal.program."
         },
         "raven.packages.missingPackageSeverity": {
           "type": "string",

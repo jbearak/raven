@@ -22,7 +22,7 @@ Install the [httpgd](https://nx10.dev/httpgd/) R package, version `2.0.2` or new
 install.packages("httpgd")
 ```
 
-No other R packages are required. Standard R, [arf](https://github.com/eitsupi/arf), and [radian](https://github.com/randy3k/radian) all work, because Raven loads its startup profile through `R_PROFILE_USER`.
+No other R packages are required. Standard R and [arf](https://github.com/eitsupi/arf) both work, because Raven loads its startup profile through `R_PROFILE_USER`.
 
 <a id="behavior"></a>
 
