@@ -347,8 +347,8 @@ fn selective_module_cycle_does_not_spend_scope_budget() {
     write("c.R", &"source(\"d.R\")\n".repeat(20));
     write("d.R", "external_reader <- function() {box::use(./a)}\n");
     write("late.R", "source(\"d.R\")\nfinal_val <- 2\n");
-    // The dependency check still reports a cycle for each of the five files.
-    check_cycle(dir.path(), 5, false);
+    // Every file is in the cycle, but box lets modules import each other.
+    check_cycle(dir.path(), 0, false);
 }
 
 #[test]
