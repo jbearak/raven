@@ -31578,6 +31578,8 @@ mod tests {
             let backend = svc.inner();
             open_lifecycle_doc(backend, &a, "x <- 1\n").await;
             open_lifecycle_doc(backend, &b, "x <- 1\n").await;
+            // Only `a` is eligible, so only its worker schedules.
+            wait_until_pending(backend, &a).await;
             let lifecycle_snapshot = || async {
                 let state = backend.state.read().await;
                 (
