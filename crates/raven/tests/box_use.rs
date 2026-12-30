@@ -716,11 +716,12 @@ fn box_module_code_that_may_see_the_search_path_is_not_reported() {
         ("main.R", "box::use(./mod)\n"),
         (
             "mod.R",
-            "run <- function(x, agg = median) {
-  stopifnot(is.numeric(x))
+            "run <- function(x, agg = median, spread = function(y) mad(y)) {
+  centre <- function(y) weighted.mean(y)
   box::use(utils[...])
+  box::use(stats[..., middle = median])
   box::use(stats[median])
-  agg(x)
+  agg(x) + spread(x) + centre(x)
 }
 any <- function(x, agg = quantile, other = medain) {
   box::use(stats[...])
@@ -734,34 +735,55 @@ load('inputs.rda')
 # raven: var df
 # raven: func sd
 sd(df)
-if (is.null(box::name())) {
+if (is.null(box::name( ))) {
   print(head(rnorm(5)))
 }
 tail(1)
+first <- function(x, end = start + 1, forced = mad) {
+  start <- min(x)
+  x[x <= end] / forced(x)
+  box::use(stats[mad])
+}
+later <- function(x) {
+  too_early <- cor(x)
+  box::use(stats[..., spread = IQR])
+  too_early + IQR(x)
+}
 ",
         ),
     ]);
     for expected in [
-        "mod.R:7:44 warning: medain is not defined",
-        "mod.R:11:28 warning: var is not defined",
-        "mod.R:22:1 warning: tail is not defined",
+        "mod.R:8:44 warning: medain is not defined",
+        "mod.R:12:28 warning: var is not defined",
+        "mod.R:23:1 warning: tail is not defined",
+        "mod.R:24:48 warning: mad is not defined",
+        "mod.R:30:16 warning: cor is not defined",
+        "mod.R:32:15 warning: IQR is not defined",
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
-    assert_eq!(output.matches("undefined-variable").count(), 3, "{output}");
+    assert_eq!(output.matches("undefined-variable").count(), 6, "{output}");
 
-    // testthat sources its helpers, even one that shares a module's name.
+    // testthat sources its helpers, even one that shares a module's name, but not
+    // a fixture.
     let dir = tempfile::tempdir().unwrap();
     let tests = dir.path().join("tests/testthat");
-    std::fs::create_dir_all(&tests).unwrap();
+    std::fs::create_dir_all(tests.join("fixtures")).unwrap();
     std::fs::write(tests.join("helpers.R"), "first <- function(x) head(x, 2)\n").unwrap();
+    for module in ["fixtures/model.R", "made.R"] {
+        std::fs::write(tests.join(module), "fit <- function(x) median(x)\n").unwrap();
+    }
     std::fs::write(
         tests.join("test-a.R"),
-        "box::set_script_path('../../x.R')\nbox::use(./helpers)\n",
+        "box::set_script_path('../../x.R')\nbox::use(./helpers, ./made, ./fixtures/model)\n",
     )
     .unwrap();
     let output = run_check(dir.path());
-    assert!(output.contains("0 issues"), "{output}");
+    for module in ["fixtures/model.R", "made.R"] {
+        let expected = format!("{module}:1:20 warning: median is not defined");
+        assert!(output.contains(&expected), "{expected}: {output}");
+    }
+    assert_eq!(output.matches("undefined-variable").count(), 2, "{output}");
 }
 
 #[test]

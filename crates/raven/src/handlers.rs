@@ -2419,7 +2419,11 @@ impl DiagnosticsSnapshot {
         let query = self.package_query_uri.as_ref().unwrap_or(uri);
         let path = query.to_file_path().ok();
         let kind_under = |root: &std::path::PathBuf| is_r_source_path(path.as_deref()?, root);
-        if contribution.test_preamble_root().and_then(kind_under) == Some(RFileKind::Test) {
+        let is_test_file = |root: &std::path::PathBuf| {
+            let path = path.as_deref();
+            path.is_some_and(|path| crate::package_state::is_run_by_test_runner(path, root))
+        };
+        if contribution.test_preamble_root().is_some_and(is_test_file) {
             return;
         }
         let package_root = contribution.workspace_root.as_ref();
@@ -11841,7 +11845,7 @@ fn box_name_checks(root: Node, text: &str) -> Vec<std::ops::Range<usize>> {
         if node.kind() == "if_statement"
             && node
                 .child_by_field_name("condition")
-                .is_some_and(|condition| node_text(condition, text).contains("box::name()"))
+                .is_some_and(|condition| node_text(condition, text).contains("box::name("))
         {
             checks.push(node.byte_range());
             continue;
@@ -12470,19 +12474,20 @@ fn collect_undefined_variables_from_snapshot(
             );
 
             let bare = unquoted_usage_name.as_deref().unwrap_or(&name);
+            let hidden = hidden_default(bare);
             // A closure or a default argument runs later, so it can also use what an
             // enclosing function imports further down.
             if let Some((_, tree)) = &local_opt
-                && !importing_functions.is_empty()
+                && (hidden || !importing_functions.is_empty())
                 && late_binding_scopes(usage, text, &lines, tree)
                     .into_iter()
-                    .filter(|(function, _)| importing_functions.contains(function))
+                    .filter(|(function, _)| hidden || importing_functions.contains(function))
                     .any(|(_, runs_at)| {
                         let names = names_where_run.entry(runs_at).or_insert_with(|| {
                             let (line, column) = (runs_at.line, runs_at.column);
                             snapshot.get_scope(uri, line, column, cancel).symbols
                         });
-                        names.contains_key(bare)
+                        names.get(bare).is_some_and(visible_symbol)
                     })
             {
                 continue;
@@ -12502,25 +12507,9 @@ fn collect_undefined_variables_from_snapshot(
                 })
                 .map(|&(line, _col)| line);
 
-            let bare = unquoted_usage_name.as_deref().unwrap_or(&name);
-            let hidden = hidden_default(bare);
-            if hidden {
-                let at = usage_node.start_byte();
-                if script_only.iter().any(|check| check.contains(&at)) {
-                    continue;
-                }
-                // R reads a default argument when the function first uses it, so
-                // an import or definition in the body can provide it.
-                let body = containing_default_parameter_in(usage)
-                    .and_then(containing_function_definition)
-                    .and_then(function_body_node);
-                if let Some(end) = body.map(|body| body.end_position()) {
-                    let column = lines.utf16_column(end.row, end.column.saturating_sub(1));
-                    let scope = snapshot.get_scope(uri, end.row as u32, column, cancel);
-                    if scope.symbols.get(bare).is_some_and(visible_symbol) {
-                        continue;
-                    }
-                }
+            let at = usage_node.start_byte();
+            if hidden && script_only.iter().any(|check| check.contains(&at)) {
+                continue;
             }
 
             // A suppressed diagnostic is discarded below, so compute the (cheap but

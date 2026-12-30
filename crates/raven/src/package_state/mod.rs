@@ -1045,6 +1045,26 @@ pub fn is_testthat_or_testit_test(path: &Path, workspace_root: &Path) -> bool {
     second == "testthat" || second == "testit"
 }
 
+/// Whether a test runner itself runs `path`, so that the file sees the search
+/// path. Runners read only the files directly in a test directory, and testthat
+/// only those named for a test or a helper. A fixture is a [`RFileKind::Test`]
+/// file too, but it runs only when a test loads it.
+pub(crate) fn is_run_by_test_runner(path: &Path, workspace_root: &Path) -> bool {
+    if is_r_source_path(path, workspace_root) != Some(RFileKind::Test) {
+        return false;
+    }
+    let directory = path
+        .parent()
+        .and_then(|parent| parent.strip_prefix(workspace_root).ok());
+    let name = path.file_name().and_then(|name| name.to_str());
+    if directory == Some(Path::new("tests/testthat")) {
+        let runs = ["test", "helper", "setup", "teardown"];
+        return name.is_some_and(|name| runs.iter().any(|prefix| name.starts_with(prefix)));
+    }
+    // `tests`, `tests/testit`, `inst/tinytest` or `inst/unitTests`.
+    directory.is_some_and(|directory| directory.components().count() <= 2)
+}
+
 /// Returns `true` when `path` is an R file under one of the package's
 /// "dev-context" directories: `demo/`, `vignettes/`, `data-raw/`, `man/`.
 /// These directories see the package's own R/ top-level symbols and NAMESPACE
