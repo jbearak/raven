@@ -23,12 +23,13 @@
 //! `box::export()` call is present, the export set is exactly the union of
 //! those calls' names and every `#' @export` tag is ignored (issue #662, draft
 //! problem #3). Only when there is no `box::export()` call at all do `#' @export`
-//! tags define the interface.
+//! tags define the interface. A call in a block, such as an `if`, may not run:
+//! it overrides nothing, but no name can then be proved absent.
 //!
 //! If **either** explicit mechanism appears, the export set is authoritative
-//! ([`ExportMode::Explicit`]), unless a tag marks an expression whose name can't
-//! be read ([`ExportMode::ExplicitIncomplete`]). If **neither** appears, the module exports every
-//! default-visible top-level name — i.e. every top-level binding whose name
+//! ([`ExportMode::Explicit`]), or may be missing names
+//! ([`ExportMode::ExplicitIncomplete`]). If **neither** appears, the module
+//! exports every default-visible top-level name — i.e. every top-level binding whose name
 //! does not begin with a dot. That marker-less default is deliberately **not**
 //! computed here from a parallel assignment parser: it is derived at resolution
 //! time from Raven's live, function-scope- and `rm()`-aware top-level artifacts
@@ -63,9 +64,10 @@ pub enum ExportMode {
     /// At least one `box::export()` call or `#' @export` tag was present; the
     /// set is authoritative (absence may be diagnosed).
     Explicit,
-    /// A `#' @export` tag marks an expression whose name can't be read, such as
-    /// `setGeneric("area", ...)`. Untagged names stay private, but the set is
-    /// not authoritative for absence.
+    /// Export markers are present, but the set may be missing names, so it is not
+    /// authoritative for absence. Either a `#' @export` tag marks an expression
+    /// whose name can't be read, such as `setGeneric("area", ...)`, or a
+    /// `box::export()` call or a tag may not take effect.
     ExplicitIncomplete,
     /// No explicit export marker; the set is every default-visible top-level
     /// name. Not authoritative for absence (dynamic bindings may be missed).
@@ -83,30 +85,31 @@ pub enum ExportMode {
 /// from labelling every ordinary R script as a module: only files with box
 /// export markers carry a stored export set.
 ///
-/// Precedence (draft problem #3): a `box::export()` call outside a function
-/// **overrides** `#' @export`. If any is present, the result is exactly the union
-/// of those calls and all `#' @export` tags are ignored; otherwise `#' @export`
-/// tags define the set. A call inside a block or another call, such as an `if`,
-/// may not run, so it makes the set incomplete.
+/// Precedence (draft problem #3): a top-level `box::export()` call **overrides**
+/// `#' @export`. If any is present, the result is exactly the union of the calls
+/// and all `#' @export` tags are ignored; otherwise `#' @export` tags define the
+/// set. A call inside a block or another call, such as an `if`, may not run. It
+/// makes the set incomplete, and overrides nothing by itself.
 pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
     let root = tree.root_node();
 
-    // (1) box::export(...) calls. They override @export entirely: when present,
-    // the export set is exactly their union and #' @export tags are not consulted.
-    if let Some((members, mode)) = box_export_calls(root, content) {
+    // (1) box::export(...) calls. A top-level one overrides @export entirely: the
+    // export set is exactly their union and #' @export tags are not consulted.
+    let calls = box_export_calls(root, content);
+    if calls.certain {
         return Some(BoxExports {
-            members,
-            mode,
+            members: calls.members,
+            mode: calls.mode,
             reexports: Vec::new(),
         });
     }
 
     // (2) #' @export tags on top-level definitions and box::use imports.
     let lines: Vec<&str> = content.lines().collect();
-    let mut members: BTreeSet<String> = BTreeSet::new();
+    let mut members = calls.members;
     let mut reexports: Vec<BoxImport> = Vec::new();
     let mut saw_export_tag = false;
-    let mut mode = ExportMode::Explicit;
+    let mut mode = calls.mode;
     for child in root.children(&mut root.walk()) {
         // Skip comments before scanning upward for a tag: each scan crosses
         // every comment line above, so scanning from each of N consecutive
@@ -115,11 +118,15 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
             continue;
         }
         let start_line = child.start_position().row;
-        if !preceded_by_export_tag(&lines, start_line) {
+        let Some(tag) = export_tag_above(&lines, start_line) else {
             continue;
+        };
+        if tag == ExportTag::TrailingSpace {
+            mode = ExportMode::ExplicitIncomplete;
+        } else {
+            saw_export_tag = true;
         }
         if is_box_use_call(child, content) {
-            saw_export_tag = true;
             // Re-export: the local names this import binds. Re-exports are
             // module-level, so function_scoped is false here.
             for imp in parse_use_call_node(child, content, false) {
@@ -135,7 +142,6 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
                 }
             }
         } else if let Some(name) = top_level_defined_name(child, content) {
-            saw_export_tag = true;
             members.insert(name);
         } else {
             mode = ExportMode::ExplicitIncomplete;
@@ -153,22 +159,32 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
     }
 }
 
-/// The names in every `box::export(...)` call outside a function body, or `None`
-/// without one. Box runs such a call wherever it stands in the module's own code,
-/// but only a call that is a top-level statement is certain to run.
-fn box_export_calls(root: Node, content: &str) -> Option<(BTreeSet<String>, ExportMode)> {
+/// The `box::export(...)` calls outside function bodies.
+struct BoxExportCalls {
+    members: BTreeSet<String>,
+    /// Whether any call is a top-level statement, and so certain to run.
+    certain: bool,
+    /// Incomplete when any call isn't.
+    mode: ExportMode,
+}
+
+fn box_export_calls(root: Node, content: &str) -> BoxExportCalls {
+    let mut found = BoxExportCalls {
+        members: BTreeSet::new(),
+        certain: false,
+        mode: ExportMode::Explicit,
+    };
     if !content.contains("export") {
-        return None;
+        return found;
     }
-    let mut found = None;
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
         if is_box_export_call(node, content) {
-            let (members, mode) =
-                found.get_or_insert_with(|| (BTreeSet::new(), ExportMode::Explicit));
-            if cursor.depth() > 1 {
-                *mode = ExportMode::ExplicitIncomplete;
+            if cursor.depth() == 1 {
+                found.certain = true;
+            } else {
+                found.mode = ExportMode::ExplicitIncomplete;
             }
             if let Some(args) = node.child_by_field_name("arguments") {
                 for child in args.children(&mut args.walk()) {
@@ -178,7 +194,7 @@ fn box_export_calls(root: Node, content: &str) -> Option<(BTreeSet<String>, Expo
                         && let Some(value) = child.child_by_field_name("value")
                         && let Some(name) = static_name(value, content)
                     {
-                        members.insert(name);
+                        found.members.insert(name);
                     }
                 }
             }
@@ -260,19 +276,31 @@ fn top_level_defined_name(node: Node, content: &str) -> Option<String> {
     static_name(name_node, content)
 }
 
-/// Whether the comment lines immediately above (0-based) `def_line` contain a
-/// `#' @export` roxygen tag.
+/// How a `#' @export` tag is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportTag {
+    Plain,
+    /// Whitespace follows the tag. Box's parser means to allow that, but box
+    /// 1.2.3 ignores such a tag, so whether it counts depends on the version.
+    TrailingSpace,
+}
+
+/// The `#' @export` roxygen tag in the comment lines immediately above (0-based)
+/// `def_line`, if any.
 ///
 /// Scans upward through the source region since the previous expression. Blank
 /// and comment-only lines are permitted, matching `{box}`'s `add_comments()` /
 /// `has_export_tag()` parser; a preceding non-comment expression ends the region.
-fn preceded_by_export_tag(lines: &[&str], def_line: usize) -> bool {
+fn export_tag_above(lines: &[&str], def_line: usize) -> Option<ExportTag> {
+    let mut found = None;
     let mut i = def_line;
     while i > 0 {
         i -= 1;
         let trimmed = lines.get(i).map(|l| l.trim_start()).unwrap_or("");
-        if is_export_tag_line(trimmed) {
-            return true;
+        match export_tag(trimmed) {
+            Some(ExportTag::Plain) => return Some(ExportTag::Plain),
+            Some(ExportTag::TrailingSpace) => found = Some(ExportTag::TrailingSpace),
+            None => {}
         }
         if trimmed.starts_with('#') || trimmed.is_empty() {
             // Comments and whitespace-only lines remain in the source region
@@ -282,19 +310,24 @@ fn preceded_by_export_tag(lines: &[&str], def_line: usize) -> bool {
         // A preceding non-comment expression ends the region.
         break;
     }
-    false
+    found
 }
 
-/// Whether `line` is a `#'` comment holding an `@export` tag (with no trailing
-/// name, as box's `@export` takes no argument). Like roxygen2, box accepts more
-/// than one leading `#`.
-fn is_export_tag_line(line: &str) -> bool {
-    line.starts_with('#')
-        && line
-            .trim_start_matches('#')
-            .strip_prefix('\'')
-            .and_then(|tag| tag.trim_start().strip_prefix("@export"))
-            .is_some_and(|rest| rest.trim().is_empty())
+/// The `@export` tag that `line` holds, if it is a `#'` comment with one (and no
+/// trailing name, as box's `@export` takes no argument). Like roxygen2, box
+/// accepts more than one leading `#`.
+fn export_tag(line: &str) -> Option<ExportTag> {
+    let rest = line
+        .strip_prefix('#')?
+        .trim_start_matches('#')
+        .strip_prefix('\'')?
+        .trim_start()
+        .strip_prefix("@export")?;
+    match rest {
+        "" => Some(ExportTag::Plain),
+        _ if rest.trim().is_empty() => Some(ExportTag::TrailingSpace),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -454,6 +487,24 @@ mod tests {
         let ex = explicit(code).unwrap();
         assert_eq!(ex.mode, ExportMode::ExplicitIncomplete);
         assert!(ex.members.iter().eq(["a", "b"]));
+    }
+
+    #[test]
+    fn markers_that_may_not_take_effect_keep_the_marker_less_rule() {
+        for code in [
+            "if (x) box::export(a)\na <- 1\n",
+            "#' @export \na <- 1\nb <- 2\n",
+        ] {
+            assert_eq!(explicit(code), None, "{code:?}");
+        }
+        for code in [
+            "#' @export\na <- 1\nif (x) box::export(b)\n",
+            "#' @export\na <- 1\n#' @export \nb <- 2\n",
+        ] {
+            let ex = explicit(code).unwrap();
+            assert_eq!(ex.mode, ExportMode::ExplicitIncomplete, "{code:?}");
+            assert!(ex.members.iter().eq(["a", "b"]), "{code:?}");
+        }
     }
 
     #[test]
