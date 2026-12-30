@@ -75,6 +75,11 @@ pub(crate) fn parse_use_call_node(node: Node, content: &str, in_function: bool) 
 /// Kept behaviourally identical to the `is_box_use_function` used by the
 /// `infix_spaces` lint exemption so the two recognisers cannot drift.
 fn is_box_use_function(node: Node, content: &str) -> bool {
+    is_box_function(node, content, "use")
+}
+
+/// True for a node spelling `box::name` or `box:::name`.
+fn is_box_function(node: Node, content: &str, name: &str) -> bool {
     if node.kind() != "namespace_operator" {
         return false;
     }
@@ -82,7 +87,54 @@ fn is_box_use_function(node: Node, content: &str) -> bool {
         node.child_by_field_name(field)
             .map(|n| &content[n.byte_range()])
     };
-    side("lhs") == Some("box") && side("rhs") == Some("use")
+    side("lhs") == Some("box") && side("rhs") == Some(name)
+}
+
+/// The 0-based line and UTF-16 column of the first `box::set_script_path()` call
+/// that may point box at another file than `file_name`.
+///
+/// box then looks for relative modules beside that other file, so Raven can't
+/// say that one is missing. A call that names this file, as
+/// `box::set_script_path("_targets.R")` does in `_targets.R`, changes nothing.
+pub(crate) fn script_path_change(
+    tree: &Tree,
+    content: &str,
+    file_name: Option<&std::ffi::OsStr>,
+) -> Option<(u32, u32)> {
+    if !content.contains("set_script_path") {
+        return None;
+    }
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        let is_change = node.kind() == "call"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|function| is_box_function(function, content, "set_script_path"))
+            && script_path_argument(node, content).is_none_or(|path| {
+                let name = std::path::Path::new(path).file_name();
+                name.is_none() || name != file_name
+            });
+        if is_change {
+            return Some(node_start_utf16(node, content));
+        }
+        // Reversed, so that calls come off the stack in document order.
+        let mut cursor = node.walk();
+        let first = pending.len();
+        pending.extend(node.children(&mut cursor));
+        pending[first..].reverse();
+    }
+    None
+}
+
+/// The first argument of `call` when it is a plain string literal.
+fn script_path_argument<'a>(call: Node, content: &'a str) -> Option<&'a str> {
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let argument = arguments
+        .children(&mut cursor)
+        .find(|child| child.kind() == "argument")?;
+    let value = argument.child_by_field_name("value")?;
+    (value.kind() == "string").then(|| strip_delims(&content[value.byte_range()]))
 }
 
 fn collect_arguments(args: Node, content: &str, in_function: bool, out: &mut Vec<BoxImport>) {

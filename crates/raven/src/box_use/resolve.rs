@@ -297,10 +297,22 @@ impl ModuleExportEnv for ArtifactModuleExportEnv<'_> {
         let Some(interface) = self.top_level_interface(uri) else {
             return ExportSet::unresolved();
         };
+        // A module never exports what it only imports. The names of an import
+        // Raven can't find are ordinary definitions in the interface, at the
+        // position of that import.
+        let unresolved: HashSet<(u32, u32)> = (self.get_metadata)(uri)
+            .iter()
+            .flat_map(|metadata| &metadata.box_imports)
+            .filter(|import| import.resolved_source().is_none())
+            .map(|import| (import.line, import.column))
+            .collect();
         let members = interface
-            .keys()
-            .filter(|name| !name.starts_with('.'))
-            .map(|name| name.to_string())
+            .iter()
+            .filter(|(name, symbol)| {
+                !name.starts_with('.')
+                    && !unresolved.contains(&(symbol.defined_line, symbol.defined_column))
+            })
+            .map(|(name, _)| name.to_string())
             .collect();
         ExportSet {
             members,

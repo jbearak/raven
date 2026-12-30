@@ -186,6 +186,108 @@ fn missing_module_and_complete_export_absence_are_reported() {
     );
 }
 
+/// Writes `files` to a new workspace and runs `raven check` on it.
+fn check_files(files: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, code) in files {
+        std::fs::write(dir.path().join(name), code).unwrap();
+    }
+    run_check(dir.path())
+}
+
+#[test]
+fn only_box_modules_may_import_each_other() {
+    let boxed = check_files(&[
+        (
+            "a.R",
+            "box::use(./b)\n#' @export\nf <- function() b$g()\n#' @export\nk <- function() 1\n",
+        ),
+        ("b.R", "box::use(./a)\n#' @export\ng <- function() a$k()\n"),
+    ]);
+    assert!(boxed.contains("0 issues"), "{boxed}");
+
+    let sourced = check_files(&[("main.R", "source('b.R')\n"), ("b.R", "box::use(./main)\n")]);
+    assert!(sourced.contains("0 issues"), "{sourced}");
+
+    // R stops here: the import package doesn't allow it.
+    let imported = check_files(&[
+        ("a.R", "import::from('b.R', g)\nf <- function() g()\n"),
+        ("b.R", "import::from('a.R', f)\ng <- function() f()\n"),
+    ]);
+    assert_eq!(
+        imported.matches("Circular dependency").count(),
+        2,
+        "{imported}"
+    );
+}
+
+#[test]
+fn an_import_raven_cannot_find_still_binds_its_names() {
+    let output = check_files(&[(
+        "main.R",
+        "box::use(./absent, m = ./absent2[f, g = h])
+absent$go(m$x, f(), g())
+load <- function(file) {
+  eval(bquote(box::use(module = ./.(as.name(file)))))
+  module$go()
+}
+h()
+module
+",
+    )]);
+    let undefined: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("undefined-variable"))
+        .collect();
+    assert_eq!(undefined.len(), 2, "{output}");
+    assert!(undefined[0].starts_with("main.R:7:1 "), "{output}");
+    assert!(undefined[1].starts_with("main.R:8:1 "), "{output}");
+    assert_eq!(
+        output.matches("box-module-not-found").count(),
+        2,
+        "{output}"
+    );
+}
+
+#[test]
+fn a_module_does_not_export_an_import_raven_cannot_find() {
+    let output = check_files(&[
+        (
+            "mod.R",
+            "box::use(dep = ./.(x))\nown <- function() dep$go()\n",
+        ),
+        ("main.R", "box::use(./mod[...])\nown()\ndep\n"),
+    ]);
+    assert!(
+        output.contains("main.R:3:1 warning: dep is not defined"),
+        "{output}"
+    );
+    assert!(!output.contains("own is not defined"), "{output}");
+}
+
+#[test]
+fn a_missing_module_is_not_reported_once_box_looks_elsewhere() {
+    for (path, reported) in [
+        ("file.path(tempdir(), 'x.R')", false),
+        ("'scripts/run.R'", false),
+        ("\"main.R\"", true),
+    ] {
+        let code = format!("box::set_script_path({path})\nbox::use(./absent)\nabsent$go()\n");
+        let output = check_files(&[("main.R", &code)]);
+        assert_eq!(
+            output.contains("box-module-not-found"),
+            reported,
+            "{path}: {output}"
+        );
+        assert!(!output.contains("undefined-variable"), "{path}: {output}");
+    }
+    let earlier = check_files(&[(
+        "main.R",
+        "box::use(./absent)\nbox::set_script_path(tempfile())\n",
+    )]);
+    assert!(earlier.contains("box-module-not-found"), "{earlier}");
+}
+
 #[test]
 fn rhino_qualified_imports_and_reexports_work_from_nested_files() {
     let dir = tempfile::tempdir().unwrap();

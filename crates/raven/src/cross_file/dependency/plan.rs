@@ -611,7 +611,7 @@ where
                 is_directive: false,
                 is_backward_directive: false,
                 non_lending: false,
-                kind: DependencyEdgeKind::SelectiveModule,
+                kind: DependencyEdgeKind::SelectiveModule(source.dialect),
             },
             entry: PlanEntry::SelectiveImport(index),
             resolution: None,

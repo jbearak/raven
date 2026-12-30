@@ -163,8 +163,9 @@ pub enum BoxSpec {
         roots: Option<Vec<std::path::PathBuf>>,
     },
     /// A spec we recognise syntactically but deliberately do not support
-    /// (a dynamic or malformed spec). Retained verbatim so tooling can explain the gap and so
-    /// it never silently binds. Fails conservatively.
+    /// (a dynamic or malformed spec). Retained verbatim so tooling can explain the gap.
+    /// Its module is never guessed; see `BoxImport::unresolved_names` for the
+    /// names it still binds.
     Unsupported(String),
 }
 
@@ -239,6 +240,24 @@ impl BoxImport {
         self.explicit_alias
             .clone()
             .or_else(|| self.spec.default_alias())
+    }
+
+    /// The names this import binds when Raven doesn't know which module it reads:
+    /// the module is missing, or its path is computed. Empty once
+    /// [`Self::resolved_source`] is known.
+    ///
+    /// R either stops at the `box::use()` call or binds these names, so a later
+    /// use of one is never the mistake. A `[...]` attach list adds names that
+    /// can't be known.
+    pub(crate) fn unresolved_names(&self) -> Vec<String> {
+        if self.resolved_source().is_some() {
+            return Vec::new();
+        }
+        let attached = self.attach.iter().filter_map(|attach| match attach {
+            BoxAttach::Named(name) | BoxAttach::Renamed { local: name, .. } => Some(name.clone()),
+            BoxAttach::Wildcard => None,
+        });
+        self.effective_alias().into_iter().chain(attached).collect()
     }
 
     /// Lower this surface parse into a syntax-agnostic

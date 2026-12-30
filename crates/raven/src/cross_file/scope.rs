@@ -3349,16 +3349,17 @@ pub fn compute_artifacts(uri: &Url, tree: &Tree, content: &str) -> ScopeArtifact
 ///
 /// Metadata adds four kinds of event to the timeline: declared names, forward
 /// directives, source batches, and selective imports. Nothing else in it
-/// reaches the definitions or classes. The declared names are read from
-/// `metadata`, since they come from the file's text alone. The others are read
-/// from `artifacts`: an index entry's sources can be replaced after its
-/// artifacts were computed.
+/// reaches the definitions or classes. The declared names and the `box::use()`
+/// calls are read from `metadata`, since they come from the file's text alone.
+/// The others are read from `artifacts`: an index entry's sources can be
+/// replaced after its artifacts were computed.
 pub(crate) fn definitions_come_from_syntax(
     artifacts: &ScopeArtifacts,
     metadata: &super::types::CrossFileMetadata,
 ) -> bool {
     metadata.declared_variables.is_empty()
         && metadata.declared_functions.is_empty()
+        && metadata.box_imports.is_empty()
         && !artifacts.timeline.iter().any(|event| match event {
             ScopeEvent::Source { source, .. } => source.is_directive,
             ScopeEvent::SourceBatch { .. } | ScopeEvent::SelectiveImport { .. } => true,
@@ -3664,8 +3665,9 @@ pub fn compute_artifacts_with_metadata(
 
     // Emit selective-import events for `box::use()` imports (issue #662). Each
     // import lowers to a syntax-agnostic `SelectiveImportRequest`: package specs
-    // lower directly, local specs resolve their module URI here, and unsupported
-    // or unresolved local specs are skipped so they never silently bind. Binding
+    // lower directly and local specs resolve their module URI here. An import
+    // whose module Raven can't find binds its names as ordinary definitions, with
+    // nothing known about them (`BoxImport::unresolved_names`). Binding
     // resolution is deferred to query time against a `SelectiveImportProvider`
     // (issue #662). `RuntimeFunctionScope::Lexical` lets the canonical function-scope tree
     // decide whether the import is function-scoped (binds only inside its
@@ -3679,6 +3681,34 @@ pub fn compute_artifacts_with_metadata(
                 runtime_function_scope: RuntimeFunctionScope::Lexical,
                 function_scope: None,
             });
+        }
+        for import in &metadata.box_imports {
+            for name in import.unresolved_names() {
+                let name: Arc<str> = Arc::from(name);
+                let symbol = ScopedSymbol {
+                    name: name.clone(),
+                    kind: SymbolKind::Variable,
+                    source_uri: uri.clone(),
+                    defined_line: import.line,
+                    defined_column: import.column,
+                    defined_end_column: import.end_column.max(import.column),
+                    signature: None,
+                    is_declared: false,
+                };
+                artifacts
+                    .exported_interface
+                    .entry(name)
+                    .or_insert_with(|| symbol.clone());
+                artifacts.timeline.push(ScopeEvent::Def {
+                    line: import.line,
+                    column: import.column,
+                    visible_from_line: import.line,
+                    visible_from_column: import.column,
+                    symbol,
+                    runtime_function_scope: RuntimeFunctionScope::Lexical,
+                    function_scope: None,
+                });
+            }
         }
     }
 

@@ -52,7 +52,7 @@ box::use(
 - The default namespace name is the last path or package component (`../lib/util` binds `util`). Write `alias = spec` to change it.
 - An **attach-only** spec (`pkg[a, b]`, `pkg[...]`) binds no namespace object unless you also alias it (`alias = pkg[...]`).
 
-**Relative modules** resolve from the importing file's own directory. box doesn't use Raven's `source()` working-directory or workspace-root fallback rules. The spec omits the extension, and Raven tries `path.r`, `path.R`, `path/__init__.r`, then `path/__init__.R`, so a file module wins over a package module (`path/__init__.r`). Resolution is case-sensitive.
+**Relative modules** resolve from the importing file's own directory. box doesn't use Raven's `source()` working-directory or workspace-root fallback rules. The spec omits the extension, and Raven tries `path.r`, `path.R`, `path/__init__.r`, then `path/__init__.R`, so a file module wins over a package module (`path/__init__.r`). Resolution is case-sensitive. Modules may import each other.
 
 ### Exports
 
@@ -128,7 +128,7 @@ There is no VS Code setting for this; it is a project setting. See [Configuratio
 <a id="what-is-not-covered"></a>
 ## Limitations
 
-Both systems stop at what is statically knowable. Programmatic calls, computed or dynamic sources and paths, remote and pins modules, runtime `options(box.path = ...)`, `.character_only` package vectors, and side-effecting load or unload hooks are left inert rather than guessed. For the exact lists, see [Limitations: box module system](limitations.md#box-module-system-boxuse) and [Limitations: import package](limitations.md#import-package). For the `box-*` and `import-*` diagnostic codes, see [Diagnostics](diagnostics.md#diagnostic-codes).
+Both systems stop at what is statically knowable. Programmatic calls, computed or dynamic sources and paths, remote and pins modules, runtime `options(box.path = ...)`, `.character_only` package vectors, and side-effecting load or unload hooks are left inert rather than guessed. When Raven can't find a box module, it still treats the names in that import as defined. For the exact lists, see [Limitations: box module system](limitations.md#box-module-system-boxuse) and [Limitations: import package](limitations.md#import-package). For the `box-*` and `import-*` diagnostic codes, see [Diagnostics](diagnostics.md#diagnostic-codes).
 
 ## Details
 
