@@ -22835,12 +22835,14 @@ impl ImportedCallees {
 
     /// What `name` is attached as at `callee`, or `None` when it isn't imported or
     /// something hides the import. The innermost binding wins, then the last one. A
-    /// binding further down counts only for a call in a function defined inside its
-    /// scope, since that call runs later.
+    /// binding further down counts only for a call that runs later: one in a
+    /// function defined inside its scope, or in a default argument.
     fn get<'a>(&'a self, name: &'a str, callee: Node) -> Option<ImportedCallee<'a>> {
         let at = callee.start_byte();
         let function = std::cell::LazyCell::new(|| {
-            containing_function_definition(callee).map(|function| function.byte_range())
+            let function = containing_function_definition(callee)?;
+            let in_default = containing_default_parameter(callee).is_some();
+            Some((function.byte_range(), in_default))
         });
         let visible = self.0.iter().rev().filter(|names| {
             if !names.binds(name) {
@@ -22851,8 +22853,9 @@ impl ImportedCallees {
             };
             scope.contains(&at)
                 && (names.at < at
-                    || function.as_ref().is_some_and(|function| {
-                        scope.contains(&function.start) && function.len() < scope.len()
+                    || function.as_ref().is_some_and(|(function, in_default)| {
+                        *in_default
+                            || scope.contains(&function.start) && function.len() < scope.len()
                     }))
         });
         let names = visible.min_by_key(|names| {

@@ -442,6 +442,14 @@ smooth <- function(x, filter = stats::filter) filter(x, missing_shadowed)
 ",
         ),
         (
+            "default.R",
+            "recent <- function(d, rows = filter(d, year > 2)) {
+  box::use(dplyr[filter])
+  rows
+}
+",
+        ),
+        (
             "later.R",
             "filter(missing_early, 1)
 recent <- function(d) filter(d, year > 2)
