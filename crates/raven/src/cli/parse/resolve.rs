@@ -1640,7 +1640,7 @@ pub(crate) fn workspace_names(
                 entry.artifacts.clone(),
                 None,
             );
-            DiagnosticsSnapshot::build_with_open_documents_and_extra_providers(
+            DiagnosticsSnapshot::build_for_resolution(
                 state,
                 &uri,
                 &open_documents,
@@ -1649,7 +1649,7 @@ pub(crate) fn workspace_names(
             )
         }
         None => {
-            let snapshot = DiagnosticsSnapshot::build_with_open_documents_and_extra_providers(
+            let snapshot = DiagnosticsSnapshot::build_for_resolution(
                 state,
                 &uri,
                 &state.documents,

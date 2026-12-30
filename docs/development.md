@@ -2208,8 +2208,11 @@ coverage.
   loads every package into the per-package cache (datasets → `lazy_data`) so
   `library(grid)` etc. resolve offline, but only the 7 default-attached packages
   (`get_fallback_base_packages()`: `base`, `methods`, `utils`, `grDevices`,
-  `graphics`, `stats`, `datasets`) seed the flat always-in-scope `base_exports`
-  set + `base_packages`. `names.db` excludes all base-priority packages
+  `graphics`, `stats`, `datasets`) seed `base_exports` and `base_packages`.
+  The LSP clears the package cache before warming open files. Keep the
+  original `base` record and the default package owners with that seed across
+  cache clears. Box module diagnostics need both to distinguish base R from
+  names such as `stats::quantile`. `names.db` excludes all base-priority packages
   post-merge (the `build-shipped-db` filter strips everything embedded, via
   `embedded_base_packages()`). A real R install
   still wins.

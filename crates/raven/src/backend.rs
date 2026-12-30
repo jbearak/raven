@@ -53680,6 +53680,67 @@ mod project_config_initialize_tests {
             }
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn box_module_rechecks_when_import_source_or_package_files_change() {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let root = root.as_path();
+            fs::create_dir(root.join("R")).unwrap();
+            let description = "Package: demo\nVersion: 1.0\n";
+            let code = "f <- function() sibling()\n";
+            let import = "box::use(./R/mod)\n";
+            write(root, "DESCRIPTION", description);
+            write(root, "R/mod.R", code);
+            write(root, "R/other.R", "sibling <- function() 1\n");
+            write(root, "main.R", "");
+            let (svc, published) = recorded(root).await;
+            let backend = svc.inner();
+            {
+                let mut state = backend.state.write().await;
+                initialize_package_inputs_from_state_with_exclusions(
+                    &mut state,
+                    root.to_path_buf(),
+                    Some(description.into()),
+                    None,
+                    collect_package_r_file_inputs_from_disk(root),
+                    None,
+                    None,
+                    &Default::default(),
+                );
+            }
+            let module = uri(root, "R/mod.R");
+            let main = uri(root, "main.R");
+            let missing = &[
+                "sibling is not defined in this box module; import the file that defines it with box::use()",
+            ];
+            open_doc(backend, &main, "r", 1, "").await;
+            open_doc(backend, &module, "r", 1, code).await;
+            eventually_published(&published, &module, &[]).await;
+            change_doc(backend, &main, 2, import).await;
+            eventually_published(&published, &module, missing).await;
+            change_doc(backend, &main, 3, "").await;
+            eventually_published(&published, &module, &[]).await;
+            change_doc(backend, &main, 4, import).await;
+            eventually_published(&published, &module, missing).await;
+            change_doc(backend, &main, 5, &format!("{import}source('R/mod.R')\n")).await;
+            eventually_published(&published, &module, &[]).await;
+            change_doc(backend, &main, 6, import).await;
+            eventually_published(&published, &module, missing).await;
+
+            write(root, "NAMESPACE", "");
+            notify(backend, root, &["NAMESPACE"], FileChangeType::CREATED).await;
+            eventually_published(&published, &module, &[]).await;
+            fs::remove_file(root.join("DESCRIPTION")).unwrap();
+            notify(backend, root, &["DESCRIPTION"], FileChangeType::DELETED).await;
+            eventually_published(&published, &module, &["sibling is not defined"]).await;
+            write(root, "DESCRIPTION", description);
+            notify(backend, root, &["DESCRIPTION"], FileChangeType::CREATED).await;
+            eventually_published(&published, &module, &[]).await;
+            fs::remove_file(root.join("NAMESPACE")).unwrap();
+            notify(backend, root, &["NAMESPACE"], FileChangeType::DELETED).await;
+            eventually_published(&published, &module, missing).await;
+        }
+
         /// A buffered batch refreshes the source-batch parents that are open by
         /// the time it runs. Closing such a parent during its refresh must not
         /// cost the other open files their diagnostics: neither the ones the
