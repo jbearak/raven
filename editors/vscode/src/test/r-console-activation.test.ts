@@ -47,9 +47,9 @@ suite('Raven R-console activation', () => {
     });
 
     test('"auto" leaves what Positron doubles to Positron, and keeps the commands on', () => {
-        assert.strictEqual(resolveRConsoleActivation('auto', false), 'enabled');
-        assert.strictEqual(resolveRConsoleActivation('auto', true), 'disabled');
-        assert.strictEqual(resolveRConsoleActivation('enabled', true), 'enabled');
+        assert.strictEqual(resolveRConsoleActivation('auto', 'Visual Studio Code'), 'enabled');
+        assert.strictEqual(resolveRConsoleActivation('auto', 'Positron'), 'disabled');
+        assert.strictEqual(resolveRConsoleActivation('enabled', 'Positron'), 'enabled');
         assert.strictEqual(rCommandsEnabled('auto'), true);
         assert.strictEqual(rCommandsEnabled('enabled'), true);
         assert.strictEqual(rCommandsEnabled('disabled'), false);

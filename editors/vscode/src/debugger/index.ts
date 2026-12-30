@@ -977,7 +977,7 @@ const tracker_factory: vscode.DebugAdapterTrackerFactory = {
  * providers. Answer it with why, instead of VS Code's missing-adapter error.
  */
 export function register_debugger_unavailable(context: vscode.ExtensionContext): void {
-    const why = "Raven: the R debugger runs in Raven's R console, which is turned off in this window (raven.rConsole.activation).";
+    const why = "Raven: the R debugger is turned off in this window (raven.rConsole.activation).";
     context.subscriptions.push(
         vscode.debug.registerDebugConfigurationProvider(DEBUG_TYPE, {
             resolveDebugConfiguration() {

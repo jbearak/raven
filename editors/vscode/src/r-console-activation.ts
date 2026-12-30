@@ -55,9 +55,9 @@ export function rCommandsEnabled(setting: RConsoleActivation = readRConsoleActiv
 /** Whether the features Positron has its own versions of are on. */
 export function resolveRConsoleActivation(
     setting: RConsoleActivation = readRConsoleActivation(),
-    positron: boolean = isPositron(),
+    app_name?: string,
 ): RConsoleResolved {
-    if (setting === 'auto') return positron ? 'disabled' : 'enabled';
+    if (setting === 'auto') return isPositron(app_name) ? 'disabled' : 'enabled';
     return setting;
 }
 

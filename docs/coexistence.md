@@ -36,7 +36,7 @@ With vscode-R installed, a one-time notification says that everything stays on: 
 
 `"disabled"` turns off everything below. In Positron, `"auto"` keeps these on:
 
-- The commands that send code to your [R console](r-console.md): Run Line or Selection, Source File, the [chunk](chunks.md) run commands, and the quick inspection commands. They stay in the Command Palette and the editor toolbar's `▶` menu.
+- The commands that send code to your [R console](r-console.md): Run Line or Selection, Source File, the [chunk](chunks.md) run commands, and the quick inspection commands. They are in the Command Palette, and all but the quick inspection commands are in the editor toolbar's `▶` menu too.
 - The [R package build commands](r-package-dev.md) (Load All, Document, Test Package, Check Package, and the rest).
 - The [plot viewer](plot-viewer.md) and [data viewer](data-viewer.md), for the consoles Raven opens. Such a console starts a profile that overrides `View()` and starts httpgd. In any other R session, such as Positron's console, `View(df)` and `plot(...)` use that session's own viewers.
 
@@ -132,7 +132,7 @@ See [Editor setup](editor-integrations.md) for other editors.
 
 ## Run Raven in Positron
 
-In Positron, Raven sends code to Positron's own R console. It doesn't ask, and it opens no R of its own. Your variables, plots, and data frames show up in Positron's Variables pane, Plots pane, and Data Explorer. If no R session is running, Positron starts one.
+In Positron, Raven sends code to Positron's own R console. It doesn't ask, and it opens no R of its own. Your variables, plots, and data frames show up in Positron's Variables pane, Plots pane, and Data Explorer. If no R console is open, Positron starts one.
 
 The default `"auto"` leaves these to Positron: the keyboard shortcuts for running code, chunk buttons and navigation, document previews, and the debugger. `Cmd+Enter` (`Ctrl+Enter`) stays Positron's, so it runs whole statements the way Positron does and stops at Positron's breakpoints. Raven's commands are in the Command Palette and the editor toolbar's `▶` menu, and you can bind any of them to a key. To turn on the rest of Raven's features too, set `raven.rConsole.activation` to `"enabled"`.
 

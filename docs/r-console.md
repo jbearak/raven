@@ -35,7 +35,7 @@ You can also open a console yourself from the terminal panel's profile dropdown:
 
 | Profile | Opens |
 |---|---|
-| **R** | The console you chose or set. If you haven't chosen one yet, the same menu appears, without vscode-R. It also appears if you chose vscode-R, which Raven can't open from here. |
+| **R** | The console you chose or set. If you haven't chosen one yet, the same menu appears, without vscode-R. It also appears if your console is vscode-R's or Positron's (the default in Positron), which Raven can't open from here. |
 | **R (arf)** | arf |
 | **R (Raven)** | [Raven's console](#ravens-console) |
 | **R (plain)** | Plain R, as when you type `R` in a shell |
@@ -72,7 +72,7 @@ To skip the menu, set `raven.rTerminal.program` to the console Raven should open
 | `raven` | [Raven's console](#ravens-console) |
 | `R` | Plain R, as when you type `R` in a shell |
 
-Once the debugger has opened Raven's console, your code goes there too, unless you chose vscode-R. To go back to another console, click its terminal.
+Once the debugger has opened Raven's console, your code goes there too, unless you chose vscode-R or Positron's console. To go back to another console, click its terminal.
 
 A choice made for this session wins over the setting, so **Raven: Choose R Console** can switch consoles without changing your settings. arf must be on your PATH. Raven's console needs only R itself.
 

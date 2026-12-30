@@ -24,9 +24,9 @@ const session = (id: string, languageId: string, createdTimestamp: number) => ({
 });
 
 let runs: Run[] = [];
-let started: string[] = [];
 let restarted: string[] = [];
 let r_installed = true;
+let r_starts = true;
 let sessions: ReturnType<typeof session>[] = [];
 let foreground: ReturnType<typeof session> | undefined;
 let subscriptions: { dispose(): unknown }[] = [];
@@ -37,10 +37,10 @@ const globals = globalThis as { acquirePositronApi?: unknown };
 beforeEach(() => {
     fake.reset();
     runs = [];
-    started = [];
     restarted = [];
     r_installed = true;
-    sessions = [];
+    r_starts = true;
+    sessions = [session('r', 'r', 1)];
     foreground = undefined;
     subscriptions = [];
     rtm._dispose_cached_r_terminal_for_test();
@@ -50,16 +50,26 @@ beforeEach(() => {
     globals.acquirePositronApi = () => ({
         runtime: {
             getPreferredRuntime: async () => (r_installed ? { runtimeId: 'r-4.5', runtimeName: 'R 4.5.2' } : undefined),
-            startLanguageRuntime: async (id: string) => {
-                started.push(id);
-                await settle(20);
-                sessions.push(session('started', 'r', 100));
-            },
             getForegroundSession: async () => foreground,
             getActiveSessions: async () => sessions,
             restartSession: async (id: string) => { restarted.push(id); return true; },
             executeCode: (_l: string, code: string, _f: boolean, _i: boolean, _m: undefined, _e: undefined, observer: Observer, id?: string) =>
-                new Promise((_resolve, reject) => { runs.push({ code, session: id, observer, reject }); }),
+                new Promise((_resolve, reject) => {
+                    const run = { code, session: id, observer, reject };
+                    if (sessions.some((s) => s.runtimeMetadata.languageId === 'r')) {
+                        runs.push(run);
+                        return;
+                    }
+                    // Positron starts R for this code; code sent meanwhile finds
+                    // the new session and gets in first.
+                    foreground = session('started', 'r', 100);
+                    sessions.push(foreground);
+                    void settle(20).then(() => {
+                        if (!r_starts) return reject(new Error('R could not start'));
+                        runs.push(run);
+                        observer.onStarted?.();
+                    });
+                }),
         },
     });
 });
@@ -83,13 +93,17 @@ describe("sends in Positron", () => {
         });
     }
 
-    test('the first of two quick sends starts R, once, and runs first', async () => {
+    test('the first of two quick sends starts R and runs first', async () => {
         sessions = [session('py', 'python', 9)];
         await Promise.all([send.send_to_r_console('a <- 1'), send.send_to_r_console('b <- 2')]);
-        expect(started).toEqual(['r-4.5']);
         expect(runs.map((r) => r.code)).toEqual(['a <- 1', 'b <- 2']);
-        await send.send_to_r_console('c <- 3');
-        expect(started.length).toBe(1);
+    });
+
+    test('a send whose R fails to start reports failure', async () => {
+        sessions = [];
+        r_starts = false;
+        expect(await send.send_to_r_console('a <- 1')).toBe(false);
+        expect(fake.errors[0]).toContain('R could not start');
     });
 
     test('an open Raven terminal does not take the code', async () => {
@@ -120,6 +134,7 @@ describe("sends in Positron", () => {
     });
 
     test('with no R found, the send says so and reports failure', async () => {
+        sessions = [];
         r_installed = false;
         expect(await send.send_to_r_console('a <- 1')).toBe(false);
         expect(runs).toEqual([]);
@@ -173,6 +188,17 @@ describe('build commands in Positron', () => {
         runs[0].observer.onFinished?.();
         await settle();
         expect(restarted).toEqual(['r-new']);
+    });
+
+    test('and also when the install had to start R', async () => {
+        sessions = [];
+        await run('raven.build.installAndRestart');
+        // The user opens another R console during the install.
+        foreground = session('other', 'r', 200);
+        sessions.push(foreground);
+        runs[0].observer.onFinished?.();
+        await settle();
+        expect(restarted).toEqual(['started']);
     });
 
     test('a failed install leaves the session running', async () => {
