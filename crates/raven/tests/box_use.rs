@@ -738,6 +738,7 @@ sd(df)
 if (is.null(box::name( ))) {
   print(head(rnorm(5)))
 }
+if (sys.nframe() == 0L) print(head(1:5))
 tail(1)
 first <- function(x, end = start + 1, forced = mad) {
   start <- min(x)
@@ -755,10 +756,10 @@ later <- function(x) {
     for expected in [
         "mod.R:8:44 warning: medain is not defined",
         "mod.R:12:28 warning: var is not defined",
-        "mod.R:23:1 warning: tail is not defined",
-        "mod.R:24:48 warning: mad is not defined",
-        "mod.R:30:16 warning: cor is not defined",
-        "mod.R:32:15 warning: IQR is not defined",
+        "mod.R:24:1 warning: tail is not defined",
+        "mod.R:25:48 warning: mad is not defined",
+        "mod.R:31:16 warning: cor is not defined",
+        "mod.R:33:15 warning: IQR is not defined",
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }

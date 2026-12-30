@@ -11832,12 +11832,13 @@ fn waits_for_workspace_scan(
         && metadata.sourced_by.is_empty()
 }
 
-/// The `if` statements that check `box::name()`, such as
-/// `if (is.null(box::name())) { ... }`. box recommends them for code that runs
-/// only when a module is run as a script, which sees R's default packages.
-fn box_name_checks(root: Node, text: &str) -> Vec<std::ops::Range<usize>> {
+/// The `if` statements that ask whether the file runs as a script, such as
+/// `if (is.null(box::name())) { ... }`, which box recommends, and
+/// `if (sys.nframe() == 0) { ... }`. A script sees R's default packages.
+fn script_checks(root: Node, text: &str) -> Vec<std::ops::Range<usize>> {
     let mut checks = Vec::new();
-    if !text.contains("box::name") {
+    let asks = |text: &str| text.contains("box::name(") || text.contains("sys.nframe(");
+    if !asks(text) {
         return checks;
     }
     let mut pending = vec![root];
@@ -11845,7 +11846,7 @@ fn box_name_checks(root: Node, text: &str) -> Vec<std::ops::Range<usize>> {
         if node.kind() == "if_statement"
             && node
                 .child_by_field_name("condition")
-                .is_some_and(|condition| node_text(condition, text).contains("box::name("))
+                .is_some_and(|condition| asks(node_text(condition, text)))
         {
             checks.push(node.byte_range());
             continue;
@@ -12013,7 +12014,7 @@ fn collect_undefined_variables_from_snapshot(
     };
     let visible_builtin = |name: &str| is_builtin(name) && !hidden_default(name);
     let script_only = if base.is_some() {
-        box_name_checks(node, text)
+        script_checks(node, text)
     } else {
         Vec::new()
     };
