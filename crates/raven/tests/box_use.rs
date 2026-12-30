@@ -625,6 +625,23 @@ fn box_module_cannot_read_package_siblings_without_a_namespace() {
         "{output}"
     );
 
+    // Nothing imports this file, so it may be a script, which sees stats. It
+    // can't see the rest of R/ either way.
+    write(
+        "R/alone.R",
+        "box::use(./read)\nquantile(1)\nrestore_labels()\nread$restore_labels()\n",
+    );
+    let output = run_check(root);
+    let alone: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("R/alone.R"))
+        .collect();
+    assert_eq!(alone.len(), 1, "{output}");
+    assert!(
+        alone[0].contains(":3:1 warning: restore_labels is not defined in this box module"),
+        "{output}"
+    );
+
     write("NAMESPACE", "");
     let output = run_check(root);
     assert!(!output.contains("[undefined-variable]"), "{output}");

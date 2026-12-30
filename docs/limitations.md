@@ -46,6 +46,7 @@ Raven understands the statically analyzable subset of [box](https://klmr.me/box/
 
 - **Only literal `box::use()` calls.** Raven recognizes `box::use(...)` and `box:::use(...)` written out in the code, but not `do.call(box::use, ...)`, an alias for `box::use`, or arguments built at runtime.
 - **Files with two roles.** Raven keeps the usual search path if another file also sources the module. Package source files in `R/` keep their shared scope when the package has a `NAMESPACE` file. Package tests keep access to `R/`.
+- **Modules nothing imports.** When Raven finds no `box::use()` call for a file, the file may be a script, so Raven accepts names from stats, utils, and R's other default packages in it.
 - **Package attachments.** Raven still accepts names from `library()` and `require()` inside a module. Box can't see those attachments. Use `box::use()` or qualify the name with `::`.
 - **Only direct `$` lookups.** Raven checks `module$name` while `module` refers to a box import. It skips `[[` and `@` and checks only the first member in `module$inner$name`.
 - **A module name must have one meaning.** After `if (fast) box::use(io = ./a) else box::use(io = ./b)`, Raven can't tell which module `io` is, so it doesn't check `io$name`. The same goes for a name you also assign, such as `births <- births$load()`, in this file or in one it sources: Raven checks top-level code above the assignment, and nothing below it or in functions that might run later. It doesn't notice `births <<- ...` inside another function.
