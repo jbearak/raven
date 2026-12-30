@@ -12476,18 +12476,24 @@ fn collect_undefined_variables_from_snapshot(
 
             let bare = unquoted_usage_name.as_deref().unwrap_or(&name);
             let hidden = hidden_default(bare);
+            // Whether the file would see this name if it weren't a box module.
+            let taken = hidden
+                || snapshot
+                    .box_module
+                    .as_ref()
+                    .is_some_and(|module| module.siblings.contains(bare));
             // A closure or a default argument runs later, so it can also use what an
             // enclosing function imports further down.
             if let Some((_, tree)) = &local_opt
-                && (hidden || !importing_functions.is_empty())
+                && (taken || !importing_functions.is_empty())
                 && late_binding_scopes(usage, text, &lines, tree)
                     .into_iter()
-                    .filter(|(function, _)| hidden || importing_functions.contains(function))
+                    .filter(|(function, _)| taken || importing_functions.contains(function))
                     .any(|(function, first_use)| {
                         // Code can check a supplied argument before the import that
                         // the default needs, in too many ways to recognize. Accept
-                        // a hidden name if the function binds it anywhere.
-                        let runs_at = if hidden { function.end } else { first_use };
+                        // a taken name if the function binds it anywhere.
+                        let runs_at = if taken { function.end } else { first_use };
                         let names = names_where_run.entry(runs_at).or_insert_with(|| {
                             let (line, column) = (runs_at.line, runs_at.column);
                             snapshot.get_scope(uri, line, column, cancel).symbols

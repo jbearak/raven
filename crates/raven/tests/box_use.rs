@@ -610,7 +610,14 @@ fn box_module_cannot_read_package_siblings_without_a_namespace() {
     write("R/read.R", "restore_labels <- function() 1\n");
     write(
         "R/pool.R",
-        "#' @export\npool <- function(x) restore_labels() + quantile(x)\n",
+        "#' @export
+pool <- function(x) restore_labels() + quantile(x)
+score <- function(x, label = restore_labels) {
+  stopifnot(missing(label) || is.function(label))
+  box::use(./read[restore_labels])
+  label(x)
+}
+",
     );
     write("tests/run.R", "box::use(../R/pool)\nrestore_labels()\n");
     let output = run_check(root);
