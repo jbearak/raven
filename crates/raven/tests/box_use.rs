@@ -420,6 +420,14 @@ filter(d, year > 2)
 ",
         ),
         (
+            // tidylog wraps dplyr's functions, and Raven has no rules for it.
+            "wrapped.R",
+            "library(dplyr)
+box::use(tidylog[filter, keep = mutate])
+data.frame(year = 1) |> filter(year > 2)
+",
+        ),
+        (
             "later.R",
             "filter(missing_early, 1)
 recent <- function(d) filter(d, year > 2)
@@ -448,9 +456,9 @@ fn a_closure_can_use_what_its_enclosing_function_imports_later() {
     let output = check_files(&[(
         "main.R",
         "f <- function(x, change = str_to_upper, twice = function(y) str_dup(y, 2)) {
-  helper <- function(x) str_to_title(x)
+  helper <- function(x) `my title`(x)
   too_early <- str_trim(x)
-  box::use(stringr[str_to_upper, str_dup, str_to_title, str_trim])
+  box::use(stringr[str_to_upper, str_dup, `my title` = str_to_title, str_trim])
   helper(twice(change(too_early)))
 }
 g <- function(x, change = str_squish) {

@@ -12246,6 +12246,7 @@ fn collect_undefined_variables_from_snapshot(
                 usage_node.end_position().column,
             );
 
+            let bare = unquoted_usage_name.as_deref().unwrap_or(&name);
             // A closure or a default argument runs later, so it can also use what an
             // enclosing function imports further down.
             if let Some((_, tree)) = &local_opt
@@ -12258,7 +12259,7 @@ fn collect_undefined_variables_from_snapshot(
                             let (line, column) = (runs_at.line, runs_at.column);
                             snapshot.get_scope(uri, line, column, cancel).symbols
                         });
-                        names.contains_key(name.as_str())
+                        names.contains_key(bare)
                     })
             {
                 continue;
@@ -22679,8 +22680,6 @@ struct ImportedCallee<'a> {
     package: Option<&'a str>,
     is_default: bool,
     function: &'a str,
-    /// Whether the import names the function, rather than `[...]`.
-    is_listed: bool,
 }
 
 impl ImportedCallees {
@@ -22783,12 +22782,10 @@ impl ImportedCallees {
             let scope = import.scope.as_ref();
             scope.map_or(usize::MAX, |bytes| bytes.len())
         })?;
-        let listed = import.listed.get(name);
         Some(ImportedCallee {
             package: import.package.as_deref(),
             is_default: import.is_default,
-            function: listed.map_or(name, String::as_str),
-            is_listed: listed.is_some(),
+            function: import.listed.get(name).map_or(name, String::as_str),
         })
     }
 }
@@ -24572,16 +24569,16 @@ fn table_verb_policy(
     let name = crate::r_names::canonical_use_name(node_text(func, text));
 
     // 1.5. A name attached by a selective import is that function, whatever a
-    //      package in play or base calls by the same name. A function that only
-    //      `[...]` attaches may be another package's, so without rules of its own
-    //      it is looked up as if nothing had attached it.
+    //      package in play or base calls by the same name. Without rules of its
+    //      own it may be another package's function, as plotly's `filter` is
+    //      dplyr's, so it is looked up as if nothing had attached it.
     if let Some(import) = analysis.imported_callees.get(name, func) {
         let package = import.package?;
         let policy = package_arg_policy(package, import.function, analysis).or_else(|| {
             let base = import.is_default.then_some(import.function)?;
             crate::nse::base_policy(base)
         });
-        if policy.is_some() || import.is_listed {
+        if policy.is_some() || import.is_default {
             return policy;
         }
     }
