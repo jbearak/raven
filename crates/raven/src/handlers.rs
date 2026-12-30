@@ -9275,17 +9275,39 @@ struct AliasBinding {
 
 impl AliasBinding {
     /// Whether this may be what the alias means at `at`. Top-level code runs in
-    /// order. A function can run at any time, so there only a use inside the
-    /// binding expression itself (`data <- data$load()`) surely comes first.
-    fn may_reach(&self, at: (u32, u32), in_function: bool) -> bool {
+    /// order. A function can run at any time, so there only the use that starts
+    /// this assignment's own value (`data <- data$load()`) surely comes first;
+    /// `assigned_from` is where such an assignment starts.
+    fn may_reach(
+        &self,
+        at: (u32, u32),
+        in_function: bool,
+        assigned_from: Option<(u32, u32)>,
+    ) -> bool {
         self.function
             .is_none_or(|function| function.contains(scope::Position::new(at.0, at.1)))
             && if in_function {
-                !(self.start <= at && at < self.from)
+                assigned_from != Some(self.start)
             } else {
                 self.from <= at
             }
     }
+}
+
+/// The assignment whose value starts with `node`, as `x <- data$load()` does for
+/// `data`.
+fn assignment_of_leading_value(node: Node) -> Option<Node> {
+    crate::parser_pool::ancestors(node)
+        .find(|ancestor| ancestor.start_byte() != node.start_byte())
+        .filter(|ancestor| {
+            ancestor.kind() == "binary_operator"
+                && ancestor
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| matches!(operator.kind(), "<-" | "=" | "<<-"))
+                && ancestor
+                    .child_by_field_name("rhs")
+                    .is_some_and(|value| value.start_byte() == node.start_byte())
+        })
 }
 
 /// Every binding of `aliases` in `uri` and in the files it sources, directly or
@@ -9294,6 +9316,7 @@ fn alias_bindings(
     snapshot: &DiagnosticsSnapshot,
     uri: &Url,
     aliases: &HashSet<&str>,
+    env: &dyn crate::selective_import::ImportEnv,
 ) -> HashMap<String, Vec<AliasBinding>> {
     let mut bindings: HashMap<String, Vec<AliasBinding>> = HashMap::new();
     let mut collect = |file: &Url, call_site: Option<(u32, u32)>| {
@@ -9339,8 +9362,15 @@ fn alias_bindings(
                     function_scope,
                     ..
                 } => {
+                    let attached = request
+                        .has_wildcard_attach()
+                        .then(|| request.resolve(env).exports);
                     for alias in aliases {
-                        if request.binds_local_name(alias) {
+                        if request.binds_local_name(alias)
+                            || attached
+                                .as_ref()
+                                .is_some_and(|attached| attached.exports(alias))
+                        {
                             let module = request
                                 .namespace
                                 .as_ref()
@@ -9348,6 +9378,24 @@ fn alias_bindings(
                                 .map(|_| request.source.clone());
                             let at = (*line, *column);
                             push(alias, module, *function_scope, at, at);
+                        }
+                    }
+                }
+                scope::ScopeEvent::FunctionScope {
+                    start_line,
+                    start_column,
+                    end_line,
+                    end_column,
+                    parameters,
+                } => {
+                    let start = (*start_line, *start_column);
+                    let function = scope::FunctionScopeInterval::new(
+                        scope::Position::new(start.0, start.1),
+                        scope::Position::new(*end_line, *end_column),
+                    );
+                    for parameter in parameters {
+                        if aliases.contains(parameter.name.as_ref()) {
+                            push(&parameter.name, None, Some(function), start, start);
                         }
                     }
                 }
@@ -9567,7 +9615,16 @@ fn collect_box_member_diagnostics_from_snapshot(
     let lines = scope::LineIndex::new(&snapshot.text);
     let position = |p: Point| Position::new(p.row as u32, lines.utf16_column(p.row, p.column));
     let aliases = candidates.iter().map(|(lhs, _)| identifier(*lhs)).collect();
-    let bindings = alias_bindings(snapshot, uri, &aliases);
+    let get_artifacts = |target_uri: &Url| snapshot.artifacts_map.get(target_uri).cloned();
+    let get_metadata = |target_uri: &Url| snapshot.metadata_map.get(target_uri).cloned();
+    let env = crate::selective_import::ArtifactSelectiveImportEnv::new(
+        &get_artifacts,
+        &get_metadata,
+        (snapshot.cross_file_config.packages_enabled && snapshot.package_library_ready)
+            .then_some(snapshot.package_library.as_ref()),
+    );
+    let resolver = crate::box_use::resolve::ImportResolver::new(&env);
+    let bindings = alias_bindings(snapshot, uri, &aliases, &resolver);
     let functions = snapshot
         .artifacts_map
         .get(uri)
@@ -9601,10 +9658,12 @@ fn collect_box_member_diagnostics_from_snapshot(
             let in_function = functions.is_some_and(|functions| {
                 functions.any_deferring(&functions.query_point(scope::Position::new(line, column)))
             });
+            let assigned_from = assignment_of_leading_value(lhs)
+                .map(|assignment| scope::node_start_position_utf16(assignment, &lines));
             let ambiguous = bindings.get(alias).is_some_and(|bindings| {
                 bindings.iter().any(|other| {
                     other.module.as_ref() != Some(&binding.source)
-                        && other.may_reach((line, column), in_function)
+                        && other.may_reach((line, column), in_function, assigned_from)
                 })
             });
             if !ambiguous && binding.exports.membership(member) == Some(false) {
@@ -33847,6 +33906,14 @@ mod tests {
             (
                 module,
                 "f <- function() {\n  g <- function() mod$year\n  box::use(mod = other)\n  g()\n}\n",
+            ),
+            (
+                module,
+                "f <- function() {\n  mod <- mod$load(function() mod$year)\n  mod$year\n}\n",
+            ),
+            (
+                module,
+                "f <- function(mod = NULL) {\n  if (is.null(mod)) {\n    box::use(./mod)\n  }\n  mod$year\n}\n",
             ),
             // Raven can't tell which of two bindings ran.
             (
