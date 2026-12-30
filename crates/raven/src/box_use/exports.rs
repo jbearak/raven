@@ -26,7 +26,8 @@
 //! tags define the interface.
 //!
 //! If **either** explicit mechanism appears, the export set is authoritative
-//! ([`ExportMode::Explicit`]). If **neither** appears, the module exports every
+//! ([`ExportMode::Explicit`]), unless a tag marks an expression whose name can't
+//! be read ([`ExportMode::ExplicitIncomplete`]). If **neither** appears, the module exports every
 //! default-visible top-level name — i.e. every top-level binding whose name
 //! does not begin with a dot. That marker-less default is deliberately **not**
 //! computed here from a parallel assignment parser: it is derived at resolution

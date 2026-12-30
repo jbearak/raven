@@ -9258,30 +9258,128 @@ fn collect_report_document_diagnostics_from_snapshot(
     }
 }
 
-/// One `box::use()` argument that binds a module object.
-struct BoxNamespace {
-    /// Line and UTF-16 column of the import.
-    position: (u32, u32),
-    exports: crate::selective_import::ExportSet,
-    /// See [`crate::box_use::detect::conditional_branch`].
-    branch: Option<std::ops::Range<usize>>,
+/// The export set of each import that can bind a box alias in this document, by
+/// alias. Only the scope at a use can tell which import, if any, is current.
+type BoxNamespaceExports = HashMap<String, Vec<crate::selective_import::ExportSet>>;
+
+/// One place that binds a box alias, in this file or in a file it sources.
+struct AliasBinding {
+    /// The module, when this is an import of one under the alias.
+    module: Option<crate::selective_import::ImportSource>,
+    /// The function it is local to, or `None` at top level.
+    function: Option<scope::FunctionScopeInterval>,
+    /// Where the binding expression starts, and where the binding takes effect.
+    start: (u32, u32),
+    from: (u32, u32),
 }
 
-impl BoxNamespace {
-    /// Whether `name`, read at byte `at`, is missing from this import. A
-    /// conditional import says nothing about uses outside its own branch.
-    fn lacks(&self, name: &str, at: usize) -> bool {
-        self.exports.membership(name) == Some(false)
-            && self
-                .branch
-                .as_ref()
-                .is_none_or(|branch| branch.contains(&at))
+impl AliasBinding {
+    /// Whether this may be what the alias means at `at`. Top-level code runs in
+    /// order. A function can run at any time, so there only a use inside the
+    /// binding expression itself (`data <- data$load()`) surely comes first.
+    fn may_reach(&self, at: (u32, u32), in_function: bool) -> bool {
+        self.function
+            .is_none_or(|function| function.contains(scope::Position::new(at.0, at.1)))
+            && if in_function {
+                !(self.start <= at && at < self.from)
+            } else {
+                self.from <= at
+            }
     }
 }
 
-/// Each import that can bind a box alias in this document, by alias. Only the
-/// scope at a use can tell which one, if any, is current.
-type BoxNamespaces = HashMap<String, Vec<BoxNamespace>>;
+/// Every binding of `aliases` in `uri` and in the files it sources, directly or
+/// not. A sourced file's binding takes effect at the call that reaches it first.
+fn alias_bindings(
+    snapshot: &DiagnosticsSnapshot,
+    uri: &Url,
+    aliases: &HashSet<&str>,
+) -> HashMap<String, Vec<AliasBinding>> {
+    let mut bindings: HashMap<String, Vec<AliasBinding>> = HashMap::new();
+    let mut collect = |file: &Url, call_site: Option<(u32, u32)>| {
+        let Some(artifacts) = snapshot.artifacts_map.get(file) else {
+            return;
+        };
+        let mut push =
+            |name: &str, module, function: Option<scope::FunctionScopeInterval>, start, from| {
+                // Only a sourced file's top level reaches this file.
+                if call_site.is_none() || function.is_none() {
+                    bindings
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(AliasBinding {
+                            module,
+                            function,
+                            start: call_site.unwrap_or(start),
+                            from: call_site.unwrap_or(from),
+                        });
+                }
+            };
+        for event in &artifacts.timeline {
+            match event {
+                scope::ScopeEvent::Def {
+                    line,
+                    column,
+                    visible_from_line,
+                    visible_from_column,
+                    symbol,
+                    function_scope,
+                    ..
+                } if aliases.contains(symbol.name.as_ref()) => push(
+                    &symbol.name,
+                    None,
+                    *function_scope,
+                    (*line, *column),
+                    (*visible_from_line, *visible_from_column),
+                ),
+                scope::ScopeEvent::SelectiveImport {
+                    line,
+                    column,
+                    request,
+                    function_scope,
+                    ..
+                } => {
+                    for alias in aliases {
+                        if request.binds_local_name(alias) {
+                            let module = request
+                                .namespace
+                                .as_ref()
+                                .filter(|namespace| namespace.alias == *alias)
+                                .map(|_| request.source.clone());
+                            let at = (*line, *column);
+                            push(alias, module, *function_scope, at, at);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    collect(uri, None);
+
+    let sourced = |file: &Url| {
+        let mut edges = snapshot.cross_file_graph.get_dependencies(file);
+        edges.retain(|edge| edge.lends_scope());
+        edges
+    };
+    let mut calls = sourced(uri);
+    calls.sort_by_key(|edge| (edge.call_site_line, edge.call_site_column));
+    let mut visited = HashSet::from([uri.clone()]);
+    for call in calls {
+        let call_site = (
+            call.call_site_line.unwrap_or(0),
+            call.call_site_column.unwrap_or(0),
+        );
+        let mut pending = vec![call.to.clone()];
+        while let Some(file) = pending.pop() {
+            if visited.insert(file.clone()) {
+                collect(&file, Some(call_site));
+                pending.extend(sourced(&file).into_iter().map(|edge| edge.to.clone()));
+            }
+        }
+    }
+    bindings
+}
 
 /// Diagnose static box paths and provably absent attach-list names, independent
 /// of scope. Reuse the resolved exports to screen `alias$member` candidates.
@@ -9291,8 +9389,8 @@ fn collect_box_import_diagnostics_from_snapshot(
     uri: &Url,
     diagnostics: &mut Vec<Diagnostic>,
     mut suppressed_out: Option<&mut Vec<(u32, String)>>,
-) -> BoxNamespaces {
-    let mut namespaces = BoxNamespaces::new();
+) -> BoxNamespaceExports {
+    let mut namespaces = BoxNamespaceExports::new();
     let get_artifacts = |target_uri: &Url| snapshot.artifacts_map.get(target_uri).cloned();
     let get_metadata = |target_uri: &Url| snapshot.metadata_map.get(target_uri).cloned();
     let env = crate::selective_import::ArtifactSelectiveImportEnv::new(
@@ -9402,15 +9500,7 @@ fn collect_box_import_diagnostics_from_snapshot(
             namespaces
                 .entry(namespace.alias)
                 .or_default()
-                .push(BoxNamespace {
-                    position: (import.line, import.column),
-                    exports: resolved.exports,
-                    branch: crate::box_use::detect::conditional_branch(
-                        tree,
-                        &snapshot.text,
-                        import,
-                    ),
-                });
+                .push(resolved.exports);
         }
     }
     namespaces
@@ -9418,13 +9508,16 @@ fn collect_box_import_diagnostics_from_snapshot(
 
 /// Check direct `alias$member` accesses only. A missing `[[` lookup returns
 /// NULL, and a chained access may refer to an entirely different object.
+/// Report one only when the alias can mean nothing but the current import: any
+/// other binding that may be in effect at the use ([`AliasBinding::may_reach`]),
+/// such as the other branch of an `if`, keeps it silent.
 /// Walk in document order so a single forward scope stream can resolve all
 /// candidates. Do not start it for files with only valid or unknown members.
 fn collect_box_member_diagnostics_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
     tree: &tree_sitter::Tree,
     uri: &Url,
-    namespaces: &BoxNamespaces,
+    namespaces: &BoxNamespaceExports,
     cancel: &DiagCancelToken,
     diagnostics: &mut Vec<Diagnostic>,
     mut suppressed_out: Option<&mut Vec<(u32, String)>>,
@@ -9452,10 +9545,10 @@ fn collect_box_member_diagnostics_from_snapshot(
             && let Some((lhs, crate::extract_op::ExtractOp::Dollar)) =
                 crate::extract_op::extract_operator_rhs_under(rhs, Some(node))
             && lhs.kind() == "identifier"
-            && let Some(imports) = namespaces.get(identifier(lhs))
-            && imports
+            && let Some(exports) = namespaces.get(identifier(lhs))
+            && exports
                 .iter()
-                .any(|import| import.lacks(identifier(rhs), lhs.start_byte()))
+                .any(|set| set.membership(identifier(rhs)) == Some(false))
         {
             candidates.push((lhs, rhs));
         }
@@ -9473,11 +9566,12 @@ fn collect_box_member_diagnostics_from_snapshot(
     }
     let lines = scope::LineIndex::new(&snapshot.text);
     let position = |p: Point| Position::new(p.row as u32, lines.utf16_column(p.row, p.column));
-    let local_defs = snapshot
+    let aliases = candidates.iter().map(|(lhs, _)| identifier(*lhs)).collect();
+    let bindings = alias_bindings(snapshot, uri, &aliases);
+    let functions = snapshot
         .artifacts_map
         .get(uri)
-        .map(|artifacts| function_defs_by_name(artifacts))
-        .unwrap_or_default();
+        .map(|artifacts| &artifacts.function_scope_tree);
     snapshot.with_scope_stream(uri, cancel, |mut stream| {
         for (lhs, rhs) in candidates {
             if cancel.is_cancelled() || snapshot.scope_truncated() {
@@ -9486,14 +9580,6 @@ fn collect_box_member_diagnostics_from_snapshot(
             let (line, column) = scope::node_start_position_utf16(lhs, &lines);
             let alias = identifier(lhs);
             let member = identifier(rhs);
-            // A closure or reactive expression can run after its enclosing
-            // function rebinds the name further down.
-            if local_defs.get(alias).is_some_and(|defs| {
-                defs.iter()
-                    .any(|(function, ..)| function.contains(scope::Position::new(line, column)))
-            }) {
-                continue;
-            }
             let scope;
             let binding = if let Some(stream) = stream.as_deref_mut() {
                 stream.advance_to(line, column);
@@ -9512,11 +9598,16 @@ fn collect_box_member_diagnostics_from_snapshot(
             {
                 continue;
             }
-            let current = (binding.provenance.line, binding.provenance.column);
-            if namespaces[alias]
-                .iter()
-                .any(|import| import.position == current && import.lacks(member, lhs.start_byte()))
-            {
+            let in_function = functions.is_some_and(|functions| {
+                functions.any_deferring(&functions.query_point(scope::Position::new(line, column)))
+            });
+            let ambiguous = bindings.get(alias).is_some_and(|bindings| {
+                bindings.iter().any(|other| {
+                    other.module.as_ref() != Some(&binding.source)
+                        && other.may_reach((line, column), in_function)
+                })
+            });
+            if !ambiguous && binding.exports.membership(member) == Some(false) {
                 push_box_export_diagnostic(
                     snapshot,
                     Range::new(position(rhs.start_position()), position(rhs.end_position())),
@@ -33753,7 +33844,11 @@ mod tests {
                 module,
                 "f <- function() {\n  g <- function() mod$year\n  mod <- mod$load()\n  g()\n}\n",
             ),
-            // An import that may not have run says nothing about later uses.
+            (
+                module,
+                "f <- function() {\n  g <- function() mod$year\n  box::use(mod = other)\n  g()\n}\n",
+            ),
+            // Raven can't tell which of two bindings ran.
             (
                 module,
                 "if (fast) box::use(io = ./mod) else box::use(io = other)\nio$fread\n",
