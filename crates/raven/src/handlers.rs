@@ -12483,7 +12483,11 @@ fn collect_undefined_variables_from_snapshot(
                 && late_binding_scopes(usage, text, &lines, tree)
                     .into_iter()
                     .filter(|(function, _)| hidden || importing_functions.contains(function))
-                    .any(|(_, runs_at)| {
+                    .any(|(function, first_use)| {
+                        // Code can check a supplied argument before the import that
+                        // the default needs, in too many ways to recognize. Accept
+                        // a hidden name if the function binds it anywhere.
+                        let runs_at = if hidden { function.end } else { first_use };
                         let names = names_where_run.entry(runs_at).or_insert_with(|| {
                             let (line, column) = (runs_at.line, runs_at.column);
                             snapshot.get_scope(uri, line, column, cancel).symbols

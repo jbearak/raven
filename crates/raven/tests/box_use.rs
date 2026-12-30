@@ -717,6 +717,7 @@ fn box_module_code_that_may_see_the_search_path_is_not_reported() {
         (
             "mod.R",
             "run <- function(x, agg = median, spread = function(y) mad(y)) {
+  stopifnot(missing(agg) || is.function(agg))
   centre <- function(y) weighted.mean(y)
   box::use(utils[...])
   box::use(stats[..., middle = median])
@@ -740,10 +741,9 @@ if (is.null(box::name( ))) {
 }
 if (sys.nframe() == 0L) print(head(1:5))
 tail(1)
-first <- function(x, end = start + 1, forced = mad) {
+first <- function(x, end = start + 1, other = mad) {
   start <- min(x)
-  x[x <= end] / forced(x)
-  box::use(stats[mad])
+  other(x[x <= end])
 }
 later <- function(x) {
   too_early <- cor(x)
@@ -754,10 +754,10 @@ later <- function(x) {
         ),
     ]);
     for expected in [
-        "mod.R:8:44 warning: medain is not defined",
-        "mod.R:12:28 warning: var is not defined",
-        "mod.R:24:1 warning: tail is not defined",
-        "mod.R:25:48 warning: mad is not defined",
+        "mod.R:9:44 warning: medain is not defined",
+        "mod.R:13:28 warning: var is not defined",
+        "mod.R:25:1 warning: tail is not defined",
+        "mod.R:26:47 warning: mad is not defined",
         "mod.R:31:16 warning: cor is not defined",
         "mod.R:33:15 warning: IQR is not defined",
     ] {
