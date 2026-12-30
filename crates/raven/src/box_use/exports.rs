@@ -29,11 +29,12 @@
 //! If **either** explicit mechanism appears, the export set is authoritative
 //! ([`ExportMode::Explicit`]), or may be missing names
 //! ([`ExportMode::ExplicitIncomplete`]). If **neither** appears, the module
-//! exports every default-visible top-level name — i.e. every top-level binding whose name
-//! does not begin with a dot. That marker-less default is deliberately **not**
-//! computed here from a parallel assignment parser: it is derived at resolution
-//! time from Raven's live, function-scope- and `rm()`-aware top-level artifacts
-//! (see [`super::resolve::resolve_module_export_set`] and
+//! exports every default-visible top-level name — i.e. every top-level binding
+//! whose name does not begin with a dot. That marker-less default is
+//! deliberately **not** computed here from a parallel assignment parser: it is
+//! derived at resolution time from Raven's live, function-scope- and
+//! `rm()`-aware top-level artifacts (see
+//! [`super::resolve::resolve_module_export_set`] and
 //! [`crate::cross_file::scope::live_top_level_exports`]).
 //!
 //! # Re-exports
@@ -79,9 +80,10 @@ pub enum ExportMode {
 ///
 /// Returns `Some` only when the file uses an explicit export mechanism
 /// (`box::export()` and/or `#' @export`). When none is sure to take effect, the
-/// mode is [`ExportMode::LegacyDefault`] and resolution adds the default names. Returns `None` for a marker-less
-/// file; the marker-less legacy default is derived at resolution time from live
-/// top-level artifacts, not here (see [`super::resolve::resolve_module_export_set`]).
+/// mode is [`ExportMode::LegacyDefault`] and resolution adds the default names.
+/// Returns `None` for a marker-less file; the marker-less legacy default is
+/// derived at resolution time from live top-level artifacts, not here (see
+/// [`super::resolve::resolve_module_export_set`]).
 ///
 /// This split keeps [`CrossFileMetadata`](crate::cross_file::CrossFileMetadata)
 /// from labelling every ordinary R script as a module: only files with box
