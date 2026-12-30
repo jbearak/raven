@@ -22674,8 +22674,13 @@ struct CalleeNames {
     origin: CalleeOrigin,
     /// Each name in the attach list, with the function it stands for.
     listed: HashMap<String, String>,
-    /// The names `[...]` adds.
+    /// The other names: the exports that Raven knows of.
     rest: HashSet<String>,
+    /// Packages whose functions with rules are bound too. Raven has rules for
+    /// packages that aren't installed, whose exports it may not know.
+    rules_of: Vec<String>,
+    /// Exports that `rest` and `rules_of` don't bind, such as a renamed one.
+    except: HashSet<String>,
 }
 
 enum CalleeOrigin {
@@ -22720,77 +22725,56 @@ impl ImportedCallees {
                 .and_then(|artifacts| artifacts.function_scope_tree.query_innermost(position));
             (lines.byte_at_position(position), block.map(bytes_of))
         };
-        let exports_of = |package: &str| {
-            let library = &snapshot.package_library;
-            library.namespace_exports_snapshot_sync(package).members
-        };
         let default_packages = crate::r_subprocess::get_fallback_base_packages();
         let mut imports = Vec::new();
         for import in &metadata.box_imports {
             let names = import.unresolved_names();
             if !names.is_empty() {
                 let (at, scope) = place(import.line, import.column);
-                imports.push(CalleeNames {
-                    at,
-                    scope,
-                    origin: CalleeOrigin::OtherFile,
-                    listed: names.into_iter().map(|name| (name.clone(), name)).collect(),
-                    rest: HashSet::new(),
-                });
+                let mut import = CalleeNames::new(at, scope, CalleeOrigin::OtherFile);
+                import.rest.extend(names);
+                imports.push(import);
             }
         }
         for request in requests {
             let (at, scope) = place(request.provenance.line, request.provenance.column);
-            let mut listed = HashMap::new();
+            let origin = match &request.source {
+                ImportSource::Package(name) => CalleeOrigin::Package {
+                    name: name.clone(),
+                    is_default: default_packages.contains(name),
+                },
+                ImportSource::LocalModule(_) => CalleeOrigin::OtherFile,
+            };
+            let mut import = CalleeNames::new(at, scope, origin);
+            import.except.extend(request.excluded_exports);
             for attach in &request.attach {
                 if let (Some(local), Some(function)) = (attach.local_name(), attach.exported_name())
                 {
                     let local = crate::r_names::canonical_use_name(local).to_string();
-                    listed.insert(local, function.to_string());
+                    import.listed.insert(local, function.to_string());
+                    import.except.insert(function.to_string());
                 }
             }
-            let mut rest = HashSet::new();
-            if let ImportSource::Package(package) = &request.source
+            if let ImportSource::Package(package) = request.source
                 && request.attach.contains(&AttachBinding::Wildcard)
             {
-                rest = exports_of(package);
-                rest.retain(|name| {
-                    !request.excluded_exports.contains(name)
-                        && !listed.values().any(|function| function == name)
-                });
+                let library = &snapshot.package_library;
+                import.rest = library.namespace_exports_snapshot_sync(&package).members;
+                import.rules_of.push(package);
             }
-            let origin = match request.source {
-                ImportSource::Package(name) => CalleeOrigin::Package {
-                    is_default: default_packages.contains(&name),
-                    name,
-                },
-                ImportSource::LocalModule(_) => CalleeOrigin::OtherFile,
-            };
-            imports.push(CalleeNames {
-                at,
-                scope,
-                origin,
-                listed,
-                rest,
-            });
+            imports.push(import);
         }
         let mut names = Vec::new();
         for call in metadata.library_calls.iter().filter(|call| call.attaches) {
-            let mut rest = HashSet::new();
-            let members = crate::nse::meta_package_members(&call.package);
-            for package in members.iter().copied().chain([call.package.as_str()]) {
-                // Without rules of its own it may be the imported function.
-                let mut exports = exports_of(package);
-                exports.retain(|name| crate::nse::package_policy(package, name).is_some());
-                rest.extend(exports);
-            }
-            names.push(CalleeNames {
-                at: place(call.line, call.column).0,
-                scope: None,
-                origin: CalleeOrigin::Library,
-                listed: HashMap::new(),
-                rest,
-            });
+            let at = place(call.line, call.column).0;
+            let mut library = CalleeNames::new(at, None, CalleeOrigin::Library);
+            // A function without rules of its own may be the imported one.
+            let members = crate::nse::meta_package_members(&call.package).iter();
+            library
+                .rules_of
+                .extend(members.map(|member| member.to_string()));
+            library.rules_of.push(call.package.clone());
+            names.push(library);
         }
         // R skips a value that isn't a function when it looks up a call, so
         // `filter = NULL` hides nothing.
@@ -22811,13 +22795,10 @@ impl ImportedCallees {
         let mut add_local = |at: scope::Position, block, symbol: &ScopedSymbol| {
             let name = symbol.name.as_ref();
             if imports.iter().any(|import| import.binds(name)) && holds_function(symbol) {
-                names.push(CalleeNames {
-                    at: lines.byte_at_position(at),
-                    scope: Some(bytes_of(block)),
-                    origin: CalleeOrigin::Local,
-                    listed: HashMap::new(),
-                    rest: HashSet::from([name.to_string()]),
-                });
+                let (at, scope) = (lines.byte_at_position(at), Some(bytes_of(block)));
+                let mut local = CalleeNames::new(at, scope, CalleeOrigin::Local);
+                local.rest.insert(name.to_string());
+                names.push(local);
             }
         };
         for event in artifacts.iter().flat_map(|artifacts| &artifacts.timeline) {
@@ -22896,8 +22877,23 @@ impl ImportedCallees {
 }
 
 impl CalleeNames {
+    fn new(at: usize, scope: Option<std::ops::Range<usize>>, origin: CalleeOrigin) -> Self {
+        Self {
+            at,
+            scope,
+            origin,
+            listed: HashMap::new(),
+            rest: HashSet::new(),
+            rules_of: Vec::new(),
+            except: HashSet::new(),
+        }
+    }
+
     fn binds(&self, name: &str) -> bool {
-        self.listed.contains_key(name) || self.rest.contains(name)
+        let has_rules = |package: &String| crate::nse::package_policy(package, name).is_some();
+        self.listed.contains_key(name)
+            || !self.except.contains(name)
+                && (self.rest.contains(name) || self.rules_of.iter().any(has_rules))
     }
 }
 
