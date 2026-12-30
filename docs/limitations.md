@@ -45,6 +45,7 @@ Raw strings that never close can slow parsing too. At each `r"(` and the like, t
 Raven understands the statically analyzable subset of [box](https://klmr.me/box/) modules in diagnostics, completion, hover, navigation, and `raven check`. See [box and import modules](modules.md#box-modules-boxuse).
 
 - **Only literal `box::use()` calls.** Raven recognizes `box::use(...)` and `box:::use(...)` written out in the code, but not `do.call(box::use, ...)`, an alias for `box::use`, or arguments built at runtime.
+- **Only direct `$` lookups.** Raven checks `module$name` while `module` refers to a box import. It skips `[[` and `@` and checks only the first member in `module$inner$name`.
 - **Module search paths must be static.** Raven reads the nearest `rhino.yml`, the project's `box.searchPaths`, `R_BOX_PATH` at startup, and simple top-level assignments in the project `.Rprofile`. It ignores dynamic or conditional values, startup helpers, your home `.Rprofile`, `.Renviron`, and changes made while R runs. See [box and import modules](modules.md).
 - **Relative module paths work differently from `source()`.** They resolve from the importing file's own directory, are case-sensitive, and ignore `# raven: cd`, the testthat working directory, and the workspace-root fallback.
 

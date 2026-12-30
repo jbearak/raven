@@ -104,7 +104,8 @@ fn static_local_imports_resolve_and_preserve_privacy() {
         dir.path().join("main.R"),
         "box::use(./mod, ./mod[attached = public])\n\
          value <- mod$public() + attached()\n\
-         leaked <- private()\n",
+         leaked <- private()\n\
+         mod$typo()\n",
     )
     .unwrap();
 
@@ -118,6 +119,32 @@ fn static_local_imports_resolve_and_preserve_privacy() {
     assert!(
         output.contains("private is not defined"),
         "a non-exported module binding must not leak into the importer:\n{output}"
+    );
+    assert!(
+        output.contains(
+            "main.R:4:5 warning: 'typo' is not exported by box import 'mod' [box-export-not-found]"
+        ),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_sourced_file_that_rebinds_a_module_name_ends_member_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
+    write("births.R", "#' @export\nload <- function() 1\n");
+    write("data.R", "births <- list(year = 1)\n");
+    write(
+        "main.R",
+        "box::use(./births)\nf <- function() births$year\nbirths$typo\nsource('data.R')\nbirths$year\n",
+    );
+
+    let output = run_check(dir.path());
+    assert!(output.contains("main.R:3:8 warning: 'typo'"), "{output}");
+    assert_eq!(
+        output.matches("box-export-not-found").count(),
+        1,
+        "{output}"
     );
 }
 

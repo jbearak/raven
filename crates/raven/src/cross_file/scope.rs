@@ -7605,22 +7605,31 @@ pub struct NamespaceImportAlias {
     pub provenance: crate::selective_import::ImportProvenance,
 }
 
+impl NamespaceImportAlias {
+    /// Whether `symbol` is the binding this import made, not a later one.
+    fn is_bound_by(&self, symbol: &ScopedSymbol) -> bool {
+        symbol.source_uri == self.provenance.uri
+            && symbol.defined_line == self.provenance.line
+            && symbol.defined_column == self.provenance.column
+    }
+}
+
 /// Drop retained namespace identities whose alias binding was subsequently
 /// shadowed, removed, or replaced by an attached member with the same local name.
 ///
 /// `namespace_import_aliases` is auxiliary qualified-member state; `symbols` is
 /// authoritative for ordinary R source-order semantics. Filtering at the final
 /// projection chokepoint keeps recursive and streaming resolution aligned across
-/// every kind of later binding (`Def`, `source()`, `data()`, tar batches, and
-/// `rm()`) without duplicating invalidation logic in each event arm.
+/// every kind of later binding (`Def`, `data()`, tar batches, and `rm()`)
+/// without duplicating invalidation logic in each event arm. Ordinary `source()`
+/// is the exception: it keeps the first symbol for a name, so its two merge
+/// sites drop the alias themselves.
 fn retain_current_namespace_import_aliases(scope: &mut ScopeAtPosition) {
     let symbols = &scope.symbols;
     scope.namespace_import_aliases.retain(|name, alias| {
-        symbols.get(name).is_some_and(|symbol| {
-            symbol.source_uri == alias.provenance.uri
-                && symbol.defined_line == alias.provenance.line
-                && symbol.defined_column == alias.provenance.column
-        })
+        symbols
+            .get(name)
+            .is_some_and(|symbol| alias.is_bound_by(symbol))
     });
 }
 
@@ -11208,6 +11217,9 @@ where
                             {
                                 continue;
                             }
+                            // Ordinary sources keep the first symbol, which may
+                            // be a module alias that R has now rebound.
+                            scope.namespace_import_aliases.remove(&name);
                             // This name is genuinely produced by executing this
                             // file's forward source() (it passed the child leak
                             // filter). Record it BEFORE the identical-binding
@@ -11713,6 +11725,8 @@ fn merge_source_into_frame(frame: &mut ScopeFrame, contribution: &ChildSourceCon
         .merge_from(&contribution.named_search_path);
     for (name, symbol) in &contribution.symbols {
         frame.removed_names.remove(name);
+        // The kept symbol may be a module alias, which R has now rebound.
+        frame.namespace_import_aliases.remove(name);
         frame
             .symbols
             .entry(name.clone())
@@ -13385,6 +13399,19 @@ where
     /// frame wins, then global frame, then prefix.
     pub fn symbol_for(&mut self, name: &str) -> Option<ScopedSymbol> {
         self.symbol_with_layer(name).map(|(symbol, _)| symbol)
+    }
+
+    /// The entry [`Self::snapshot`] keeps for `name` in
+    /// [`ScopeAtPosition::namespace_import_aliases`], without copying the scope.
+    pub(crate) fn namespace_import_alias(&mut self, name: &str) -> Option<&NamespaceImportAlias> {
+        let symbol = self.symbol_for(name)?;
+        self.function_stack
+            .iter()
+            .rev()
+            .map(|(_, frame)| frame)
+            .chain(std::iter::once(self.choose_global_frame()))
+            .find_map(|frame| frame.namespace_import_aliases.get(name))
+            .filter(|alias| alias.is_bound_by(&symbol))
     }
 
     /// [`Self::symbol_for`], with the layer that bound the name.
@@ -42728,17 +42755,36 @@ mod package_contribution_tests {
         column: u32,
         exports: crate::selective_import::ExportSet,
     ) -> (ScopeAtPosition, ScopeAtPosition) {
+        selective_scope_pair_with_child(code, "", line, column, exports)
+    }
+
+    /// Like [`selective_scope_pair`], with `child` as the text of `child.R`.
+    fn selective_scope_pair_with_child(
+        code: &str,
+        child: &str,
+        line: u32,
+        column: u32,
+        exports: crate::selective_import::ExportSet,
+    ) -> (ScopeAtPosition, ScopeAtPosition) {
         let uri = Url::parse("file:///selective/main.R").unwrap();
-        let metadata = Arc::new(crate::cross_file::extract_metadata(code));
-        let artifacts = Arc::new(compute_artifacts_with_metadata(
-            &uri,
-            &parse_r(code),
-            code,
-            Some(&metadata),
-        ));
-        let get_artifacts = |candidate: &Url| (candidate == &uri).then(|| artifacts.clone());
-        let get_metadata = |candidate: &Url| (candidate == &uri).then(|| metadata.clone());
-        let graph = super::super::dependency::DependencyGraph::new();
+        let child_uri = Url::parse("file:///selective/child.R").unwrap();
+        let mut graph = super::super::dependency::DependencyGraph::new();
+        let files: HashMap<Url, _> = [(&uri, code), (&child_uri, child)]
+            .into_iter()
+            .map(|(uri, code)| {
+                let metadata = Arc::new(crate::cross_file::extract_metadata(code));
+                graph.update_file(uri, &metadata, None, |_| None);
+                let artifacts = Arc::new(compute_artifacts_with_metadata(
+                    uri,
+                    &parse_r(code),
+                    code,
+                    Some(&metadata),
+                ));
+                (uri.clone(), (artifacts, metadata))
+            })
+            .collect();
+        let get_artifacts = |uri: &Url| files.get(uri).map(|(artifacts, _)| artifacts.clone());
+        let get_metadata = |uri: &Url| files.get(uri).map(|(_, metadata)| metadata.clone());
         let base_exports = HashSet::new();
         let env = SelectiveTestEnv {
             exports,
@@ -42785,7 +42831,13 @@ mod package_contribution_tests {
         )
         .expect("selective-import stream");
         stream.advance_to(line, column);
-        (recursive, stream.snapshot())
+        let streamed = stream.snapshot();
+        assert_eq!(
+            stream.namespace_import_alias("ns"),
+            streamed.namespace_import_aliases.get("ns"),
+            "{code}"
+        );
+        (recursive, streamed)
     }
 
     #[test]
@@ -43194,6 +43246,29 @@ mod package_contribution_tests {
             assert!(
                 recursive.namespace_import_aliases.is_empty(),
                 "a shadowed or removed alias must lose namespace identity: {code}"
+            );
+            assert_eq!(
+                streamed.namespace_import_aliases,
+                recursive.namespace_import_aliases
+            );
+        }
+
+        // `source()` rebinds the alias too, but only a name the file defines.
+        for (code, child, kept) in [
+            (
+                "box::use(ns = pkg)\nsource('child.R')\nns",
+                "ns <- 1",
+                false,
+            ),
+            ("box::use(ns = pkg)\nsource('child.R')\nns", "x <- 1", true),
+            ("source('child.R')\nbox::use(ns = pkg)\nns", "ns <- 1", true),
+        ] {
+            let (recursive, streamed) =
+                selective_scope_pair_with_child(code, child, 2, u32::MAX, exports.clone());
+            assert_eq!(
+                recursive.namespace_import_aliases.contains_key("ns"),
+                kept,
+                "{code} / {child}"
             );
             assert_eq!(
                 streamed.namespace_import_aliases,
