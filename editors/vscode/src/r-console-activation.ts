@@ -3,23 +3,29 @@ import * as vscode from 'vscode';
 /**
  * R-console activation gating.
  *
- * `raven.rConsole.activation` controls whether Raven activates its
- * R-session features (R console, plot viewer, data viewer). The help
- * viewer is unaffected. The default `"auto"` resolves to `"disabled"`
- * when VS Code is running as Positron, which has its own R console.
- * vscode-R (REditorSupport) no longer turns them off: when the user sends
- * code, Raven asks which console to use and offers vscode-R's terminal as
- * one choice (see `send-to-r/console-picker.ts`). See docs/coexistence.md.
+ * `raven.rConsole.activation` controls Raven's R-session features, in two
+ * parts:
+ *
+ * - Commands that send code to R, and the menus that lead to them
+ *   (`rCommandsEnabled`, context key `raven.rCommandsEnabled`): off only when
+ *   the setting is `"disabled"`.
+ * - What another R IDE in the same window would double
+ *   (`resolveRConsoleActivation`, context key `raven.rConsoleEnabled`): key
+ *   bindings, chunk navigation, highlighting and CodeLens, snippets in chunks,
+ *   Knit and Quarto previews, and the debugger. The default `"auto"` leaves
+ *   these to Positron, which binds the same keys and has its own versions.
+ *
+ * In Positron, code goes to Positron's R console unless the user names another
+ * (see `effective_target` in `send-to-r/console-choice.ts`). vscode-R
+ * (REditorSupport) turns nothing off: Raven asks which console to use and
+ * offers vscode-R's terminal as one choice (see `send-to-r/console-picker.ts`).
+ * The help viewer is unaffected. See docs/coexistence.md.
  */
 
 export type RConsoleActivation = 'enabled' | 'disabled' | 'auto';
 export type RConsoleResolved = 'enabled' | 'disabled';
 
-/** Why `auto` resolved to `disabled`, or `null` when it resolved to `enabled`. */
-export type AutoDisableReason = 'positron' | null;
-
 const REDITORSUPPORT_EXTENSION_ID = 'REditorSupport.r';
-const AUTO_NOTICE_DISMISSED_KEY = 'raven.rConsoleAutoNoticeDismissed';
 const VSCODE_R_NOTICE_SHOWN_KEY = 'raven.rConsoleVscodeRNoticeShown';
 const COEXISTENCE_URL = 'https://github.com/jbearak/raven/blob/main/docs/coexistence.md';
 
@@ -41,48 +47,18 @@ export function isREditorSupportActive(): boolean {
     return ext !== undefined;
 }
 
-export function detectAutoDisableReason(appName?: string): AutoDisableReason {
-    return isPositron(appName) ? 'positron' : null;
+/** Whether the commands that send code to an R console are on. */
+export function rCommandsEnabled(setting: RConsoleActivation = readRConsoleActivation()): boolean {
+    return setting !== 'disabled';
 }
 
+/** Whether the features Positron has its own versions of are on. */
 export function resolveRConsoleActivation(
     setting: RConsoleActivation = readRConsoleActivation(),
+    app_name?: string,
 ): RConsoleResolved {
-    if (setting === 'enabled') return 'enabled';
-    if (setting === 'disabled') return 'disabled';
-    return detectAutoDisableReason() === null ? 'enabled' : 'disabled';
-}
-
-/**
- * One-time popover explaining why `auto` left Raven's R-session features
- * off. Fires only when the setting is `auto`, the resolution chose
- * `disabled`, and the user has not previously dismissed the message.
- */
-export async function notifyAutoDisable(
-    context: vscode.ExtensionContext,
-    reason: AutoDisableReason,
-): Promise<void> {
-    if (reason === null) return;
-    if (context.globalState.get<boolean>(AUTO_NOTICE_DISMISSED_KEY)) return;
-
-    const message = "Raven includes an R console, plot viewer, and data viewer. Because you're running Positron, which has its own R-session integration, Raven leaves these turned off by default. Raven's code intelligence (completions, diagnostics, navigation) activates either way. See Learn more to decide whether to turn them on.";
-
-    const LEARN_MORE = 'Learn more';
-    const OPEN_SETTINGS = 'Open setting';
-    const DONT_SHOW = "Don't show again";
-
-    const choice = await vscode.window.showInformationMessage(
-        message, LEARN_MORE, OPEN_SETTINGS, DONT_SHOW,
-    );
-    if (choice === LEARN_MORE) {
-        await vscode.env.openExternal(vscode.Uri.parse(COEXISTENCE_URL));
-    } else if (choice === OPEN_SETTINGS) {
-        await vscode.commands.executeCommand(
-            'workbench.action.openSettings', 'raven.rConsole.activation',
-        );
-    } else if (choice === DONT_SHOW) {
-        await context.globalState.update(AUTO_NOTICE_DISMISSED_KEY, true);
-    }
+    if (setting === 'auto') return isPositron(app_name) ? 'disabled' : 'enabled';
+    return setting;
 }
 
 /**
@@ -109,28 +85,26 @@ export async function notifyVscodeRCoexistence(
 }
 
 /**
- * Watches for changes to `raven.rConsole.activation`. When a change flips
- * the resolved activation, prompts the user to reload the window so the new
- * state takes effect — Raven does not dynamically tear down or stand up
- * R-session services mid-session.
+ * Watches for changes to `raven.rConsole.activation`. When a change turns
+ * anything on or off, prompts the user to reload the window so the new state
+ * takes effect: Raven does not dynamically tear down or stand up R-session
+ * services mid-session.
  */
-export function registerActivationReactivity(
-    context: vscode.ExtensionContext,
-    initialResolved: RConsoleResolved,
-): void {
-    let lastResolved = initialResolved;
+export function registerActivationReactivity(context: vscode.ExtensionContext): void {
+    const resolve = () => `${rCommandsEnabled()} ${resolveRConsoleActivation()}`;
+    let last = resolve();
 
     context.subscriptions.push(
         vscode.workspace.onDidChangeConfiguration(async event => {
             if (!event.affectsConfiguration('raven.rConsole.activation')) return;
-            const next = resolveRConsoleActivation();
-            if (next === lastResolved) return;
-            lastResolved = next;
-            const message = next === 'enabled'
-                ? "Raven's R console, plot viewer, and data viewer are now enabled. Reload the window to start them."
-                : "Raven's R console, plot viewer, and data viewer are now disabled. Reload the window to fully unload them.";
+            const next = resolve();
+            if (next === last) return;
+            last = next;
             const RELOAD = 'Reload Window';
-            const choice = await vscode.window.showInformationMessage(message, RELOAD);
+            const choice = await vscode.window.showInformationMessage(
+                "You changed which of Raven's R console features are on. Reload the window to apply the change.",
+                RELOAD,
+            );
             if (choice === RELOAD) {
                 await vscode.commands.executeCommand('workbench.action.reloadWindow');
             }

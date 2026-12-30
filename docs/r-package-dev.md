@@ -250,7 +250,7 @@ Raven watches `DESCRIPTION`, `NAMESPACE`, and the datasets in `data/`. After you
 
 ## Build commands
 
-In VS Code, when the workspace is an R package (a `DESCRIPTION` with a non-empty `Package:` field, or `raven.packages.packageMode` set to `"enabled"`) **and** Raven's R console is active, Raven adds six Command Palette entries that wrap the standard devtools, testthat, and roxygen2 workflows. Their names follow RStudio's **Build** menu. If Raven's console stepped aside in Positron, these commands are hidden too; use Positron's package workflow instead. See [Using Raven with other R tools](coexistence.md).
+In VS Code, when the workspace is an R package (a `DESCRIPTION` with a non-empty `Package:` field, or `raven.packages.packageMode` set to `"enabled"`) **and** `raven.rConsole.activation` isn't `"disabled"`, Raven adds six Command Palette entries that wrap the standard devtools, testthat, and roxygen2 workflows. Their names follow RStudio's **Build** menu.
 
 | Palette title | Runs in | R call |
 |---|---|---|
@@ -278,6 +278,8 @@ Each command starts R in the workspace or sends code to it, so none of them runs
 If the install fails, the wrapper prints the error with `message()` before R exits, and the output stays in the closed terminal's scrollback so you can read it.
 
 With vscode-R as your console, Raven can't restart vscode-R's R session. It sends only `devtools::install()` to vscode-R and tells you what to restart when the install finishes: vscode-R's R terminal, or its Interactive session (**R: Restart Interactive Session**) when `r.interactive.executionTarget` sends code there.
+
+In Positron, all six commands run in [Positron's R console](coexistence.md#run-raven-in-positron). `Install and Restart` restarts that R session once `devtools::install()` has succeeded. If the install fails, the session keeps running and the error is in the console.
 
 ## testthat problem matcher
 

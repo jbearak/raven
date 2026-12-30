@@ -112,7 +112,7 @@ suite('R console choice', () => {
         use_picker(async () => undefined);
         assert.strictEqual(await send_to_r_console('x <- 1'), false);
         assert.strictEqual(picker_calls.length, 1);
-        assert.strictEqual(picker_calls[0].include_vscode_r, true);
+        assert.strictEqual(picker_calls[0].include_external, true);
         assert.strictEqual(created.length, 0);
         assert.strictEqual(_session_choice_for_test(), null);
     });

@@ -1,6 +1,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import * as vscode from 'vscode';
+import { has_positron_console } from './positron-console';
 import {
     available_consoles,
     ConsoleTarget,
@@ -23,8 +24,11 @@ export const REDITORSUPPORT_EXTENSION_ID = 'REditorSupport.r';
 export type PickScope = 'session' | 'all';
 export type ConsolePick = { target: ConsoleTarget; scope: PickScope };
 export type PickerOptions = {
-    /** False for the terminal profile dropdown, which needs a terminal program. */
-    include_vscode_r: boolean;
+    /**
+     * Whether to offer consoles Raven doesn't launch (Positron's, vscode-R's).
+     * False for the terminal profile dropdown, which needs a terminal program.
+     */
+    include_external: boolean;
 };
 
 const exec_file_async = promisify(execFile);
@@ -125,8 +129,13 @@ export function is_vscode_r_installed(): boolean {
 
 type TargetItem = vscode.QuickPickItem & { target: ConsoleTarget };
 
-// The details of the first three say why they come in that order.
+// The details say why they come in that order.
 const TARGET_ITEMS: Record<ConsoleTarget, TargetItem> = {
+    positron: {
+        target: 'positron',
+        label: "Positron's R console",
+        detail: "Works with Positron's plots, variables, and data explorer",
+    },
     arf: {
         target: 'arf',
         label: 'arf',
@@ -154,8 +163,13 @@ function target_items(
     options: PickerOptions,
     detected: DetectedPrograms,
 ): TargetItem[] {
-    return available_consoles(detected, options.include_vscode_r && is_vscode_r_installed())
-        .map((target) => TARGET_ITEMS[target]);
+    return available_consoles(detected, {
+        positron: options.include_external && has_positron_console(),
+        vscode_r: options.include_external && is_vscode_r_installed(),
+    }).map((target) => (options.include_external && target === 'arf' && has_positron_console()
+        // There, Positron's console is the one recommended.
+        ? { ...TARGET_ITEMS.arf, detail: 'A separate project devoted to the R console' }
+        : TARGET_ITEMS[target]));
 }
 
 /**

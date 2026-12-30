@@ -38,7 +38,7 @@ To switch later, run **Raven: Choose R Console**. If vscode-R's `Cmd+Enter` bind
 
 ## From Positron
 
-Raven's language server and help viewer work in Positron. Positron's own console, plots, and data explorer stay in charge: Raven's console and viewers stay off unless you set `raven.rConsole.activation` to `"enabled"`. See [Run Raven in Positron](coexistence.md#run-raven-in-positron).
+Raven's language server and help viewer work in Positron. Positron's own console, plots, and data explorer stay in charge, and Raven's commands send code to Positron's R console. See [Run Raven in Positron](coexistence.md#run-raven-in-positron).
 
 ## From lintr
 

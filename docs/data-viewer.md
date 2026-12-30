@@ -12,7 +12,7 @@ View(mtcars)
 
 The data frame opens in a grid beside your editor. Raven writes it once to an Apache Arrow file on disk, and the grid reads only the rows you can see, so scrolling stays responsive on multi-million-row frames and paging never waits on R. Value labels from Stata and SPSS imports show as labels, not codes (see [Labels](#labels)). For how this compares with other R data viewers, see [Comparison: Data viewer](comparison.md#data-viewer).
 
-The data viewer works only when Raven's R console is active, which by default it isn't in Positron; see [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
+The data viewer opens for `View()` in the R consoles Raven opens. In Positron, code goes to Positron's console, where `View()` opens Positron's Data Explorer; see [Coexistence](coexistence.md#run-raven-in-positron).
 
 ## Requirements
 

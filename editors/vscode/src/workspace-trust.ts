@@ -27,8 +27,9 @@ import * as vscode from 'vscode';
  *   chosen console), the `get_or_create_*` terminal functions (a new or
  *   existing managed terminal for any caller), the R terminal profiles,
  *   `send_code` (the last step of every write to a terminal, including the
- *   user's own active terminal), and `send_to_vscode_r`. Choose R Console
- *   refuses too: its picker probes the user's shell for consoles.
+ *   user's own active terminal), `send_to_positron`, and `send_to_vscode_r`.
+ *   Choose R Console refuses too: its picker probes the user's shell for
+ *   consoles.
  * - Where a command would act before reaching those (Source File saves the
  *   document; an empty chunk's `…AndMove` moves the cursor; the data
  *   viewer's Refresh asks first), it checks at its entry:

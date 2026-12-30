@@ -145,7 +145,7 @@ suite('build commands: package.json contributions', () => {
         assert.ok(buildEntry, 'editor/title must include the raven.build submenu');
         const when = buildEntry.when ?? '';
         assert.ok(when.includes('raven.isRPackage'), 'submenu must be gated on raven.isRPackage');
-        assert.ok(when.includes('raven.rConsoleEnabled'), 'submenu must require r-console activation');
+        assert.ok(when.includes('raven.rCommandsEnabled'), 'submenu must require r-console activation');
         // The submenu surfaces in the title bar for any of the three
         // R-flavored language IDs (plain R, R Markdown, Quarto) since
         // package vignettes and READMEs are commonly .Rmd / .qmd files.
@@ -170,8 +170,8 @@ suite('build commands: package.json contributions', () => {
                 `${cmd.id} palette entry must require raven.isRPackage`,
             );
             assert.ok(
-                when.includes('raven.rConsoleEnabled'),
-                `${cmd.id} palette entry must require raven.rConsoleEnabled`,
+                when.includes('raven.rCommandsEnabled'),
+                `${cmd.id} palette entry must require raven.rCommandsEnabled`,
             );
         }
     });

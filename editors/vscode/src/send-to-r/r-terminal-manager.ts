@@ -38,6 +38,8 @@ import {
     show_console_picker,
     target_label,
 } from './console-picker';
+import { resolveRConsoleActivation } from '../r-console-activation';
+import { has_positron_console } from './positron-console';
 import { console_binary, ServerBinaries } from './console-binary';
 import { R_CONSOLE_FEATURE, refuse_in_restricted_mode, RestrictedModeError } from '../workspace-trust';
 
@@ -53,9 +55,10 @@ import { R_CONSOLE_FEATURE, refuse_in_restricted_mode, RestrictedModeError } fro
  * and once the debugger has opened Raven's console, code goes there and can
  * hit breakpoints. Two exceptions: right after **Raven: Choose R Console**
  * sends go to the console chosen (`choice_awaits_terminal`), and with
- * `vscode-R` they always go to vscode-R, whose terminals Raven doesn't track.
+ * `positron` or `vscode-R` they always go to that console, which Raven doesn't
+ * track. In Positron `ask` and `auto` mean `positron`.
  *
- * `auto` launches arf if it is installed, else Raven's console, and so does
+ * Elsewhere, `auto` launches arf if it is installed, else Raven's console, and so does
  * every launch that can't ask (`resolve_program`).
  *
  * In Restricted Mode no R console starts or is handed out: see
@@ -104,7 +107,7 @@ function read_program_setting(): ProgramSetting {
 
 /** The target sends use right now, `auto`, or `undefined` to ask. */
 export function current_target(): ConsoleTarget | 'auto' | undefined {
-    return effective_target(session_choice, read_program_setting());
+    return effective_target(session_choice, read_program_setting(), has_positron_console());
 }
 
 function touch(terminal: vscode.Terminal): void {
@@ -224,12 +227,13 @@ function open_console_picker(options: PickerOptions): Promise<ConsolePick | unde
  */
 export async function choose_r_console(): Promise<ConsolePick | undefined> {
     if (open_picker) return open_picker;
-    return open_console_picker({ include_vscode_r: true });
+    return open_console_picker({ include_external: true });
 }
 
 /** Where a send goes. */
 export type SendTarget =
     | { kind: 'terminal'; terminal: vscode.Terminal }
+    | { kind: 'positron' }
     | { kind: 'vscode-r' };
 
 /**
@@ -250,11 +254,12 @@ export async function resolve_send_target(): Promise<SendTarget | null> {
             continue;
         }
         const target = current_target();
+        if (target === 'positron') return { kind: 'positron' };
         if (target === 'vscode-R') return { kind: 'vscode-r' };
         const open = open_terminal_for_sends();
         if (open) return { kind: 'terminal', terminal: open };
         if (target === undefined) {
-            if (!(await open_console_picker({ include_vscode_r: true }))) return null;
+            if (!(await open_console_picker({ include_external: true }))) return null;
             continue;
         }
         if (target === 'auto') {
@@ -277,8 +282,8 @@ function open_terminal_for_sends(): vscode.Terminal | undefined {
 
 /**
  * Program for the **R** terminal profile: the effective target if it's a
- * terminal program or `auto`, else the picker without vscode-R (which isn't a
- * program Raven can launch). Throws `CancellationError` when the user cancels.
+ * terminal program or `auto`, else the picker without Positron and vscode-R
+ * (whose consoles Raven can't launch). Throws `CancellationError` when the user cancels.
  */
 async function resolve_profile_program(): Promise<TerminalProgram> {
     for (;;) {
@@ -295,7 +300,7 @@ async function resolve_profile_program(): Promise<TerminalProgram> {
             await detect_consoles();
             continue;
         }
-        if (!(await open_console_picker({ include_vscode_r: false }))) {
+        if (!(await open_console_picker({ include_external: false }))) {
             throw new vscode.CancellationError();
         }
     }
@@ -400,8 +405,9 @@ const R_ARGS = ['--no-save', '--no-restore'];
 function console_args(socket: string): string[] {
     const config = vscode.workspace.getConfiguration('raven.console');
     // The debugger's DAP socket sits next to the IPC socket (see
-    // debugger/index.ts `dap_socket_for`).
-    const dap = vscode.workspace.getConfiguration('raven.debugger').get<boolean>('enabled', true)
+    // debugger/index.ts `dap_socket_for`). Without the extension's half of the
+    // debugger, which `auto` leaves off in Positron, nothing would connect.
+    const dap = resolveRConsoleActivation() === 'enabled' && vscode.workspace.getConfiguration('raven.debugger').get<boolean>('enabled', true)
         ? ['--dap', path.join(path.dirname(socket), 'd')]
         : [];
     return [

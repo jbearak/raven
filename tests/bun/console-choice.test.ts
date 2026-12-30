@@ -18,21 +18,32 @@ import { take_pending_profile, type PendingProfile } from '../../editors/vscode/
 
 describe('effective_target', () => {
     test('asks when the setting is ask and nothing is chosen', () => {
-        expect(effective_target(null, 'ask')).toBeUndefined();
+        expect(effective_target(null, 'ask', false)).toBeUndefined();
     });
 
     test('auto is up to Raven, not a question', () => {
-        expect(effective_target(null, 'auto')).toBe('auto');
-        expect(effective_target('R', 'auto')).toBe('R');
+        expect(effective_target(null, 'auto', false)).toBe('auto');
+        expect(effective_target('R', 'auto', false)).toBe('R');
     });
 
     test('uses an explicit setting', () => {
-        expect(effective_target(null, 'arf')).toBe('arf');
+        expect(effective_target(null, 'arf', false)).toBe('arf');
     });
 
     test('the session choice beats an explicit setting', () => {
-        expect(effective_target('raven', 'R')).toBe('raven');
-        expect(effective_target('vscode-R', 'ask')).toBe('vscode-R');
+        expect(effective_target('raven', 'R', false)).toBe('raven');
+        expect(effective_target('vscode-R', 'ask', false)).toBe('vscode-R');
+    });
+
+    test("in Positron, ask and auto are Positron's console", () => {
+        expect(effective_target(null, 'ask', true)).toBe('positron');
+        expect(effective_target(null, 'auto', true)).toBe('positron');
+        expect(effective_target(null, 'arf', true)).toBe('arf');
+        expect(effective_target('raven', 'ask', true)).toBe('raven');
+    });
+
+    test('positron outside Positron is ask', () => {
+        expect(effective_target(null, 'positron', false)).toBeUndefined();
     });
 });
 
@@ -65,12 +76,16 @@ describe('the recommended order', () => {
     const arf = new Map([['arf', '/bin/arf']] as const);
 
     test("arf, then vscode-R, then Raven's console", () => {
-        expect(available_consoles(arf, true)).toEqual(['arf', 'vscode-R', 'raven', 'R']);
+        expect(available_consoles(arf, { positron: false, vscode_r: true })).toEqual(['arf', 'vscode-R', 'raven', 'R']);
+    });
+
+    test("Positron's console comes first in Positron", () => {
+        expect(available_consoles(arf, { positron: true, vscode_r: false })).toEqual(['positron', 'arf', 'raven', 'R']);
     });
 
     test('leaves out what is not installed', () => {
-        expect(available_consoles(new Map(), true)).toEqual(['vscode-R', 'raven', 'R']);
-        expect(available_consoles(new Map(), false)).toEqual(['raven', 'R']);
+        expect(available_consoles(new Map(), { positron: false, vscode_r: true })).toEqual(['vscode-R', 'raven', 'R']);
+        expect(available_consoles(new Map(), { positron: false, vscode_r: false })).toEqual(['raven', 'R']);
     });
 
     test("auto is arf when it is installed, else Raven's console", () => {
