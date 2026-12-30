@@ -155,7 +155,7 @@ describe('console detection', () => {
         expect([...parse_detection_output('/Users/me/My Tools/arf\n')]).toEqual([['arf', '/Users/me/My Tools/arf']]);
     });
 
-    test('the script works in sh, zsh and bash (those installed), with a missing last program', async () => {
+    test('the script works in sh, zsh and bash (those installed), with and without arf', async () => {
         const dir = `${process.env.TMPDIR ?? '/tmp'}/raven-detect-${process.pid}`;
         await Bun.$`mkdir -p ${dir} && printf '#!/bin/sh\n' > ${dir}/arf && chmod +x ${dir}/arf`;
         const shells = ['/bin/sh', '/bin/zsh', '/bin/bash'].filter((shell) => existsSync(shell));
@@ -167,6 +167,11 @@ describe('console detection', () => {
             expect(result.exitCode).toBe(0);
             // Only the name: zsh reads ~/.zshenv, which can put another arf first.
             expect([...parse_detection_output(result.stdout.toString()).keys()]).toEqual(['arf']);
+            // `-f` keeps zsh from reading ~/.zshenv, which can put arf on PATH.
+            const flags = shell === '/bin/zsh' ? ['-f'] : [];
+            const missing = await Bun.$`${shell} ${flags} -c ${detection_script()}`.env({ PATH: '/nonexistent' }).nothrow().quiet();
+            expect(missing.exitCode).toBe(0);
+            expect(parse_detection_output(missing.stdout.toString()).size).toBe(0);
         }
         await Bun.$`rm -rf ${dir}`;
     });

@@ -27,7 +27,7 @@ The first time you send code in a session, Raven asks where to send it. A menu t
 
 Then pick **This session** to use that console until you close or reload the window, or **All sessions** to save it in your user settings as `raven.rTerminal.program`. Press Escape at either step to cancel the send. Nothing runs and the cursor stays where it was.
 
-If you don't have arf yet, its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows. Raven looks for arf once per session, when you first need a console and not while the extension loads. After you install one, reload the window or open it from the terminal profile dropdown. On Windows, restart VS Code instead.
+If you don't have arf yet, its README has the [install steps](https://github.com/eitsupi/arf#installation), such as `brew install arf` on macOS and Linux or `winget install --id eitsupi.arf` on Windows. Raven looks for arf once per session, when you first need a console and not while the extension loads. After you install it, reload the window or open it from the terminal profile dropdown. On Windows, restart VS Code instead.
 
 Every command that sends code asks this way: Run Line or Selection, the chunk commands, Source File, the [quick inspection commands](#quick-inspection-commands), and the [package commands](r-package-dev.md) that run in your console. The console opens in VS Code's terminal panel when you send code and none is running.
 
@@ -40,7 +40,7 @@ You can also open a console yourself from the terminal panel's profile dropdown:
 | **R (Raven)** | [Raven's console](#ravens-console) |
 | **R (plain)** | Plain R, as when you type `R` in a shell |
 
-VS Code always lists all of them, so Raven tells you if you open arf without having it. To hide a profile you don't use, set its name to `null` in VS Code's `terminal.integrated.profiles.osx` (or `.linux` or `.windows`) setting, for example `"R (arf)": null`.
+VS Code lists **R (arf)** even if you don't have arf, so Raven tells you when you open it. To hide a profile you don't use, set its name to `null` in VS Code's `terminal.integrated.profiles.osx` (or `.linux` or `.windows`) setting, for example `"R (arf)": null`.
 
 > [!NOTE]
 > In Positron, Raven leaves R sessions to Positron and turns off its R console, its send-code commands, and its plot and data viewers. To use them anyway, set `raven.rConsole.activation` to `"enabled"`. See [Coexistence](coexistence.md#the-ravenrconsoleactivation-setting).
