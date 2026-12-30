@@ -11794,7 +11794,7 @@ fn collect_undefined_variables_from_snapshot(
         &cross_file_nse.funcs,
         &cross_file_nse.deferred_nse,
         &cross_file_nse.deferred_funcs,
-        ImportedCallees::new(&snapshot.directive_meta, uri),
+        ImportedCallees::new(&snapshot.directive_meta, uri, node, text),
     );
     nse_analysis.uncached_alias_policies = Arc::clone(&snapshot.alias_declarations);
     nse_analysis.infix_sites =
@@ -22572,16 +22572,20 @@ enum CallQualifier<'a> {
 }
 
 /// The functions a file attaches with `box::use(pkg[name])` or
-/// `import::from(pkg, name)`. Read for the whole file, whatever function an
-/// import is in, like the other facts in [`NseAnalysis`].
+/// `import::from(pkg, name)`.
 #[derive(Default)]
 struct ImportedCallees {
     /// The function behind each attached name, or `None` when it comes from
     /// another file.
-    by_name: HashMap<String, Option<PackageFunction>>,
+    by_name: HashMap<String, Vec<(ImportScope, Option<PackageFunction>)>>,
     /// Packages the file attaches every export of (`pkg[...]`).
-    whole_packages: Vec<String>,
+    whole_packages: Vec<(ImportScope, String)>,
 }
+
+/// The bytes of the function an import is in, or `None` at top level. Like the
+/// other facts in [`NseAnalysis`], an import counts throughout its scope, also
+/// above it.
+type ImportScope = Option<std::ops::Range<usize>>;
 
 struct PackageFunction {
     package: String,
@@ -22592,16 +22596,37 @@ struct PackageFunction {
 }
 
 impl ImportedCallees {
-    fn new(metadata: &crate::cross_file::CrossFileMetadata, uri: &Url) -> Self {
+    fn new(
+        metadata: &crate::cross_file::CrossFileMetadata,
+        uri: &Url,
+        root: Node,
+        text: &str,
+    ) -> Self {
         use crate::selective_import::{AttachBinding, ImportSource};
         let default_packages = crate::r_subprocess::get_fallback_base_packages();
+        let functions = std::cell::LazyCell::new(|| function_ranges(root, text));
+        let scope_of = |function_scoped: bool, at: (u32, u32)| {
+            let enclosing = function_scoped.then(|| {
+                let around = functions
+                    .iter()
+                    .filter(|(start, end, _)| *start <= at && at < *end);
+                around
+                    .map(|(_, _, bytes)| bytes)
+                    .min_by_key(|bytes| bytes.len())
+            });
+            enclosing.flatten().cloned()
+        };
         let mut imported = Self::default();
         for import in &metadata.box_imports {
+            let scope = scope_of(import.function_scoped, (import.line, import.column));
             for name in import.unresolved_names() {
-                imported.by_name.insert(name, None);
+                let same_name = imported.by_name.entry(name).or_default();
+                same_name.push((scope.clone(), None));
             }
         }
         for request in metadata.selective_import_requests(uri) {
+            let at = (request.provenance.line, request.provenance.column);
+            let scope = scope_of(request.function_scoped, at);
             let package = match &request.source {
                 ImportSource::Package(package) => Some(package),
                 ImportSource::LocalModule(_) => None,
@@ -22612,7 +22637,8 @@ impl ImportedCallees {
                     AttachBinding::Named(name) => (name, name),
                     AttachBinding::Renamed { local, exported } => (local, exported),
                     AttachBinding::Wildcard => {
-                        imported.whole_packages.extend(package.cloned());
+                        let whole = package.map(|package| (scope.clone(), package.clone()));
+                        imported.whole_packages.extend(whole);
                         continue;
                     }
                 };
@@ -22622,11 +22648,55 @@ impl ImportedCallees {
                     name: function.clone(),
                     is_default,
                 });
-                imported.by_name.insert(local, target);
+                let same_name = imported.by_name.entry(local).or_default();
+                same_name.push((scope.clone(), target));
             }
         }
         imported
     }
+
+    /// What `name` is attached as at byte `at`: the innermost import wins, then
+    /// the last one.
+    fn get(&self, name: &str, at: usize) -> Option<&Option<PackageFunction>> {
+        let same_name = self.by_name.get(name)?.iter().rev();
+        same_name
+            .filter(|(scope, _)| scope.as_ref().is_none_or(|bytes| bytes.contains(&at)))
+            .min_by_key(|(scope, _)| scope.as_ref().map_or(usize::MAX, |bytes| bytes.len()))
+            .map(|(_, target)| target)
+    }
+
+    /// The packages attached whole at byte `at`.
+    fn whole_packages_at(&self, at: usize) -> impl Iterator<Item = &String> {
+        self.whole_packages
+            .iter()
+            .filter(move |(scope, _)| scope.as_ref().is_none_or(|bytes| bytes.contains(&at)))
+            .map(|(_, package)| package)
+    }
+}
+
+/// Every function definition under `root`: its first and last position (0-based
+/// line and UTF-16 column) and its bytes.
+type FunctionRange = ((u32, u32), (u32, u32), std::ops::Range<usize>);
+
+fn function_ranges(root: Node, text: &str) -> Vec<FunctionRange> {
+    let lines = scope::LineIndex::new(text);
+    let position = |point: tree_sitter::Point| {
+        (
+            point.row as u32,
+            lines.utf16_column(point.row, point.column),
+        )
+    };
+    let mut ranges = Vec::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "function_definition" {
+            let (start, end) = (node.start_position(), node.end_position());
+            ranges.push((position(start), position(end), node.byte_range()));
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+    }
+    ranges
 }
 
 /// Pre-computed inputs the undefined-variable collector needs to decide, per
@@ -24409,14 +24479,15 @@ fn table_verb_policy(
 
     // 1.5. A name attached by a selective import is that function, whatever a
     //      package in play or base calls by the same name.
-    if let Some(target) = analysis.imported_callees.by_name.get(name) {
+    let at = func.start_byte();
+    if let Some(target) = analysis.imported_callees.get(name, at) {
         let function = target.as_ref()?;
         return package_arg_policy(&function.package, &function.name, analysis).or_else(|| {
             let base = function.is_default.then_some(&function.name)?;
             crate::nse::base_policy(base)
         });
     }
-    for package in &analysis.imported_callees.whole_packages {
+    for package in analysis.imported_callees.whole_packages_at(at) {
         if let Some(policy) = package_arg_policy(package, name, analysis) {
             return Some(policy);
         }
@@ -25030,7 +25101,7 @@ fn resolve_call_arg_policy(
     }
     // 3.7. A function imported from another file is unresolved, even when base
     //      has a function of the same name.
-    if let Some(None) = analysis.imported_callees.by_name.get(name) {
+    if let Some(None) = analysis.imported_callees.get(name, func.start_byte()) {
         return ArgPolicy::WholeCall;
     }
     // 4. Resolvable standard-eval: builtin, base export, or a confirmed in-play

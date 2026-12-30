@@ -367,11 +367,33 @@ quantile(missing_values)
             "import::from(dplyr, filter)\nd <- data.frame(year = 1)\nfilter(d, year > 2)\n",
         ),
         (
+            // Each import counts only in its own function.
+            "inside.R",
+            "library(dplyr)
+filter(data.frame(year = 1), year > 2)
+smooth <- function(x) {
+  box::use(stats[filter])
+  filter(x, missing_weights)
+}
+",
+        ),
+        (
+            "outside.R",
+            "recent <- function(d) {
+  box::use(dplyr[filter])
+  filter(d, year > 2)
+}
+smooth <- function(x) filter(x, missing_kernel)
+",
+        ),
+        (
             "both.R",
             "box::use(dplyr[..., lag], stats[filter])\nfilter(missing_series, 1)\nlag(missing_lag)\n",
         ),
     ]);
     for expected in [
+        "inside.R:5:13 warning: missing_weights",
+        "outside.R:5:33 warning: missing_kernel",
         "both.R:3:5 warning: missing_lag",
         "both.R:2:8 warning: missing_series",
         "main.R:7:8 warning: missing_data",
@@ -379,7 +401,7 @@ quantile(missing_values)
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
-    assert_eq!(output.matches("undefined-variable").count(), 4, "{output}");
+    assert_eq!(output.matches("undefined-variable").count(), 6, "{output}");
 }
 
 #[test]
