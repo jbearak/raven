@@ -442,6 +442,20 @@ smooth <- function(x, filter = stats::filter) filter(x, missing_shadowed)
 ",
         ),
         (
+            // R looks for a function, so a flag of that name hides nothing.
+            "flag.R",
+            "box::use(dplyr[filter])
+recent <- function(d, filter = NULL) {
+  if (is.null(filter)) return(d)
+  filter(d, year %in% filter)
+}
+chosen <- function(d, input) {
+  filter <- input$filter
+  filter(d, year == filter)
+}
+",
+        ),
+        (
             "default.R",
             "recent <- function(d, rows = filter(d, year > 2)) {
   box::use(dplyr[filter])

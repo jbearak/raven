@@ -11794,7 +11794,7 @@ fn collect_undefined_variables_from_snapshot(
         &cross_file_nse.funcs,
         &cross_file_nse.deferred_nse,
         &cross_file_nse.deferred_funcs,
-        ImportedCallees::new(snapshot, uri, text),
+        ImportedCallees::new(snapshot, uri, node, text),
     );
     nse_analysis.uncached_alias_policies = Arc::clone(&snapshot.alias_declarations);
     nse_analysis.infix_sites =
@@ -22688,8 +22688,8 @@ enum CalleeOrigin {
     OtherFile,
     /// `library()` attaches its package in front of a top-level import.
     Library,
-    /// A parameter or definition, which comes before whatever its function
-    /// imports.
+    /// A function that a parameter or definition holds, which comes before whatever
+    /// the enclosing function imports.
     Local,
 }
 
@@ -22702,7 +22702,7 @@ struct ImportedCallee<'a> {
 }
 
 impl ImportedCallees {
-    fn new(snapshot: &DiagnosticsSnapshot, uri: &Url, text: &str) -> Self {
+    fn new(snapshot: &DiagnosticsSnapshot, uri: &Url, root: Node, text: &str) -> Self {
         use crate::selective_import::{AttachBinding, ImportSource};
         let metadata = &snapshot.directive_meta;
         let mut requests = metadata.selective_import_requests(uri).peekable();
@@ -22776,9 +22776,13 @@ impl ImportedCallees {
         }
         let mut names = Vec::new();
         for call in metadata.library_calls.iter().filter(|call| call.attaches) {
-            let mut rest = exports_of(&call.package);
-            for member in crate::nse::meta_package_members(&call.package) {
-                rest.extend(exports_of(member));
+            let mut rest = HashSet::new();
+            let members = crate::nse::meta_package_members(&call.package);
+            for package in members.iter().copied().chain([call.package.as_str()]) {
+                // Without rules of its own it may be the imported function.
+                let mut exports = exports_of(package);
+                exports.retain(|name| crate::nse::package_policy(package, name).is_some());
+                rest.extend(exports);
             }
             names.push(CalleeNames {
                 at: place(call.line, call.column).0,
@@ -22788,8 +22792,25 @@ impl ImportedCallees {
                 rest,
             });
         }
-        let mut add_local = |at: scope::Position, block, name: &str| {
-            if imports.iter().any(|import| import.binds(name)) {
+        // R skips a value that isn't a function when it looks up a call, so
+        // `filter = NULL` hides nothing.
+        let holds_function = |symbol: &ScopedSymbol| {
+            let position = scope::Position::new(symbol.defined_line, symbol.defined_column);
+            let at = lines.byte_at_position(position);
+            let binding = root
+                .descendant_for_byte_range(at, at + 1)
+                .and_then(|name| name.parent());
+            let value = binding.and_then(|binding| {
+                let default = binding.child_by_field_name("default");
+                default.or_else(|| assignment_value_node(binding))
+            });
+            value.map(unwrap_parenthesized).is_some_and(|value| {
+                matches!(value.kind(), "function_definition" | "namespace_operator")
+            })
+        };
+        let mut add_local = |at: scope::Position, block, symbol: &ScopedSymbol| {
+            let name = symbol.name.as_ref();
+            if imports.iter().any(|import| import.binds(name)) && holds_function(symbol) {
                 names.push(CalleeNames {
                     at: lines.byte_at_position(at),
                     scope: Some(bytes_of(block)),
@@ -22809,7 +22830,7 @@ impl ImportedCallees {
                     ..
                 } => {
                     let at = scope::Position::new(*visible_from_line, *visible_from_column);
-                    add_local(at, *block, &symbol.name);
+                    add_local(at, *block, symbol);
                 }
                 scope::ScopeEvent::FunctionScope {
                     start_line,
@@ -22822,7 +22843,7 @@ impl ImportedCallees {
                     let end = scope::Position::new(*end_line, *end_column);
                     let block = scope::FunctionScopeInterval::new(start, end);
                     for parameter in parameters {
-                        add_local(start, block, &parameter.name);
+                        add_local(start, block, parameter);
                     }
                 }
                 _ => {}
