@@ -40,7 +40,7 @@ Automatic discovery of package definitions, testthat helpers, `.Rprofile`, and d
 
 Package source files under `R/` share top-level functions, variables, and constants.
 
-Some projects use `DESCRIPTION` to list dependencies and keep [box modules](modules.md#box-modules-boxuse) in `R/`. If there is no `NAMESPACE` file, a file there that calls `box::use()` or is imported with it doesn't share names with the others. It needs to import them. Files that are also sourced keep the shared scope. Tests still see the package's functions.
+Some projects use `DESCRIPTION` to list dependencies and keep [box modules](modules.md#box-modules-boxuse) in `R/`. If there is no `NAMESPACE` file, a file there that another file imports with `box::use()` doesn't share names with the others. It needs to import them. The same goes for a file that calls `box::use()` and marks its exports with `#' @export`. Files that are also sourced keep the shared scope. Tests still see the package's functions.
 
 "Under `R/`" means what R loads: the files directly in `R/`, plus the OS-specific subdirectories `R/unix/` and `R/windows/`, and only files whose names start with an ASCII letter or digit (R's `tools::list_files_with_type(.., "code")` filter). So `R/_helper.R` and `R/.hidden.R` aren't package code. R never looks deeper into `R/`: `R CMD INSTALL`, `devtools::load_all()`, and pkgload all use the non-recursive `tools::list_files_with_type()` listing. So a script in another subdirectory, such as `R/scripts/run.R`, isn't package source. Raven treats it as an ordinary script: it adds nothing to the namespace, doesn't see package internals unqualified, and gets the usual `source()` and directive handling.
 

@@ -629,7 +629,12 @@ fn box_module_cannot_read_package_siblings_without_a_namespace() {
     // can't see the rest of R/ either way.
     write(
         "R/alone.R",
-        "box::use(./read)\nquantile(1)\nrestore_labels()\nread$restore_labels()\n",
+        "box::use(./read)\nquantile(1)\nrestore_labels()\nread$restore_labels()\n#' @export\na <- 1\n",
+    );
+    // Without marked exports it may be a file that a closed report sources.
+    write(
+        "R/sourced.R",
+        "box::use(tools)\nclean <- function() restore_labels()\n",
     );
     let output = run_check(root);
     let alone: Vec<_> = output
@@ -703,6 +708,43 @@ ordinary_typo
         5,
         "{output}"
     );
+}
+
+#[test]
+fn box_module_code_that_may_see_the_search_path_is_not_reported() {
+    let output = check_files(&[
+        ("main.R", "box::use(./mod)\n"),
+        (
+            "mod.R",
+            "run <- function(x, agg = median) {
+  box::use(stats[median])
+  agg(x)
+}
+if (is.null(box::name())) {
+  print(head(rnorm(5)))
+}
+tail(1)
+",
+        ),
+    ]);
+    assert!(
+        output.contains("mod.R:8:1 warning: tail is not defined"),
+        "{output}"
+    );
+    assert_eq!(output.matches("undefined-variable").count(), 1, "{output}");
+
+    // testthat sources its helpers, even one that shares a module's name.
+    let dir = tempfile::tempdir().unwrap();
+    let tests = dir.path().join("tests/testthat");
+    std::fs::create_dir_all(&tests).unwrap();
+    std::fs::write(tests.join("helpers.R"), "first <- function(x) head(x, 2)\n").unwrap();
+    std::fs::write(
+        tests.join("test-a.R"),
+        "box::set_script_path('../../x.R')\nbox::use(./helpers)\n",
+    )
+    .unwrap();
+    let output = run_check(dir.path());
+    assert!(output.contains("0 issues"), "{output}");
 }
 
 #[test]

@@ -2384,13 +2384,14 @@ impl DiagnosticsSnapshot {
     /// `.Rprofile` names, and R's default packages other than base.
     ///
     /// A file is a module when some file imports it with `box::use()` and none
-    /// sources it, since a sourced file sees the search path. This reads the full
-    /// graph, which has importers beyond the snapshot's budget.
+    /// sources it, since a sourced file sees the search path. So does a test
+    /// file, which a test runner sources. This reads the full graph, which has
+    /// importers beyond the snapshot's budget.
     ///
-    /// A file in `R/` that uses `box::use()` without being imported may be a
-    /// module that only a test loads, or a script. Neither shares names with the
-    /// rest of `R/`, but a script sees the search path, so it loses only the
-    /// package-wide names.
+    /// A file in `R/` that no file imports may be a module that only a test
+    /// loads. It counts when it marks its exports and imports others with
+    /// `box::use()`. It could still be a script, which sees the search path, so
+    /// it loses only the package-wide names.
     fn apply_box_module_scope(&mut self, state: &WorldState, uri: &Url) {
         use crate::cross_file::dependency::DependencyEdgeKind;
         use crate::package_state::{RFileKind, is_r_source_path};
@@ -2405,36 +2406,40 @@ impl DiagnosticsSnapshot {
                     edge.kind == DependencyEdgeKind::SelectiveModule(LocalModuleDialect::Box);
             }
         }
-        let uses_box = self
-            .directive_meta
-            .box_imports
-            .iter()
-            .any(|import| !import.function_scoped);
-        if !is_imported && !uses_box {
+        let meta = &self.directive_meta;
+        let looks_like_module = meta.box_exports.is_some()
+            && meta
+                .box_imports
+                .iter()
+                .any(|import| !import.function_scoped);
+        if !is_imported && !looks_like_module {
             return;
         }
         let contribution = &mut self.scope_contribution;
         let query = self.package_query_uri.as_ref().unwrap_or(uri);
-        let mut siblings = Arc::default();
-        let mut kind = None;
-        if let Some(root) = &contribution.workspace_root
-            && let Ok(path) = query.to_file_path()
-        {
-            kind = is_r_source_path(&path, root);
-            // Roxygen alone can populate the parsed namespace model. Only
-            // the actual NAMESPACE input distinguishes package source here.
-            if kind == Some(RFileKind::Test)
-                || (kind == Some(RFileKind::Source) && state.package_inputs.namespace.is_some())
-            {
-                return;
-            }
-            if kind.is_some() || crate::package_state::is_dev_context_path(&path, root) {
-                siblings = Arc::clone(&contribution.r_internal_symbols);
-            }
-        }
-        if !is_imported && kind != Some(RFileKind::Source) {
+        let path = query.to_file_path().ok();
+        let kind_under = |root: &std::path::PathBuf| is_r_source_path(path.as_deref()?, root);
+        if contribution.test_preamble_root().and_then(kind_under) == Some(RFileKind::Test) {
             return;
         }
+        let package_root = contribution.workspace_root.as_ref();
+        let is_package_source = package_root.and_then(kind_under) == Some(RFileKind::Source);
+        // Roxygen alone can populate the parsed namespace model. Only the actual
+        // NAMESPACE file says that this is the source of a real package.
+        if is_package_source && state.package_inputs.namespace.is_some()
+            || !is_package_source && !is_imported
+        {
+            return;
+        }
+        let sees_package = is_package_source
+            || package_root
+                .zip(path.as_deref())
+                .is_some_and(|(root, path)| crate::package_state::is_dev_context_path(path, root));
+        let siblings = if sees_package {
+            Arc::clone(&contribution.r_internal_symbols)
+        } else {
+            Arc::default()
+        };
         self.box_module = Some(BoxModuleScope {
             siblings,
             hides_search_path: is_imported,
@@ -11823,6 +11828,30 @@ fn waits_for_workspace_scan(
         && metadata.sourced_by.is_empty()
 }
 
+/// The `if` statements that check `box::name()`, such as
+/// `if (is.null(box::name())) { ... }`. box recommends them for code that runs
+/// only when a module is run as a script, which sees R's default packages.
+fn box_name_checks(root: Node, text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut checks = Vec::new();
+    if !text.contains("box::name") {
+        return checks;
+    }
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "if_statement"
+            && node
+                .child_by_field_name("condition")
+                .is_some_and(|condition| node_text(condition, text).contains("box::name()"))
+        {
+            checks.push(node.byte_range());
+            continue;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+    }
+    checks
+}
+
 /// How to make `name` available in a box module, when Raven knows where it is:
 /// in a default package (`is_default`), or in another file of the project.
 fn missing_box_import_advice(
@@ -11967,6 +11996,11 @@ fn collect_undefined_variables_from_snapshot(
         base.is_none() || sym.source_uri.as_str() != "package:base" || !hidden_default(&sym.name)
     };
     let visible_builtin = |name: &str| is_builtin(name) && !hidden_default(name);
+    let script_only = if base.is_some() {
+        box_name_checks(node, text)
+    } else {
+        Vec::new()
+    };
 
     // A file can consist entirely of source() calls. These names never
     // produce a finding here, so discard them before building either scope.
@@ -12456,6 +12490,16 @@ fn collect_undefined_variables_from_snapshot(
                 })
                 .map(|&(line, _col)| line);
 
+            let bare = unquoted_usage_name.as_deref().unwrap_or(&name);
+            let hidden = hidden_default(bare);
+            if hidden
+                && script_only
+                    .iter()
+                    .any(|range| range.contains(&usage_node.start_byte()))
+            {
+                continue;
+            }
+
             // A suppressed diagnostic is discarded below, so compute the (cheap but
             // non-trivial) NSE discoverability hint only after the suppression check.
             if suppressed_line {
@@ -12468,8 +12512,6 @@ fn collect_undefined_variables_from_snapshot(
                 continue;
             }
 
-            let bare = unquoted_usage_name.as_deref().unwrap_or(&name);
-            let hidden = hidden_default(bare);
             let missing_import = snapshot
                 .box_module
                 .as_ref()
@@ -13295,7 +13337,8 @@ fn default_body_binding_precedes_force(default_usage: Node, text: &str, name: &s
     !body_has_formal_reference_before(body, text, formal_name, binding_effect)
 }
 
-/// Effect byte of a proven first-statement local assignment to `name`.
+/// Effect byte of a proven first-statement local binding of `name`: an
+/// assignment, or a `box::use()` call that attaches it.
 ///
 /// Superassignment, parenthesized/nested assignments, and every RHS except one
 /// atomic self-evaluating literal fail closed. In particular, R operators are
@@ -13333,10 +13376,25 @@ fn direct_body_assignment_effect(body: Node, text: &str, name: &str) -> Option<u
         .then_some(statement.end_byte())
     }
 
+    fn import_effect(statement: Node, text: &str, name: &str) -> Option<usize> {
+        use crate::box_use::{BoxAttach, detect};
+        let imports = detect::is_box_use_call(statement, text)
+            .then(|| detect::parse_use_call_node(statement, text, true))?;
+        let binds = imports.iter().any(|import| {
+            import.effective_alias().as_deref() == Some(name)
+                || import.attach.iter().any(|attach| match attach {
+                    BoxAttach::Named(local) | BoxAttach::Renamed { local, .. } => local == name,
+                    BoxAttach::Wildcard => true,
+                })
+        });
+        binds.then_some(statement.end_byte())
+    }
+
     if body.kind() == "binary_operator" {
         return assignment_effect(body, text, name);
     }
-    assignment_effect(body.named_child(0)?, text, name)
+    let first = body.named_child(0)?;
+    assignment_effect(first, text, name).or_else(|| import_effect(first, text, name))
 }
 
 fn body_has_formal_reference_before(
