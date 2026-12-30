@@ -248,9 +248,14 @@ impl BoxImport {
     ///
     /// R either stops at the `box::use()` call or binds these names, so a later
     /// use of one is never the mistake. A `[...]` attach list adds names that
-    /// can't be known.
+    /// can't be known. A spec that box always rejects, such as
+    /// `dplyr::filter[x]`, binds nothing, since nothing else reports it.
     pub(crate) fn unresolved_names(&self) -> Vec<String> {
-        if self.resolved_source().is_some() {
+        // bquote() fills in `.(x)`, and rlang's inject() `!!x`.
+        let is_computed = |spec: &str| spec.contains(".(") || spec.contains("!!");
+        if self.resolved_source().is_some()
+            || matches!(&self.spec, BoxSpec::Unsupported(spec) if !is_computed(spec))
+        {
             return Vec::new();
         }
         let attached = self.attach.iter().filter_map(|attach| match attach {

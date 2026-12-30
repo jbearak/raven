@@ -90,51 +90,83 @@ fn is_box_function(node: Node, content: &str, name: &str) -> bool {
     side("lhs") == Some("box") && side("rhs") == Some(name)
 }
 
-/// The 0-based line and UTF-16 column of the first `box::set_script_path()` call
-/// that may point box at another file than `file_name`.
-///
-/// box then looks for relative modules beside that other file, so Raven can't
-/// say that one is missing. A call that names this file, as
-/// `box::set_script_path("_targets.R")` does in `_targets.R`, changes nothing.
-pub(crate) fn script_path_change(
-    tree: &Tree,
-    content: &str,
-    file_name: Option<&std::ffi::OsStr>,
-) -> Option<(u32, u32)> {
-    if !content.contains("set_script_path") {
-        return None;
-    }
-    let mut pending = vec![tree.root_node()];
-    while let Some(node) = pending.pop() {
-        let is_change = node.kind() == "call"
-            && node
-                .child_by_field_name("function")
-                .is_some_and(|function| is_box_function(function, content, "set_script_path"))
-            && script_path_argument(node, content).is_none_or(|path| {
-                let name = std::path::Path::new(path).file_name();
-                name.is_none() || name != file_name
-            });
-        if is_change {
-            return Some(node_start_utf16(node, content));
-        }
-        // Reversed, so that calls come off the stack in document order.
-        let mut cursor = node.walk();
-        let first = pending.len();
-        pending.extend(node.children(&mut cursor));
-        pending[first..].reverse();
-    }
-    None
+/// A `box::set_script_path()` call that may point box at another file. box then
+/// looks for relative modules beside that file, so Raven can't say that one is
+/// missing.
+pub(crate) struct ScriptPathChange {
+    at: (u32, u32),
+    /// Start and end of the function the call is in.
+    function: Option<((u32, u32), (u32, u32))>,
 }
 
-/// The first argument of `call` when it is a plain string literal.
-fn script_path_argument<'a>(call: Node, content: &'a str) -> Option<&'a str> {
-    let arguments = call.child_by_field_name("arguments")?;
+impl ScriptPathChange {
+    /// Whether the call may have run before an import at `import`: it comes first
+    /// and, inside a function, the import is in the same function.
+    pub(crate) fn may_affect(&self, import: (u32, u32)) -> bool {
+        self.at < import
+            && self
+                .function
+                .is_none_or(|(start, end)| start <= import && import < end)
+    }
+}
+
+/// Every [`ScriptPathChange`] in the file at `path`.
+pub(crate) fn script_path_changes(
+    tree: &Tree,
+    content: &str,
+    path: Option<&std::path::Path>,
+) -> Vec<ScriptPathChange> {
+    let mut changes = Vec::new();
+    if !content.contains("set_script_path") {
+        return changes;
+    }
+    let mut pending = vec![(tree.root_node(), None)];
+    while let Some((node, function)) = pending.pop() {
+        if node.kind() == "call"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|callee| is_box_function(callee, content, "set_script_path"))
+            && names_another_file(node, content, path)
+        {
+            changes.push(ScriptPathChange {
+                at: node_start_utf16(node, content),
+                function,
+            });
+        }
+        let function = if node.kind() == "function_definition" {
+            let end = byte_offset_to_lsp_position(content, node.end_byte());
+            Some((node_start_utf16(node, content), (end.line, end.character)))
+        } else {
+            function
+        };
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor).map(|child| (child, function)));
+    }
+    changes
+}
+
+/// Whether a `box::set_script_path()` call may name another file than `path`.
+///
+/// Without an argument, or with `NULL`, box goes back to the running file. A
+/// string such as `"_targets.R"` in `_targets.R` names that file too.
+fn names_another_file(call: Node, content: &str, path: Option<&std::path::Path>) -> bool {
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return false;
+    };
     let mut cursor = arguments.walk();
-    let argument = arguments
+    let value = arguments
         .children(&mut cursor)
-        .find(|child| child.kind() == "argument")?;
-    let value = argument.child_by_field_name("value")?;
-    (value.kind() == "string").then(|| strip_delims(&content[value.byte_range()]))
+        .find(|child| child.kind() == "argument")
+        .and_then(|argument| argument.child_by_field_name("value"));
+    match value.map(|value| (value.kind(), &content[value.byte_range()])) {
+        None | Some(("null", _)) => false,
+        Some(("string", text)) => {
+            let name = strip_delims(text);
+            let name = name.strip_prefix("./").unwrap_or(name);
+            path.is_none_or(|path| !path.ends_with(name))
+        }
+        Some(_) => true,
+    }
 }
 
 fn collect_arguments(args: Node, content: &str, in_function: bool, out: &mut Vec<BoxImport>) {

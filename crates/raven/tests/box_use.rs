@@ -233,15 +233,20 @@ load <- function(file) {
 }
 h()
 module
+box::use(dplyr::filter[aa])
+aa()
 ",
     )]);
     let undefined: Vec<_> = output
         .lines()
         .filter(|line| line.contains("undefined-variable"))
         .collect();
-    assert_eq!(undefined.len(), 2, "{output}");
+    // `h` is a name inside absent2, `module` is local to `load`, and box rejects
+    // the last import.
+    assert_eq!(undefined.len(), 3, "{output}");
     assert!(undefined[0].starts_with("main.R:7:1 "), "{output}");
     assert!(undefined[1].starts_with("main.R:8:1 "), "{output}");
+    assert!(undefined[2].starts_with("main.R:10:1 "), "{output}");
     assert_eq!(
         output.matches("box-module-not-found").count(),
         2,
@@ -250,42 +255,60 @@ module
 }
 
 #[test]
-fn a_module_does_not_export_an_import_raven_cannot_find() {
+fn a_module_without_markers_exports_imported_modules_but_not_attached_names() {
     let output = check_files(&[
+        ("real.R", "go <- function() 1\n"),
         (
             "mod.R",
-            "box::use(dep = ./.(x))\nown <- function() dep$go()\n",
+            "box::use(app/dep[far], r = ./real[go])\nown <- function() far() + go()\n",
         ),
-        ("main.R", "box::use(./mod[...])\nown()\ndep\n"),
+        (
+            "main.R",
+            "box::use(./mod[...])\nown()\nr$go()\ndep$far()\ngo()\nfar()\n",
+        ),
     ]);
-    assert!(
-        output.contains("main.R:3:1 warning: dep is not defined"),
-        "{output}"
-    );
-    assert!(!output.contains("own is not defined"), "{output}");
+    // An attach list binds no namespace, so `dep` isn't there either.
+    for (line, name) in [(4, "dep"), (5, "go"), (6, "far")] {
+        let expected = format!("main.R:{line}:1 warning: {name} is not defined");
+        assert!(output.contains(&expected), "{output}");
+    }
+    assert_eq!(output.matches("undefined-variable").count(), 3, "{output}");
+
+    let output = check_files(&[
+        ("mod.R", "box::use(app/dep)\n"),
+        ("main.R", "box::use(./mod[...])\ndep$go()\n"),
+    ]);
+    assert!(output.contains("0 issues"), "{output}");
 }
 
 #[test]
-fn a_missing_module_is_not_reported_once_box_looks_elsewhere() {
-    for (path, reported) in [
-        ("file.path(tempdir(), 'x.R')", false),
-        ("'scripts/run.R'", false),
-        ("\"main.R\"", true),
+fn a_missing_module_is_not_reported_where_box_looks_elsewhere() {
+    let changed = "box::set_script_path(tempfile())\n";
+    for (before, reported) in [
+        (changed, false),
+        ("box::set_script_path('scripts/main.R')\n", false),
+        ("box::set_script_path(\"main.R\")\n", true),
+        ("box::set_script_path()\n", true),
+        ("box::set_script_path(NULL)\n", true),
+        // Only the function itself looks elsewhere.
+        ("f <- function(x) box::set_script_path(x)\n", true),
     ] {
-        let code = format!("box::set_script_path({path})\nbox::use(./absent)\nabsent$go()\n");
+        let code = format!("{before}box::use(./absent)\nabsent$go()\n");
         let output = check_files(&[("main.R", &code)]);
         assert_eq!(
             output.contains("box-module-not-found"),
             reported,
-            "{path}: {output}"
+            "{before}: {output}"
         );
-        assert!(!output.contains("undefined-variable"), "{path}: {output}");
+        assert!(!output.contains("undefined-variable"), "{before}: {output}");
     }
-    let earlier = check_files(&[(
-        "main.R",
-        "box::use(./absent)\nbox::set_script_path(tempfile())\n",
-    )]);
-    assert!(earlier.contains("box-module-not-found"), "{earlier}");
+
+    let inside = "f <- function(x) {\n  box::set_script_path(x)\n  box::use(./absent)\n}\n";
+    let output = check_files(&[("main.R", inside)]);
+    assert!(output.contains("0 issues"), "{output}");
+
+    let output = check_files(&[("main.R", &format!("box::use(./absent)\n{changed}"))]);
+    assert!(output.contains("box-module-not-found"), "{output}");
 }
 
 #[test]
