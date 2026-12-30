@@ -13019,10 +13019,17 @@ fn late_binding_scopes(
     scopes
 }
 
-/// The first reference to `name` under `node`, not counting nested functions.
+/// The first use of `name` under `node`, not counting nested functions and calls
+/// that don't evaluate it, such as `missing(name)`.
 fn first_use_outside_closures<'a>(node: Node<'a>, text: &str, name: &str) -> Option<Node<'a>> {
     match node.kind() {
         "function_definition" => return None,
+        "call" => {
+            let callee = node.child_by_field_name("function")?;
+            if matches!(node_text(callee, text), "missing" | "substitute" | "quote") {
+                return None;
+            }
+        }
         "identifier" => {
             let is_use = node_text(node, text) == name && !is_structural_non_reference(node, text);
             return is_use.then_some(node);
@@ -22653,32 +22660,44 @@ enum CallQualifier<'a> {
 }
 
 /// The functions a file attaches with `box::use(pkg[name])`, `box::use(pkg[...])`
-/// or `import::from(pkg, name)`: one entry per import, in file order.
+/// or `import::from(pkg, name)`, and what can hide them: one entry per import,
+/// `library()` call or local binding, in file order.
 #[derive(Default)]
-struct ImportedCallees(Vec<ImportedNames>);
+struct ImportedCallees(Vec<CalleeNames>);
 
-struct ImportedNames {
-    /// The byte the import starts at.
+struct CalleeNames {
+    /// The byte the names are bound at.
     at: usize,
-    /// The bytes of the function or `local()` block the import is in, or `None` at
-    /// top level.
+    /// The bytes of the function or `local()` block they are bound in, or `None`
+    /// at top level and for `library()`.
     scope: Option<std::ops::Range<usize>>,
-    /// The package, or `None` for another file.
-    package: Option<String>,
-    /// Whether R attaches the package by default, so that the base table has its
-    /// functions' argument rules.
-    is_default: bool,
+    origin: CalleeOrigin,
     /// Each name in the attach list, with the function it stands for.
     listed: HashMap<String, String>,
     /// The names `[...]` adds.
     rest: HashSet<String>,
 }
 
+enum CalleeOrigin {
+    Package {
+        name: String,
+        /// Whether R attaches the package by default, so that the base table has
+        /// its functions' argument rules.
+        is_default: bool,
+    },
+    OtherFile,
+    /// `library()` attaches its package in front of a top-level import.
+    Library,
+    /// A parameter or definition, which comes before whatever its function
+    /// imports.
+    Local,
+}
+
 /// What a bare callee is attached as.
 struct ImportedCallee<'a> {
-    /// The package, or `None` for another file.
-    package: Option<&'a str>,
-    is_default: bool,
+    /// The package and whether R attaches it by default, or `None` for another
+    /// file.
+    package: Option<(&'a str, bool)>,
     function: &'a str,
 }
 
@@ -22692,14 +22711,18 @@ impl ImportedCallees {
         }
         let artifacts = snapshot.artifacts_map.get(uri);
         let lines = scope::LineIndex::new(text);
+        let bytes_of = |block: scope::FunctionScopeInterval| {
+            lines.byte_at_position(block.start)..lines.byte_at_position(block.end)
+        };
         let place = |line: u32, column: u32| {
             let position = scope::Position::new(line, column);
             let block = artifacts
                 .and_then(|artifacts| artifacts.function_scope_tree.query_innermost(position));
-            let bytes = block.map(|block| {
-                lines.byte_at_position(block.start)..lines.byte_at_position(block.end)
-            });
-            (lines.byte_at_position(position), bytes)
+            (lines.byte_at_position(position), block.map(bytes_of))
+        };
+        let exports_of = |package: &str| {
+            let library = &snapshot.package_library;
+            library.namespace_exports_snapshot_sync(package).members
         };
         let default_packages = crate::r_subprocess::get_fallback_base_packages();
         let mut imports = Vec::new();
@@ -22707,11 +22730,10 @@ impl ImportedCallees {
             let names = import.unresolved_names();
             if !names.is_empty() {
                 let (at, scope) = place(import.line, import.column);
-                imports.push(ImportedNames {
+                imports.push(CalleeNames {
                     at,
                     scope,
-                    package: None,
-                    is_default: false,
+                    origin: CalleeOrigin::OtherFile,
                     listed: names.into_iter().map(|name| (name.clone(), name)).collect(),
                     rest: HashSet::new(),
                 });
@@ -22719,10 +22741,6 @@ impl ImportedCallees {
         }
         for request in requests {
             let (at, scope) = place(request.provenance.line, request.provenance.column);
-            let package = match &request.source {
-                ImportSource::Package(package) => Some(package.clone()),
-                ImportSource::LocalModule(_) => None,
-            };
             let mut listed = HashMap::new();
             for attach in &request.attach {
                 if let (Some(local), Some(function)) = (attach.local_name(), attach.exported_name())
@@ -22732,61 +22750,130 @@ impl ImportedCallees {
                 }
             }
             let mut rest = HashSet::new();
-            if let Some(package) = &package
+            if let ImportSource::Package(package) = &request.source
                 && request.attach.contains(&AttachBinding::Wildcard)
             {
-                let library = &snapshot.package_library;
-                rest = library.namespace_exports_snapshot_sync(package).members;
+                rest = exports_of(package);
                 rest.retain(|name| {
                     !request.excluded_exports.contains(name)
                         && !listed.values().any(|function| function == name)
                 });
             }
-            imports.push(ImportedNames {
+            let origin = match request.source {
+                ImportSource::Package(name) => CalleeOrigin::Package {
+                    is_default: default_packages.contains(&name),
+                    name,
+                },
+                ImportSource::LocalModule(_) => CalleeOrigin::OtherFile,
+            };
+            imports.push(CalleeNames {
                 at,
                 scope,
-                is_default: package
-                    .as_ref()
-                    .is_some_and(|package| default_packages.contains(package)),
-                package,
+                origin,
                 listed,
                 rest,
             });
         }
-        imports.sort_by_key(|import: &ImportedNames| import.at);
-        Self(imports)
+        let mut names = Vec::new();
+        for call in metadata.library_calls.iter().filter(|call| call.attaches) {
+            let mut rest = exports_of(&call.package);
+            for member in crate::nse::meta_package_members(&call.package) {
+                rest.extend(exports_of(member));
+            }
+            names.push(CalleeNames {
+                at: place(call.line, call.column).0,
+                scope: None,
+                origin: CalleeOrigin::Library,
+                listed: HashMap::new(),
+                rest,
+            });
+        }
+        let mut add_local = |at: scope::Position, block, name: &str| {
+            if imports.iter().any(|import| import.binds(name)) {
+                names.push(CalleeNames {
+                    at: lines.byte_at_position(at),
+                    scope: Some(bytes_of(block)),
+                    origin: CalleeOrigin::Local,
+                    listed: HashMap::new(),
+                    rest: HashSet::from([name.to_string()]),
+                });
+            }
+        };
+        for event in artifacts.iter().flat_map(|artifacts| &artifacts.timeline) {
+            match event {
+                scope::ScopeEvent::Def {
+                    visible_from_line,
+                    visible_from_column,
+                    symbol,
+                    function_scope: Some(block),
+                    ..
+                } => {
+                    let at = scope::Position::new(*visible_from_line, *visible_from_column);
+                    add_local(at, *block, &symbol.name);
+                }
+                scope::ScopeEvent::FunctionScope {
+                    start_line,
+                    start_column,
+                    end_line,
+                    end_column,
+                    parameters,
+                } => {
+                    let start = scope::Position::new(*start_line, *start_column);
+                    let end = scope::Position::new(*end_line, *end_column);
+                    let block = scope::FunctionScopeInterval::new(start, end);
+                    for parameter in parameters {
+                        add_local(start, block, &parameter.name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        names.extend(imports);
+        names.sort_by_key(|names| names.at);
+        Self(names)
     }
 
-    /// What `name` is attached as at `callee`: the innermost import wins, then the
-    /// last one. An import further down counts only for a call in a function
-    /// defined inside the import's scope, since that call runs later.
+    /// What `name` is attached as at `callee`, or `None` when it isn't imported or
+    /// something hides the import. The innermost binding wins, then the last one. A
+    /// binding further down counts only for a call in a function defined inside its
+    /// scope, since that call runs later.
     fn get<'a>(&'a self, name: &'a str, callee: Node) -> Option<ImportedCallee<'a>> {
         let at = callee.start_byte();
         let function = std::cell::LazyCell::new(|| {
             containing_function_definition(callee).map(|function| function.byte_range())
         });
-        let visible = self.0.iter().rev().filter(|import| {
-            if !import.listed.contains_key(name) && !import.rest.contains(name) {
+        let visible = self.0.iter().rev().filter(|names| {
+            if !names.binds(name) {
                 return false;
             }
-            let Some(scope) = &import.scope else {
-                return import.at < at || function.is_some();
+            let Some(scope) = &names.scope else {
+                return names.at < at || function.is_some();
             };
             scope.contains(&at)
-                && (import.at < at
+                && (names.at < at
                     || function.as_ref().is_some_and(|function| {
                         scope.contains(&function.start) && function.len() < scope.len()
                     }))
         });
-        let import = visible.min_by_key(|import| {
-            let scope = import.scope.as_ref();
-            scope.map_or(usize::MAX, |bytes| bytes.len())
+        let names = visible.min_by_key(|names| {
+            let size = names.scope.as_ref().map_or(usize::MAX, |bytes| bytes.len());
+            (size, !matches!(names.origin, CalleeOrigin::Local))
         })?;
+        let package = match &names.origin {
+            CalleeOrigin::Package { name, is_default } => Some((name.as_str(), *is_default)),
+            CalleeOrigin::OtherFile => None,
+            CalleeOrigin::Library | CalleeOrigin::Local => return None,
+        };
         Some(ImportedCallee {
-            package: import.package.as_deref(),
-            is_default: import.is_default,
-            function: import.listed.get(name).map_or(name, String::as_str),
+            package,
+            function: names.listed.get(name).map_or(name, String::as_str),
         })
+    }
+}
+
+impl CalleeNames {
+    fn binds(&self, name: &str) -> bool {
+        self.listed.contains_key(name) || self.rest.contains(name)
     }
 }
 
@@ -24573,12 +24660,12 @@ fn table_verb_policy(
     //      own it may be another package's function, as plotly's `filter` is
     //      dplyr's, so it is looked up as if nothing had attached it.
     if let Some(import) = analysis.imported_callees.get(name, func) {
-        let package = import.package?;
+        let (package, is_default) = import.package?;
         let policy = package_arg_policy(package, import.function, analysis).or_else(|| {
-            let base = import.is_default.then_some(import.function)?;
+            let base = is_default.then_some(import.function)?;
             crate::nse::base_policy(base)
         });
-        if policy.is_some() || import.is_default {
+        if policy.is_some() || is_default {
             return policy;
         }
     }

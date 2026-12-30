@@ -428,6 +428,20 @@ data.frame(year = 1) |> filter(year > 2)
 ",
         ),
         (
+            // library() attaches dplyr in front of the import.
+            "masked.R",
+            "box::use(stats[...])
+library(dplyr)
+filter(data.frame(year = 1), year > 2)
+",
+        ),
+        (
+            "parameter.R",
+            "box::use(dplyr[...])
+smooth <- function(x, filter = stats::filter) filter(x, missing_shadowed)
+",
+        ),
+        (
             "later.R",
             "filter(missing_early, 1)
 recent <- function(d) filter(d, year > 2)
@@ -443,12 +457,13 @@ box::use(dplyr[filter])
         "rest.R:9:13 warning: missing_rest",
         "order.R:6:13 warning: missing_block",
         "later.R:1:8 warning: missing_early",
+        "parameter.R:2:57 warning: missing_shadowed",
         "main.R:7:8 warning: missing_data",
         "main.R:8:10 warning: missing_values",
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
-    assert_eq!(output.matches("undefined-variable").count(), 9, "{output}");
+    assert_eq!(output.matches("undefined-variable").count(), 10, "{output}");
 }
 
 #[test]
@@ -465,6 +480,10 @@ g <- function(x, change = str_squish) {
   x <- change(x)
   box::use(stringr[str_squish])
   x
+}
+h <- function(x, change = str_squish) {
+  if (missing(change)) box::use(stringr[str_squish])
+  change(x)
 }
 ",
     )]);
