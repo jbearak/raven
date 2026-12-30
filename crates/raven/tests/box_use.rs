@@ -367,18 +367,19 @@ quantile(missing_values)
             "import::from(dplyr, filter)\nd <- data.frame(year = 1)\nfilter(d, year > 2)\n",
         ),
         (
-            "local.R",
-            "box::use(stats[filter])\nfilter(missing_series, 1)\n",
+            "both.R",
+            "box::use(dplyr[..., lag], stats[filter])\nfilter(missing_series, 1)\nlag(missing_lag)\n",
         ),
     ]);
     for expected in [
-        "local.R:2:8 warning: missing_series",
+        "both.R:3:5 warning: missing_lag",
+        "both.R:2:8 warning: missing_series",
         "main.R:7:8 warning: missing_data",
         "main.R:8:10 warning: missing_values",
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
-    assert_eq!(output.matches("undefined-variable").count(), 3, "{output}");
+    assert_eq!(output.matches("undefined-variable").count(), 4, "{output}");
 }
 
 #[test]

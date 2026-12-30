@@ -22576,12 +22576,19 @@ enum CallQualifier<'a> {
 /// import is in, like the other facts in [`NseAnalysis`].
 #[derive(Default)]
 struct ImportedCallees {
-    /// The package and function behind each attached name, or `None` when it
-    /// comes from another file. R's default packages are left out: their
-    /// functions are what a bare name means anyway.
-    by_name: HashMap<String, Option<(String, String)>>,
+    /// The function behind each attached name, or `None` when it comes from
+    /// another file.
+    by_name: HashMap<String, Option<PackageFunction>>,
     /// Packages the file attaches every export of (`pkg[...]`).
     whole_packages: Vec<String>,
+}
+
+struct PackageFunction {
+    package: String,
+    name: String,
+    /// Whether R attaches the package by default, so that the base table has the
+    /// function's argument rules.
+    is_default: bool,
 }
 
 impl ImportedCallees {
@@ -22610,12 +22617,12 @@ impl ImportedCallees {
                     }
                 };
                 let local = crate::r_names::canonical_use_name(local).to_string();
-                if is_default && local == *function {
-                    imported.by_name.remove(&local);
-                } else {
-                    let target = package.map(|package| (package.clone(), function.clone()));
-                    imported.by_name.insert(local, target);
-                }
+                let target = package.map(|package| PackageFunction {
+                    package: package.clone(),
+                    name: function.clone(),
+                    is_default,
+                });
+                imported.by_name.insert(local, target);
             }
         }
         imported
@@ -24403,9 +24410,11 @@ fn table_verb_policy(
     // 1.5. A name attached by a selective import is that function, whatever a
     //      package in play or base calls by the same name.
     if let Some(target) = analysis.imported_callees.by_name.get(name) {
-        return target
-            .as_ref()
-            .and_then(|(package, function)| package_arg_policy(package, function, analysis));
+        let function = target.as_ref()?;
+        return package_arg_policy(&function.package, &function.name, analysis).or_else(|| {
+            let base = function.is_default.then_some(&function.name)?;
+            crate::nse::base_policy(base)
+        });
     }
     for package in &analysis.imported_callees.whole_packages {
         if let Some(policy) = package_arg_policy(package, name, analysis) {
@@ -25019,9 +25028,9 @@ fn resolve_call_arg_policy(
     {
         return policy;
     }
-    // 3.7. An imported function with no known policy is unresolved, even when
-    //      base has a function of the same name.
-    if analysis.imported_callees.by_name.contains_key(name) {
+    // 3.7. A function imported from another file is unresolved, even when base
+    //      has a function of the same name.
+    if let Some(None) = analysis.imported_callees.by_name.get(name) {
         return ArgPolicy::WholeCall;
     }
     // 4. Resolvable standard-eval: builtin, base export, or a confirmed in-play
