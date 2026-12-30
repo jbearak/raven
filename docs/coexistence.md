@@ -9,7 +9,7 @@ Raven's language server runs next to any other R tool. Its R console and viewers
 | VS Code with Raven only | On | On |
 | VS Code with Raven and the Quarto extension | On | On |
 | VS Code with Raven and vscode-R (REditorSupport) enabled | On | On; you [choose the console](r-console.md#open-the-console) when you first send code |
-| Positron with Raven | On | The commands that send code are on and use Positron's R console. The rest are off by default; see [Run Raven in Positron](#run-raven-in-positron) |
+| Positron with Raven | On | The commands that send code are on and use Positron's R console. The viewers are on for consoles Raven opens. The rest are off by default; see [Run Raven in Positron](#run-raven-in-positron) |
 | Any of the above, with `raven.rConsole.activation` set to `"enabled"` | On | On |
 | Any of the above, with `raven.rConsole.activation` set to `"disabled"` | On | Off |
 | Neovim, Zed, Helix, Emacs, or another LSP editor | Language server only | Not available; these are part of the VS Code extension |
@@ -22,7 +22,7 @@ This setting decides whether Raven's R-session features activate. It is the only
 
 | Value | What Raven does |
 |---|---|
-| `"auto"` (default) | Activates all of them, including next to vscode-R. In Positron, activates only the commands that send code to R. |
+| `"auto"` (default) | Activates all of them, including next to vscode-R. In Positron, activates only the commands that send code to R, and the viewers for consoles Raven opens. |
 | `"enabled"` | Activates all of them, including in Positron. Code still goes to Positron's R console there. |
 | `"disabled"` | Never activates them. |
 
