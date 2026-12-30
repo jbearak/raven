@@ -2456,6 +2456,11 @@ impl DiagnosticsSnapshot {
         };
     }
 
+    /// Whether a bare `name` can come from `package`, attached whole.
+    fn package_exports(&self, package: &str, name: &str) -> bool {
+        is_package_export(name, &[package.to_string()], &self.package_library)
+    }
+
     /// Shared with `raven parse`. Apply diagnostic-only visibility rules
     /// after computing startup withholding from the complete contribution.
     pub(crate) fn build_for_resolution(
@@ -10790,8 +10795,10 @@ fn collect_out_of_scope_diagnostics_from_snapshot(
         // closures inside defaults are excluded by `containing_default_parameter_in`
         // and therefore follow the ordinary late-bound function path.
         let default_expression = *in_default;
-        let default_body_binding =
-            default_expression && default_body_binding_precedes_force(*usage_node, text, name);
+        let default_body_binding = default_expression
+            && default_body_binding_precedes_force(*usage_node, text, name, &|package, name| {
+                snapshot.package_exports(package, name)
+            });
         let in_scope = visible[idx];
         let default_eof_source_uri = default_expression
             .then(|| {
@@ -12245,6 +12252,7 @@ fn collect_undefined_variables_from_snapshot(
                 usage_col_utf16,
                 &top_level_defs_by_name,
                 local_opt.as_ref().map(|(exports, _)| exports),
+                &|package, name| snapshot.package_exports(package, name),
             ) {
                 continue;
             }
@@ -13128,6 +13136,7 @@ fn default_expression_resolves_lazily(
     usage_col_utf16: u32,
     top_level_defs_by_name: &HashMap<String, Vec<(u32, u32)>>,
     live_top_level_exports: Option<&HashSet<String>>,
+    exports: &dyn Fn(&str, &str) -> bool,
 ) -> bool {
     let node = usage.node();
     if containing_default_parameter_in(usage).is_none() {
@@ -13144,7 +13153,7 @@ fn default_expression_resolves_lazily(
         return true;
     }
 
-    default_body_binding_precedes_force(node, text, name)
+    default_body_binding_precedes_force(node, text, name, exports)
 }
 
 /// Each function-local definition in `artifacts`, by name: its function
@@ -13313,7 +13322,12 @@ fn containing_function_definition_in<'a>(lineage: Lineage<'_, 'a>) -> Option<Nod
 /// hide one when the promise may be forced first. A sibling formal default that
 /// names the owning formal also fails closed because forcing that sibling can
 /// transitively force this promise.
-fn default_body_binding_precedes_force(default_usage: Node, text: &str, name: &str) -> bool {
+fn default_body_binding_precedes_force(
+    default_usage: Node,
+    text: &str,
+    name: &str,
+    exports: &dyn Fn(&str, &str) -> bool,
+) -> bool {
     let Some(parameter) = containing_default_parameter(default_usage) else {
         return false;
     };
@@ -13331,21 +13345,27 @@ fn default_body_binding_precedes_force(default_usage: Node, text: &str, name: &s
         return false;
     }
 
-    let Some(binding_effect) = direct_body_assignment_effect(body, text, name) else {
+    let Some(binding_effect) = direct_body_assignment_effect(body, text, name, exports) else {
         return false;
     };
     !body_has_formal_reference_before(body, text, formal_name, binding_effect)
 }
 
 /// Effect byte of a proven first-statement local binding of `name`: an
-/// assignment, or a `box::use()` call that attaches it.
+/// assignment, or a `box::use()` call that attaches it. `exports` tells whether a
+/// package exports a name.
 ///
 /// Superassignment, parenthesized/nested assignments, and every RHS except one
 /// atomic self-evaluating literal fail closed. In particular, R operators are
 /// callable and shadowable, so even literal-looking `1 + 2` / `-1` expressions
 /// are not proof-safe. The assignment primitives themselves are assumed to keep
 /// their language-defined binding semantics, as elsewhere in the scope model.
-fn direct_body_assignment_effect(body: Node, text: &str, name: &str) -> Option<usize> {
+fn direct_body_assignment_effect(
+    body: Node,
+    text: &str,
+    name: &str,
+    exports: &dyn Fn(&str, &str) -> bool,
+) -> Option<usize> {
     fn assignment_effect(statement: Node, text: &str, name: &str) -> Option<usize> {
         let target = assignment_target_node(statement)?;
         let operator = statement.child_by_field_name("operator")?;
@@ -13376,25 +13396,30 @@ fn direct_body_assignment_effect(body: Node, text: &str, name: &str) -> Option<u
         .then_some(statement.end_byte())
     }
 
-    fn import_effect(statement: Node, text: &str, name: &str) -> Option<usize> {
-        use crate::box_use::{BoxAttach, detect};
+    let import_effect = |statement: Node| {
+        use crate::box_use::{BoxAttach, BoxSpec, detect};
         let imports = detect::is_box_use_call(statement, text)
             .then(|| detect::parse_use_call_node(statement, text, true))?;
         let binds = imports.iter().any(|import| {
             import.effective_alias().as_deref() == Some(name)
                 || import.attach.iter().any(|attach| match attach {
                     BoxAttach::Named(local) | BoxAttach::Renamed { local, .. } => local == name,
-                    BoxAttach::Wildcard => true,
+                    BoxAttach::Wildcard => {
+                        matches!(&import.spec, BoxSpec::Package(package) if exports(package, name))
+                    }
                 })
         });
         binds.then_some(statement.end_byte())
-    }
+    };
 
     if body.kind() == "binary_operator" {
         return assignment_effect(body, text, name);
     }
-    let first = body.named_child(0)?;
-    assignment_effect(first, text, name).or_else(|| import_effect(first, text, name))
+    let mut cursor = body.walk();
+    let first = body
+        .named_children(&mut cursor)
+        .find(|child| child.kind() != "comment")?;
+    assignment_effect(first, text, name).or_else(|| import_effect(first))
 }
 
 fn body_has_formal_reference_before(

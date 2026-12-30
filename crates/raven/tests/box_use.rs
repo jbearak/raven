@@ -717,8 +717,13 @@ fn box_module_code_that_may_see_the_search_path_is_not_reported() {
         (
             "mod.R",
             "run <- function(x, agg = median) {
+  # A comment isn't a statement.
   box::use(stats[median])
   agg(x)
+}
+any <- function(x, agg = quantile, other = medain) {
+  box::use(stats[...])
+  agg(other(x))
 }
 if (is.null(box::name())) {
   print(head(rnorm(5)))
@@ -727,11 +732,13 @@ tail(1)
 ",
         ),
     ]);
-    assert!(
-        output.contains("mod.R:8:1 warning: tail is not defined"),
-        "{output}"
-    );
-    assert_eq!(output.matches("undefined-variable").count(), 1, "{output}");
+    for expected in [
+        "mod.R:6:44 warning: medain is not defined",
+        "mod.R:13:1 warning: tail is not defined",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert_eq!(output.matches("undefined-variable").count(), 2, "{output}");
 
     // testthat sources its helpers, even one that shares a module's name.
     let dir = tempfile::tempdir().unwrap();
