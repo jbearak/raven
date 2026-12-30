@@ -443,7 +443,8 @@ impl ImportEnv for ArtifactModuleExportEnv<'_> {
 ///
 /// Starts a fresh cycle-guard. Marker-less modules return their
 /// [`legacy_exports`](ModuleExportEnv::legacy_exports); modules with explicit
-/// exports return those unioned with every expanded re-export. Qualified imports
+/// exports return those unioned with every expanded re-export, and with the
+/// marker-less exports when no marker is sure to take effect. Qualified imports
 /// without a resolved source contribute no bindings. Other unresolved sources,
 /// cycles, and depth overflow produce an [`ExportSet::unresolved`] source set:
 /// named attachments remain possible, while wildcard attachments weaken the

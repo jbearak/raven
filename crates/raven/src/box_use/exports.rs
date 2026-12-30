@@ -77,8 +77,9 @@ pub enum ExportMode {
 
 /// Parse a module's *explicit* export set.
 ///
-/// Returns `Some` only when the file names an export with an explicit mechanism
-/// (`box::export()` and/or `#' @export`). Returns `None` for a marker-less
+/// Returns `Some` only when the file uses an explicit export mechanism
+/// (`box::export()` and/or `#' @export`). When none is sure to take effect, the
+/// mode is [`ExportMode::LegacyDefault`] and resolution adds the default names. Returns `None` for a marker-less
 /// file; the marker-less legacy default is derived at resolution time from live
 /// top-level artifacts, not here (see [`super::resolve::resolve_module_export_set`]).
 ///
@@ -151,10 +152,10 @@ pub fn parse_box_exports(tree: &Tree, content: &str) -> Option<BoxExports> {
     }
 
     if !saw_export_tag {
-        // Nothing certain replaces the marker-less rule. Names from markers that
-        // may take effect still add to it, since it leaves out dot names and
+        // Nothing certain replaces the marker-less rule. A marker that may take
+        // effect still adds to it, since that rule leaves out dot names and
         // imports.
-        if members.is_empty() && reexports.is_empty() {
+        if mode == ExportMode::Explicit {
             return None;
         }
         mode = ExportMode::LegacyDefault;
@@ -506,7 +507,9 @@ mod tests {
             assert_eq!(ex.mode, ExportMode::LegacyDefault, "{code:?}");
             assert!(ex.members.iter().eq(["a"]), "{code:?}");
         }
-        assert_eq!(explicit("#' @export\nsetGeneric(\"area\", g)\n"), None);
+        let ex = explicit("#' @export\nsetGeneric(\".area\", g)\n").unwrap();
+        assert_eq!(ex.mode, ExportMode::LegacyDefault);
+        assert!(ex.members.is_empty());
         for code in [
             "#' @export\na <- 1\nif (x) box::export(b)\n",
             "#' @export\na <- 1\n#' @export \nb <- 2\n",

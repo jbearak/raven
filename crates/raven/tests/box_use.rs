@@ -233,7 +233,7 @@ fn markers_that_may_not_take_effect_leave_the_default_exports_in_place() {
     let write = |name: &str, code: &str| std::fs::write(dir.path().join(name), code).unwrap();
     write(
         "generics.R",
-        "#' @export\nsetGeneric(\"area\", function(x) standardGeneric(\"area\"))\n",
+        "#' @export\nsetGeneric(\"area\", function(x) standardGeneric(\"area\"))\n#' @export\nsetGeneric(\".area\", function(x) standardGeneric(\".area\"))\n",
     );
     write(
         "maybe.R",
@@ -241,12 +241,16 @@ fn markers_that_may_not_take_effect_leave_the_default_exports_in_place() {
     );
     write(
         "main.R",
-        "box::use(./generics[...], ./maybe[...], m = ./maybe)\narea(1)\nrun()\nm$.trace()\nm$run()\n",
+        "box::use(./maybe[...], m = ./maybe)\narea(1)\nrun()\n.trace()\nm$.trace()\nm$run()\n",
+    );
+    write(
+        "main_generics.R",
+        "box::use(./generics[...], g = ./generics)\narea(1)\ng$.area(1)\n",
     );
 
     let output = run_check(dir.path());
     assert!(
-        !output.contains("main.R:"),
+        !output.contains("main"),
         "every name is an export: {output}"
     );
 }
