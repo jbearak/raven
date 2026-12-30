@@ -405,6 +405,27 @@ smooth <- function(x) {
 }
 ",
         ),
+        (
+            // An import counts from where it runs, and only in its local() block.
+            "order.R",
+            "library(dplyr)
+d <- data.frame(year = 1)
+filter(d, year > 2)
+local({
+  box::use(stats[filter])
+  filter(d, missing_block)
+})
+recent <- function(d) filter(d, year > 2)
+filter(d, year > 2)
+",
+        ),
+        (
+            "later.R",
+            "filter(missing_early, 1)
+recent <- function(d) filter(d, year > 2)
+box::use(dplyr[filter])
+",
+        ),
     ]);
     for expected in [
         "inside.R:5:13 warning: missing_weights",
@@ -412,12 +433,14 @@ smooth <- function(x) {
         "both.R:3:5 warning: missing_lag",
         "both.R:2:8 warning: missing_series",
         "rest.R:9:13 warning: missing_rest",
+        "order.R:6:13 warning: missing_block",
+        "later.R:1:8 warning: missing_early",
         "main.R:7:8 warning: missing_data",
         "main.R:8:10 warning: missing_values",
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
-    assert_eq!(output.matches("undefined-variable").count(), 7, "{output}");
+    assert_eq!(output.matches("undefined-variable").count(), 9, "{output}");
 }
 
 #[test]
@@ -430,10 +453,20 @@ fn a_closure_can_use_what_its_enclosing_function_imports_later() {
   box::use(stringr[str_to_upper, str_dup, str_to_title, str_trim])
   helper(twice(change(too_early)))
 }
+g <- function(x, change = str_squish) {
+  x <- change(x)
+  box::use(stringr[str_squish])
+  x
+}
 ",
     )]);
-    assert!(output.contains("main.R:3:16 warning: str_trim"), "{output}");
-    assert_eq!(output.matches("undefined-variable").count(), 1, "{output}");
+    for expected in [
+        "main.R:3:16 warning: str_trim",
+        "main.R:7:27 warning: str_squish",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert_eq!(output.matches("undefined-variable").count(), 2, "{output}");
 }
 
 #[test]

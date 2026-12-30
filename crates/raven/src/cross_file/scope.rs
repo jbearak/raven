@@ -111,6 +111,17 @@ impl<'a> LineIndex<'a> {
         line.strip_suffix('\r').unwrap_or(line)
     }
 
+    /// The byte offset of `position`, or of the end of its line when the column
+    /// is past it.
+    pub(crate) fn byte_at_position(&self, position: Position) -> usize {
+        let row = position.line as usize;
+        let start = self.line_starts.get(row).copied();
+        let line = self.get_line(row);
+        start.map_or(self.text.len(), |start| {
+            start + crate::utf16::utf16_column_to_byte_offset(line, position.column)
+        })
+    }
+
     fn position_at_byte(&self, byte: usize) -> Option<Position> {
         if byte > self.text.len() || !self.text.is_char_boundary(byte) {
             return None;
