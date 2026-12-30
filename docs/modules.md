@@ -52,6 +52,10 @@ box::use(
 - The default namespace name is the last path or package component (`../lib/util` binds `util`). Write `alias = spec` to change it.
 - An **attach-only** spec (`pkg[a, b]`, `pkg[...]`) binds no namespace object unless you also alias it (`alias = pkg[...]`).
 
+Inside a module, box looks up names in the module itself, its imports, and base R. For example, `mean(x)` works, but `quantile(x)` needs `box::use(stats[quantile])` or `box::use(stats[...])`. You can also write `stats::quantile(x)`. To call a function in a neighboring file, import it with `box::use(./helpers[my_function])`.
+
+Raven checks these names when it finds a `box::use()` call that resolves to the file. A script that imports modules still sees the usual R search path. See [Limitations](limitations.md#box-module-system-boxuse) for files that serve both roles.
+
 **Relative modules** resolve from the importing file's own directory. box doesn't use Raven's `source()` working-directory or workspace-root fallback rules. The spec omits the extension, and Raven tries `path.r`, `path.R`, `path/__init__.r`, then `path/__init__.R`, so a file module wins over a package module (`path/__init__.r`). Resolution is case-sensitive. Modules may import each other, as long as neither uses the other while it loads.
 
 ### Exports

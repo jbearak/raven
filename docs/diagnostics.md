@@ -321,6 +321,8 @@ average <- mean(scores)
 print(average)
 ```
 
+In a [box module](modules.md#box-modules-boxuse), only base R is available by default. For example, use `stats::quantile(x)` or import `quantile` with `box::use(stats[quantile])`. Import functions from neighboring modules with `box::use()` too.
+
 If the name exists at run time in a way Raven can't see, such as from `load()` of a file with a non-conventional name, declare it with `# raven: var name`. If a function captures the argument as a column name, declare it with [`# raven: nse`](non-standard-evaluation.md#when-raven-needs-a-hint).
 
 **Suppressible**: yes, with `# raven: ignore` or `# raven: ignore[undefined-variable]`.
