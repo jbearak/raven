@@ -1873,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "raven"
-version = "0.28.2"
+version = "0.30.0"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -2654,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-jags"
-version = "0.28.2"
+version = "0.30.0"
 dependencies = [
  "cc",
  "serde_json",
