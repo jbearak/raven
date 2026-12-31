@@ -145,7 +145,7 @@ pub(crate) fn script_path_calls(
                 .child_by_field_name("function")
                 .is_some_and(|callee| is_box_function(callee, content, "set_script_path"))
         {
-            let elsewhere = names_another_file(node, content, path);
+            let elsewhere = names_another_directory(node, content, path);
             if elsewhere || is_statement {
                 calls.push(ScriptPathCall {
                     at: node_start_utf16(node, content),
@@ -171,12 +171,13 @@ pub(crate) fn script_path_calls(
     calls
 }
 
-/// Whether a `box::set_script_path()` call may name another file than `path`.
+/// Whether a `box::set_script_path()` call may name a file in another directory
+/// than `path`, which is where box looks for relative modules.
 ///
 /// Without an argument, or with `NULL`, box goes back to the running file. A
-/// string names that file when it is the file's path from the workspace root, as
-/// `"_targets.R"` is in `_targets.R`. From another directory it wouldn't be.
-fn names_another_file(call: Node, content: &str, path: Option<&std::path::Path>) -> bool {
+/// string is read as a path from the workspace root, as `"_targets.R"` is in
+/// `_targets.R`. From another working directory it wouldn't be.
+fn names_another_directory(call: Node, content: &str, path: Option<&std::path::Path>) -> bool {
     let Some(arguments) = call.child_by_field_name("arguments") else {
         return false;
     };
@@ -190,7 +191,8 @@ fn names_another_file(call: Node, content: &str, path: Option<&std::path::Path>)
         Some(("string", text)) => {
             let name = strip_delims(text);
             let name = name.strip_prefix("./").unwrap_or(name);
-            path != Some(std::path::Path::new(name))
+            let directory = std::path::Path::new(name).parent();
+            path.and_then(std::path::Path::parent) != directory
         }
         Some(_) => true,
     }

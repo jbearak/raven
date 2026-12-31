@@ -292,6 +292,7 @@ fn a_missing_module_is_not_reported_where_box_looks_elsewhere() {
         (changed, false),
         ("box::set_script_path('scripts/main.R')\n", false),
         ("box::set_script_path(\"main.R\")\n", true),
+        ("box::set_script_path('./helper.R')\n", true),
         ("box::set_script_path()\n", true),
         ("box::set_script_path(NULL)\n", true),
         // Only the function itself looks elsewhere.
