@@ -1036,7 +1036,7 @@ fn budget_source_fanout_selective_cycle() {
     }
     std::fs::write(
         dir.path().join("f20.R"),
-        "leaf <- 1\nreader <- function() {box::use(./f0)}\n",
+        "leaf <- 1\nreader <- function() import::from(\"f0.R\", leaf)\n",
     )
     .unwrap();
 
