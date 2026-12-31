@@ -287,7 +287,7 @@ The NSE policy table covers the common, slow-moving surface. It isn't exhaustive
 - `modelr::data_grid`;
 - `drake::readd`;
 - rlang capture helpers;
-- the `plyr::.()` quoting helper, so `ddply(df, .(col), ...)` doesn't flag `col`, and the `*ply` split-apply verbs. Their trailing `...` are data-masked, and so skipped, only when `.fun` is a data-masking verb such as `summarise`, `mutate`, or `transform`, as in `ddply(df, .(g), summarise, n = length(unique(team)))`. With an ordinary `.fun`, the `...` stay checked;
+- the `plyr::.()` quoting helper, so `ddply(df, .(col), ...)` doesn't flag `col`, and the `*ply` split-apply verbs. Their trailing `...` are data-masked, and so skipped, only when `.fun` is a function that reads columns, such as `summarise`, `mutate`, `arrange`, `transform`, or `subset`, as in `ddply(df, .(g), summarise, n = length(unique(team)))`. With an ordinary `.fun`, the `...` stay checked;
 - `survival::tmerge` time-dependent terms;
 - a few DSLs.
 
