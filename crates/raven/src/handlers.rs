@@ -25279,7 +25279,9 @@ fn resolve_call_arg_policy(
     // 2–3.5. Built-in policy tables (in-play packages, self-package, base,
     // owner resolution).
     if let Some(policy) = table_verb_policy(func, text, analysis) {
-        return upgrade_plyr_ply_dots(call_node, name, text, analysis, policy);
+        let import = analysis.imported_callees.get(name, func);
+        let verb = import.map_or(name, |import| import.function);
+        return upgrade_plyr_ply_dots(call_node, verb, text, analysis, policy);
     }
     // 3.6 (issue #460). A file-level `# raven: nse` directive propagated from a
     // connected file governs this callee — consulted BELOW own directives, local
@@ -25366,7 +25368,8 @@ fn arguments_bind_as_written(call: Node, text: &str, policy: &crate::nse::ArgPol
 
 /// Issue #467: plyr's `*ply` split-apply verbs forward their `...` to `.fun`
 /// (plyr calls `.fun(piece, ...)` per slice). When `.fun` resolves to a
-/// data-masking verb (its policy captures its dots), those forwarded `...` are
+/// data-masking verb (its policy captures its dots or, as in `subset()`, some of
+/// its formals), those forwarded `...` are
 /// evaluated in each slice's data mask, so the `*ply` call's dots-bound
 /// arguments are columns, not free variables — and must be suppressed. This
 /// upgrades the base `*ply` policy (which captures nothing — see the `*ply` arm
@@ -25447,8 +25450,8 @@ fn upgrade_plyr_ply_dots<'tree>(
 }
 
 /// Whether a plyr `*ply` `.fun` argument value resolves to a verb whose NSE
-/// policy data-masks its `...` (`captured_dots: true`) — the condition under
-/// which the forwarded `*ply` `...` are columns. Resolved shadow-aware to match
+/// policy data-masks its `...` (`captured_dots: true`) or any formal — the
+/// condition under which the forwarded `*ply` `...` may be columns. Resolved shadow-aware to match
 /// R's dispatch: a **top-level** local definition or alias for an identifier
 /// `.fun` beats the package verb; a top-level opaque callee binding (in
 /// `local_callee_shadows`) is treated as not-data-masking (the safe direction —
@@ -25497,13 +25500,14 @@ fn fun_resolves_to_data_masking_verb(value: Node, text: &str, analysis: &NseAnal
         },
         _ => return false,
     };
-    matches!(
-        policy,
+    match policy {
         ArgPolicy::PerFormal {
-            captured_dots: true,
+            captured,
+            captured_dots,
             ..
-        }
-    )
+        } => captured_dots || !captured.is_empty(),
+        _ => false,
+    }
 }
 
 /// Resolve a `subset` (`[`) / `subset2` (`[[`) node's index policy (issue #398

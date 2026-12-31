@@ -443,6 +443,15 @@ smooth <- function(x, filter = stats::filter) filter(x, missing_shadowed)
 ",
         ),
         (
+            // plyr passes the condition on to subset(), and so does a renamed ddply().
+            "forwarded.R",
+            "box::use(plyr[ddply, by_group = ddply, summarise])
+ddply(mtcars, 'cyl', subset, mpg == max(mpg))
+by_group(mtcars, 'cyl', summarise, best = max(mpg))
+ddply(mtcars, 'cyl', head, n = missing_rows)
+",
+        ),
+        (
             // R looks for a function, so a flag of that name hides nothing.
             "flag.R",
             "box::use(dplyr[filter])
@@ -481,12 +490,14 @@ box::use(dplyr[filter])
         "order.R:6:13 warning: missing_block",
         "later.R:1:8 warning: missing_early",
         "parameter.R:2:57 warning: missing_shadowed",
+        "forwarded.R:4:32 warning: missing_rows",
         "main.R:7:8 warning: missing_data",
         "main.R:8:10 warning: missing_values",
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
-    assert_eq!(output.matches("undefined-variable").count(), 10, "{output}");
+    let count = output.matches("[undefined-variable]").count();
+    assert_eq!(count, 11, "{output}");
 }
 
 #[test]
