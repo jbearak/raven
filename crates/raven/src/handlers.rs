@@ -42550,6 +42550,21 @@ clean_data <- function(x) {
         );
     }
 
+    /// plyr's `arrange()` orders by columns, called directly or as `.fun`.
+    #[tokio::test]
+    async fn nse_plyr_arrange_reads_columns_end_to_end() {
+        let code = "library(plyr)\n\
+                    arrange(missing_first, mpg)\n\
+                    arrange(mpg, df = missing_named)\n\
+                    ddply(missing_data, .(cyl), arrange, mpg)\n";
+        let messages = plyr_undefined_messages(code, &[".", "ddply", "arrange"]).await;
+        let expected = ["missing_first", "missing_named", "missing_data"];
+        assert_eq!(
+            messages,
+            expected.map(|name| format!("{name} is not defined"))
+        );
+    }
+
     /// Issue #467, the complementary shape: with an ordinary `.fun` (`nrow`, not
     /// a data-masking verb) the forwarded `...` are NOT data-masked, so a
     /// genuine typo among them must still be flagged. A blanket `...`

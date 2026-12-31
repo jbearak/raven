@@ -544,6 +544,8 @@ pub(crate) fn package_policy(package: &str, name: &str) -> Option<ArgPolicy> {
             "summarise" | "summarize" | "mutate" => {
                 ArgPolicy::per_formal(&[".data", "..."], &[], true)
             }
+            // `arrange(df, ...)` orders by columns the same way.
+            "arrange" => ArgPolicy::per_formal(&["df", "..."], &[], true),
             // The `*ply` split-apply verbs (issue #467) forward their `...` to
             // `.fun` — plyr calls `.fun(piece, ...)` per slice. The BASE policy
             // captures nothing (`.data`/`.variables`/`.margins`/`.fun` and the
