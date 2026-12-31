@@ -28,7 +28,7 @@ main.R:4:44 warning: 'winsorize' is not exported by this box import source [box-
 2 issues (0 errors, 2 warnings, 0 infos, 0 hints, 0 notes)
 ```
 
-Both systems are **selective imports**. Raven never merges a whole file's definitions the way `source()` does, and never adds a package's entire export set as bare names the way `library()` does. Everything is static: Raven doesn't run your code to find what a module exports or where it lives. Forms it can't read statically are left inert, so they neither bind names nor produce misleading diagnostics.
+Both systems are **selective imports**. Raven never merges a whole file's definitions the way `source()` does, and never adds a package's entire export set as bare names the way `library()` does. Everything is static: Raven doesn't run your code to find what a module exports or where it lives. When it can't read an import statically, it doesn't guess what the import provides.
 
 ## box modules (`box::use()`)
 
@@ -52,13 +52,13 @@ box::use(
 - The default namespace name is the last path or package component (`../lib/util` binds `util`). Write `alias = spec` to change it.
 - An **attach-only** spec (`pkg[a, b]`, `pkg[...]`) binds no namespace object unless you also alias it (`alias = pkg[...]`).
 
-**Relative modules** resolve from the importing file's own directory. box doesn't use Raven's `source()` working-directory or workspace-root fallback rules. The spec omits the extension, and Raven tries `path.r`, `path.R`, `path/__init__.r`, then `path/__init__.R`, so a file module wins over a package module (`path/__init__.r`). Resolution is case-sensitive.
+**Relative modules** resolve from the importing file's own directory. box doesn't use Raven's `source()` working-directory or workspace-root fallback rules. The spec omits the extension, and Raven tries `path.r`, `path.R`, `path/__init__.r`, then `path/__init__.R`, so a file module wins over a package module (`path/__init__.r`). Resolution is case-sensitive. Modules may import each other, as long as neither uses the other while it loads.
 
 ### Exports
 
-`box::export()` calls and `#' @export` tags define a module's exports. Raven checks attach lists and direct lookups like `module$typo` against those exports. When a name is missing, box raises an error for `module$typo` but returns `NULL` for `module[["typo"]]`, so Raven skips `[[` lookups. In `module$inner$typo`, Raven checks only `inner`. Private names, and names the module only imports itself, never cross the boundary.
+`box::export()` calls and `#' @export` tags define a module's exports. Raven checks attach lists and direct lookups like `module$typo` against those exports. When a name is missing, box raises an error for `module$typo` but returns `NULL` for `module[["typo"]]`, so Raven skips `[[` lookups. In `module$inner$typo`, Raven checks only `inner`. When a module has export markers, nothing else crosses the boundary: not its private names, and not the names it imports.
 
-Without export markers, box exports top-level names that don't start with a dot. Raven can flag a private name like `module$.helper`, but it can't rule out other names that the module might create at runtime.
+Without export markers, box exports top-level names that don't start with a dot, and the modules and packages it imports under a name. Raven can flag a private name like `module$.helper`, but it can't rule out other names that the module might create at runtime.
 
 Imported namespaces and attached members work wherever Raven's analysis does: diagnostics, completion, hover, signatures, go-to-definition, and find references, in open and indexed files, in the editor and in `raven check`. Editing a local module's exports rechecks the files that import it. A box import never lends ordinary `source()` scope or `# raven: nse` / `# raven: func` declarations. The `/` inside a box spec is exempt from the `infix_spaces` lint; ordinary `/` expressions are unaffected.
 
@@ -128,7 +128,7 @@ There is no VS Code setting for this; it is a project setting. See [Configuratio
 <a id="what-is-not-covered"></a>
 ## Limitations
 
-Both systems stop at what is statically knowable. Programmatic calls, computed or dynamic sources and paths, remote and pins modules, runtime `options(box.path = ...)`, `.character_only` package vectors, and side-effecting load or unload hooks are left inert rather than guessed. For the exact lists, see [Limitations: box module system](limitations.md#box-module-system-boxuse) and [Limitations: import package](limitations.md#import-package). For the `box-*` and `import-*` diagnostic codes, see [Diagnostics](diagnostics.md#diagnostic-codes).
+Both systems stop at what is statically knowable. Programmatic calls, computed or dynamic sources and paths, remote and pins modules, runtime `options(box.path = ...)`, `.character_only` package vectors, and side-effecting load or unload hooks are left inert rather than guessed. When Raven can't find a box module, it still treats the names in that import as defined. For the exact lists, see [Limitations: box module system](limitations.md#box-module-system-boxuse) and [Limitations: import package](limitations.md#import-package). For the `box-*` and `import-*` diagnostic codes, see [Diagnostics](diagnostics.md#diagnostic-codes).
 
 ## Details
 

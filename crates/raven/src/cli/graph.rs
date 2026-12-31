@@ -360,7 +360,7 @@ fn locality_name(locality: SourceLocality) -> &'static str {
 
 fn edge_kind(edge: &DependencyEdge) -> &'static str {
     match edge.kind {
-        DependencyEdgeKind::SelectiveModule => "box",
+        DependencyEdgeKind::SelectiveModule(_) => "box",
         DependencyEdgeKind::TarchetypesDocument => "tarchetypes_document",
         DependencyEdgeKind::OrdinarySource => match edge.source_batch_kind {
             Some(batch) => batch_kind_name(batch),

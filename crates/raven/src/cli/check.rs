@@ -1494,7 +1494,8 @@ pub(crate) async fn maybe_load_sysdata_fallback(state: &mut crate::state::WorldS
 ///
 /// Also covers the packages a NAMESPACE names in package mode, in a
 /// whole-package `import(pkg)` (`scope_contribution.full_imports`) or an
-/// `importFrom(pkg, name)` (`scope_contribution.imported_symbols`), and packages attached by testthat
+/// `importFrom(pkg, name)` (`scope_contribution.imported_symbols`), testthat itself for a
+/// package that lists it (`scope_contribution.test_attached_packages`), and packages attached by testthat
 /// preamble files in package and script mode
 /// (`scope_contribution.test_helper_attached_packages`, issue #432). For both, the undefined-variable
 /// check resolves call- and value-position uses of the package's exports via
@@ -1630,6 +1631,17 @@ fn reported_packages_to_warm(
             .package_state
             .scope_contribution()
             .rprofile_attached_packages
+            .iter()
+            .cloned(),
+    );
+    // testthat itself, attached for a package's test files. Until its exports are
+    // loaded, the undefined-variable check stays silent about every unknown
+    // function those files call.
+    packages.extend(
+        state
+            .package_state
+            .scope_contribution()
+            .test_attached_packages
             .iter()
             .cloned(),
     );
@@ -5407,6 +5419,25 @@ infixContinuationStyle = "indented"
         fs::write(tmp.path().join("analysis.R"), "pick <- pkga::pick\n").unwrap();
         let declarations = alias_declarations_for(tmp.path(), lib.path(), false);
         assert!(declarations.is_empty(), "{declarations:?}");
+    }
+
+    /// A test file calls testthat with no `library()` call. While testthat is
+    /// uncached, every unknown function in the file goes unreported.
+    #[test]
+    fn warming_includes_testthat_for_a_package_that_lists_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("tests/testthat")).unwrap();
+        std::fs::write(
+            tmp.path().join("DESCRIPTION"),
+            "Package: demo\nVersion: 0.0.1\nImports: testthat\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("tests/testthat/test-a.R"),
+            "undefined_fn()\n",
+        )
+        .unwrap();
+        assert!(warm_set_for(tmp.path()).contains("testthat"));
     }
 
     #[test]

@@ -61,7 +61,7 @@ For Shiny and `foreach()`, Raven models the names those constructs provide inste
 Raven combines several sources:
 
 - Built-in policies for common R functions and package families, such as tidyverse, ggplot2, Shiny, foreach, targets, recipes, and table-building packages.
-- Which package a function comes from, through `library()`, `pkg::fn`, imports, and meta-packages, so `library(tidyverse); mutate(...)` uses dplyr's policy.
+- Which package a function comes from, through `library()`, `pkg::fn`, imports (including `box::use(dplyr[filter])` and `import::from(dplyr, filter)`), and meta-packages, so `library(tidyverse); mutate(...)` uses dplyr's policy.
 - Local function definitions it can see. If a helper captures a formal with `substitute()`, `enquo()`, `enexpr()`, `ensym()`, or a recognized tidy-eval forwarding pattern, Raven infers the helper's policy.
 - Cross-file scope. The `source()` graph that drives diagnostics, completions, and navigation also carries NSE declarations.
 

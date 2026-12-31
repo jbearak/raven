@@ -654,6 +654,8 @@ main.R:1:10 warning: Cannot resolve local box module [box-module-not-found]
 
 Create `modules/cleaning.R`, or correct the module path to an existing file.
 
+Raven doesn't report a missing module after `box::set_script_path()` names a file in another folder, because box then looks for modules beside that file.
+
 **Suppressible**: no. Use the severity setting.
 
 **Setting**: `raven.crossFile.missingFileSeverity` (default `"warning"`). See [box and import modules](modules.md).
@@ -1043,7 +1045,7 @@ These dependency-graph diagnostics carry no code, so `raven check` prints empty 
 
 | Diagnostic | Default severity | Trigger | Setting |
 |---|---|---|---|
-| Circular dependency | error | Two files source each other, directly or through other files | `raven.crossFile.circularDependencySeverity` |
+| Circular dependency | error | Two files source each other, directly or through other files. box modules may import each other, so Raven doesn't report those | `raven.crossFile.circularDependencySeverity` |
 | Max chain depth exceeded | warning | A source chain is deeper than `raven.crossFile.maxChainDepth` | `raven.crossFile.maxChainDepthSeverity` |
 | Redundant directive | hint | A `# raven: source` directive without `line=` names a file an earlier `source()` call already brings in | `raven.crossFile.redundantDirectiveSeverity` |
 

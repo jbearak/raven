@@ -91,7 +91,7 @@ impl ImportCall {
             attach: self.attach.clone(),
             destination: self.destination.clone(),
             excluded_exports,
-            wildcard_skips_explicit_exports: true,
+            later_exports_overwrite: true,
             function_scoped: self.function_scoped,
             provenance: ImportProvenance {
                 uri: importing_uri.clone(),

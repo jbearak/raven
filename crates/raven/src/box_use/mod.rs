@@ -163,8 +163,9 @@ pub enum BoxSpec {
         roots: Option<Vec<std::path::PathBuf>>,
     },
     /// A spec we recognise syntactically but deliberately do not support
-    /// (a dynamic or malformed spec). Retained verbatim so tooling can explain the gap and so
-    /// it never silently binds. Fails conservatively.
+    /// (a dynamic or malformed spec). Retained verbatim so tooling can explain the gap.
+    /// Its module is never guessed; see `BoxImport::unresolved_names` for the
+    /// names it still binds.
     Unsupported(String),
 }
 
@@ -241,6 +242,29 @@ impl BoxImport {
             .or_else(|| self.spec.default_alias())
     }
 
+    /// The names this import binds when Raven doesn't know which module it reads:
+    /// the module is missing, or its path is computed. Empty once
+    /// [`Self::resolved_source`] is known.
+    ///
+    /// R either stops at the `box::use()` call or binds these names, so a later
+    /// use of one is never the mistake. A `[...]` attach list adds names that
+    /// can't be known. A spec that box always rejects, such as
+    /// `dplyr::filter[x]`, binds nothing, since nothing else reports it.
+    pub(crate) fn unresolved_names(&self) -> Vec<String> {
+        // bquote() fills in `.(x)`, and rlang's inject() `!!x`.
+        let is_computed = |spec: &str| spec.contains(".(") || spec.contains("!!");
+        if self.resolved_source().is_some()
+            || matches!(&self.spec, BoxSpec::Unsupported(spec) if !is_computed(spec))
+        {
+            return Vec::new();
+        }
+        let attached = self.attach.iter().filter_map(|attach| match attach {
+            BoxAttach::Named(name) | BoxAttach::Renamed { local: name, .. } => Some(name.clone()),
+            BoxAttach::Wildcard => None,
+        });
+        self.effective_alias().into_iter().chain(attached).collect()
+    }
+
     /// Lower this surface parse into a syntax-agnostic
     /// [`SelectiveImportRequest`], given the resolved source identity and the
     /// importing file's URI.
@@ -265,7 +289,7 @@ impl BoxImport {
             attach,
             destination: ImportDestination::CurrentEnvironment,
             excluded_exports: Default::default(),
-            wildcard_skips_explicit_exports: false,
+            later_exports_overwrite: false,
             function_scoped: self.function_scoped,
             provenance: ImportProvenance {
                 uri: importing_uri.clone(),

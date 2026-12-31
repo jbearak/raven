@@ -945,7 +945,7 @@ fn untrusted_runs_do_not_read_modules_or_parents_outside_the_workspace() {
         (
             "main.R",
             "# raven: source ../out/b.R\nb()\ntargets::tar_source(\"../out/R\")\ntarget_helper()\n\
-             box::use(../out/mod[f])\nf()\nimport::from(\"../out/imp.R\", g)\ng()\n",
+             box::use(../out/mod[...])\nf()\nimport::from(\"../out/imp.R\", g)\ng()\n",
         ),
         ("child.R", "# raven: sourced-by ../out/parent.R\nh()\n"),
     ];

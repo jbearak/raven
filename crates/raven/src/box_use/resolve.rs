@@ -38,7 +38,7 @@
 //! in each [`BoxImport`]; package re-exports go through `package_exports`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use tower_lsp::lsp_types::Url;
@@ -294,14 +294,66 @@ impl ModuleExportEnv for ArtifactModuleExportEnv<'_> {
     }
 
     fn legacy_exports(&self, uri: &Url) -> ExportSet {
-        let Some(interface) = self.top_level_interface(uri) else {
+        use crate::cross_file::scope::ScopeEvent;
+        let Some(artifacts) = (self.get_artifacts)(uri) else {
             return ExportSet::unresolved();
         };
-        let members = interface
-            .keys()
-            .filter(|name| !name.starts_with('.'))
-            .map(|name| name.to_string())
+        // An import Raven can't find defines its names at the import's position.
+        let metadata = (self.get_metadata)(uri);
+        let unresolved: HashMap<(u32, u32), Option<String>> = metadata
+            .iter()
+            .flat_map(|metadata| &metadata.box_imports)
+            .filter(|import| import.resolved_source().is_none())
+            .map(|import| ((import.line, import.column), import.effective_alias()))
             .collect();
+        // box exports every name that is still defined at the end of the file,
+        // including the modules and packages imported under a name. It keeps the
+        // names in attach lists out of the module's own environment.
+        let mut members = BTreeSet::new();
+        for event in &artifacts.timeline {
+            match event {
+                ScopeEvent::Def {
+                    line,
+                    column,
+                    symbol,
+                    function_scope: None,
+                    ..
+                } => {
+                    let name = symbol.name.as_ref();
+                    let is_attached = unresolved
+                        .get(&(*line, *column))
+                        .is_some_and(|alias| alias.as_deref() != Some(name));
+                    if !is_attached {
+                        members.insert(name.to_string());
+                    }
+                }
+                ScopeEvent::Declaration {
+                    symbol,
+                    function_scope: None,
+                    ..
+                } => {
+                    members.insert(symbol.name.to_string());
+                }
+                ScopeEvent::SelectiveImport {
+                    request,
+                    function_scope: None,
+                    ..
+                } => {
+                    members.extend(request.namespace.iter().map(|bound| bound.alias.clone()));
+                }
+                ScopeEvent::Removal {
+                    symbols,
+                    function_scope: None,
+                    ..
+                } => {
+                    for name in symbols {
+                        members.remove(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        members.retain(|name| !name.starts_with('.'));
         ExportSet {
             members,
             completeness: crate::selective_import::ExportCompleteness::Partial,
@@ -822,7 +874,7 @@ mod tests {
             attach: vec![AttachBinding::Wildcard],
             destination: crate::selective_import::ImportDestination::CurrentEnvironment,
             excluded_exports: Default::default(),
-            wildcard_skips_explicit_exports: false,
+            later_exports_overwrite: false,
             function_scoped: false,
             provenance: ImportProvenance {
                 uri: url("file:///importer.r"),
@@ -982,7 +1034,7 @@ mod tests {
             attach: vec![],
             destination: crate::selective_import::ImportDestination::CurrentEnvironment,
             excluded_exports: Default::default(),
-            wildcard_skips_explicit_exports: false,
+            later_exports_overwrite: false,
             function_scoped: false,
             provenance: ImportProvenance {
                 uri: url("file:///importer.r"),

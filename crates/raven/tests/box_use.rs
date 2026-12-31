@@ -186,6 +186,350 @@ fn missing_module_and_complete_export_absence_are_reported() {
     );
 }
 
+/// Writes `files` to a new workspace and runs `raven check` on it.
+fn check_files(files: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, code) in files {
+        std::fs::write(dir.path().join(name), code).unwrap();
+    }
+    run_check(dir.path())
+}
+
+#[test]
+fn only_box_modules_may_import_each_other() {
+    let boxed = check_files(&[
+        (
+            "a.R",
+            "box::use(./b)\n#' @export\nf <- function() b$g()\n#' @export\nk <- function() 1\n",
+        ),
+        ("b.R", "box::use(./a)\n#' @export\ng <- function() a$k()\n"),
+    ]);
+    assert!(boxed.contains("0 issues"), "{boxed}");
+
+    let sourced = check_files(&[("main.R", "source('b.R')\n"), ("b.R", "box::use(./main)\n")]);
+    assert!(sourced.contains("0 issues"), "{sourced}");
+
+    // R stops here: the import package doesn't allow it.
+    let imported = check_files(&[
+        ("a.R", "import::from('b.R', g)\nf <- function() g()\n"),
+        ("b.R", "import::from('a.R', f)\ng <- function() f()\n"),
+    ]);
+    assert_eq!(
+        imported.matches("Circular dependency").count(),
+        2,
+        "{imported}"
+    );
+}
+
+#[test]
+fn an_import_raven_cannot_find_still_binds_its_names() {
+    let output = check_files(&[(
+        "main.R",
+        "box::use(./absent, m = ./absent2[f, g = h])
+absent$go(m$x, f(), g())
+load <- function(file) {
+  eval(bquote(box::use(module = ./.(as.name(file)))))
+  module$go()
+}
+h()
+module
+box::use(dplyr::filter[aa])
+aa()
+",
+    )]);
+    let undefined: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("undefined-variable"))
+        .collect();
+    // `h` is a name inside absent2, `module` is local to `load`, and box rejects
+    // the last import.
+    assert_eq!(undefined.len(), 3, "{output}");
+    assert!(undefined[0].starts_with("main.R:7:1 "), "{output}");
+    assert!(undefined[1].starts_with("main.R:8:1 "), "{output}");
+    assert!(undefined[2].starts_with("main.R:10:1 "), "{output}");
+    assert_eq!(
+        output.matches("box-module-not-found").count(),
+        2,
+        "{output}"
+    );
+}
+
+#[test]
+fn a_module_without_markers_exports_imported_modules_but_not_attached_names() {
+    let output = check_files(&[
+        ("real.R", "go <- function() 1\n"),
+        (
+            "mod.R",
+            "box::use(app/dep[far], r = ./real[go], gone = ./real)
+own <- function() far() + go()
+work <- function() { far <- far(); far }
+rm(gone)
+",
+        ),
+        (
+            "main.R",
+            "box::use(./mod[...])\nown()\nr$go()\ndep$far()\ngo()\nfar()\ngone$go()\n",
+        ),
+    ]);
+    // An attach list binds no namespace, so `dep` isn't there either.
+    for (line, name) in [(4, "dep"), (5, "go"), (6, "far"), (7, "gone")] {
+        let expected = format!("main.R:{line}:1 warning: {name} is not defined");
+        assert!(output.contains(&expected), "{output}");
+    }
+    assert_eq!(output.matches("undefined-variable").count(), 4, "{output}");
+
+    let output = check_files(&[
+        ("mod.R", "box::use(app/dep)\n"),
+        ("main.R", "box::use(./mod[...])\ndep$go()\n"),
+    ]);
+    assert!(output.contains("0 issues"), "{output}");
+}
+
+#[test]
+fn a_missing_module_is_not_reported_where_box_looks_elsewhere() {
+    let changed = "box::set_script_path(tempfile())\n";
+    for (before, reported) in [
+        (changed, false),
+        ("box::set_script_path('scripts/main.R')\n", false),
+        ("box::set_script_path(\"main.R\")\n", true),
+        ("box::set_script_path('./helper.R')\n", true),
+        ("box::set_script_path()\n", true),
+        ("box::set_script_path(NULL)\n", true),
+        // Only the function itself looks elsewhere.
+        ("f <- function(x) box::set_script_path(x)\n", true),
+        (
+            "box::set_script_path('lib/x.R')\nbox::set_script_path(NULL)\n",
+            true,
+        ),
+    ] {
+        let code = format!("{before}box::use(./absent)\nabsent$go()\n");
+        let output = check_files(&[("main.R", &code)]);
+        assert_eq!(
+            output.contains("box-module-not-found"),
+            reported,
+            "{before}: {output}"
+        );
+        assert!(!output.contains("undefined-variable"), "{before}: {output}");
+    }
+
+    for silent in [
+        // The reset runs when the function ends.
+        "f <- function(x) {
+  box::set_script_path(x)
+  on.exit(box::set_script_path(NULL))
+  box::use(./absent)
+}
+"
+        .to_string(),
+        // The function may run after the call below it.
+        format!("f <- function() box::use(./absent)\n{changed}"),
+    ] {
+        let output = check_files(&[("main.R", &silent)]);
+        assert!(output.contains("0 issues"), "{output}");
+    }
+
+    // From the workspace root, "main.R" is another file than this one.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("tests")).unwrap();
+    std::fs::write(
+        dir.path().join("tests/main.R"),
+        "box::set_script_path('main.R')\nbox::use(./absent)\n",
+    )
+    .unwrap();
+    let output = run_check(dir.path());
+    assert!(output.contains("0 issues"), "{output}");
+
+    let output = check_files(&[("main.R", &format!("box::use(./absent)\n{changed}"))]);
+    assert!(output.contains("box-module-not-found"), "{output}");
+}
+
+#[test]
+fn an_imported_function_keeps_its_own_argument_rules() {
+    // stats has a filter() too, which reads its arguments as ordinary values.
+    let output = check_files(&[
+        (
+            "main.R",
+            "box::use(dplyr[filter, keep = filter], stats[quantile])
+d <- data.frame(year = 1)
+filter(d, year > 2)
+d |> keep(is.na(year))
+wrap <- function(d, ...) filter(d, ...)
+wrap(d, year > 2)
+filter(missing_data, year > 2)
+quantile(missing_values)
+",
+        ),
+        (
+            "all.R",
+            "box::use(dplyr[...])\nd <- data.frame(year = 1)\nfilter(d, year > 2)\n",
+        ),
+        (
+            "from.R",
+            "import::from(dplyr, filter)\nd <- data.frame(year = 1)\nfilter(d, year > 2)\n",
+        ),
+        (
+            // Each import counts only in its own function.
+            "inside.R",
+            "library(dplyr)
+filter(data.frame(year = 1), year > 2)
+smooth <- function(x) {
+  box::use(stats[filter])
+  filter(x, missing_weights)
+}
+",
+        ),
+        (
+            "outside.R",
+            "recent <- function(d) {
+  box::use(dplyr[filter])
+  filter(d, year > 2)
+}
+smooth <- function(x) filter(x, missing_kernel)
+",
+        ),
+        (
+            "both.R",
+            "box::use(dplyr[..., lag], stats[filter])\nfilter(missing_series, 1)\nlag(missing_lag)\n",
+        ),
+        (
+            // `[...]` follows the same order, and leaves out a renamed function.
+            "rest.R",
+            "box::use(stats[filter])
+recent <- function(d) {
+  box::use(dplyr[...])
+  filter(d, year > 2)
+}
+smooth <- function(x) {
+  box::use(dplyr[..., keep = filter])
+  keep(x, year > 2)
+  filter(x, missing_rest)
+}
+",
+        ),
+        (
+            // An import counts from where it runs, and only in its local() block.
+            "order.R",
+            "library(dplyr)
+d <- data.frame(year = 1)
+filter(d, year > 2)
+local({
+  box::use(stats[filter])
+  filter(d, missing_block)
+})
+recent <- function(d) filter(d, year > 2)
+filter(d, year > 2)
+",
+        ),
+        (
+            // tidylog wraps dplyr's functions, and Raven has no rules for it.
+            "wrapped.R",
+            "library(dplyr)
+box::use(tidylog[filter, keep = mutate])
+data.frame(year = 1) |> filter(year > 2)
+",
+        ),
+        (
+            // library() attaches dplyr in front of the import.
+            "masked.R",
+            "box::use(stats[...])
+library(dplyr)
+filter(data.frame(year = 1), year > 2)
+",
+        ),
+        (
+            "parameter.R",
+            "box::use(dplyr[...])
+smooth <- function(x, filter = stats::filter) filter(x, missing_shadowed)
+",
+        ),
+        (
+            // plyr passes the condition on to subset(), and so does a renamed ddply().
+            "forwarded.R",
+            "box::use(plyr[ddply, by_group = ddply, summarise])
+ddply(mtcars, 'cyl', subset, mpg == max(mpg))
+by_group(mtcars, 'cyl', summarise, best = max(mpg))
+ddply(mtcars, 'cyl', head, n = missing_rows)
+",
+        ),
+        (
+            // R looks for a function, so a flag of that name hides nothing.
+            "flag.R",
+            "box::use(dplyr[filter])
+recent <- function(d, filter = NULL) {
+  if (is.null(filter)) return(d)
+  filter(d, year %in% filter)
+}
+chosen <- function(d, input) {
+  filter <- input$filter
+  filter(d, year == filter)
+}
+",
+        ),
+        (
+            "default.R",
+            "recent <- function(d, rows = filter(d, year > 2)) {
+  box::use(dplyr[filter])
+  rows
+}
+",
+        ),
+        (
+            "later.R",
+            "filter(missing_early, 1)
+recent <- function(d) filter(d, year > 2)
+box::use(dplyr[filter])
+",
+        ),
+    ]);
+    for expected in [
+        "inside.R:5:13 warning: missing_weights",
+        "outside.R:5:33 warning: missing_kernel",
+        "both.R:3:5 warning: missing_lag",
+        "both.R:2:8 warning: missing_series",
+        "rest.R:9:13 warning: missing_rest",
+        "order.R:6:13 warning: missing_block",
+        "later.R:1:8 warning: missing_early",
+        "parameter.R:2:57 warning: missing_shadowed",
+        "forwarded.R:4:32 warning: missing_rows",
+        "main.R:7:8 warning: missing_data",
+        "main.R:8:10 warning: missing_values",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    let count = output.matches("[undefined-variable]").count();
+    assert_eq!(count, 11, "{output}");
+}
+
+#[test]
+fn a_closure_can_use_what_its_enclosing_function_imports_later() {
+    let output = check_files(&[(
+        "main.R",
+        "f <- function(x, change = str_to_upper, twice = function(y) str_dup(y, 2)) {
+  helper <- function(x) `my title`(x)
+  too_early <- str_trim(x)
+  box::use(stringr[str_to_upper, str_dup, `my title` = str_to_title, str_trim])
+  helper(twice(change(too_early)))
+}
+g <- function(x, change = str_squish) {
+  x <- change(x)
+  box::use(stringr[str_squish])
+  x
+}
+h <- function(x, change = str_squish) {
+  if (missing(change)) box::use(stringr[str_squish])
+  change(x)
+}
+",
+    )]);
+    for expected in [
+        "main.R:3:16 warning: str_trim",
+        "main.R:7:27 warning: str_squish",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert_eq!(output.matches("undefined-variable").count(), 2, "{output}");
+}
+
 #[test]
 fn rhino_qualified_imports_and_reexports_work_from_nested_files() {
     let dir = tempfile::tempdir().unwrap();

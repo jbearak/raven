@@ -75,6 +75,11 @@ pub(crate) fn parse_use_call_node(node: Node, content: &str, in_function: bool) 
 /// Kept behaviourally identical to the `is_box_use_function` used by the
 /// `infix_spaces` lint exemption so the two recognisers cannot drift.
 fn is_box_use_function(node: Node, content: &str) -> bool {
+    is_box_function(node, content, "use")
+}
+
+/// True for a node spelling `box::name` or `box:::name`.
+fn is_box_function(node: Node, content: &str, name: &str) -> bool {
     if node.kind() != "namespace_operator" {
         return false;
     }
@@ -82,7 +87,115 @@ fn is_box_use_function(node: Node, content: &str) -> bool {
         node.child_by_field_name(field)
             .map(|n| &content[n.byte_range()])
     };
-    side("lhs") == Some("box") && side("rhs") == Some("use")
+    side("lhs") == Some("box") && side("rhs") == Some(name)
+}
+
+/// A `box::set_script_path()` call. box looks for relative modules beside the
+/// file it names, so Raven can't say that one is missing while that may be
+/// another file.
+pub(crate) struct ScriptPathCall {
+    at: (u32, u32),
+    /// Start and end of the function the call is in.
+    function: Option<((u32, u32), (u32, u32))>,
+    /// Whether the call may name another file. If not, it ends earlier changes.
+    elsewhere: bool,
+}
+
+/// Whether box may look for `import` beside another file than the one it is in.
+///
+/// `calls` are in document order. A call in a function affects imports after it
+/// in that function. A top-level call affects imports after it, and may affect
+/// those in functions above it, which can run later.
+pub(crate) fn may_look_elsewhere(calls: &[ScriptPathCall], import: &BoxImport) -> bool {
+    let at = (import.line, import.column);
+    let mut elsewhere = false;
+    for call in calls {
+        let applies = match call.function {
+            Some((start, end)) => call.at < at && start <= at && at < end,
+            None => call.at < at,
+        };
+        if applies {
+            elsewhere = call.elsewhere;
+        } else if call.function.is_none() && import.function_scoped {
+            elsewhere |= call.elsewhere;
+        }
+    }
+    elsewhere
+}
+
+/// The `box::set_script_path()` calls of the file at `path`, relative to the
+/// workspace, in document order. A call that goes back to the file itself counts
+/// only as a statement of its own: one in `on.exit()` or an `if` may run later,
+/// or not at all.
+pub(crate) fn script_path_calls(
+    tree: &Tree,
+    content: &str,
+    path: Option<&std::path::Path>,
+) -> Vec<ScriptPathCall> {
+    let mut calls = Vec::new();
+    if !content.contains("set_script_path") {
+        return calls;
+    }
+    // Each node with its function and whether its children are statements of the
+    // file or of that function.
+    let mut pending = vec![(tree.root_node(), None, true, false)];
+    while let Some((node, function, holds_statements, is_statement)) = pending.pop() {
+        if node.kind() == "call"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|callee| is_box_function(callee, content, "set_script_path"))
+        {
+            let elsewhere = names_another_directory(node, content, path);
+            if elsewhere || is_statement {
+                calls.push(ScriptPathCall {
+                    at: node_start_utf16(node, content),
+                    function,
+                    elsewhere,
+                });
+            }
+        }
+        let is_function = node.kind() == "function_definition";
+        let function = if is_function {
+            let end = byte_offset_to_lsp_position(content, node.end_byte());
+            Some((node_start_utf16(node, content), (end.line, end.character)))
+        } else {
+            function
+        };
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor).map(|child| {
+            let is_body = is_function && child.kind() == "braced_expression";
+            (child, function, is_body, holds_statements)
+        }));
+    }
+    calls.sort_by_key(|call| call.at);
+    calls
+}
+
+/// Whether a `box::set_script_path()` call may name a file in another directory
+/// than `path`, which is where box looks for relative modules.
+///
+/// Without an argument, or with `NULL`, box goes back to the running file. A
+/// string is read as a path from the workspace root, as `"_targets.R"` is in
+/// `_targets.R`. From another working directory it wouldn't be.
+fn names_another_directory(call: Node, content: &str, path: Option<&std::path::Path>) -> bool {
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = arguments.walk();
+    let value = arguments
+        .children(&mut cursor)
+        .find(|child| child.kind() == "argument")
+        .and_then(|argument| argument.child_by_field_name("value"));
+    match value.map(|value| (value.kind(), &content[value.byte_range()])) {
+        None | Some(("null", _)) => false,
+        Some(("string", text)) => {
+            let name = strip_delims(text);
+            let name = name.strip_prefix("./").unwrap_or(name);
+            let directory = std::path::Path::new(name).parent();
+            path.and_then(std::path::Path::parent) != directory
+        }
+        Some(_) => true,
+    }
 }
 
 fn collect_arguments(args: Node, content: &str, in_function: bool, out: &mut Vec<BoxImport>) {

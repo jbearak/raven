@@ -14,6 +14,7 @@ pub(crate) mod plan;
 
 use super::path_resolve::{PathContext, path_to_uri, resolve_path};
 use super::types::{CrossFileMetadata, ForwardSource, SourceBatchKind, SourceLocality};
+use crate::selective_import::LocalModuleDialect;
 use plan::{ExcludedGraphEntries, GraphTrace};
 
 /// Resolve the effective working directory of a parent file for inheritance,
@@ -461,9 +462,11 @@ pub enum DependencyEdgeKind {
     /// the usual locality and `non_lending` rules.
     #[default]
     OrdinarySource,
-    /// A selective local-module import edge from a `box::use(./mod...)`. Present
-    /// for graph structure and revalidation but never lends ordinary scope.
-    SelectiveModule,
+    /// A selective local-module import edge from a `box::use(./mod...)` or an
+    /// `import::from("script.R", ...)`. Present for graph structure and
+    /// revalidation but never lends ordinary scope. The dialect decides whether
+    /// the edge can close a circular dependency: see `DependencyEdge::can_form_cycle`.
+    SelectiveModule(LocalModuleDialect),
     /// A literal report-document relationship declared by a supported
     /// `{tarchetypes}` factory. Present for graph structure, target-name
     /// authority, watching, and revalidation, but never lends ordinary R scope.
@@ -773,7 +776,17 @@ impl DependencyEdge {
     /// into the importer, and never propagates cross-file NSE/func. Selected
     /// exports are injected separately via `ScopeEvent::SelectiveImport`.
     pub fn is_selective_module(&self) -> bool {
-        matches!(self.kind, DependencyEdgeKind::SelectiveModule)
+        matches!(self.kind, DependencyEdgeKind::SelectiveModule(_))
+    }
+
+    /// Whether a circular dependency through this edge breaks the code.
+    ///
+    /// Box loads each module once and hands a partly loaded module to a file
+    /// that imports it back, so modules may import each other. The `import`
+    /// package stops with an error instead, and files that `source()` each other
+    /// recurse until R gives up.
+    fn can_form_cycle(&self) -> bool {
+        self.kind != DependencyEdgeKind::SelectiveModule(LocalModuleDialect::Box)
     }
 
     /// Whether this is a non-lending tarchetypes report-document edge.
@@ -2695,7 +2708,10 @@ impl DependencyGraph {
             return None;
         }
 
-        for edge in self.iter_dependencies(current) {
+        for edge in self
+            .iter_dependencies(current)
+            .filter(|edge| edge.can_form_cycle())
+        {
             path.push(edge);
             if &edge.to == start {
                 // path[0] is the outgoing edge from `start`, path[last] closes the cycle
@@ -5872,7 +5888,7 @@ z <- 3
         // source edge to the same target at the same call site: kind flows into
         // dedup, interface, and revision identity (issue #662).
         let mut module = base.clone();
-        module.kind = DependencyEdgeKind::SelectiveModule;
+        module.kind = DependencyEdgeKind::SelectiveModule(LocalModuleDialect::Box);
         assert_ne!(
             base.graph_dedup_key(),
             module.graph_dedup_key(),

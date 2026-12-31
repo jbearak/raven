@@ -484,15 +484,12 @@ pub struct SelectiveImportRequest {
     /// alias too.
     #[serde(default)]
     pub excluded_exports: BTreeSet<String>,
-    /// Whether `{import}`'s sequential attach policy is active: wildcard expansion
-    /// omits source identities already selected explicitly, while a later
-    /// *different* source identity targeting the same local name overwrites the
-    /// earlier binding. Thus `alias = exported, .all = TRUE` does not also attach
-    /// bare `exported`, but `filter = select, .all = TRUE` ends with bare
-    /// `filter` bound to `filter`. `{box}` leaves this disabled: its wildcard may
-    /// bind both names and duplicate locals keep the first binding.
+    /// Whether a later export attached under an already bound local name replaces
+    /// the earlier one, as in `{import}`: `filter = select, .all = TRUE` ends with
+    /// bare `filter` bound to `filter`. `{box}` leaves this disabled, so duplicate
+    /// locals keep the first binding.
     #[serde(default)]
-    pub wildcard_skips_explicit_exports: bool,
+    pub later_exports_overwrite: bool,
     /// Whether the import is lexically inside a function body. A
     /// function-scoped import binds only within that function; it never enters
     /// the file's top-level (cross-file-visible) scope. Producers must set this
@@ -527,7 +524,7 @@ impl SelectiveImportRequest {
         for excluded in &self.excluded_exports {
             excluded.hash(state);
         }
-        self.wildcard_skips_explicit_exports.hash(state);
+        self.later_exports_overwrite.hash(state);
         state.write_usize(self.attach.len());
         for a in &self.attach {
             a.hash_into(state);
@@ -654,11 +651,8 @@ pub fn resolve_request(request: &SelectiveImportRequest, env: &dyn ImportEnv) ->
         });
     }
 
-    // `{import}` processes explicit selections before `.all`. If an exported
-    // identity was explicitly selected (including under an alias), wildcard
-    // expansion must not additionally attach its bare name. This also makes
-    // the shared resolver deterministic for a redundant box attach list while
-    // leaving box's resulting scope unchanged.
+    // Neither `{import}` nor box also attaches the bare name of an export that is
+    // selected under an alias: `dplyr[..., keep = filter]` binds no `filter`.
     let explicit_exports: BTreeSet<&str> = request
         .attach
         .iter()
@@ -668,16 +662,13 @@ pub fn resolve_request(request: &SelectiveImportRequest, env: &dyn ImportEnv) ->
     let mut push_member = |binding: ResolvedBinding| {
         if seen_locals.insert(binding.local.clone()) {
             bindings.push(binding);
-        } else if request.wildcard_skips_explicit_exports
+        } else if request.later_exports_overwrite
             && let Some(existing) = bindings
                 .iter_mut()
                 .find(|existing| !existing.is_namespace && existing.local == binding.local)
         {
-            // `{import}` evaluates assignments sequentially. Export-identity
-            // de-duplication still suppresses `.all` for an export already selected
-            // explicitly, but a later *different* export targeting the same local
-            // name overwrites the earlier binding. `{box}` keeps its historical
-            // first-local-wins behavior because it leaves the policy flag disabled.
+            // `{import}` evaluates assignments sequentially, so a later *different*
+            // export targeting the same local name overwrites the earlier binding.
             *existing = binding;
         }
     };
@@ -706,8 +697,7 @@ pub fn resolve_request(request: &SelectiveImportRequest, env: &dyn ImportEnv) ->
                 // Expand against the resolved export set. Never dropped.
                 for member in &exports.members {
                     if request.excluded_exports.contains(member)
-                        || (request.wildcard_skips_explicit_exports
-                            && explicit_exports.contains(member.as_str()))
+                        || explicit_exports.contains(member.as_str())
                     {
                         continue;
                     }
@@ -784,7 +774,7 @@ mod tests {
             attach,
             destination: ImportDestination::CurrentEnvironment,
             excluded_exports: BTreeSet::new(),
-            wildcard_skips_explicit_exports: false,
+            later_exports_overwrite: false,
             function_scoped: false,
             provenance: provenance(),
         }
@@ -971,7 +961,7 @@ mod tests {
             attach: vec![AttachBinding::Wildcard],
             destination: ImportDestination::CurrentEnvironment,
             excluded_exports: BTreeSet::new(),
-            wildcard_skips_explicit_exports: false,
+            later_exports_overwrite: false,
             function_scoped: false,
             provenance: provenance(),
         };
@@ -1039,7 +1029,7 @@ mod tests {
                 AttachBinding::Wildcard,
             ],
         );
-        req.wildcard_skips_explicit_exports = true;
+        req.later_exports_overwrite = true;
         let resolved = req.resolve(&env);
         let locals: BTreeSet<_> = resolved
             .bindings
@@ -1063,19 +1053,19 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_deduplication_is_opt_in_for_import_package_only() {
+    fn a_wildcard_does_not_attach_a_renamed_export_under_its_own_name() {
         let env = TestEnv {
-            pkg: ExportSet::complete(["filter"]),
+            pkg: ExportSet::complete(["filter", "lag"]),
             module: None,
         };
         let req = request(
             None,
             vec![
+                AttachBinding::Wildcard,
                 AttachBinding::Renamed {
                     local: "keep".to_string(),
                     exported: "filter".to_string(),
                 },
-                AttachBinding::Wildcard,
             ],
         );
         let locals: BTreeSet<_> = req
@@ -1086,7 +1076,7 @@ mod tests {
             .collect();
         assert_eq!(
             locals,
-            ["filter", "keep"].into_iter().map(String::from).collect()
+            ["lag", "keep"].into_iter().map(String::from).collect()
         );
     }
 
@@ -1106,7 +1096,7 @@ mod tests {
                 AttachBinding::Wildcard,
             ],
         );
-        req.wildcard_skips_explicit_exports = true;
+        req.later_exports_overwrite = true;
 
         let resolved = req.resolve(&env);
         let binding = resolved
