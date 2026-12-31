@@ -2,7 +2,7 @@
 
 [Docs](README.md) › Analysis
 
-When your workspace is an R package, Raven analyzes it the way `devtools::load_all()` loads it: every `R/` file sees the others, tests see the package's internals, and `NAMESPACE` and roxygen imports count as defined. <a id="r-package-development"></a>
+When your workspace is an R package, Raven analyzes it the way `devtools::load_all()` loads it: package source files share names, tests see the package's internals, and `NAMESPACE` and roxygen imports count as defined. <a id="r-package-development"></a>
 
 ```r
 # R/helpers.R
@@ -16,7 +16,7 @@ run_analysis <- function(data) {
 
 | A file in | Sees without `source()` or `library()` |
 |---|---|
-| `R/` | Every other `R/` file, `NAMESPACE` and roxygen imports, and `Depends:` packages |
+| `R/` | [Other package source files](#mutual-visibility), `NAMESPACE` and roxygen imports, and `Depends:` packages |
 | `tests/testthat/` | `R/` symbols and imports, the `helper*.R` and `setup*.R` files, and testthat when `DESCRIPTION` lists it |
 | `tests/*.R`, `inst/tinytest/`, `inst/unitTests/` | `R/` symbols and imports |
 | `vignettes/`, `demo/`, `data-raw/`, `man/` | `R/` symbols and imports |
@@ -26,7 +26,7 @@ run_analysis <- function(data) {
 
 Raven turns on **package mode** when the workspace root has a `DESCRIPTION` file with a parseable, non-empty `Package:` field. A `DESCRIPTION` without a valid `Package:` entry isn't enough. In package mode:
 
-1. **Mutual visibility.** All `R/*.R` files see each other's top-level symbols, matching `devtools::load_all()`. A function defined in `R/utils.R` is available in `R/analysis.R` without a `source()` call.
+1. **Mutual visibility.** Package source files see each other's top-level symbols, matching `devtools::load_all()`. A function defined in `R/utils.R` is available in `R/analysis.R` without a `source()` call.
 2. **Imports.** Symbols imported through `NAMESPACE` or roxygen (`@import`, `@importFrom`) aren't flagged. Packages in `DESCRIPTION` `Depends:` count as attached, like a `NAMESPACE` `import(pkg)` of each, because R puts their exports on the search path when your package loads. `Imports:` keeps R's stricter rule (loaded, not attached), so an `Imports:`-only package still needs `pkg::fn` or an explicit `@importFrom`/`importFrom(...)`.
 3. **Roxygen and `NAMESPACE` together.** Raven combines the imports and exports in the generated `NAMESPACE` file with the roxygen tags in `R/*.R`, so imports resolve whether you edit `NAMESPACE` directly, regenerate it with `devtools::document()`, or are partway between the two.
 4. **Your own NSE verbs.** Your package's exported non-standard-evaluation verbs keep their argument policy in the package's own files: any `.R`, `.Rmd`, `.Rmarkdown`, or `.qmd` file in `R/`, `tests/`, vignettes, `man/` examples, `inst/`, `data-raw/`, and so on. If you develop a package named `dplyr`, `filter(df, x > 1)` in its tests doesn't flag the column `x`, even though nothing calls `library(dplyr)`. See [Non-standard evaluation](non-standard-evaluation.md).
@@ -38,7 +38,9 @@ Automatic discovery of package definitions, testthat helpers, `.Rprofile`, and d
 
 ### Mutual visibility
 
-All top-level symbols (functions, variables, constants) defined in files under `R/` are visible to every other file under `R/`, so calls between your package's files aren't flagged.
+Package source files under `R/` share top-level functions, variables, and constants.
+
+Some projects use `DESCRIPTION` to list dependencies and keep [box modules](modules.md#box-modules-boxuse) in `R/`. If there is no `NAMESPACE` file, a file there that another file imports with `box::use()` doesn't share names with the others. It needs to import them. The same goes for a file that calls `box::use()` and marks its exports with `#' @export`. Files that are also sourced keep the shared scope. Tests still see the package's functions.
 
 "Under `R/`" means what R loads: the files directly in `R/`, plus the OS-specific subdirectories `R/unix/` and `R/windows/`, and only files whose names start with an ASCII letter or digit (R's `tools::list_files_with_type(.., "code")` filter). So `R/_helper.R` and `R/.hidden.R` aren't package code. R never looks deeper into `R/`: `R CMD INSTALL`, `devtools::load_all()`, and pkgload all use the non-recursive `tools::list_files_with_type()` listing. So a script in another subdirectory, such as `R/scripts/run.R`, isn't package source. Raven treats it as an ordinary script: it adds nothing to the namespace, doesn't see package internals unqualified, and gets the usual `source()` and directive handling.
 
@@ -338,9 +340,9 @@ See [Package database](package-database.md), [`raven packages freeze`](cli.md#ra
 
 | Feature | Script mode | Package mode |
 |---------|-------------|--------------|
-| Cross-file visibility | Through `source()` chains and directives | All `R/*.R` files see each other |
+| Cross-file visibility | Through `source()` chains and directives | Package source files [share names](#mutual-visibility) |
 | Package imports | Through `library()` calls | Through `NAMESPACE` and roxygen `@import`/`@importFrom` |
-| Diagnostics | Position-aware (after `source()`) | All package symbols available everywhere |
+| Diagnostics | Position-aware (after `source()`) | Package symbols available in [package source and tests](#what-each-directory-sees) |
 | Detection | Default for workspaces that aren't packages | Automatic when `DESCRIPTION` has a valid `Package:` field |
 
 ## Troubleshooting
@@ -372,7 +374,7 @@ See the [settings reference](settings-reference.md) for every `raven.packages.*`
 <a id="known-limitations"></a>
 ## Limitations
 
-- **`Collate:` order isn't respected.** All `R/*.R` files are fully visible to each other regardless of collation order. This rarely matters, since R's namespace doesn't enforce load order for symbol visibility.
+- **`Collate:` order isn't respected.** Package source files share names regardless of collation order. This rarely matters, since R's namespace doesn't enforce load order for symbol visibility.
 - **S4 and R5 method dispatch.** Raven doesn't trace `setGeneric`/`setMethod` relationships to resolve methods.
 - **Conditional exports.** Symbols exported conditionally, such as inside `if` blocks, are always treated as available.
 - **`useDynLib`.** C and Fortran symbols loaded through `useDynLib` in `NAMESPACE` aren't recognized.

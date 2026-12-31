@@ -722,6 +722,10 @@ pub struct PackageLibrary {
     /// clears the per-package `packages` cache but must NOT drop this map, or
     /// hover would revert to misattributing `ave` to {base}. See issue #592.
     default_attached_owners: Arc<HashMap<String, String>>,
+    /// The base record behind the pooled seed. Like the owner map it must
+    /// survive the LSP clearing the package cache before warming open files.
+    /// Without it a box module cannot distinguish base from default attaches.
+    initialized_base: Option<Arc<PackageInfo>>,
     /// R subprocess interface (None if R is unavailable)
     r_subprocess: Option<RSubprocess>,
     /// Ordered fallback metadata providers (Tier 2 repo DB, then Tier 3 shipped
@@ -787,6 +791,7 @@ impl PackageLibrary {
             base_packages: HashSet::new(),
             base_exports: Arc::new(HashSet::new()),
             default_attached_owners: Arc::new(HashMap::new()),
+            initialized_base: None,
             r_subprocess: None,
             providers: Vec::new(),
             local_dev_overlay: ArcSwap::from_pointee(None),
@@ -818,6 +823,7 @@ impl PackageLibrary {
             base_packages: HashSet::new(),
             base_exports: Arc::new(HashSet::new()),
             default_attached_owners: Arc::new(HashMap::new()),
+            initialized_base: None,
             r_subprocess,
             providers: Vec::new(),
             local_dev_overlay: ArcSwap::from_pointee(None),
@@ -930,6 +936,7 @@ impl PackageLibrary {
             base_packages: self.base_packages.clone(),
             base_exports: Arc::clone(&self.base_exports),
             default_attached_owners: Arc::clone(&self.default_attached_owners),
+            initialized_base: self.initialized_base.clone(),
             r_subprocess: self.r_subprocess.clone(),
             providers: self.providers.clone(),
             local_dev_overlay: ArcSwap::new(self.local_dev_overlay.load_full()),
@@ -2548,6 +2555,14 @@ impl PackageLibrary {
             .unwrap_or_else(|| "base".to_string())
     }
 
+    /// The actual base package, if known. Prefer the record that produced
+    /// `base_exports` over a subsequent partial warm of the same package.
+    pub(crate) fn base_package(&self) -> Option<Arc<PackageInfo>> {
+        self.initialized_base
+            .clone()
+            .or_else(|| self.packages.load().get("base").cloned())
+    }
+
     /// Rebuild [`Self::default_attached_owners`] from the current per-package
     /// `packages` cache, over the default-attached `base_packages`.
     ///
@@ -2560,6 +2575,7 @@ impl PackageLibrary {
     /// via `entry().or_insert`.
     pub(crate) fn recompute_default_attached_owners(&mut self) {
         let cache = self.packages.load();
+        self.initialized_base = cache.get("base").cloned();
         let mut ordered: Vec<String> = self.base_packages.iter().cloned().collect();
         ordered.sort_by(|a, b| match (a.as_str() == "base", b.as_str() == "base") {
             (true, false) => std::cmp::Ordering::Less,
@@ -7640,6 +7656,7 @@ pub(crate) mod tests {
         lib.set_base_packages(HashSet::from(["base".to_string(), "stats".to_string()]));
         lib.set_base_exports(HashSet::from(["ave".to_string(), "sum".to_string()]));
 
+        assert!(lib.base_package().is_none());
         lib.insert_package(PackageInfo::new(
             "base".to_string(),
             HashSet::from(["sum".to_string()]),
@@ -7657,6 +7674,11 @@ pub(crate) mod tests {
         // attributes `ave` to {stats}. Regression guard for issue #592.
         lib.clear_cache().await;
 
+        let base = lib
+            .base_package()
+            .expect("base survives the LSP cache clear");
+        assert!(base.exports.contains("sum"));
+        assert!(!base.exports.contains("ave"));
         assert_eq!(lib.resolve_default_attached_owner("ave"), "stats");
         assert_eq!(lib.resolve_default_attached_owner("sum"), "base");
     }

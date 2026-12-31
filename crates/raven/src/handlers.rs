@@ -1494,6 +1494,14 @@ pub(crate) fn empty_base_exports() -> &'static Arc<HashSet<String>> {
     EMPTY.get_or_init(|| Arc::new(HashSet::new()))
 }
 
+/// What a box module, or a script that uses box, cannot see.
+struct BoxModuleScope {
+    /// Names that other files in `R/` define. They explain a missing import.
+    siblings: Arc<std::collections::BTreeSet<String>>,
+    /// Whether R's default packages other than base are hidden too.
+    hides_search_path: bool,
+}
+
 /// A snapshot of all state needed for diagnostic computation.
 ///
 /// Built under the read lock, then used to compute diagnostics
@@ -1608,6 +1616,8 @@ pub(crate) struct DiagnosticsSnapshot {
     /// symbols into resolution results for files under `R/` and `tests/testthat/`.
     /// Also used in the diagnostic loop for full-import package checks.
     pub(crate) scope_contribution: crate::package_state::PackageScopeContribution,
+    /// Present only for a file that box keeps apart from the rest of the project.
+    box_module: Option<BoxModuleScope>,
     /// Canonical workspace URI used only for scope-contribution path gates when
     /// this snapshot was built for an open symlink/case alias. Diagnostics still
     /// publish to the raw client URI.
@@ -2357,6 +2367,108 @@ impl DiagnosticsSnapshot {
         extra_provider_uris: &HashSet<Url>,
         context_divergence: bool,
     ) -> Option<Self> {
+        let mut snapshot = Self::build_for_resolution(
+            state,
+            uri,
+            open_documents,
+            extra_provider_uris,
+            context_divergence,
+        )?;
+        if snapshot.file_type == FileType::R && snapshot.tree.is_ok() {
+            snapshot.apply_box_module_scope(state, uri);
+        }
+        Some(snapshot)
+    }
+
+    /// Take from a box module the names box hides from it: package-wide names,
+    /// `.Rprofile` names, and R's default packages other than base.
+    ///
+    /// A file is a module when some file imports it with `box::use()` and none
+    /// sources it, since a sourced file sees the search path. So does a test
+    /// file, which a test runner sources. This reads the full graph, which has
+    /// importers beyond the snapshot's budget.
+    ///
+    /// A file in `R/` that no file imports may be a module that only a test
+    /// loads. It counts when it marks its exports and imports others with
+    /// `box::use()`. It could still be a script, which sees the search path, so
+    /// it loses only the package-wide names.
+    fn apply_box_module_scope(&mut self, state: &WorldState, uri: &Url) {
+        use crate::cross_file::dependency::DependencyEdgeKind;
+        use crate::package_state::{RFileKind, is_r_source_path};
+        use crate::selective_import::LocalModuleDialect;
+        let mut is_imported = false;
+        for target in state.authoritative_revalidation_roots_for_uri(uri) {
+            for edge in state.cross_file_graph.iter_dependents(&target) {
+                if edge.is_ordinary_source() {
+                    return;
+                }
+                is_imported |=
+                    edge.kind == DependencyEdgeKind::SelectiveModule(LocalModuleDialect::Box);
+            }
+        }
+        let meta = &self.directive_meta;
+        let looks_like_module = meta.box_exports.is_some()
+            && meta
+                .box_imports
+                .iter()
+                .any(|import| !import.function_scoped);
+        if !is_imported && !looks_like_module {
+            return;
+        }
+        let contribution = &mut self.scope_contribution;
+        let query = self.package_query_uri.as_ref().unwrap_or(uri);
+        let path = query.to_file_path().ok();
+        let kind_under = |root: &std::path::PathBuf| is_r_source_path(path.as_deref()?, root);
+        let is_test_file = |root: &std::path::PathBuf| {
+            let path = path.as_deref();
+            path.is_some_and(|path| crate::package_state::is_run_by_test_runner(path, root))
+        };
+        if contribution.test_preamble_root().is_some_and(is_test_file) {
+            return;
+        }
+        let package_root = contribution.workspace_root.as_ref();
+        let is_package_source = package_root.and_then(kind_under) == Some(RFileKind::Source);
+        // Roxygen alone can populate the parsed namespace model. Only the actual
+        // NAMESPACE file says that this is the source of a real package.
+        if is_package_source && state.package_inputs.namespace.is_some()
+            || !is_package_source && !is_imported
+        {
+            return;
+        }
+        let sees_package = is_package_source
+            || package_root
+                .zip(path.as_deref())
+                .is_some_and(|(root, path)| crate::package_state::is_dev_context_path(path, root));
+        let siblings = if sees_package {
+            Arc::clone(&contribution.r_internal_symbols)
+        } else {
+            Arc::default()
+        };
+        self.box_module = Some(BoxModuleScope {
+            siblings,
+            hides_search_path: is_imported,
+        });
+        // Keep own-package NSE policies and R6 member analysis (including
+        // uncertainty about omitted parents), but no shared names or attaches.
+        *contribution = crate::package_state::PackageScopeContribution {
+            workspace_root: contribution.workspace_root.take(),
+            package_name: contribution.package_name.take(),
+            r6: Arc::clone(&contribution.r6),
+            r6_omitted_parent_context: Arc::clone(&contribution.r6_omitted_parent_context),
+            r6_graph_context_truncated: contribution.r6_graph_context_truncated,
+            ..Default::default()
+        };
+    }
+
+    /// Shared with `raven parse`. Apply diagnostic-only visibility rules
+    /// after computing startup withholding from the complete contribution.
+    pub(crate) fn build_for_resolution(
+        state: &WorldState,
+        uri: &Url,
+        open_documents: &impl OpenDocumentsView,
+        extra_provider_uris: &HashSet<Url>,
+        context_divergence: bool,
+    ) -> Option<Self> {
         let build_start = std::time::Instant::now();
         let doc = open_documents.document(uri)?;
         let tree = match doc.nesting_error {
@@ -2417,6 +2529,7 @@ impl DiagnosticsSnapshot {
                 rmd_declared_params: false,
                 parent_prefix_cache: std::cell::RefCell::new(scope::ParentPrefixCache::new()),
                 scope_contribution: Default::default(),
+                box_module: None,
                 package_query_uri: None,
                 standalone_ctx: None,
             });
@@ -2650,6 +2763,7 @@ impl DiagnosticsSnapshot {
             rmd_declared_params,
             parent_prefix_cache: std::cell::RefCell::new(scope::ParentPrefixCache::new()),
             scope_contribution,
+            box_module: None,
             package_query_uri: state
                 .package_inputs
                 .workspace_root
@@ -11718,6 +11832,65 @@ fn waits_for_workspace_scan(
         && metadata.sourced_by.is_empty()
 }
 
+/// The `if` statements that ask whether the file runs as a script, such as
+/// `if (is.null(box::name())) { ... }`, which box recommends, and
+/// `if (sys.nframe() == 0) { ... }`. A script sees R's default packages.
+fn script_checks(root: Node, text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut checks = Vec::new();
+    let asks = |text: &str| text.contains("box::name(") || text.contains("sys.nframe(");
+    if !asks(text) {
+        return checks;
+    }
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "if_statement"
+            && node
+                .child_by_field_name("condition")
+                .is_some_and(|condition| asks(node_text(condition, text)))
+        {
+            checks.push(node.byte_range());
+            continue;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+    }
+    checks
+}
+
+/// How to make `name` available in a box module, when Raven knows where it is:
+/// in a default package (`is_default`), or in another file of the project.
+fn missing_box_import_advice(
+    snapshot: &DiagnosticsSnapshot,
+    module: &BoxModuleScope,
+    name: &str,
+    is_default: bool,
+) -> Option<String> {
+    if !is_default {
+        return module
+            .siblings
+            .contains(name)
+            .then(|| "import the file that defines it with box::use()".to_string());
+    }
+    let owner = snapshot
+        .package_library
+        .resolve_default_attached_owner(name);
+    // Without R, the embedded table keeps datasets outside the export owner map,
+    // so their owner looks like base.
+    let owner = if owner == "base" {
+        crate::package_db::embedded_base::packages()
+            .iter()
+            .find(|package| package.datasets.contains(&name))
+            .map(|package| package.name)
+    } else {
+        Some(owner.as_str())
+    };
+    let qualify = owner.map(|package| format!("use {package}::{name} or "));
+    Some(format!(
+        "{}import it with box::use()",
+        qualify.unwrap_or_default()
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_undefined_variables_from_snapshot(
     snapshot: &DiagnosticsSnapshot,
@@ -11809,9 +11982,46 @@ fn collect_undefined_variables_from_snapshot(
         &mut used,
     );
 
+    // The shared package:base seed includes *all* default attaches. Only
+    // base itself is on a box module's search path. Without a separate base
+    // record we cannot safely distinguish them. Never discard a real binding
+    // just because its spelling also occurs in the seed.
+    let base = snapshot
+        .box_module
+        .as_ref()
+        .filter(|module| module.hides_search_path)
+        .and_then(|_| snapshot.package_library.base_package());
+    // `# raven: var` and `exists()` don't replace the seed, so look them up here.
+    let declared: HashSet<&str> = base
+        .iter()
+        .filter_map(|_| snapshot.artifacts_map.get(uri))
+        .flat_map(|artifacts| &artifacts.timeline)
+        .filter_map(|event| match event {
+            scope::ScopeEvent::Declaration { symbol, .. } => Some(symbol.name.as_ref()),
+            _ => None,
+        })
+        .collect();
+    let hidden_default = |name: &str| {
+        base.as_ref().is_some_and(|base| {
+            let bare = unquote_backtick_name(name).unwrap_or(name);
+            snapshot.base_exports.contains(bare)
+                && !base.exports.contains(bare)
+                && !declared.contains(bare)
+        })
+    };
+    let visible_symbol = |sym: &ScopedSymbol| {
+        base.is_none() || sym.source_uri.as_str() != "package:base" || !hidden_default(&sym.name)
+    };
+    let visible_builtin = |name: &str| is_builtin(name) && !hidden_default(name);
+    let script_only = if base.is_some() {
+        script_checks(node, text)
+    } else {
+        Vec::new()
+    };
+
     // A file can consist entirely of source() calls. These names never
     // produce a finding here, so discard them before building either scope.
-    used.retain(|(name, _)| !is_reserved_word(name) && !is_builtin(name));
+    used.retain(|(name, _)| !is_reserved_word(name) && !visible_builtin(name));
     if used.is_empty() {
         return;
     }
@@ -11905,7 +12115,7 @@ fn collect_undefined_variables_from_snapshot(
         scope_0_0
             .symbols
             .iter()
-            .filter(|(_, sym)| sym.source_uri != *uri)
+            .filter(|(_, sym)| sym.source_uri != *uri && visible_symbol(sym))
             .map(|(k, _)| k.to_string())
             .collect()
     };
@@ -11980,7 +12190,10 @@ fn collect_undefined_variables_from_snapshot(
             let usage_chain = lineage_chain(usage_node);
             let usage = Lineage::new(&usage_chain);
             let replacement_function_name = replacement_function_name_for_lhs_call_in(&name, usage);
-            if replacement_function_name.as_deref().is_some_and(is_builtin) {
+            if replacement_function_name
+                .as_deref()
+                .is_some_and(visible_builtin)
+            {
                 continue;
             }
 
@@ -12089,6 +12302,7 @@ fn collect_undefined_variables_from_snapshot(
                         .and_then(|unquoted| stream.symbol_for(unquoted))
                 });
                 if let Some(sym) = stream_symbol
+                    && visible_symbol(&sym)
                     && (stream.is_deferred_binding(&sym)
                         || !is_forward_reference_in_same_file(
                             &sym,
@@ -12136,6 +12350,7 @@ fn collect_undefined_variables_from_snapshot(
             // before the snapshot materialization).
             if stream_opt.is_none()
                 && let Some(sym) = symbols.and_then(|symbols| symbols.get(name.as_str()))
+                && visible_symbol(sym)
                 && !is_forward_reference_in_same_file(sym, uri, usage_line, usage_col_utf16)
             {
                 continue;
@@ -12144,6 +12359,7 @@ fn collect_undefined_variables_from_snapshot(
                 && let Some(sym) = unquoted_usage_name
                     .as_deref()
                     .and_then(|unquoted| symbols.and_then(|symbols| symbols.get(unquoted)))
+                && visible_symbol(sym)
                 && !is_forward_reference_in_same_file(sym, uri, usage_line, usage_col_utf16)
             {
                 continue;
@@ -12151,6 +12367,7 @@ fn collect_undefined_variables_from_snapshot(
             let replacement_symbol = kept_setter
                 .or_else(|| replacement_setter(symbols?, replacement_function_name.as_deref()?));
             if let Some(sym) = replacement_symbol
+                && visible_symbol(sym)
                 && (stream_opt
                     .as_ref()
                     .is_some_and(|stream| stream.is_deferred_binding(sym))
@@ -12168,25 +12385,36 @@ fn collect_undefined_variables_from_snapshot(
             }
 
             if snapshot.cross_file_config.packages_enabled && snapshot.package_library_ready {
-                position_aware_packages_buf.clear();
-                position_aware_packages_buf.extend(
-                    packages
-                        .inherited
-                        .iter()
-                        .chain(packages.loaded.iter())
-                        .chain(snapshot.scope_contribution.full_imports.iter())
-                        .cloned(),
-                );
-
-                // A package exports a name without backticks, so `` `%>%` ``
-                // and `` `filter` `` are looked up as `%>%` and `filter`.
                 let export_name = unquoted_usage_name.as_deref().unwrap_or(&name);
-                if is_package_export(
-                    export_name,
-                    &position_aware_packages_buf,
-                    &snapshot.package_library,
-                ) {
-                    continue;
+                position_aware_packages_buf.clear();
+                // The ordinary check accepts the default seed and packages
+                // loaded by loadNamespace(). Only real attachments (including
+                // library and require, as before) can supply a hidden default.
+                if hidden_default(export_name) {
+                    position_aware_packages_buf.extend(packages.attached.iter().cloned());
+                    if snapshot
+                        .package_library
+                        .find_package_for_symbol(export_name, &position_aware_packages_buf)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                } else {
+                    position_aware_packages_buf.extend(
+                        packages
+                            .inherited
+                            .iter()
+                            .chain(packages.loaded.iter())
+                            .chain(snapshot.scope_contribution.full_imports.iter())
+                            .cloned(),
+                    );
+                    if is_package_export(
+                        export_name,
+                        &position_aware_packages_buf,
+                        &snapshot.package_library,
+                    ) {
+                        continue;
+                    }
                 }
                 if attached_outside_active_renv_exports(snapshot, export_name, packages.attached) {
                     continue;
@@ -12247,19 +12475,30 @@ fn collect_undefined_variables_from_snapshot(
             );
 
             let bare = unquoted_usage_name.as_deref().unwrap_or(&name);
+            let hidden = hidden_default(bare);
+            // Whether the file would see this name if it weren't a box module.
+            let taken = hidden
+                || snapshot
+                    .box_module
+                    .as_ref()
+                    .is_some_and(|module| module.siblings.contains(bare));
             // A closure or a default argument runs later, so it can also use what an
             // enclosing function imports further down.
             if let Some((_, tree)) = &local_opt
-                && !importing_functions.is_empty()
+                && (taken || !importing_functions.is_empty())
                 && late_binding_scopes(usage, text, &lines, tree)
                     .into_iter()
-                    .filter(|(function, _)| importing_functions.contains(function))
-                    .any(|(_, runs_at)| {
+                    .filter(|(function, _)| taken || importing_functions.contains(function))
+                    .any(|(function, first_use)| {
+                        // Code can check a supplied argument before the import that
+                        // the default needs, in too many ways to recognize. Accept
+                        // a taken name if the function binds it anywhere.
+                        let runs_at = if taken { function.end } else { first_use };
                         let names = names_where_run.entry(runs_at).or_insert_with(|| {
                             let (line, column) = (runs_at.line, runs_at.column);
                             snapshot.get_scope(uri, line, column, cancel).symbols
                         });
-                        names.contains_key(bare)
+                        names.get(bare).is_some_and(visible_symbol)
                     })
             {
                 continue;
@@ -12279,6 +12518,11 @@ fn collect_undefined_variables_from_snapshot(
                 })
                 .map(|&(line, _col)| line);
 
+            let at = usage_node.start_byte();
+            if hidden && script_only.iter().any(|check| check.contains(&at)) {
+                continue;
+            }
+
             // A suppressed diagnostic is discarded below, so compute the (cheap but
             // non-trivial) NSE discoverability hint only after the suppression check.
             if suppressed_line {
@@ -12291,13 +12535,20 @@ fn collect_undefined_variables_from_snapshot(
                 continue;
             }
 
+            let missing_import = snapshot
+                .box_module
+                .as_ref()
+                .and_then(|module| missing_box_import_advice(snapshot, module, bare, hidden));
             let message = match forward_ref_defined_line {
                 Some(line) => format!(
                     "{} is used before it is defined (defined on line {})",
                     name,
                     line + 1
                 ),
-                None => format!("{} is not defined", name),
+                None => match &missing_import {
+                    Some(advice) => format!("{name} is not defined in this box module; {advice}"),
+                    None => format!("{name} is not defined"),
+                },
             };
             // The NSE-discoverability hint, when the flagged identifier sits inside
             // a call argument that might be NSE-captured. It is NOT appended to the
@@ -12310,14 +12561,18 @@ fn collect_undefined_variables_from_snapshot(
             // text-footer only. `dir` is the directive spelling (quotes a
             // non-syntactic name) so the footer can copy it verbatim; `callee`
             // retains the source spelling.
-            let nse_hint =
+            // A known missing import already has a concrete fix.
+            let nse_hint = if missing_import.is_some() {
+                None
+            } else {
                 nse_hint_for_usage_in(usage, text, &nse_analysis).map(|(callee, formal)| {
                     crate::diagnostic_code::NseHint {
                         dir: callee_directive_form(&callee),
                         callee,
                         formal,
                     }
-                });
+                })
+            };
 
             diagnostics.push(Diagnostic {
                 range: Range {

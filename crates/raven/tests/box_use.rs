@@ -598,3 +598,238 @@ fn markers_that_may_not_take_effect_leave_the_default_exports_in_place() {
         "every name is an export: {output}"
     );
 }
+
+#[test]
+fn box_module_cannot_read_package_siblings_without_a_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("R")).unwrap();
+    std::fs::create_dir(root.join("tests")).unwrap();
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    write("DESCRIPTION", "Package: demo\nVersion: 1.0\n");
+    write("R/read.R", "restore_labels <- function() 1\n");
+    write(
+        "R/pool.R",
+        "#' @export
+pool <- function(x) restore_labels() + quantile(x)
+score <- function(x, label = restore_labels) {
+  stopifnot(missing(label) || is.function(label))
+  box::use(./read[restore_labels])
+  label(x)
+}
+",
+    );
+    write("tests/run.R", "box::use(../R/pool)\nrestore_labels()\n");
+    let output = run_check(root);
+    assert!(output.contains("restore_labels is not defined in this box module; import the file that defines it with box::use()"), "{output}");
+    assert!(
+        output.contains("quantile is not defined in this box module"),
+        "{output}"
+    );
+    assert_eq!(
+        output.matches("[undefined-variable]").count(),
+        2,
+        "{output}"
+    );
+
+    // Nothing imports this file, so it may be a script, which sees stats. It
+    // can't see the rest of R/ either way.
+    write(
+        "R/alone.R",
+        "box::use(./read)\nquantile(1)\nrestore_labels()\nread$restore_labels()\n#' @export\na <- 1\n",
+    );
+    // Without marked exports it may be a file that a closed report sources.
+    write(
+        "R/sourced.R",
+        "box::use(tools)\nclean <- function() restore_labels()\n",
+    );
+    let output = run_check(root);
+    let alone: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("R/alone.R"))
+        .collect();
+    assert_eq!(alone.len(), 1, "{output}");
+    assert!(
+        alone[0].contains(":3:1 warning: restore_labels is not defined in this box module"),
+        "{output}"
+    );
+
+    write("NAMESPACE", "");
+    let output = run_check(root);
+    assert!(!output.contains("[undefined-variable]"), "{output}");
+}
+
+#[test]
+fn box_module_sees_base_and_real_bindings_but_not_default_attaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    write(
+        "main.R",
+        "box::use(./mod, ./all, ./attached, ./names)\nquantile(mtcars)\n",
+    );
+    write(
+        "mod.R",
+        r#"box::use(stats[median, q = quantile], utils[tail])
+# raven: var iris
+# raven: func setClass
+is <- function(x) x
+f <- function(x, head) {
+    list(mean(x), median(x), tail(x), q(x), head(x), is(x), iris, setClass())
+}
+loadNamespace("stats")
+quantile(1)
+head(1)
+mtcars
+`quantile`(1)
+sd(1) # raven: expect[undefined-variable]
+ordinary_typo
+"#,
+    );
+    write("all.R", "box::use(stats[...])\nquantile(1)\n");
+    write("attached.R", "library(stats)\nquantile(1)\n");
+    write("helper.R", "quantile <- function(x) x\n");
+    write(
+        "names.R",
+        "box::use(stats[head = median])\nsource('helper.R')\nhead(quantile(1))\n",
+    );
+    let output = run_check(root);
+    for (name, owner) in [
+        ("quantile", "stats"),
+        ("head", "utils"),
+        ("mtcars", "datasets"),
+    ] {
+        assert!(output.contains(&format!("{name} is not defined in this box module; use {owner}::{name} or import it with box::use()")), "{output}");
+    }
+    assert!(
+        output.contains("`quantile` is not defined in this box module"),
+        "{output}"
+    );
+    assert!(
+        output.contains("ordinary_typo is not defined [undefined-variable]"),
+        "{output}"
+    );
+    assert!(!output.contains("unused-suppression"), "{output}");
+    assert_eq!(
+        output.matches("[undefined-variable]").count(),
+        5,
+        "{output}"
+    );
+}
+
+#[test]
+fn box_module_code_that_may_see_the_search_path_is_not_reported() {
+    let output = check_files(&[
+        ("main.R", "box::use(./mod)\n"),
+        (
+            "mod.R",
+            "run <- function(x, agg = median, spread = function(y) mad(y)) {
+  stopifnot(missing(agg) || is.function(agg))
+  centre <- function(y) weighted.mean(y)
+  box::use(utils[...])
+  box::use(stats[..., middle = median])
+  box::use(stats[median])
+  agg(x) + spread(x) + centre(x)
+}
+any <- function(x, agg = quantile, other = medain) {
+  if (missing(agg)) box::use(stats[...])
+  agg(other(x))
+}
+wrong <- function(x, agg = var) {
+  box::use(utils[...])
+  agg(x)
+}
+load('inputs.rda')
+# raven: var df
+# raven: func sd
+sd(df)
+if (is.null(box::name( ))) {
+  print(head(rnorm(5)))
+}
+if (sys.nframe() == 0L) print(head(1:5))
+tail(1)
+first <- function(x, end = start + 1, other = mad) {
+  start <- min(x)
+  other(x[x <= end])
+}
+later <- function(x) {
+  too_early <- cor(x)
+  box::use(stats[..., spread = IQR])
+  too_early + IQR(x)
+}
+",
+        ),
+    ]);
+    for expected in [
+        "mod.R:9:44 warning: medain is not defined",
+        "mod.R:13:28 warning: var is not defined",
+        "mod.R:25:1 warning: tail is not defined",
+        "mod.R:26:47 warning: mad is not defined",
+        "mod.R:31:16 warning: cor is not defined",
+        "mod.R:33:15 warning: IQR is not defined",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert_eq!(output.matches("undefined-variable").count(), 6, "{output}");
+
+    // testthat sources its helpers, even one that shares a module's name, but not
+    // a fixture.
+    let dir = tempfile::tempdir().unwrap();
+    let tests = dir.path().join("tests/testthat");
+    std::fs::create_dir_all(tests.join("fixtures")).unwrap();
+    std::fs::write(tests.join("helpers.R"), "first <- function(x) head(x, 2)\n").unwrap();
+    for module in ["fixtures/model.R", "made.R"] {
+        std::fs::write(tests.join(module), "fit <- function(x) median(x)\n").unwrap();
+    }
+    std::fs::write(
+        tests.join("test-a.R"),
+        "box::set_script_path('../../x.R')\nbox::use(./helpers, ./made, ./fixtures/model)\n",
+    )
+    .unwrap();
+    let output = run_check(dir.path());
+    for module in ["fixtures/model.R", "made.R"] {
+        let expected = format!("{module}:1:20 warning: median is not defined");
+        assert!(output.contains(&expected), "{expected}: {output}");
+    }
+    assert_eq!(output.matches("undefined-variable").count(), 2, "{output}");
+}
+
+#[test]
+fn only_box_imports_isolate_modules_including_nested_rhino_and_init_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("app/logic/api")).unwrap();
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    write("rhino.yml", "");
+    write(".Rprofile", "from_profile <- 1\n");
+    write(
+        "main.R",
+        "box::use(app/logic/api, ./both)\nsource('both.R')\nimport::from('script.R', value)\n",
+    );
+    write(
+        "app/logic/api/__init__.R",
+        "box::use(app/logic/x)\nsetClass('foo')\n",
+    );
+    write("app/logic/x.R", "is(1)\nfrom_profile\n");
+    for path in ["both.R", "script.R"] {
+        write(path, "value <- quantile(1)\n");
+    }
+    let output = run_check(root);
+    assert!(
+        output.contains("setClass is not defined in this box module"),
+        "{output}"
+    );
+    assert!(
+        output.contains("is is not defined in this box module"),
+        "{output}"
+    );
+    assert!(
+        output.contains("from_profile is not defined [undefined-variable]"),
+        "{output}"
+    );
+    assert_eq!(
+        output.matches("[undefined-variable]").count(),
+        3,
+        "{output}"
+    );
+}

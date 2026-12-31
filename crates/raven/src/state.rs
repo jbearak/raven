@@ -10969,6 +10969,8 @@ impl WorldState {
                 let new = projection.new_metadata.as_ref();
                 old.sources != new.sources
                     || old.sourced_by != new.sourced_by
+                    // Removing the last box import restores the old target's search path.
+                    || old.box_imports != new.box_imports
                     || old.tarchetypes_document_links != new.tarchetypes_document_links
                     || old.working_directory != new.working_directory
                     || old.inherited_working_directory != new.inherited_working_directory
